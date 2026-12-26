@@ -66,6 +66,9 @@ auto readOperandRelativeIndex(
     };
   }
 
+  case D3D11_SB_OPERAND_TYPE_OUTPUT_CONTROL_POINT_ID:
+    return IndexByOutputControlPointId{.offset = offset};
+
   default:
     break;
   };
@@ -598,7 +601,11 @@ Reads(ShaderInfo &shader_info, const Src &src) {
   std::visit(
       patterns{
           [&](const SrcOperandResource &res) { shader_info.srvMap[res.range_id].read = true; },
-          [&](const SrcOperandUAV &uav) { shader_info.uavMap[uav.range_id].read = true; }, [](auto) {}
+          [&](const SrcOperandUAV &uav) {
+            auto &info = shader_info.uavMap[uav.range_id];
+            info.read = info.loaded = true;
+          },
+          [](auto) {}
       },
       src
   );
@@ -951,7 +958,8 @@ Instruction readInstruction(
         .src_uav = src_uav,
         .feedback = Feedback(Inst, s, phase),
     };
-    shader_info.uavMap[src_uav.range_id].read = true;
+    auto &uav = shader_info.uavMap[src_uav.range_id];
+    uav.read = uav.loaded = true;
     return inst;
   };
   case microsoft::D3D11_SB_OPCODE_STORE_UAV_TYPED: {

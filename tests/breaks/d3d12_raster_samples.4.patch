@@ -5,7 +5,7 @@
        render->dsv_readonly_flags = dsv.Flags & (D3D12_DSV_FLAG_READ_ONLY_DEPTH | D3D12_DSV_FLAG_READ_ONLY_STENCIL);
      }
      if (!attached) {
--      samples = render->default_raster_sample_count = std::max(1u, pso_graphics_->forced_sample_count);
+-      samples = render->default_raster_sample_count = pso_graphics_->raster_samples;
 +      samples = render->default_raster_sample_count = 1;
        paired = pso_graphics_->paired_samples;
        if (pso_graphics_->rasterless) {

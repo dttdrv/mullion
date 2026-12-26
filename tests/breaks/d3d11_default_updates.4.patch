@@ -7,6 +7,6 @@
      entry[0] = view.gpu_resource_id;
 -    entry[1] = (uint64_t(binding.slice.elementCount) << 32) | first;
 +    entry[1] = (uint64_t(binding.slice.elementCount) << 32) | (output ? first : binding.slice.firstElement);
-     makeResident<stage, kind>(view, read, write);
+     makeResident<stage, kind>(binding.buffer.ptr(), view, read, write);
      return;
    }

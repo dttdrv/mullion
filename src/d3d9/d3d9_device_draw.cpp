@@ -181,6 +181,27 @@ MTLD3D9Device::bind_fan_triangle_list(const void *indices, UINT index_size, UINT
   return S_OK;
 }
 
+// D3D9's strips have no cut, and D3D11 cuts a strip at the largest index of its width: a 16-bit strip that may name
+// vertex 65535 is drawn with 32-bit indices
+bool
+MTLD3D9Device::needs_wide_strip(D3DPRIMITIVETYPE type, UINT index_size, UINT min_vertex, UINT vertex_count) {
+  return index_size == sizeof(uint16_t) && uint64_t(min_vertex) + vertex_count > UINT16_MAX &&
+         (type == D3DPT_TRIANGLESTRIP || type == D3DPT_LINESTRIP);
+}
+
+HRESULT
+MTLD3D9Device::bind_wide_strip(const uint16_t *indices, UINT count) {
+  auto *wide = static_cast<uint32_t *>(
+      index_ring_.map(d3d11_device_.Get(), context_.Get(), uint64_t(count) * sizeof(uint32_t))
+  );
+  if (!wide)
+    return D3DERR_INVALIDCALL;
+  std::copy_n(indices, count, wide);
+  index_ring_.unmap(context_.Get());
+  context_->IASetIndexBuffer(index_ring_.buffer(), DXGI_FORMAT_R32_UINT, index_ring_.offset());
+  return S_OK;
+}
+
 // a draw's first half, which every draw shares: the target SetRenderTarget named (the back buffer until it names
 // another), the depth-stencil surface it tests against, the render state and the viewport. its programs are
 // d3d9_device_shader.cpp's
@@ -189,9 +210,8 @@ MTLD3D9Device::srgb_target_view(UINT at) {
   ID3D11RenderTargetView *plain = render_target_views_[at].Get();
   if (!plain)
     return nullptr;
-  if (srgb_target_sources_[at].Get() != plain) {
-    srgb_target_sources_[at] = plain;
-    srgb_target_views_[at].Reset();
+  auto &view = render_target_objects_[at]->views().srgb_target;
+  if (!view) {
     D3D11_RENDER_TARGET_VIEW_DESC desc{};
     plain->GetDesc(&desc);
     const UINT storage = mullion_swizzled_base(desc.Format);
@@ -202,12 +222,14 @@ MTLD3D9Device::srgb_target_view(UINT at) {
           storage, MullionSwizzleR, MullionSwizzleG, MullionSwizzleB,
           storage == desc.Format ? MullionSwizzleA : MullionSwizzleOne, true
       );
-      if (FAILED(d3d11_device_->CreateRenderTargetView(resource.Get(), &desc, &srgb_target_views_[at]))) {
+      if (FAILED(d3d11_device_->CreateRenderTargetView(resource.Get(), &desc, &view))) {
         ERR_ONCE("D3D9: a render target has no sRGB view; D3DRS_SRGBWRITEENABLE writes it as it is.");
       }
     }
+    if (!view)
+      view = plain;
   }
-  return srgb_target_views_[at] ? srgb_target_views_[at].Get() : plain;
+  return view.Get();
 }
 
 HRESULT
@@ -275,12 +297,11 @@ MTLD3D9Device::prepare_draw() {
     }
   }
   // D3D9's z clip depends on the vertex path, not on ZENABLE alone: a programmable vertex shader's clip-space z is
-  // clipped, a fixed-function XYZ draw's is too, and a fixed-function XYZRHW draw is clamped into the viewport's depth
+  // clipped, a fixed-function XYZ draw's is too, and an XYZRHW draw is clamped into the viewport's depth
   // range (Wine visual.c depth_clamp_test draws z 5 and 10 with XYZRHW and expects them drawn, while its XYZ quads are
   // clipped; zenable_test's no-depth-buffer pretransformed quad keeps z outside 0..1).
   auto *declaration = draw_declaration();
-  const bool pretransformed =
-      !vertex_shader_ && declaration && declaration->fixed_inputs().position == FixedInputs::Position::Screen;
+  const bool pretransformed = declaration && declaration->fixed_inputs().position == FixedInputs::Position::Screen;
   render.set_depth_clip(!pretransformed);
   if (render.changed()) {
     if (render.changed(RenderState::Binding::Targets)) {
@@ -304,7 +325,37 @@ MTLD3D9Device::prepare_draw() {
   }
   if (generated_textures_)
     generate_levels();
-  return prepare_shader_draw();
+  if (FAILED(hr = upload_open_buffers()))
+    return hr;
+  // one thread draws at a time, so the count needs no locked add
+  draws_.store(draws_.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
+  hr = prepare_shader_draw();
+  if (attached_textures_)
+    mark_attached_written();
+  return hr;
+}
+
+bool
+MTLD3D9Device::attached(IMTLD3D9Texture &texture) const {
+  if (!texture.attachable())
+    return false;
+  auto *resource = texture.texture();
+  return (bound_depth_stencil() && depth_stencil_->texture() == resource) ||
+         std::ranges::any_of(render_target_objects_, [&](auto *target) { return target && target->texture() == resource; });
+}
+
+void
+MTLD3D9Device::mark_attached_written() {
+  DWORD test = 0, write = 0;
+  state_.render().get(D3DRS_ZENABLE, &test);
+  state_.render().get(D3DRS_ZWRITEENABLE, &write);
+  auto *depth = depth_stencil_ ? depth_stencil_->texture() : nullptr;
+  for (UINT mask = attached_textures_; mask; mask &= mask - 1) {
+    auto *texture = texture_sources_[std::countr_zero(mask)];
+    // a depth buffer that is only tested needs no copy for the next draw
+    if (texture->texture() != depth || (test && write))
+      texture->sampling_changed();
+  }
 }
 
 void
@@ -324,7 +375,7 @@ MTLD3D9Device::generate_levels() {
 IMTLD3D9VertexDeclaration *
 MTLD3D9Device::draw_declaration() const {
   if (declaration_inputs_ || !fvf_)
-    return declaration_inputs_;
+    return declaration_inputs_.ptr();
   return fvf_declarations_.find(fvf_)->second;
 }
 
@@ -362,7 +413,7 @@ MTLD3D9Device::CreateVertexBuffer(
 
   ComPtr<MTLD3D9VertexBuffer> result;
   result.Attach(new MTLD3D9VertexBuffer(
-      static_cast<IDirect3DDevice9 *>(this), buffer, context_, length, usage, pool, fvf
+      static_cast<IDirect3DDevice9 *>(this), draws_, buffer, context_, length, usage, pool, fvf
   ));
   *vertex_buffer = result.Detach();
   return S_OK;
@@ -402,7 +453,7 @@ MTLD3D9Device::CreateIndexBuffer(
 
   ComPtr<MTLD3D9IndexBuffer> result;
   result.Attach(new MTLD3D9IndexBuffer(
-      static_cast<IDirect3DDevice9 *>(this), buffer, context_, length, usage, pool, format
+      static_cast<IDirect3DDevice9 *>(this), draws_, buffer, context_, length, usage, pool, format
   ));
   *index_buffer = result.Detach();
   return S_OK;
@@ -435,8 +486,10 @@ MTLD3D9Device::SetFVF(DWORD fvf) {
     converted->hold_device_cache();
     cached = fvf_declarations_.emplace(fvf, converted).first;
   }
-  declaration_ = cached->second;
-  declaration_inputs_ = cached->second;
+  if (declaration_ != cached->second) {
+    declaration_ = cached->second;
+    declaration_inputs_ = cached->second;
+  }
   fvf_ = fvf;
   if (recording_)
     record(StateKey{StateKey::FVF, 0, 0});
@@ -464,17 +517,22 @@ MTLD3D9Device::SetStreamSource(UINT stream, IDirect3DVertexBuffer9 *buffer, UINT
     return S_OK;
   }
 
-  ComPtr<IMTLD3D9Buffer> ours;
+  auto &slot = streams_[stream];
   // D3D9 accepts stride 0 on a non-null stream: it is a stream the draw does not read, not an invalid binding
-  if (FAILED(buffer->QueryInterface(IID_IMTLD3D9Buffer, reinterpret_cast<void **>(ours.GetAddressOf()))) ||
-      offset > ours->size())
-    return D3DERR_INVALIDCALL;
-  release_stream(stream);
-  ours->add_private_ref();
-  streams_[stream].source = buffer;
-  streams_[stream].buffer = ours.Get();
-  streams_[stream].offset = offset;
-  streams_[stream].stride = stride;
+  if (buffer != slot.source) {
+    auto *ours = static_cast<MTLD3D9VertexBuffer *>(buffer);
+    if (offset > ours->size())
+      return D3DERR_INVALIDCALL;
+    release_stream(stream);
+    ours->add_private_ref();
+    slot = {buffer, ours, offset, stride};
+  } else if (offset != slot.offset || stride != slot.stride) {
+    if (offset > slot.buffer->size())
+      return D3DERR_INVALIDCALL;
+    slot.offset = offset;
+    slot.stride = stride;
+    dirty_streams_ |= 1u << stream;
+  }
   if (recording_)
     record(StateKey{StateKey::Stream, stream, 0});
   return S_OK;
@@ -530,13 +588,12 @@ MTLD3D9Device::SetIndices(IDirect3DIndexBuffer9 *indices) {
       record(StateKey{StateKey::Indices, 0, 0});
     return S_OK;
   }
-  ComPtr<IMTLD3D9Buffer> ours;
-  if (FAILED(indices->QueryInterface(IID_IMTLD3D9Buffer, reinterpret_cast<void **>(ours.GetAddressOf()))))
-    return D3DERR_INVALIDCALL;
-  release_indices();
-  ours->add_private_ref();
-  indices_ = indices;
-  index_buffer_ = ours.Get();
+  if (indices != indices_) {
+    release_indices();
+    indices_ = indices;
+    index_buffer_ = static_cast<MTLD3D9IndexBuffer *>(indices);
+    index_buffer_->add_private_ref();
+  }
   if (recording_)
     record(StateKey{StateKey::Indices, 0, 0});
   return S_OK;
@@ -579,8 +636,6 @@ MTLD3D9Device::DrawPrimitive(D3DPRIMITIVETYPE type, UINT start_vertex, UINT prim
 
   HRESULT hr = prepare_draw();
   if (FAILED(hr))
-    return hr;
-  if (FAILED(hr = upload_open_buffers()))
     return hr;
   bind_streams();
   return draw_vertices(type, primitive_count, count, start_vertex);
@@ -637,8 +692,6 @@ MTLD3D9Device::DrawIndexedPrimitive(
   HRESULT hr = prepare_draw();
   if (FAILED(hr))
     return hr;
-  if (FAILED(hr = upload_open_buffers()))
-    return hr;
   bind_streams();
   if (state_.render().point_fill())
     type = D3DPT_POINTLIST;
@@ -647,6 +700,11 @@ MTLD3D9Device::DrawIndexedPrimitive(
       return hr;
     type = D3DPT_TRIANGLELIST;
     count = primitive_count * 3;
+    start_index = 0;
+  } else if (needs_wide_strip(type, index_size, min_vertex, vertex_count)) {
+    const auto *indices = reinterpret_cast<const uint16_t *>(index_buffer_->contents()) + start_index;
+    if (FAILED(hr = bind_wide_strip(indices, count)))
+      return hr;
     start_index = 0;
   } else {
     context_->IASetIndexBuffer(index_buffer_->buffer(), index_size == 4 ? DXGI_FORMAT_R32_UINT : DXGI_FORMAT_R16_UINT, 0);
@@ -663,7 +721,7 @@ MTLD3D9Device::DrawIndexedPrimitive(
 HRESULT
 MTLD3D9Device::upload_up_vertices(const void *data, UINT first, UINT count, UINT stride) {
   // the fixed function reads the whole of each vertex the format describes
-  if (!count || (!vertex_shader_ && !pixel_shader_ && stride < draw_declaration()->fixed_inputs().stride))
+  if (!count || (!drawn_vertex_ && !pixel_shader_ && stride < draw_declaration()->fixed_inputs().stride))
     return D3DERR_INVALIDCALL;
   const uint64_t offset = uint64_t(first) * stride;
   const uint64_t bytes = uint64_t(count) * stride;
@@ -742,7 +800,8 @@ MTLD3D9Device::DrawIndexedPrimitiveUP(
   if (state_.render().point_fill())
     type = D3DPT_POINTLIST;
   const UINT index_size = index_format == D3DFMT_INDEX32 ? 4 : 2;
-  if (type != D3DPT_TRIANGLEFAN) {
+  const bool wide_strip = needs_wide_strip(type, index_size, min_vertex_idx, vertex_count);
+  if (type != D3DPT_TRIANGLEFAN && !wide_strip) {
     const uint64_t bytes = uint64_t(count) * index_size;
     void *staged = index_ring_.map(d3d11_device_.Get(), context_.Get(), bytes);
     if (!staged)
@@ -759,6 +818,8 @@ MTLD3D9Device::DrawIndexedPrimitiveUP(
     hr = bind_fan_triangle_list(index_data, index_size, 0, primitive_count);
     type = D3DPT_TRIANGLELIST;
     count = primitive_count * 3;
+  } else if (wide_strip) {
+    hr = bind_wide_strip(static_cast<const uint16_t *>(index_data), count);
   } else {
     context_->IASetIndexBuffer(index_ring_.buffer(), index_size == 4 ? DXGI_FORMAT_R32_UINT : DXGI_FORMAT_R16_UINT,
                                index_ring_.offset());

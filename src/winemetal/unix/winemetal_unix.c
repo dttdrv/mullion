@@ -20,6 +20,7 @@
 #include <mach/mach.h>
 #include <mach/mach_time.h>
 #include <sys/sysctl.h>
+#include <simd/simd.h>
 #define WINEMETAL_API
 #include "../winemetal_thunks.h"
 #include "../airconv_thunks.h"
@@ -3463,51 +3464,86 @@ _WMTGetSecondaryDisplayId(void *obj) {
   return STATUS_SUCCESS;
 }
 
-typedef struct icc_XYZ_t {
-  uint32_t sig;      // 0x205a5958
-  uint32_t reserved; // 0
-  int32_t x;
-  int32_t y;
-  int32_t z;
-} icc_XYZ_t;
-
-bool
-GetChromaticity_xy(ColorSyncProfileRef profile, CFStringRef tag, float *out_x, float *out_y) {
-  CFDataRef tag_data = ColorSyncProfileCopyTag(profile, tag);
-  if (!tag_data)
-    return false;
-  if (CFDataGetLength(tag_data) != sizeof(icc_XYZ_t)) {
-    CFRelease(tag_data);
-    return false;
+// Wine numbers the online displays that mirror no other in their order, with the main one and the first exchanged
+static NTSTATUS
+_WMTGetDisplayId(void *obj) {
+  struct unixcall_generic_obj_uint64_ret *params = obj;
+  CGDirectDisplayID displays[WMT_DISPLAY_CACHE_CAPACITY];
+  uint32_t online = 0, count = 0, main_index = 0;
+  CGGetOnlineDisplayList(WMT_DISPLAY_CACHE_CAPACITY, displays, &online);
+  for (uint32_t i = 0; i < online; i++) {
+    if (CGDisplayMirrorsDisplay(displays[i]) != kCGNullDirectDisplay)
+      continue;
+    if (CGDisplayIsMain(displays[i]))
+      main_index = count;
+    displays[count++] = displays[i];
   }
-  icc_XYZ_t *data = (icc_XYZ_t *)CFDataGetBytePtr(tag_data);
-  if (data->sig != 0x205a5958) {
-    CFRelease(tag_data);
-    return false;
-  }
-  double X = (int32_t)__builtin_bswap32(data->x) / 65536.0;
-  double Y = (int32_t)__builtin_bswap32(data->y) / 65536.0;
-  double Z = (int32_t)__builtin_bswap32(data->z) / 65536.0;
-  *out_x = X / (X + Y + Z);
-  *out_y = Y / (X + Y + Z);
-  CFRelease(tag_data);
-  return true;
+  const uint64_t index = params->handle - 1;
+  params->ret = index >= count ? kCGNullDirectDisplay
+                               : displays[index == 0 ? main_index : index == main_index ? 0 : index];
+  return STATUS_SUCCESS;
 }
 
-bool
+// the s15Fixed16 numbers of an ICC tag of the type `sig` ('XYZ ' or 'sf32')
+static bool
+GetProfileNumbers(ColorSyncProfileRef profile, CFStringRef tag, uint32_t sig, double *out, size_t count) {
+  CFDataRef data = ColorSyncProfileCopyTag(profile, tag);
+  if (!data)
+    return false;
+  // the type, 4 reserved bytes, the numbers
+  uint32_t words[2 + 9];
+  size_t size = (2 + count) * sizeof(uint32_t);
+  bool found = CFDataGetLength(data) >= (CFIndex)size;
+  if (found) {
+    memcpy(words, CFDataGetBytePtr(data), size);
+    found = __builtin_bswap32(words[0]) == sig;
+    for (size_t i = 0; i < count; i++)
+      out[i] = (int32_t)__builtin_bswap32(words[2 + i]) / 65536.0;
+  }
+  CFRelease(data);
+  return found;
+}
+
+// the display's own chromaticities. a profile holds its colorants adapted to D50: by its 'chad' matrix, or without one
+// from the white of its 'wtpt' tag, by the Bradford matrix (ICC.1, Annex E)
+static bool
 GetDisplayColorGamut(ColorSyncProfileRef profile, struct WMTDisplayCachedProperties *props_out) {
-  return GetChromaticity_xy(
-             profile, kColorSyncSigMediaWhitePointTag, &props_out->white_points[0], &props_out->white_points[1]
-         ) &&
-         GetChromaticity_xy(
-             profile, kColorSyncSigRedColorantTag, &props_out->red_primaries[0], &props_out->red_primaries[1]
-         ) &&
-         GetChromaticity_xy(
-             profile, kColorSyncSigGreenColorantTag, &props_out->green_primaries[0], &props_out->green_primaries[1]
-         ) &&
-         GetChromaticity_xy(
-             profile, kColorSyncSigBlueColorantTag, &props_out->blue_primaries[0], &props_out->blue_primaries[1]
-         );
+  static const simd_double3 d50 = {0.9642, 1.0, 0.8249};
+  simd_double3 colors[4];
+  const CFStringRef tags[] = {
+      kColorSyncSigMediaWhitePointTag, kColorSyncSigRedColorantTag, kColorSyncSigGreenColorantTag,
+      kColorSyncSigBlueColorantTag
+  };
+  float *const outs[] = {
+      props_out->white_points, props_out->red_primaries, props_out->green_primaries, props_out->blue_primaries
+  };
+  double numbers[9];
+  for (int i = 0; i < 4; i++) {
+    if (!GetProfileNumbers(profile, tags[i], 'XYZ ', numbers, 3))
+      return false;
+    colors[i] = simd_make_double3(numbers[0], numbers[1], numbers[2]);
+  }
+  simd_double3x3 from_d50;
+  if (GetProfileNumbers(profile, CFSTR("chad"), 'sf32', numbers, 9)) {
+    from_d50 = simd_inverse(simd_matrix_from_rows(
+        simd_make_double3(numbers[0], numbers[1], numbers[2]), simd_make_double3(numbers[3], numbers[4], numbers[5]),
+        simd_make_double3(numbers[6], numbers[7], numbers[8])
+    ));
+  } else {
+    const simd_double3x3 bradford = simd_matrix_from_rows(
+        simd_make_double3(0.8951, 0.2664, -0.1614), simd_make_double3(-0.7502, 1.7135, 0.0367),
+        simd_make_double3(0.0389, -0.0685, 1.0296)
+    );
+    simd_double3 scale = simd_mul(bradford, colors[0]) / simd_mul(bradford, d50);
+    from_d50 = simd_mul(simd_inverse(bradford), simd_mul(simd_diagonal_matrix(scale), bradford));
+  }
+  colors[0] = d50;
+  for (int i = 0; i < 4; i++) {
+    simd_double3 native = simd_mul(from_d50, colors[i]);
+    outs[i][0] = native.x / simd_reduce_add(native);
+    outs[i][1] = native.y / simd_reduce_add(native);
+  }
+  return true;
 }
 
 NSScreen *
@@ -3579,6 +3615,14 @@ _WMTGetDisplayDescription(void *obj) {
 }
 
 static NTSTATUS
+_WMTGetDisplayGeneration(void *obj) {
+  struct unixcall_generic_obj_ret *params = obj;
+  EnsureDisplayCacheInitialized();
+  params->ret = WMTDisplayCacheGeneration(&g_display_cache);
+  return STATUS_SUCCESS;
+}
+
+static NTSTATUS
 _WMTGetScreenTiming(void *obj) {
   struct unixcall_generic_obj_ptr_noret *params = obj;
   struct WMTScreenTiming *timing = params->arg.ptr;
@@ -3620,37 +3664,6 @@ struct DisplaySetting {
 };
 
 struct DisplaySetting g_display_settings[2] = {{0, 0, {}}, {0, 0, {}}};
-
-static NTSTATUS
-_MetalLayer_getEDRValue(void *obj) {
-  struct unixcall_generic_obj_ptr_noret *params = obj;
-  CAMetalLayer *layer = (CAMetalLayer *)params->handle;
-  struct WMTEDRValue *value = params->arg.ptr;
-  value->maximum_edr_color_component_value = 1.0;
-  value->maximum_potential_edr_color_component_value = 1.0;
-
-  // an application thread asks, and it has no autorelease pool
-  @autoreleasepool {
-    if (![layer.delegate isKindOfClass:NSView.class])
-      return STATUS_SUCCESS;
-
-    NSView *view = (NSView *)layer.delegate;
-    if (!view.window)
-      return STATUS_SUCCESS;
-
-    if (!view.window.screen)
-      return STATUS_SUCCESS;
-
-    NSScreen *screen = view.window.screen;
-
-    value->maximum_edr_color_component_value =
-        layer.wantsExtendedDynamicRangeContent ? screen.maximumExtendedDynamicRangeColorComponentValue : 1.0;
-    value->maximum_potential_edr_color_component_value =
-        screen.maximumPotentialExtendedDynamicRangeColorComponentValue;
-  }
-
-  return STATUS_SUCCESS;
-}
 
 static NTSTATUS
 CREATES(_MTLLibrary_newFunctionWithConstants)(void *obj) {
@@ -5709,7 +5722,7 @@ _MTLDevice_sparseResidencyInTiles(void *obj) {
 static NTSTATUS
 _WMTPresentStatistics_new(void *obj) {
   struct unixcall_generic_obj_ret *params = obj;
-  struct WMTPresentStatistics statistics = {.since = CACurrentMediaTime()};
+  struct WMTPresentStatistics statistics = {0};
   params->ret = (obj_handle_t)[[NSMutableData alloc] initWithBytes:&statistics length:sizeof(statistics)];
   return STATUS_SUCCESS;
 }
@@ -5719,6 +5732,8 @@ count_present(NSMutableData *data, uint64_t number, double time) {
   @synchronized(data) {
     struct WMTPresentStatistics *statistics = data.mutableBytes;
     if (number > statistics->shown) {
+      if (!statistics->shown)
+        statistics->since = time;
       statistics->shown = number;
       statistics->shown_time = time;
     }
@@ -7222,11 +7237,12 @@ API_AVAILABLE(macos(26.0)) metal4_render(MullionMetal4Encoder *state, const stru
         last_ib_addr = metal4_address(state->owner, last_ib);
         last_ib_len = [(id<MTLBuffer>)last_ib length];
       }
+      NSUInteger index_size = body->index_type == WMTIndexTypeUInt32 ? 4 : 2;
       [encoder drawIndexedPrimitives:(MTLPrimitiveType)body->primitive_type
                           indexCount:body->index_count
                            indexType:(MTLIndexType)body->index_type
                          indexBuffer:last_ib_addr + body->index_buffer_offset
-                   indexBufferLength:last_ib_len - body->index_buffer_offset
+                   indexBufferLength:last_ib ? last_ib_len - body->index_buffer_offset : body->index_count * index_size
                        instanceCount:body->instance_count
                           baseVertex:body->base_vertex
                         baseInstance:body->base_instance];
@@ -7245,7 +7261,9 @@ API_AVAILABLE(macos(26.0)) metal4_render(MullionMetal4Encoder *state, const stru
           drawIndexedPrimitives:(MTLPrimitiveType)body->primitive_type
                       indexType:(MTLIndexType)body->index_type
                     indexBuffer:metal4_address(state->owner, body->index_buffer) + body->index_buffer_offset
-              indexBufferLength:[(id<MTLBuffer>)body->index_buffer length] - body->index_buffer_offset
+              indexBufferLength:body->index_buffer
+                                    ? [(id<MTLBuffer>)body->index_buffer length] - body->index_buffer_offset
+                                    : body->index_buffer_length
                  indirectBuffer:metal4_address(state->owner, body->indirect_args_buffer) + body->indirect_args_offset];
       break;
     }

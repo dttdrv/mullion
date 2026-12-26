@@ -142,10 +142,9 @@ public:
     if (!device_->GetMTLDevice().supportsFamily(WMTGPUFamilyApple7))
       info.payload_memory_length = 16384;
 
-    info.immutable_object_buffers =
-        (1 << 16) | (1 << 21) | (1 << 27) | (1 << 28) | (1 << 29) | (1 << 30);
-    info.immutable_mesh_buffers = (1 << 29) | (1 << 30);
-    info.immutable_fragment_buffers = (1 << 29) | (1 << 30);
+    info.immutable_object_buffers = kImmutableTables;
+    info.immutable_mesh_buffers = kImmutableTables;
+    info.immutable_fragment_buffers = kImmutableTables;
 
     if (targets.PixelShader) {
       info.fragment_function = ps.Function;

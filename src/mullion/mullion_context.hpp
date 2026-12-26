@@ -76,8 +76,9 @@ constexpr unsigned kSRVBindings = std::numeric_limits<decltype(MTL_SHADER_REFLEC
 constexpr unsigned kUAVBindings = std::numeric_limits<decltype(MTL_SHADER_REFLECTION::UAVSlotMask)>::digits;
 constexpr unsigned kStreamOutputSlots = 4;
 
+// recorded vertex and constant bindings borrow the buffer: the pass that records them holds it
 struct VertexBufferBinding {
-  Rc<Buffer> buffer;
+  Buffer *buffer;
   unsigned offset;
   unsigned stride;
 };
@@ -96,7 +97,7 @@ struct alignas(16) VertexBufferEntry {
 
 // a recorded binding names the buffer, not the allocation a prior discard gave it
 struct ConstantBufferBinding {
-  Rc<Buffer> buffer;
+  Buffer *buffer;
   unsigned first;
   unsigned count;
 };
@@ -276,9 +277,10 @@ struct RenderEncoderData : EncoderData {
   RenderEncoderDepthAttachmentData depth;
   RenderEncoderStencilAttachmentData stencil;
 
-  void discard(const TextureAllocation *allocation) {
-    auto drop = [&](auto &target) {
-      if (!target.attachment || target.attachment->allocation != allocation)
+  // the attachments `unread` picks, given the planes each is (a color is any), are not kept past the pass
+  void dropStores(auto &&unread) {
+    auto drop = [&](auto &target, unsigned planes) {
+      if (!target.attachment || !unread(target, planes))
         return;
       if (target.store_action == WMTStoreActionStore)
         target.store_action = WMTStoreActionDontCare;
@@ -286,9 +288,13 @@ struct RenderEncoderData : EncoderData {
         target.store_action = WMTStoreActionMultisampleResolve;
     };
     for (auto &color : colors)
-      drop(color);
-    drop(depth);
-    drop(stencil);
+      drop(color, ~0u);
+    drop(depth, 1);
+    drop(stencil, 2);
+  }
+
+  void discard(const TextureAllocation *allocation) {
+    dropStores([&](auto &target, unsigned) { return target.attachment->allocation == allocation; });
   }
 
   uint8_t default_raster_sample_count;
@@ -356,6 +362,8 @@ struct RenderEncoderData : EncoderData {
   // under a pipeline statistics query: the bound pipeline's pixel shader runs are the samples its draws leave visible,
   // the last draw was counted so, and the draws' shaders have counters to add to
   bool visible_pixels = false, counted_visible_pixels = false, statistics_bound = false;
+  // and whether its primitives reach the clipper
+  bool clips = true;
   // the bound geometry pipeline's stream output counting pass and geometry instances, and the last draw's targets.
   // a tessellation pipeline's counting pass, and its workloads per object threadgroup and invocations per workload
   // (SM50StreamOutputTessellationScratch)
@@ -411,7 +419,7 @@ struct ClearEncoderData : EncoderData {
 struct ResolveEncoderData : EncoderData {
   TextureViewRef src;
   TextureViewRef dst;
-  // the source was discarded right after (discardTexture): a render pass it joins stores none of its samples
+  // the source is discarded or cleared after with nothing reading it between: its samples are not stored
   bool discards_src = false;
   // what the destination alone waits for: a render pass in it reads or writes the texture, so it cannot resolve into it
   FenceSet dst_wait;
@@ -579,10 +587,16 @@ public:
 public:
   template<PipelineStage stage = PipelineStage::Compute>
   std::pair<BufferAllocation *, uint64_t>
-  access(Rc<Buffer> const &buffer, uint64_t offset, unsigned length, int flags) {
+  access(Buffer *buffer, uint64_t offset, unsigned length, int flags) {
     auto allocation = buffer->current();
     trackBuffer<stage>(allocation, flags);
     return {allocation, allocation->currentSuballocationOffset()};
+  }
+
+  template<PipelineStage stage = PipelineStage::Compute>
+  std::pair<BufferAllocation *, uint64_t>
+  access(Rc<Buffer> const &buffer, uint64_t offset, unsigned length, int flags) {
+    return access<stage>(buffer.ptr(), offset, length, flags);
   }
 
   template<PipelineStage stage = PipelineStage::Compute>
@@ -626,14 +640,19 @@ public:
     retainAllocation(allocation);
     if (allocation->flags().test(TextureAllocationFlag::GpuReadonly))
       return;
-    if (likely(allocation->flags().test(TextureAllocationFlag::ShaderReadonly))) {
-      track<stage>(allocation->fenceTrackers[0], flags);
-      return;
-    }
+    forEachTracker(view, [&](auto &tracker) { track<stage>(tracker, flags); });
+  }
+
+  template <typename Fn>
+  static void
+  forEachTracker(TextureView &view, Fn &&fn) {
+    auto allocation = view.allocation;
+    if (likely(allocation->flags().test(TextureAllocationFlag::ShaderReadonly)))
+      return fn(allocation->fenceTrackers[0]);
     const auto &key = view.key;
     for (unsigned slice = key.array_start; slice < key.array_end; slice++)
       for (unsigned level = key.mip_start; level < key.mip_end; level++)
-        track<stage>(allocation->fenceTrackers[slice * key.mip_count + level], flags);
+        fn(allocation->fenceTrackers[slice * key.mip_count + level]);
   }
 
   CounterAllocation *getCounterAllocation(Rc<Counter> const &counter);
@@ -643,7 +662,7 @@ public:
   access(Rc<Counter> const &counter, Rc<Buffer> const &buffer_to_synchronize) {
     auto allocation = getCounterAllocation(counter);
     retainAllocation(allocation);
-    trackBuffer<stage>(buffer_to_synchronize->current(), ResourceAccess::All);
+    trackBuffer<stage>(buffer_to_synchronize->current(), ResourceAccess::Read);
     return {allocation->buffer(), allocation->offset()};
   }
 
@@ -657,8 +676,8 @@ public:
 
   template <PipelineStage stage>
   void
-  bindSampler(unsigned slot, Rc<Sampler> sampler) {
-    sampler_[unsigned(stage)][slot] = std::move(sampler);
+  bindSampler(unsigned slot, Sampler *sampler) {
+    sampler_[unsigned(stage)][slot] = sampler;
   }
 
   void
@@ -776,6 +795,10 @@ public:
 
   void retainAllocation(Allocation* allocation);
 
+  // the chunk's command buffer uses D3D11's residency set (mullion_heartbeat.hpp): encoders name only what is not in it
+  bool uses_residency_set = false;
+  bool resident(bool kept) const { return uses_residency_set && kept; }
+
   template <PipelineStage stage, PipelineKind kind>
   void
   makeResident(WMT::Resource resource, MULLION_RESOURCE_RESIDENCY requested) {
@@ -794,37 +817,28 @@ public:
   }
   template <PipelineStage stage, PipelineKind kind>
   void
-  makeResident(Counter *counter) {
-    auto allocation = getCounterAllocation(counter)->buffer();
-    uint64_t encoder_id = currentEncoder()->id;
-    MULLION_RESOURCE_RESIDENCY requested = GetResidencyMask<kind>(stage, true, true);
-    if (CheckResourceResidency(allocation->residencyState, encoder_id, requested)) {
+  makeResident(BufferAllocation *allocation, bool read, bool write) {
+    if (resident(allocation->kept()))
+      return;
+    MULLION_RESOURCE_RESIDENCY requested = GetResidencyMask<kind>(stage, read, write);
+    if (CheckResourceResidency(allocation->residencyState, currentEncoder()->id, requested))
       makeResident<stage, kind>(allocation->buffer(), requested);
-    };
+  }
+  template <PipelineStage stage, PipelineKind kind>
+  void
+  makeResident(Counter *counter) {
+    makeResident<stage, kind>(getCounterAllocation(counter)->buffer(), true, true);
   }
   template <PipelineStage stage, PipelineKind kind>
   void
   makeResident(Buffer *buffer, bool read = true, bool write = false) {
-    auto allocation = buffer->current();
-    uint64_t encoder_id = currentEncoder()->id;
-    MULLION_RESOURCE_RESIDENCY requested = GetResidencyMask<kind>(stage, read, write);
-    if (CheckResourceResidency(allocation->residencyState, encoder_id, requested)) {
-      makeResident<stage, kind>(allocation->buffer(), requested);
-    };
+    makeResident<stage, kind>(buffer->current(), read, write);
   }
   template <PipelineStage stage, PipelineKind kind>
   void
-  makeResident(Buffer *buffer, uint64_t viewId, bool read = true, bool write = false) {
-    auto allocation = buffer->current();
-    uint64_t encoder_id = currentEncoder()->id;
-    MULLION_RESOURCE_RESIDENCY requested = GetResidencyMask<kind>(stage, read, write);
-    if (CheckResourceResidency(buffer->residency(viewId, allocation), encoder_id, requested)) {
-      makeResident<stage, kind>(buffer->view(viewId, allocation), requested);
-    };
-  }
-  template <PipelineStage stage, PipelineKind kind>
-  void
-  makeResident(BufferView &view, bool read = true, bool write = false) {
+  makeResident(Buffer *buffer, BufferView &view, bool read, bool write) {
+    if (resident(buffer->current()->kept()))
+      return;
     MULLION_RESOURCE_RESIDENCY requested = GetResidencyMask<kind>(stage, read, write);
     if (CheckResourceResidency(view.residency, currentEncoder()->id, requested))
       makeResident<stage, kind>(view.texture, requested);
@@ -1093,6 +1107,7 @@ public:
   TileBarrierContext tile_barrier_cmd;
 
 private:
+  void dropOverwrittenStores(const ClearEncoderData &clear, TextureView &view);
   MULLION_ENCODER_LIST_OP checkEncoderRelation(EncoderData* former, EncoderData* latter);
   bool hasDataDependency(EncoderData* from, EncoderData* to);
   bool isEncoderSignatureMatched(RenderEncoderData* former, RenderEncoderData* latter);
@@ -1109,7 +1124,8 @@ private:
 
   Rc<Buffer> ibuf_;
 
-  std::array<std::array<Rc<Sampler>, kSamplerBindings>, kStages> sampler_;
+  // the device keeps every sampler it made
+  std::array<std::array<Sampler *, kSamplerBindings>, kStages> sampler_{};
   // borrowed from the commands until flush. the first use in a pass records every shader slot, including nulls.
   std::array<std::array<const ResourceViewBinding *, kSRVBindings>, kStages> resview_{};
 
@@ -1132,9 +1148,7 @@ private:
 
   WMT::Reference<WMT::SamplerState> dummy_sampler_;
   WMTSamplerInfo dummy_sampler_info_;
-  BufferPages dummy_cbuffer_host_;
-  WMT::Reference<WMT::Buffer> dummy_cbuffer_;
-  WMTBufferInfo dummy_cbuffer_info_;
+  Rc<Buffer> dummy_cbuffer_;
 
   EncoderData encoder_head = {EncoderType::Null, nullptr, ~0ull};
   EncoderData *encoder_last = &encoder_head;

@@ -166,6 +166,26 @@ remove_other_versions(NSString *stem, NSString *kept, NSMutableData *archives) {
   }
 }
 
+// the batches of writes no store has yet, each beside its store's path, in the order they were begun. the last of a
+// writer takes more writes until its block runs, and none changes after that
+static os_unfair_lock enqueue_lock = OS_UNFAIR_LOCK_INIT;
+static NSMutableArray<NSArray *> *unwritten;
+
+// whether a write of `key` is still queued, and its value, retained, or nil for a removal: a shader asked for again
+// just after its conversion is not converted twice
+static bool
+find_unwritten(NSString *path, NSData *key, dispatch_data_t *value) {
+  id found = nil;
+  os_unfair_lock_lock(&enqueue_lock);
+  for (NSUInteger i = unwritten.count; i-- && !found;)
+    if ([unwritten[i][0] isEqualToString:path])
+      found = unwritten[i][1][key];
+  if (found && found != [NSNull null])
+    *value = (dispatch_data_t)[found retain];
+  os_unfair_lock_unlock(&enqueue_lock);
+  return found;
+}
+
 @implementation CacheReader
 
 - (instancetype)initWithPath:(NSString *)path version:(uint64_t)version {
@@ -190,6 +210,9 @@ remove_other_versions(NSString *stem, NSString *kept, NSMutableData *archives) {
 }
 
 - (dispatch_data_t)get:(NSData *)key NS_RETURNS_RETAINED {
+  dispatch_data_t result = nil;
+  if (find_unwritten(_dbPath, key, &result))
+    return result;
   struct reader_connection connection;
   os_unfair_lock_lock(&_lock);
   bool taken = _idle_count > 0;
@@ -202,7 +225,6 @@ remove_other_versions(NSString *stem, NSString *kept, NSMutableData *archives) {
   int rc = sqlite3_bind_blob64(connection.stmt, 1, key.bytes, key.length, SQLITE_STATIC);
   if (rc == SQLITE_OK)
     rc = sqlite3_step(connection.stmt);
-  dispatch_data_t result = nil;
   if (rc == SQLITE_ROW) {
     // the value is SQLite's until the statement is reset, and the caller keeps it for as long as the function made
     // of it lives: it is copied out, and the connection given back
@@ -241,18 +263,18 @@ remove_other_versions(NSString *stem, NSString *kept, NSMutableData *archives) {
 @end
 
 @interface CacheWriter () {
+  NSString *_dbPath;
   sqlite3 *_db;
   sqlite3_stmt *_stmt, *_delete_stmt, *_archive_stmt;
   uint64_t _version;
   int _lock_fd;
 }
-- (void)writeBatch:(NSMutableDictionary *)batch;
+- (void)writeBatch:(NSDictionary *)batch;
 @end
 
 static _Atomic(dispatch_queue_t) write_queue;
 static atomic_bool detached;
 // only the last queued block can absorb more writes. the block owns both references.
-static os_unfair_lock enqueue_lock = OS_UNFAIR_LOCK_INIT;
 static CacheWriter *tail_writer;
 static NSMutableDictionary *tail_batch;
 
@@ -317,7 +339,7 @@ writes(void) {
     // those of the name itself among them: a store from before a version had its own
     remove_other_versions([[dbPath stringByDeletingPathExtension] stringByAppendingString:@"."],
                           versioned(dbPath, version), nil);
-    dbPath = versioned(dbPath, version);
+    dbPath = _dbPath = [versioned(dbPath, version) copy];
     NSString *lockPath = [dbPath stringByAppendingString:@"-lock"];
     _lock_fd = open([lockPath fileSystemRepresentation], O_RDWR | O_CREAT, 0666);
     if (_lock_fd < 0) {
@@ -396,6 +418,12 @@ writes(void) {
     NSMutableDictionary *batch = [[NSMutableDictionary alloc] init];
     tail_writer = self;
     tail_batch = batch;
+    if (!unwritten)
+      unwritten = [[NSMutableArray alloc] init];
+    // the calling thread may have no pool of its own
+    NSArray *entry = [[NSArray alloc] initWithObjects:_dbPath, batch, nil];
+    [unwritten addObject:entry];
+    [entry release];
     dispatch_async(writes(), ^{
       os_unfair_lock_lock(&enqueue_lock);
       if (tail_batch == batch) {
@@ -406,6 +434,10 @@ writes(void) {
       @autoreleasepool {
         [self writeBatch:batch];
       }
+      // a lookup finds them in the store from here on
+      os_unfair_lock_lock(&enqueue_lock);
+      [unwritten removeObjectIdenticalTo:entry];
+      os_unfair_lock_unlock(&enqueue_lock);
     });
     [batch release];
   }
@@ -458,16 +490,15 @@ writes(void) {
   flock(_lock_fd, LOCK_UN);
 }
 
-- (void)writeBatch:(NSMutableDictionary *)batch {
+- (void)writeBatch:(NSDictionary *)batch {
   if (![self lockStore])
     return;
   int rc = sqlite3_exec(_db, "BEGIN IMMEDIATE", NULL, NULL, NULL);
-  for (NSData *key in batch.allKeys) {
+  for (NSData *key in batch) {
     if (rc != SQLITE_OK)
       break;
     id value = batch[key];
     rc = [self write:key value:value == [NSNull null] ? NULL : (dispatch_data_t)value];
-    [batch removeObjectForKey:key];
   }
   [self finishTransaction:rc];
 }
@@ -518,6 +549,7 @@ writes(void) {
     sqlite3_close(_db);
   if (_lock_fd >= 0)
     close(_lock_fd);
+  [_dbPath release];
   [super dealloc];
 }
 

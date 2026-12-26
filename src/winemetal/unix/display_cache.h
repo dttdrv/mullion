@@ -44,6 +44,13 @@ static inline void WMTDisplayCacheInvalidate(struct WMTDisplayCache *c) {
   pthread_mutex_unlock(&c->mutex);
 }
 
+static inline uint64_t WMTDisplayCacheGeneration(struct WMTDisplayCache *c) {
+  pthread_mutex_lock(&c->mutex);
+  uint64_t gen = c->generation;
+  pthread_mutex_unlock(&c->mutex);
+  return gen;
+}
+
 static inline bool WMTDisplayCacheLookup(
     struct WMTDisplayCache *c, uint32_t display_id, struct WMTDisplayCachedProperties *out_props, uint64_t *out_gen
 ) {

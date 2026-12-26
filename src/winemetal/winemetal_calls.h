@@ -145,8 +145,9 @@
   X(MetalLayer_setColorSpace)                                                                                          \
   G(WMTGetPrimaryDisplayId, uint32_t, obj_ret, (), (), CGMainDisplayID())                                              \
   X(WMTGetSecondaryDisplayId)                                                                                          \
+  X(WMTGetDisplayId)                                                                                                   \
   X(WMTGetDisplayDescription)                                                                                          \
-  X(MetalLayer_getEDRValue)                                                                                            \
+  X(WMTGetDisplayGeneration)                                                                                           \
   X(MTLLibrary_newFunctionWithConstants)                                                                               \
   X(WMTQueryDisplaySetting)                                                                                            \
   X(WMTUpdateDisplaySetting)                                                                                           \
@@ -321,7 +322,9 @@
   D(MTL4CommandQueue_agePools, obj_uint64_noret, (obj_handle_t queue, bool drain), (queue, drain),                    \
       metal4_age_pools((id)params->handle, params->arg))                                                    \
   G(WMTDiagNow, uint64_t, uint64_ret, (void), (), clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW))                          \
-  X(CacheWriter_finish)
+  X(CacheWriter_finish)                                                                                                \
+  D(MTLCommandBuffer_useResidencySet, obj_obj_noret, (obj_handle_t cmdbuf, obj_handle_t set), (cmdbuf, set),           \
+      [(id<MTLCommandBuffer>)params->handle useResidencySet:(id<MTLResidencySet>)params->arg])
 
 #define WMT_UNPAREN(...) __VA_ARGS__
 #define WMT_UNIX_CALL_CODE(name, ...) WMTUnix_##name,

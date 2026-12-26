@@ -17,7 +17,6 @@
  */
 
 #include "mullion_buffer.hpp"
-#include "mullion_heartbeat.hpp"
 #include "mullion_diag.hpp"
 #include "mullion_format.hpp"
 #include "thread.hpp"
@@ -78,7 +77,7 @@ BufferAllocation::BufferAllocation(
     diag::Write(diag::Line("buffer", diag::Now(), obj_.handle, info_.length));
   gpuAddress_ = info_.gpu_address;
   mappedMemory_ = info_.memory.get();
-  kept_ = heartbeat::Keep(obj_, info_.length);
+  kept_.Keep(obj_);
 };
 
 BufferAllocation::BufferAllocation(uint64_t length, WMT::Heap heap, uint64_t offset) :
@@ -124,8 +123,6 @@ BufferAllocation::BufferAllocation(
 
 void
 BufferAllocation::free() {
-  if (kept_)
-    heartbeat::Release(obj_);
   delete this;
 }
 
@@ -154,16 +151,6 @@ Buffer::view_(BufferViewKey key, BufferAllocation *allocation, uint64_t texel) {
   auto &view = cachedView(key, allocation);
   auto window = std::min<uint64_t>(texel / kTextureBufferStep, view.windows.size());
   return {window ? *view.windows[window - 1] : view, texel - window * kTextureBufferStep};
-}
-
-MULLION_RESOURCE_RESIDENCY_STATE &
-Buffer::residency(BufferViewKey key) {
-  return residency(key, current_.ptr());
-}
-
-MULLION_RESOURCE_RESIDENCY_STATE &
-Buffer::residency(BufferViewKey key, BufferAllocation *allocation) {
-  return cachedView(key, allocation).residency;
 }
 
 // views are made on any thread while others read them (Texture::view): the list is read under the lock too, as adding

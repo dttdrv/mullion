@@ -23,6 +23,12 @@ struct IMTLD3D9Texture {
   virtual void release_private_ref() = 0;
   // the view a draw samples it through, as sRGB for D3DSAMP_SRGBTEXTURE where its format has an sRGB view
   virtual ID3D11ShaderResourceView *view(bool srgb = false) = 0;
+  // whether a draw may render into it, and the view of a copy of it for the draw that samples it at the same time, which
+  // D3D9 allows and D3D11 does not. `refresh` copies it again even if nothing said it was written
+  virtual bool attachable() const { return false; }
+  virtual ID3D11ShaderResourceView *copied_view([[maybe_unused]] bool srgb, [[maybe_unused]] bool refresh) {
+    return nullptr;
+  }
   // the D3D11 texture under it, which UpdateTexture's destination is written through and a target is made of
   virtual ID3D11Texture2D *texture() = 0;
   // a write reached the texture's pixels (UpdateTexture and UpdateSurface write through texture()): a luminance
@@ -41,13 +47,24 @@ struct IMTLD3D9Texture {
   virtual D3DFORMAT d3d9_format() const = 0;
   virtual D3DPOOL pool() = 0;
   virtual bool managed() = 0;
+  // the level SetLOD chose
+  virtual DWORD most_detailed() const = 0;
+  virtual const DirtyRegions &dirty_regions() const = 0;
+  // UpdateTexture copied them
+  virtual void clear_dirty_regions() = 0;
 };
 
-// SetTexture must recognise a Mullion texture without calling through its public vtbl: Wine's device.c replaces
-// lpVtbl with 0xdeadbeef and still expects SetTexture to succeed (test_get_set_texture)
-void register_base_texture(IDirect3DBaseTexture9 *iface, IMTLD3D9Texture *impl);
-void unregister_base_texture(IDirect3DBaseTexture9 *iface);
-IMTLD3D9Texture *lookup_base_texture(IDirect3DBaseTexture9 *iface);
+// what every texture class is: its public interface, then what the device asks of it
+template <typename Interface> struct BaseTexture9 : Interface, IMTLD3D9Texture {
+  static_assert(sizeof(Interface) == sizeof(IDirect3DBaseTexture9));
+};
+
+// without a call through the public vtbl: Wine's device.c replaces lpVtbl with 0xdeadbeef and still expects SetTexture
+// to succeed (test_get_set_texture). the interfaces hold a vtbl pointer alone, so the cast fits all three classes
+inline IMTLD3D9Texture *
+texture_of(IDirect3DBaseTexture9 *texture) {
+  return static_cast<BaseTexture9<IDirect3DTexture9> *>(static_cast<IDirect3DTexture9 *>(texture));
+}
 
 // offsets are into the CPU level, whose row and slice pitches stay the same for a partial upload.
 struct TextureUpload {
@@ -66,8 +83,8 @@ public:
   // the GPU may still read (Microsoft Learn, D3DLOCK_DISCARD, D3DLOCK_NOOVERWRITE)
   Texture9Storage(
       ComPtr<ID3D11Texture2D> texture, const ComPtr<ID3D11ShaderResourceView> &view,
-      const ComPtr<ID3D11DeviceContext> &context, D3DFORMAT format, UINT levels, bool lockable, bool can_generate_mips,
-      bool dynamic = false
+      const ComPtr<ID3D11DeviceContext> &context, D3DFORMAT format, UINT levels, D3DPOOL pool, bool lockable,
+      bool can_generate_mips, bool dynamic = false
   );
 
   HRESULT lock(UINT level, const RECT *rect, D3DLOCKED_RECT *locked, DWORD flags);
@@ -79,6 +96,10 @@ public:
   // (IDirect3DDevice9::Reset: "D3DPOOL_MANAGED resources ... are not affected by a device reset")
   void discard_device();
   HRESULT reset_device(ID3D11Device *device, ID3D11DeviceContext *context);
+  DirtyRegions dirty;
+  HRESULT add_dirty(UINT face, const RECT *rect);
+  // the device's copy is dropped, so the next draw uploads what no lock did
+  void evict();
   DWORD set_lod(DWORD lod);
   DWORD lod() const { return lod_; }
   // the levels below the top one, made out of it: what a texture's own GenerateMipSubLevels asks for. D3DERR_NOTAVAILABLE
@@ -105,6 +126,8 @@ public:
   // the view a draw samples the texture through: its format read as D3D9 reads it, and as sRGB for
   // D3DSAMP_SRGBTEXTURE where the format has an sRGB sibling (to_dxgi_view_format)
   ID3D11ShaderResourceView *view(bool srgb = false);
+  bool attachable() const { return desc_.BindFlags & (D3D11_BIND_RENDER_TARGET | D3D11_BIND_DEPTH_STENCIL); }
+  ID3D11ShaderResourceView *copied_view(bool srgb, bool refresh);
   ID3D11ShaderResourceView *base_view() const {
     return view_.Get();
   }
@@ -141,6 +164,10 @@ private:
   DWORD lod_ = 0;
   // the views a draw samples through, plain and sRGB, made when first sampled
   ComPtr<ID3D11ShaderResourceView> sample_views_[2];
+  // what a draw into the texture samples instead of it
+  ComPtr<ID3D11Texture2D> copy_;
+  ComPtr<ID3D11ShaderResourceView> copy_views_[2];
+  bool copy_stale_ = false;
   // the description the texture was made with, which a Reset makes the texture again from
   std::vector<std::unique_ptr<MTLD3D9Surface>> surfaces_;
   D3D11_TEXTURE2D_DESC desc_{};
@@ -152,8 +179,14 @@ private:
   char *level_bits(Level &one) { return blob_.data() + one.offset; }
   const char *level_bits(const Level &one) const { return blob_.data() + one.offset; }
   UINT dc_held_ = 0;
+  D3DPOOL pool_ = D3DPOOL_DEFAULT;
   bool lockable_ = false;
   bool dynamic_ = false;
+  // a D3DLOCK_NO_DIRTY_UPDATE lock left bytes the device does not have
+  bool withheld_ = false;
+  // whether a draw has sampled the texture, before which every lock of a managed one is uploaded: it starts dirty
+  bool sampled_ = false;
+  void upload_dirty();
   D3DFORMAT format_ = D3DFMT_UNKNOWN;
   UINT pixel_bytes_ = 0;
   // how many bytes a four-by-four block of a compressed format takes, 0 for a format stored as pixels
@@ -169,8 +202,7 @@ private:
 };
 
 class MTLD3D9Texture final : private Object9,
-                             public IDirect3DTexture9,
-                             public IMTLD3D9Texture,
+                             public BaseTexture9<IDirect3DTexture9>,
                              public IMTLD3D9LockTarget {
 public:
   // `usage` is the D3D9 usage the texture was made with (a render target, and nothing else yet): a level's surface
@@ -180,7 +212,6 @@ public:
       const ComPtr<ID3D11DeviceContext> &context, D3DFORMAT format, D3DPOOL pool, UINT levels,
       bool can_generate_mips, DWORD usage = 0, void *user_memory = nullptr, UINT user_pitch = 0
   );
-  ~MTLD3D9Texture() override;
   // IUnknown
   HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void **object) override;
   ULONG STDMETHODCALLTYPE AddRef() override {
@@ -196,6 +227,8 @@ public:
   ID3D11ShaderResourceView *view(bool srgb = false) override {
     return storage_.view(srgb);
   }
+  bool attachable() const override { return storage_.attachable(); }
+  ID3D11ShaderResourceView *copied_view(bool srgb, bool refresh) override { return storage_.copied_view(srgb, refresh); }
   ID3D11Texture2D *texture() override {
     return storage_.texture();
   }
@@ -212,6 +245,13 @@ public:
   }
   bool managed() override {
     return pool_ == D3DPOOL_MANAGED;
+  }
+  DWORD most_detailed() const override { return storage_.lod(); }
+  const DirtyRegions &dirty_regions() const override { return storage_.dirty; }
+  // the application writes memory of its own without a lock
+  void clear_dirty_regions() override {
+    if (!user_memory_)
+      storage_.dirty.regions.clear();
   }
 
   // IMTLD3D9LockTarget: a level of this texture locked through its surface
@@ -284,8 +324,7 @@ private:
 // face (D3DCUBEMAP_FACES) and whose level is the mip, so a lock through GetCubeMapSurface is the same lock as
 // LockRect(face, level) (Microsoft Learn, IDirect3DCubeTexture9)
 class MTLD3D9CubeTexture final : private Object9,
-                                 public IDirect3DCubeTexture9,
-                                 public IMTLD3D9Texture,
+                                 public BaseTexture9<IDirect3DCubeTexture9>,
                                  public IMTLD3D9LockTarget {
 public:
   MTLD3D9CubeTexture(
@@ -293,7 +332,6 @@ public:
       const ComPtr<ID3D11DeviceContext> &context, D3DFORMAT format, D3DPOOL pool, UINT levels,
       bool can_generate_mips, DWORD usage = 0
   );
-  ~MTLD3D9CubeTexture() override;
   HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void **object) override;
   ULONG STDMETHODCALLTYPE AddRef() override { return Object9::AddRef(); }
   ULONG STDMETHODCALLTYPE Release() override { return Object9::Release(); }
@@ -301,6 +339,8 @@ public:
   void add_private_ref() override { Object9::AddRefPrivate(); }
   void release_private_ref() override { Object9::ReleasePrivate(); }
   ID3D11ShaderResourceView *view(bool srgb = false) override { return storage_.view(srgb); }
+  bool attachable() const override { return storage_.attachable(); }
+  ID3D11ShaderResourceView *copied_view(bool srgb, bool refresh) override { return storage_.copied_view(srgb, refresh); }
   ID3D11Texture2D *texture() override { return storage_.texture(); }
   D3DRESOURCETYPE dimension() const override { return D3DRTYPE_CUBETEXTURE; }
   D3DFORMAT d3d9_format() const override { return format_; }
@@ -309,6 +349,9 @@ public:
   void generate_levels() override { storage_.generate_levels(); }
   D3DPOOL pool() override { return pool_; }
   bool managed() override { return pool_ == D3DPOOL_MANAGED; }
+  DWORD most_detailed() const override { return storage_.lod(); }
+  const DirtyRegions &dirty_regions() const override { return storage_.dirty; }
+  void clear_dirty_regions() override { storage_.dirty.regions.clear(); }
 
   HRESULT lock_level(UINT level, const RECT *rect, D3DLOCKED_RECT *locked, DWORD flags) override;
   HRESULT unlock_level(UINT level) override;
@@ -351,6 +394,7 @@ private:
   DWORD usage_ = 0;
   DWORD levels_count_ = 1;
   DWORD priority_ = 0;
+  D3DTEXTUREFILTERTYPE autogen_filter_ = D3DTEXF_LINEAR;
 
   void on_last_reference() override { device_ref_.detach(); }
 };
@@ -361,22 +405,26 @@ class Volume9Storage {
 public:
   Volume9Storage(
       ComPtr<ID3D11Texture3D> texture, const ComPtr<ID3D11ShaderResourceView> &view,
-      const ComPtr<ID3D11DeviceContext> &context, D3DFORMAT format, bool lockable, bool dynamic = false
+      const ComPtr<ID3D11DeviceContext> &context, D3DFORMAT format, D3DPOOL pool, bool lockable, bool dynamic = false
   );
   // CPU-only SCRATCH/SYSTEMMEM volume when Metal has no matching Texture3D format (YUY2, etc.).
-  Volume9Storage(D3DFORMAT format, UINT width, UINT height, UINT depth, UINT levels, bool dynamic = false);
+  Volume9Storage(D3DFORMAT format, D3DPOOL pool, UINT width, UINT height, UINT depth, UINT levels, bool dynamic = false);
   HRESULT lock(UINT level, const D3DBOX *box, D3DLOCKED_BOX *locked, DWORD flags);
   HRESULT unlock();
   void discard_device();
   HRESULT reset_device(ID3D11Device *device, ID3D11DeviceContext *context);
+  DirtyRegions dirty;
+  HRESULT add_dirty(const D3DBOX *box);
+  void evict();
   DWORD set_lod(DWORD lod);
   DWORD lod() const { return lod_; }
   ID3D11Texture3D *texture() const { return texture_.Get(); }
-  ID3D11ShaderResourceView *view() const { return view_.Get(); }
+  ID3D11ShaderResourceView *view();
   UINT level_count() const { return (UINT)levels_.size(); }
 
 private:
   void init_levels(UINT width, UINT height, UINT depth, UINT levels);
+  void upload_dirty();
   struct Level {
     std::vector<char> bytes;
     UINT pitch = 0;
@@ -390,8 +438,11 @@ private:
   D3D11_TEXTURE3D_DESC desc_{};
   std::vector<Level> levels_;
   TextureLock lock_;
+  D3DPOOL pool_ = D3DPOOL_DEFAULT;
   bool lockable_ = false;
   bool dynamic_ = false;
+  bool withheld_ = false;
+  bool sampled_ = false;
   D3DFORMAT format_ = D3DFMT_UNKNOWN;
   UINT pixel_bytes_ = 0;
 };
@@ -422,8 +473,7 @@ private:
 };
 
 class MTLD3D9VolumeTexture final : private Object9,
-                                   public IDirect3DVolumeTexture9,
-                                   public IMTLD3D9Texture {
+                                   public BaseTexture9<IDirect3DVolumeTexture9> {
 public:
   MTLD3D9VolumeTexture(
       IDirect3DDevice9 *device, ComPtr<ID3D11Texture3D> texture, ComPtr<ID3D11ShaderResourceView> view,
@@ -434,7 +484,6 @@ public:
       IDirect3DDevice9 *device, D3DFORMAT format, D3DPOOL pool, UINT width, UINT height, UINT depth, UINT levels,
       DWORD usage = 0
   );
-  ~MTLD3D9VolumeTexture() override;
   HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void **object) override;
   ULONG STDMETHODCALLTYPE AddRef() override { return Object9::AddRef(); }
   ULONG STDMETHODCALLTYPE Release() override { return Object9::Release(); }
@@ -448,6 +497,9 @@ public:
   D3DFORMAT d3d9_format() const override { return format_; }
   D3DPOOL pool() override { return pool_; }
   bool managed() override { return pool_ == D3DPOOL_MANAGED; }
+  DWORD most_detailed() const override { return storage_.lod(); }
+  const DirtyRegions &dirty_regions() const override { return storage_.dirty; }
+  void clear_dirty_regions() override { storage_.dirty.regions.clear(); }
 
   HRESULT STDMETHODCALLTYPE GetDevice(IDirect3DDevice9 **device) override;
   HRESULT STDMETHODCALLTYPE SetPrivateData(REFGUID guid, const void *data, DWORD size, DWORD flags) override;
@@ -502,12 +554,14 @@ public:
   HRESULT set(D3DSAMPLERSTATETYPE type, DWORD value);
   HRESULT get(D3DSAMPLERSTATETYPE type, DWORD *value) const;
   // the sampler the values make, or nullptr when the device would not make one; the three filter picks become the
-  // closest D3D11 filter to them rather than a refusal (d3d9_texture.cpp)
-  ID3D11SamplerState *state(ID3D11Device *device);
+  // closest D3D11 filter to them rather than a refusal (d3d9_texture.cpp). `lod` is the level the texture starts at
+  ID3D11SamplerState *state(ID3D11Device *device, DWORD lod);
   // D3DSAMP_SRGBTEXTURE: the texture is read through its sRGB view (DXVK reads bit 0 of it)
   bool srgb() const {
     return (srgb_texture_ & 1) != 0;
   }
+  // the bias ATI's drivers take as FETCH4, in place of a bias
+  bool fetches4() const { return mip_lod_bias_ == MAKEFOURCC('G', 'E', 'T', '4'); }
 
 private:
   // what D3D9's device starts with (its documented defaults for these states)
@@ -527,6 +581,8 @@ private:
 
   ComPtr<ID3D11SamplerState> sampler_;
   bool current_ = false;
+  // the level sampler_ is held to without a mip filter
+  DWORD only_level_ = 0;
 };
 
 // a texture stage: its operations, their arguments and what it does with its coordinates, which the fixed function's

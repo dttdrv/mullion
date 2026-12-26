@@ -46,7 +46,9 @@ SmallResourceEstimate(const D3D12_RESOURCE_DESC &Desc, const MTL_DXGI_FORMAT_DES
 // a list holds formats of the texture's unit size, none planar, and compressed ones only for a compressed texture.
 // Metal views a color texture as any color format of its size (makeTextureView), the rest as their own family: a
 // compressed texture's casts across families are its twins' (MTLD3D12Texture::MakeTwins), and any other format Metal
-// has no view of is refused. a list that changes only the sRGB transfer function keeps the original layout.
+// has no view of is refused. `Layouts`: some format of the list needs Metal's format view, which costs the texture its
+// lossless compression. an sRGB twin never does, and Apple10's GPUs read and write a compressed texture right as any
+// format of its type family without it, but not as another family's (RGBA8 as R32 or RG16)
 static HRESULT
 CheckCastableFormats(
     WMT::Device Device, DXGI_FORMAT Format, std::span<const DXGI_FORMAT> Castable, bool &Layouts
@@ -75,7 +77,8 @@ CheckCastableFormats(
       WARN("CheckCastableFormats: Metal has no view of format ", Format, " as ", format);
       return FAIL(E_INVALIDARG);
     }
-    Layouts |= colors && Forget_sRGB(pixel(other)) != Forget_sRGB(pixel(own));
+    Layouts |= colors && Forget_sRGB(pixel(other)) != Forget_sRGB(pixel(own)) &&
+               (DXGIFormatType(format) != DXGIFormatType(Format) || !Device.supportsFamily(WMTGPUFamilyApple10));
   }
   return S_OK;
 }
@@ -147,8 +150,16 @@ PopulateWMTTextureInfo(
   if ((Desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) && (Desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL))
     return FAIL(E_INVALIDARG);
 
+  // Direct3D 12's limits of each dimension (D3D12_REQ_*), which are Metal's too: it ends the process past them
+  bool volume = Desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D;
+  UINT texels = volume ? D3D12_REQ_TEXTURE3D_U_V_OR_W_DIMENSION : D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION,
+       slices = volume ? D3D12_REQ_TEXTURE3D_U_V_OR_W_DIMENSION : D3D12_REQ_TEXTURE2D_ARRAY_AXIS_DIMENSION;
+  if (!Desc.Width || Desc.Width > texels || !Desc.Height || Desc.Height > texels || !Desc.DepthOrArraySize ||
+      Desc.DepthOrArraySize > slices)
+    return FAIL(E_INVALIDARG);
+
   if (Format.Flag & MTL_DXGI_FORMAT_VIDEO_PLANAR) {
-    if (Desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || !Desc.Width || !Desc.Height || !Desc.DepthOrArraySize ||
+    if (Desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D ||
         ((Desc.Width | Desc.Height) & 1) || Desc.MipLevels != 1 || Desc.SampleDesc.Count != 1 ||
         Desc.SampleDesc.Quality || Desc.Layout != D3D12_TEXTURE_LAYOUT_UNKNOWN ||
         (Desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL))

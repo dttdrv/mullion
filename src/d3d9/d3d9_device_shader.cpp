@@ -18,7 +18,9 @@ template <typename Stages>
 BumpEnvState resolve_bump_env(const Stages &stages) {
   BumpEnvState bump;
   for (UINT stage = 0; stage < BumpEnvState::kStages; stage++)
-    stages[stage].bump_env(bump.matrix[stage], bump.lscale[stage], bump.loffset[stage]);
+    stages[stage].bump_env(
+        bump.stages[stage].matrix, bump.stages[stage].luminance[0], bump.stages[stage].luminance[1]
+    );
   return bump;
 }
 
@@ -139,25 +141,15 @@ MTLD3D9Device::CreateVertexDeclaration(
 
 HRESULT
 MTLD3D9Device::SetVertexDeclaration(IDirect3DVertexDeclaration9 *declaration) {
-  if (!declaration) {
-    declaration_ = nullptr;
-    declaration_inputs_ = nullptr;
-    if (recording_)
-      record(StateKey{StateKey::Declaration, 0, 0});
-    return S_OK;
+  // D3D9 does not take a COM reference here (Wine's device test checks the count is unchanged). the private one keeps a
+  // declaration the application released while it is set, and GetVertexDeclaration is what AddRefs it
+  if (declaration != declaration_) {
+    declaration_ = declaration;
+    declaration_inputs_ = static_cast<MTLD3D9VertexDeclaration *>(declaration);
   }
-  ComPtr<IMTLD3D9VertexDeclaration> ours;
-  if (FAILED(declaration->QueryInterface(
-          IID_IMTLD3D9VertexDeclaration, reinterpret_cast<void **>(ours.GetAddressOf())
-      )))
-    return D3DERR_INVALIDCALL;
-  // An explicit declaration is the application's object: D3D9 does not take a COM reference here (Wine's device test
-  // checks the count is unchanged). The device keeps the pointer and the private interface, and GetVertexDeclaration
-  // is what AddRefs it.
-  declaration_ = declaration;
-  declaration_inputs_ = ours.Get();
   // a declaration and an FVF are exclusive, as D3D9's are: the last one set is the draw's
-  fvf_ = 0;
+  if (declaration)
+    fvf_ = 0;
   if (recording_)
     record(StateKey{StateKey::Declaration, 0, 0});
   return S_OK;
@@ -218,12 +210,17 @@ MTLD3D9Device::bind_program_textures(UINT first, UINT count, const ShaderBinding
     return S_OK;
   ID3D11ShaderResourceView *views[kTotalTextureStages]{};
   ID3D11SamplerState *samplers[kTotalTextureStages]{};
-  UINT blank = 0;
+  UINT blank = 0, attachments = 0;
   for (UINT mask = changed; mask; mask &= mask - 1) {
     const UINT slot = std::countr_zero(mask);
     auto &state = sampler_states_[slot];
-    if (auto *texture = texture_sources_[slot])
+    auto *texture = texture_sources_[slot];
+    if (texture && attached(*texture)) {
+      views[slot] = texture->copied_view(state.srgb(), !(attached_textures_ & (1u << slot)));
+      attachments |= 1u << slot;
+    } else if (texture) {
       views[slot] = texture->view(state.srgb());
+    }
     if (!views[slot]) {
       const auto dimension = cubes & (1u << slot)     ? D3D11_SRV_DIMENSION_TEXTURECUBE
                              : volumes & (1u << slot) ? D3D11_SRV_DIMENSION_TEXTURE3D
@@ -232,7 +229,7 @@ MTLD3D9Device::bind_program_textures(UINT first, UINT count, const ShaderBinding
         return hr;
       blank |= 1u << slot;
     }
-    samplers[slot] = state.state(d3d11_device_.Get());
+    samplers[slot] = state.state(d3d11_device_.Get(), texture ? texture->most_detailed() : 0);
     if (!samplers[slot])
       return D3DERR_INVALIDCALL;
   }
@@ -248,7 +245,8 @@ MTLD3D9Device::bind_program_textures(UINT first, UINT count, const ShaderBinding
     }
     mask &= ~(((1u << run) - 1) << slot);
   }
-  dirty_textures_ &= ~changed;
+  dirty_textures_ = (dirty_textures_ & ~changed) | attachments;
+  attached_textures_ = (attached_textures_ & ~changed) | attachments;
   bound_textures_ = (bound_textures_ & ~stale) | changed;
   blank_textures_ = (blank_textures_ & ~(stale | changed)) | blank;
   blank_whites_ = (blank_whites_ & ~changed) | (whites & changed);
@@ -267,9 +265,9 @@ MTLD3D9Device::bind_pixel_program(const PixelProgram &program, ShaderConstants &
     if (used.reads(kFloatSlot))
       hr = constants.floats.upload(device, ctx, used.floats);
     if (SUCCEEDED(hr) && used.reads(kIntSlot))
-      hr = constants.ints.upload(device, ctx, kIntConstants);
+      hr = constants.ints.upload(device, ctx, used.ints);
     if (SUCCEEDED(hr) && used.reads(kBoolSlot))
-      hr = constants.bools.upload(device, ctx, kBoolConstants);
+      hr = constants.bools.upload(device, ctx, used.bools);
     if (SUCCEEDED(hr) && used.reads(kAlphaSlot)) {
       const auto &rs = state_.render();
       const DWORD colour = rs.fog_color();
@@ -279,11 +277,15 @@ MTLD3D9Device::bind_pixel_program(const PixelProgram &program, ShaderConstants &
           ((colour >> 16) & 255) / 255.0f, ((colour >> 8) & 255) / 255.0f, (colour & 255) / 255.0f, 0};
       hr = ps_alpha_constants_.update(device, ctx, block, sizeof(block));
     }
+    if (SUCCEEDED(hr) && used.reads(kBumpSlot)) {
+      const BumpEnvState bump = resolve_bump_env(texture_stages_);
+      hr = ps_bump_constants_.update(device, ctx, &bump, sizeof(bump));
+    }
     if (FAILED(hr))
       return hr;
     ID3D11Buffer *buffers[] = {
         constants.floats.buffer(), constants.ints.buffer(), constants.bools.buffer(),
-        ps_alpha_constants_.buffer()
+        ps_alpha_constants_.buffer(), ps_bump_constants_.buffer()
     };
     ctx->PSSetConstantBuffers(0, std::bit_width(used.buffers), buffers);
   }
@@ -298,12 +300,12 @@ MTLD3D9Device::bind_vertex_program(const VertexProgram &program, ShaderConstants
   auto *ctx = context_.Get();
   if (used.buffers) {
     HRESULT hr = S_OK;
-    if (used.reads(kFloatSlot))
+    if (used.floats)
       hr = constants.floats.upload(device, ctx, used.floats);
     if (SUCCEEDED(hr) && used.reads(kIntSlot))
-      hr = constants.ints.upload(device, ctx, kIntConstants);
+      hr = constants.ints.upload(device, ctx, used.ints);
     if (SUCCEEDED(hr) && used.reads(kBoolSlot))
-      hr = constants.bools.upload(device, ctx, kBoolConstants);
+      hr = constants.bools.upload(device, ctx, used.bools);
     if (SUCCEEDED(hr) && used.reads(kClipSlot))
       hr = vs_clip_planes_.update(device, ctx, planes, DeviceState::kClipPlanes * 4 * sizeof(float));
     if (SUCCEEDED(hr) && used.reads(kViewportSlot)) {
@@ -316,7 +318,11 @@ MTLD3D9Device::bind_vertex_program(const VertexProgram &program, ShaderConstants
         constants.floats.buffer(), constants.ints.buffer(), constants.bools.buffer(),
         vs_clip_planes_.buffer(), vs_viewport_.buffer()
     };
-    ctx->VSSetConstantBuffers(0, std::bit_width(used.buffers), buffers);
+    ctx->VSSetConstantBuffers(0, std::min<UINT>(std::bit_width(used.buffers), std::size(buffers)), buffers);
+    if (used.reads(kFarFloatSlot)) {
+      const UINT first = D3D11_REQ_CONSTANT_BUFFER_ELEMENT_COUNT, count = first;
+      context1_->VSSetConstantBuffers1(kFarFloatSlot, 1, buffers, &first, &count);
+    }
   }
   ctx->IASetInputLayout(program.layout.Get());
   ctx->VSSetShader(program.shader.Get(), nullptr, 0);
@@ -491,7 +497,8 @@ MTLD3D9Device::fixed_pixel_key() const {
     stage.to_temp = (state.result_arg() & D3DTA_SELECTMASK) == D3DTA_TEMP;
     if (textured) {
       stage.texture = texture == FixedPixelKey::Texture::None ? FixedPixelKey::Texture::Flat : texture;
-      stage.projected = state.texture_transform_flags() & D3DTTFF_PROJECTED;
+      // a cube's coordinate is a direction, which a division by a negative component would turn around
+      stage.projected = texture != FixedPixelKey::Texture::Cube && (state.texture_transform_flags() & D3DTTFF_PROJECTED);
       stage.two_channels = two;
     }
   }
@@ -742,11 +749,17 @@ MTLD3D9Device::prepare_shader_draw() {
     stages = fixed_pixel_.sampled;
   }
 
-  IMTLD3D9VertexShader *vertex = bound_vertex_.ptr();
+  // vertices in screen space pass the game's vertex shader by (wined3d's use_vs; Wine visual.c test_fog)
+  IMTLD3D9VertexShader *const game_vertex = inputs.position == Position::Screen ? nullptr : drawn_vertex_;
+  IMTLD3D9VertexShader *vertex = game_vertex;
   ComPtr<IDirect3DVertexShader9> passthrough;
   bool transforms = false;
   bool fogged = false;
-  if (!vertex_shader_) {
+  if (!game_vertex) {
+    if (std::exchange(refused_vertex_, false)) {
+      ERR_ONCE("D3D9: a draw whose vertex shader needs software vertex processing was refused without it.");
+      return D3DERR_INVALIDCALL;
+    }
     if (inputs.position == Position::None) {
       ERR_ONCE("D3D9: a draw without a vertex shader needs a position.");
       return D3DERR_INVALIDCALL;
@@ -771,7 +784,7 @@ MTLD3D9Device::prepare_shader_draw() {
   if (rs.fog_enabled() && pixel->major() < 3) {
     if (rs.fog_table_mode() != D3DFOG_NONE)
       variant.fog = {FogSource::Table, rs.fog_table_mode()};
-    else if (vertex_shader_)
+    else if (game_vertex)
       variant.fog = {vertex->vertex_fog()};
     else if (fogged)
       variant.fog = {FogSource::FogCoord};
@@ -779,26 +792,29 @@ MTLD3D9Device::prepare_shader_draw() {
   variant.flat = rs.flat_shaded();
   variant.srgb = srgb_in_shader_;
   if (pixel->major() == 1) {
-    auto &[project, bump] = variant.stages.emplace();
-    bump = resolve_bump_env(texture_stages_);
+    auto &project = variant.stages.emplace();
     // ps_1.x has no sampler declarations. a shader can draw with different texture types on the same stage.
     for (UINT stage = 0; stage < kTextureStages; ++stage) {
-      if (stage < kFixedStages && (texture_stages_[stage].texture_transform_flags() & D3DTTFF_PROJECTED))
-        project.projected |= 1u << stage;
       const auto *texture = texture_sources_[stage];
       if (!texture)
         continue;
       const auto dimension = texture->dimension();
       if (dimension == D3DRTYPE_CUBETEXTURE)
         project.cube |= 1u << stage;
-      else if (dimension == D3DRTYPE_VOLUMETEXTURE)
+      else if (stage < kFixedStages && (texture_stages_[stage].texture_transform_flags() & D3DTTFF_PROJECTED))
+        project.projected |= 1u << stage;
+      if (dimension == D3DRTYPE_VOLUMETEXTURE)
         project.volume |= 1u << stage;
       if (two_channels(texture->d3d9_format()))
         project.force_alpha_one |= 1u << stage;
     }
   }
-  if (pixel_shader_)
-    variant.shadow = depth_textures_ & kPixelTextures;
+  variant.shadow = depth_textures_ & kPixelTextures;
+  variant.fetch4.stages = fetch4_textures_ & kPixelTextures;
+  for (UINT mask = variant.fetch4.stages; mask; mask &= mask - 1) {
+    const UINT slot = std::countr_zero(mask);
+    variant.fetch4.alpha |= UINT(texture_sources_[slot]->d3d9_format() == D3DFMT_A8) << slot;
+  }
   const PixelProgram *pixel_program;
   if (HRESULT hr = pixel->compiled(d3d11_device_.Get(), std::move(variant), pixel_program); FAILED(hr))
     return hr;
@@ -806,8 +822,10 @@ MTLD3D9Device::prepare_shader_draw() {
   // the user clip planes D3DRS_CLIPPLANEENABLE names, which a vertex shader's draw takes in clip space and the fixed
   // function's in world space. a vertex in screen space is not clipped
   float clip_planes[DeviceState::kClipPlanes * 4];
-  const bool clipped = (vertex_shader_ || transforms) && state_.clip_space_planes(transforms, clip_planes);
-  VertexVariant vertex_variant{declaration->interned_elements(), pixel_program->inputs, {}, clipped};
+  const bool clipped = (game_vertex || transforms) && state_.clip_space_planes(transforms, clip_planes);
+  VertexVariant vertex_variant{declaration->interned_elements(), pixel_program->inputs, {}, clipped,
+                               game_vertex && processes_in_software() &&
+                                   vertex_constants_.floats.written() > kFloatConstants};
   // only declared per-instance streams affect the layout. changing the draw count must reuse it.
   const auto &layout = declaration->layout();
   for (const auto &element : layout) {
@@ -821,7 +839,7 @@ MTLD3D9Device::prepare_shader_draw() {
       FAILED(hr))
     return hr;
   if (HRESULT hr = bind_vertex_program(
-          *vertex_program, vertex_shader_ ? vertex_constants_ : fixed_vertex_constants_, clip_planes
+          *vertex_program, game_vertex ? vertex_constants_ : fixed_vertex_constants_, clip_planes
       );
       FAILED(hr))
     return hr;

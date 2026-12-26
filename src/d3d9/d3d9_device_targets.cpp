@@ -82,9 +82,11 @@ MTLD3D9Device::bind_targets(bool srgb) {
     render_target_objects_[at]->invalidate_readback();
     D3DSURFACE_DESC desc{};
     render_targets_[at]->GetDesc(&desc);
-    // a higher slot of another size or sample count stays set, and a draw leaves it as it was
+    // a higher slot of another size or sample count stays set, and a draw leaves it as it was. a surface in two slots
+    // is drawn through the lower one: D3D11 refuses the pair and would keep the targets of the draw before
     if (!at || (desc.Width == target_width_ && desc.Height == target_height_ &&
-                std::max<UINT>(desc.MultiSampleType, 1) == target_samples_))
+                std::max<UINT>(desc.MultiSampleType, 1) == target_samples_ &&
+                std::find(render_targets_, render_targets_ + at, render_targets_[at]) == render_targets_ + at))
       targets[at] = srgb ? srgb_target_view(at) : render_target_views_[at].Get();
   }
   if (depth_stencil) {
@@ -306,7 +308,7 @@ MTLD3D9Device::CreateDepthStencilSurface(UINT width, UINT height, D3DFORMAT form
 
 HRESULT
 MTLD3D9Device::create_depth_stencil_surface(UINT width, UINT height, D3DFORMAT format,
-                                            D3DMULTISAMPLE_TYPE multisample, DWORD multisample_quality, WINBOOL,
+                                            D3DMULTISAMPLE_TYPE multisample, DWORD multisample_quality, WINBOOL discard,
                                             DWORD extra_usage, IDirect3DSurface9 **surface,
                                             HANDLE *shared_handle, bool implicit) {
   if (!surface || !width || !height)
@@ -351,6 +353,8 @@ MTLD3D9Device::create_depth_stencil_surface(UINT width, UINT height, D3DFORMAT f
   ));
   if (implicit)
     result->set_implicit_surface();
+  if (discard)
+    result->set_undefined_after_present();
   *surface = result.Detach();
   return S_OK;
 }
@@ -412,9 +416,9 @@ MTLD3D9Device::SetRenderTarget(DWORD index, IDirect3DSurface9 *surface) {
     return D3DERR_INVALIDCALL;
   }
 
-  ComPtr<ID3D11RenderTargetView> view;
-  if (HRESULT hr = surface_render_view(ours.Get(), &view); FAILED(hr))
-    return hr;
+  ID3D11RenderTargetView *view = surface_render_view(ours.Get());
+  if (!view)
+    return D3DERR_INVALIDCALL;
   release_render_target(index);
   ours->add_private_ref();
   render_target_objects_[index] = ours.Get();
@@ -465,23 +469,22 @@ MTLD3D9Device::SetDepthStencilSurface(IDirect3DSurface9 *surface) {
     return D3DERR_INVALIDCALL;
   }
 
-  // a depth texture is typeless so that it can be sampled as well, so the view names the concrete depth format
-  D3DSURFACE_DESC bound_desc{};
-  if (FAILED(surface->GetDesc(&bound_desc)))
-    return D3DERR_INVALIDCALL;
-  D3D11_DEPTH_STENCIL_VIEW_DESC depth_view_desc{};
-  depth_view_desc.Format = to_dxgi_depth_format(bound_desc.Format);
-  if (depth_view_desc.Format == DXGI_FORMAT_UNKNOWN)
-    depth_view_desc.Format = desc.Format;
-  if (desc.SampleDesc.Count > 1) {
-    depth_view_desc.ViewDimension = D3D11_DSV_DIMENSION_TEXTURE2DMS;
-  } else {
-    depth_view_desc.ViewDimension = D3D11_DSV_DIMENSION_TEXTURE2D;
-    depth_view_desc.Texture2D.MipSlice = ours->level();
+  auto &view = ours->views().depth;
+  if (!view) {
+    // a depth texture is typeless so that it can be sampled as well, so the view names the concrete depth format
+    D3D11_DEPTH_STENCIL_VIEW_DESC depth_view_desc{};
+    depth_view_desc.Format = to_dxgi_depth_format(ours->format());
+    if (depth_view_desc.Format == DXGI_FORMAT_UNKNOWN)
+      depth_view_desc.Format = desc.Format;
+    if (desc.SampleDesc.Count > 1) {
+      depth_view_desc.ViewDimension = D3D11_DSV_DIMENSION_TEXTURE2DMS;
+    } else {
+      depth_view_desc.ViewDimension = D3D11_DSV_DIMENSION_TEXTURE2D;
+      depth_view_desc.Texture2D.MipSlice = ours->level();
+    }
+    if (FAILED(d3d11_device_->CreateDepthStencilView(ours->texture(), &depth_view_desc, &view)))
+      return D3DERR_INVALIDCALL;
   }
-  ComPtr<ID3D11DepthStencilView> view;
-  if (FAILED(d3d11_device_->CreateDepthStencilView(ours->texture(), &depth_view_desc, &view)))
-    return D3DERR_INVALIDCALL;
   clear_depth_stencil();
   depth_stencil_ = static_cast<MTLD3D9Surface *>(ours.Get());
   // an application-created depth-stencil surface is kept alive by a private reference while it is bound; the automatic

@@ -6,8 +6,6 @@
 #include "tessellation_limits.hpp"
 #include <bit>
 #include <cmath>
-#include <cstdlib>
-#include <cstring>
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/DerivedTypes.h"
 #include "llvm/IR/Instructions.h"
@@ -67,19 +65,8 @@ get_output_primitive(SM50ShaderInternal *pHullStage) {
   return primitive;
 }
 
-// MULLION_AIRCONV_SKIP=tessellation-groups: each workload takes a mesh threadgroup of its own, whose first thread
-// makes all its primitives
-static bool
-tessellation_groups() {
-  static const bool groups = [] {
-    auto skip = getenv("MULLION_AIRCONV_SKIP") ?: getenv("DXMT_AIRCONV_SKIP");
-    return !skip || !strstr(skip, "tessellation-groups");
-  }();
-  return groups;
-}
-
 size_t
-estimate_payload_size(SM50ShaderInternal *pHullStage, float factor, uint32_t patch_per_group, bool groups) {
+estimate_payload_size(SM50ShaderInternal *pHullStage, float factor, uint32_t patch_per_group) {
   auto max_hs_output_register = pHullStage->max_output_register;
   auto cp_size_per_point = sizeof(uint32_t) * 4 * max_hs_output_register;
   auto cp_size_per_patch = cp_size_per_point * pHullStage->output_control_point_count;
@@ -91,11 +78,10 @@ estimate_payload_size(SM50ShaderInternal *pHullStage, float factor, uint32_t pat
   uint32_t max_workload_count = get_max_potential_workload_count(factor_int, pHullStage->tessellation_domain, pHullStage->tessellation_partition);
   constexpr uint32_t size_workload_info = sizeof(TessMeshWorkload);
 
-  // the patches' control points and constants, the first patch's number, the workloads, the grid's first
-  // workload and instance, and the groups of workloads (tessellation_payload_type)
+  // the patches' control points and constants, the first patch's number, the workloads, and the grid's first workload
+  // and instance (tessellation_payload_type). the records of patches made in parts are smaller than their workloads
   return cp_size_per_group + pc_size_per_group + sizeof(uint32_t) +
-         max_workload_count * patch_per_group * size_workload_info + 2 * sizeof(uint32_t) +
-         (groups ? (max_workload_count + 1) * patch_per_group * sizeof(uint32_t) : 0);
+         max_workload_count * patch_per_group * size_workload_info + 2 * sizeof(uint32_t);
 };
 
 bool
@@ -135,68 +121,49 @@ get_final_maxtessfactor(SM50ShaderInternal *pHullStage, SM50_SHADER_COMPILATION_
   );
 }
 
-// a mesh threadgroup takes as many of a patch's workloads as fit its mesh (tessellation_group_size), and all its
-// threads make their primitives together, one SIMD group of 32 as on every GPU with mesh shaders. not with a geometry
-// shader, which takes a workload's primitives one a threadgroup, nor where threadgroups share a workload's primitives
-uint32_t
-tessellation_group_limit(SM50ShaderInternal *pHullStage, SM50_SHADER_COMPILATION_ARGUMENT_DATA *pArgs, uint32_t factor_int) {
-  SM50_SHADER_PSO_TESSELLATOR_DATA *pso_tess = nullptr;
-  SM50_SHADER_COMMON_DATA *sm50_common = nullptr;
-  if (!tessellation_groups() ||
-      !args_get_data<SM50_SHADER_PSO_TESSELLATOR, SM50_SHADER_PSO_TESSELLATOR_DATA>(pArgs, &pso_tess) ||
-      tessellation_geometry(pArgs))
-    return 0;
-  if (args_get_data<SM50_SHADER_COMMON, SM50_SHADER_COMMON_DATA>(pArgs, &sm50_common) && sm50_common->simd_width &&
-      sm50_common->simd_width != 32)
-    return 0;
-  if (tessellation_pieces(
-          factor_int, pHullStage->tessellation_domain, pHullStage->tessellator_output_primitive,
-          pso_tess->mesh_vertex_size, pso_tess->conservative
-      )
-          .primitives)
-    return 0;
-  // the hull shader's patches per object threadgroup and its largest factor were chosen for a payload without groups
-  // (SM50Initialize), and groups do not change them: a payload they would take past its limit has none
-  uint32_t patch_per_group = next_pow2(32 / next_pow2(pHullStage->hull_maximum_threads_per_patch));
-  if (estimate_payload_size(pHullStage, float(factor_int), patch_per_group, true) > 16384)
-    return 0;
-  return tessellation_group_size(
-      factor_int, pHullStage->tessellation_domain, pHullStage->tessellator_output_primitive, pso_tess->mesh_vertex_size
-  );
+// a tessellator's domain as air_tessellation.metal's parts take it: a patch's sides, or 2 for an isoline's
+static uint32_t
+part_domain(SM50ShaderInternal *pHullStage) {
+  switch (pHullStage->tessellation_domain) {
+  case microsoft::D3D11_SB_TESSELLATOR_DOMAIN_ISOLINE:
+    return 2;
+  case microsoft::D3D11_SB_TESSELLATOR_DOMAIN_QUAD:
+    return 4;
+  default:
+    return 3;
+  }
 }
 
-// MULLION_AIRCONV_SKIP=tessellation-templates: no patch is drawn from a template
-static bool
-tessellation_templates_enabled() {
-  static const bool enabled = [] {
-    auto skip = getenv("MULLION_AIRCONV_SKIP") ?: getenv("DXMT_AIRCONV_SKIP");
-    return !skip || !strstr(skip, "tessellation-templates");
-  }();
-  return enabled;
-}
-
-// whether a patch whose factors all have the same points is drawn from the device's template of it
-// (air_tessellation.metal's tess_template): with groups, for a tessellator of triangles, where a mesh has room for a
-// template's meshlet. its object and mesh stages then read the templates (SM50_BINDING_INDEX_TESSELLATION_TEMPLATES)
+// not with a geometry shader, which takes a workload's primitives one a threadgroup, nor where threadgroups share a
+// workload's primitives, nor where a mesh has no room for a part. the lines of a patch with an inside have no parts
 bool
-tessellation_templates(SM50ShaderInternal *pHullStage, SM50_SHADER_COMPILATION_ARGUMENT_DATA *pArgs, uint32_t factor_int) {
+tessellation_parts(SM50ShaderInternal *pHullStage, SM50_SHADER_COMPILATION_ARGUMENT_DATA *pArgs, uint32_t factor_int) {
   SM50_SHADER_PSO_TESSELLATOR_DATA *pso_tess = nullptr;
-  if (!tessellation_templates_enabled() || !tessellation_group_limit(pHullStage, pArgs, factor_int) ||
-      !args_get_data<SM50_SHADER_PSO_TESSELLATOR, SM50_SHADER_PSO_TESSELLATOR_DATA>(pArgs, &pso_tess))
+  if (!args_get_data<SM50_SHADER_PSO_TESSELLATOR, SM50_SHADER_PSO_TESSELLATOR_DATA>(pArgs, &pso_tess) ||
+      tessellation_geometry(pArgs))
     return false;
+  auto domain = pHullStage->tessellation_domain;
   auto primitive = pHullStage->tessellator_output_primitive;
-  return (primitive == microsoft::D3D11_SB_TESSELLATOR_OUTPUT_TRIANGLE_CW ||
-          primitive == microsoft::D3D11_SB_TESSELLATOR_OUTPUT_TRIANGLE_CCW) &&
-         mesh_size(tessellation_template_vertices, pso_tess->mesh_vertex_size, tessellation_template_primitives) <=
-             mesh_size_limit;
+  uint32_t corners = get_primitive_vertices(primitive);
+  if (corners != 1 && (corners == 2) != (domain == microsoft::D3D11_SB_TESSELLATOR_DOMAIN_ISOLINE))
+    return false;
+  if (tessellation_pieces(factor_int, domain, primitive, pso_tess->mesh_vertex_size, pso_tess->conservative).primitives)
+    return false;
+  auto mesh = tessellation_part_mesh(factor_int, domain, primitive);
+  // a point has its size too
+  return mesh_size(mesh.vertices, pso_tess->mesh_vertex_size + (corners == 1 ? sizeof(float) : 0), mesh.primitives) <=
+         mesh_size_limit;
 }
+
+// the words of air_tessellation.metal's tess_record
+constexpr uint32_t record_words = 8;
 
 // the payload the hull stage leaves the mesh stage: the control points and patch constants of an object threadgroup's
-// patches, its first patch's number, and its workloads
+// patches, its first patch's number, and its workloads, or with `parts` its patches' records
 llvm::StructType *
 tessellation_payload_type(
     SM50ShaderInternal *pHullStage, uint32_t factor_int, air::AirType &types, llvm::LLVMContext &context,
-    uint32_t group_limit, bool so
+    bool parts, bool so
 ) {
   uint32_t patch_per_group = next_pow2(32 / next_pow2(pHullStage->hull_maximum_threads_per_patch));
   auto per_patch = llvm::ArrayType::get(
@@ -210,25 +177,35 @@ tessellation_payload_type(
       get_max_potential_workload_count(factor_int, pHullStage->tessellation_domain, pHullStage->tessellation_partition) *
       patch_per_group;
   fields.insert(fields.end(), {
-      types._int, llvm::ArrayType::get(types._int, workloads * sizeof(TessMeshWorkload) / 4),
-      // the grid's first workload (or group) and first geometry instance
+      types._int,
+      llvm::ArrayType::get(types._int, parts ? patch_per_group * record_words : workloads * sizeof(TessMeshWorkload) / 4),
+      // the grid's first workload (or part) and first geometry instance
       types._int, types._int
   });
-  // with groups, each patch's groups (tess_output), in a room as large as its workloads', and the groups of the
-  // patches before each
-  if (group_limit) {
-    fields.push_back(llvm::ArrayType::get(types._int, workloads));
+  // the parts of the patches before each
+  if (parts)
     fields.push_back(llvm::ArrayType::get(types._int, patch_per_group));
-  }
-  // with stream output (no groups), the object threadgroup's group in the draw and, in the writing pass, the
+  // with stream output (no parts), the object threadgroup's group in the draw and, in the writing pass, the
   // primitives of the groups before it, a qword a stream (tessellation_stream_output)
   if (so)
     fields.insert(fields.end(), {types._int, llvm::ArrayType::get(types._int, 8)});
   return llvm::StructType::create(context, fields, "payload");
 }
 
+// a domain shader's registers: what it reads of its patch's constants, and what it outputs
+void
+setup_domain_registers(SM50ShaderInternal *pDomainStage, struct context &ctx) {
+  auto &types = ctx.types;
+  auto &resource_map = ctx.resource;
+  resource_map.patch_constant_output =
+      alloca_registers(ctx.builder, types._int4, types._float4, pDomainStage->max_input_register);
+  resource_map.output =
+      alloca_registers(ctx.builder, types._int4, types._float4, pDomainStage->max_output_register, true);
+  resource_map.output_element_count = pDomainStage->max_output_register;
+}
+
 // a domain shader's inputs from its patch, the patch_index'th of the group of patches at `payload` (the payload's
-// first fields), and its registers
+// first fields)
 void
 setup_domain_patch(
     SM50ShaderInternal *pDomainStage, SM50ShaderInternal *pHullStage, llvm::StructType *payload_type,
@@ -238,7 +215,6 @@ setup_domain_patch(
   auto &types = ctx.types;
   auto &resource_map = ctx.resource;
   uint32_t max_input_register = pDomainStage->max_input_register;
-  uint32_t max_output_register = pDomainStage->max_output_register;
   auto address_space = cast<llvm::PointerType>(payload->getType())->getAddressSpace();
   resource_map.patch_id = patch_id;
 
@@ -258,11 +234,6 @@ setup_domain_patch(
       builder.getPtrTy(address_space)
   );
   resource_map.input_element_count = pHullStage->max_output_register;
-
-  resource_map.patch_constant_output = alloca_registers(builder, types._int4, types._float4, max_input_register);
-
-  resource_map.output = alloca_registers(builder, types._int4, types._float4, max_output_register, true);
-  resource_map.output_element_count = max_output_register;
 
   /* setup patch constant register */
   for (auto x : llvm::enumerate(pHullStage->patch_constant_scalars)) {
@@ -296,6 +267,7 @@ setup_domain_stage(
   auto batched_patch_start =
       builder.CreateLoad(types._int, builder.CreateGEP(payload_type, payload, {builder.getInt32(0), builder.getInt32(2)}));
   auto patch_index = dxbc::Converter(ctx.air, ctx, resource_map).DomainGetPatchIndex(workload_index, data);
+  setup_domain_registers(pDomainStage, ctx);
   setup_domain_patch(
       pDomainStage, pHullStage, payload_type, payload, patch_index, builder.CreateAdd(batched_patch_start, patch_index), ctx
   );
@@ -432,8 +404,8 @@ convert_dxbc_vertex_hull_shader(
   args_get_data<SM50_SHADER_STREAM_OUTPUT, SM50_SHADER_STREAM_OUTPUT_DATA>(pArgs, &so);
   if (so && so->single_pass)
     return llvm::make_error<UnsupportedFeature>("one-pass stream output of a tessellated draw");
-  uint32_t group_limit = tessellation_group_limit(pHullStage, pArgs, factor_int);
-  auto payload_struct_type = tessellation_payload_type(pHullStage, factor_int, types, context, group_limit, so != nullptr);
+  bool parts = tessellation_parts(pHullStage, pArgs, factor_int);
+  auto payload_struct_type = tessellation_payload_type(pHullStage, factor_int, types, context, parts, so != nullptr);
   uint32_t payload_struct_size = module.getDataLayout().getTypeAllocSize(payload_struct_type);
   // SM50Initialize chose the hull shader's patches per object threadgroup and largest factor for a payload without it
   if (so && payload_struct_size > 16384)
@@ -476,9 +448,8 @@ convert_dxbc_vertex_hull_shader(
     });
   }
 
-  bool templates = tessellation_templates(pHullStage, pArgs, factor_int);
   uint32_t templates_idx = ~0u;
-  if (templates)
+  if (parts)
     templates_idx = func_signature.DefineInput(air::ArgumentBindingBuffer{
         .buffer_size = {},
         .location_index = SM50_BINDING_INDEX_TESSELLATION_TEMPLATES,
@@ -555,8 +526,8 @@ convert_dxbc_vertex_hull_shader(
   auto control_point_id_in_patch = builder.CreateExtractElement(thread_position_in_group, (uint32_t)0);
   auto patch_offset_in_group = builder.CreateExtractElement(thread_position_in_group, 1);
 
-  // how many workloads each patch of the threadgroup has: none until its patch constant function has counted them,
-  // so none for a patch past the draw's last. and the patch's factors, kept from counting to writing
+  // how many workloads or parts each patch of the threadgroup has: none until its patch constant function has counted
+  // them, so none for a patch past the draw's last. and the patch's factors, kept from counting to writing
   auto workload_counts_type = llvm::ArrayType::get(types._int, patch_per_group);
   llvm::GlobalVariable *workload_counts = new llvm::GlobalVariable(
       module, workload_counts_type, false, llvm::GlobalValue::InternalLinkage,
@@ -568,26 +539,7 @@ convert_dxbc_vertex_hull_shader(
     return builder.CreateGEP(workload_counts_type, workload_counts, {builder.getInt32(0), patch});
   };
   builder.CreateStore(builder.getInt32(0), workload_count(patch_offset_in_group));
-  // with groups of workloads, each patch's groups
-  llvm::GlobalVariable *group_counts = nullptr;
-  if (group_limit) {
-    group_counts = new llvm::GlobalVariable(
-        module, workload_counts_type, false, llvm::GlobalValue::InternalLinkage,
-        llvm::UndefValue::get(workload_counts_type), "group_counts", nullptr, llvm::GlobalValue::NotThreadLocal,
-        (uint32_t)air::AddressSpace::threadgroup
-    );
-    group_counts->setAlignment(llvm::Align(4));
-    builder.CreateStore(builder.getInt32(0), builder.CreateGEP(workload_counts_type, group_counts, {builder.getInt32(0), patch_offset_in_group}));
-  }
-  auto group_count = [&](llvm::GlobalVariable *array, llvm::Value *patch) {
-    return builder.CreateGEP(workload_counts_type, array, {builder.getInt32(0), patch});
-  };
-  // the patch's next workload; with groups, its next group, the vertices of the group being filled, its first
-  // workload and its most primitives (tess_output)
-  auto next_type = llvm::ArrayType::get(types._int, 5);
-  auto next_state = builder.CreateAlloca(next_type);
-  auto next_at = [&](uint32_t i) { return builder.CreateGEP(next_type, next_state, {builder.getInt32(0), builder.getInt32(i)}); };
-  auto next_workload = next_at(0);
+  auto next_workload = builder.CreateAlloca(types._int);
   auto factors_type = llvm::ArrayType::get(types._float, 6);
   auto kept_factors = builder.CreateAlloca(factors_type);
 
@@ -926,22 +878,20 @@ convert_dxbc_vertex_hull_shader(
           tess_factors[domain.second[i]],
           builder.CreateGEP(factors_type, kept_factors, {builder.getInt32(0), builder.getInt32(i)})
       );
-    // the patch's workloads from `first` on, of which those before `capacity` are written at `workloads`, and with
-    // groups the groups' places at `groups`; returns where the workloads end
-    auto generate = [&](llvm::Value *first, uint32_t capacity, llvm::Value *workloads, llvm::Value *groups) {
+    auto load_factors = [&] {
       std::vector<llvm::Value *> factors;
       for (size_t i = 0; i < domain.second.size(); i++)
         factors.push_back(builder.CreateLoad(
             types._float, builder.CreateGEP(factors_type, kept_factors, {builder.getInt32(0), builder.getInt32(i)})
         ));
+      return factors;
+    };
+    // the patch's workloads from `first` on, of which those before `capacity` are written at `workloads`; returns where
+    // they end
+    auto generate = [&](llvm::Value *first, uint32_t capacity, llvm::Value *workloads) {
       builder.CreateStore(first, next_workload);
-      for (uint32_t i = 1; group_limit && i < 5; i++)
-        builder.CreateStore(builder.getInt32(0), next_at(i));
-      // with templates, a patch a template draws is its meshlets (air_tessellation.metal's emit_template)
       dxbc.HullGenerateWorkload(
-          domain.first, patch_offset_in_group, next_workload, workloads, capacity, groups,
-          templates && groups ? group_limit | 0x80000000u : group_limit, get_partitioning(pHullStage), factors,
-          templates ? function->getArg(templates_idx) : nullptr
+          domain.first, patch_offset_in_group, next_workload, workloads, capacity, get_partitioning(pHullStage), load_factors()
       );
       return builder.CreateLoad(types._int, next_workload);
     };
@@ -952,17 +902,19 @@ convert_dxbc_vertex_hull_shader(
           builder.CreateMul(first, builder.getInt32(sizeof(TessMeshWorkload) / 4))
       );
     };
-    // the dispatch's mesh threadgroups: one for each workload written or, with groups, each group
+    // the dispatch's mesh threadgroups: one for each workload written, or for each part of its patches
     llvm::Value *dispatched = nullptr;
-    if (group_limit) {
-      // each patch writes its workloads and groups at once, in rooms of its own: the threadgroup's groups are the
-      // patches' in the patches' order, which the mesh stage finds by the groups of the patches before each
-      auto room = builder.CreateMul(patch_offset_in_group, builder.getInt32(max_workload_count));
-      generate(
-          builder.getInt32(0), max_workload_count, workloads_at(room),
-          builder.CreateGEP(payload_struct_type, payload, {builder.getInt32(0), builder.getInt32(6), room})
+    if (parts) {
+      auto field = [&](uint32_t i, llvm::Value *at) {
+        return builder.CreateGEP(payload_struct_type, payload, {builder.getInt32(0), builder.getInt32(i), at});
+      };
+      builder.CreateStore(
+          dxbc.HullWritePatch(
+              domain.first, field(3, builder.CreateMul(patch_offset_in_group, builder.getInt32(record_words))),
+              get_output_primitive(pHullStage), get_partitioning(pHullStage), load_factors(), function->getArg(templates_idx)
+          ),
+          workload_count(patch_offset_in_group)
       );
-      builder.CreateStore(builder.CreateLoad(types._int, next_at(1)), group_count(group_counts, patch_offset_in_group));
       builder.CreateBr(counted);
 
       builder.SetInsertPoint(counted);
@@ -976,18 +928,16 @@ convert_dxbc_vertex_hull_shader(
       );
       write_workloads->eraseFromParent();
 
+      // the threadgroup's parts are the patches' in the patches' order, which the mesh stage finds by those before each
       builder.SetInsertPoint(dispatch_mesh);
-      llvm::Value *groups = builder.getInt32(0);
+      dispatched = builder.getInt32(0);
       for (uint32_t i = 0; i < patch_per_group; i++) {
-        builder.CreateStore(
-            groups, builder.CreateGEP(payload_struct_type, payload, {builder.getInt32(0), builder.getInt32(7), builder.getInt32(i)})
-        );
-        groups = builder.CreateAdd(groups, builder.CreateLoad(types._int, group_count(group_counts, builder.getInt32(i))));
+        builder.CreateStore(dispatched, field(6, builder.getInt32(i)));
+        dispatched = builder.CreateAdd(dispatched, builder.CreateLoad(types._int, workload_count(builder.getInt32(i))));
       }
-      dispatched = groups;
     } else {
       builder.CreateStore(
-          generate(builder.getInt32(0), 0, workloads_at(builder.getInt32(0)), nullptr), workload_count(patch_offset_in_group)
+          generate(builder.getInt32(0), 0, workloads_at(builder.getInt32(0))), workload_count(patch_offset_in_group)
       );
       builder.CreateBr(counted);
 
@@ -1009,7 +959,7 @@ convert_dxbc_vertex_hull_shader(
             before, builder.CreateSelect(builder.CreateICmpULT(builder.getInt32(i), patch_offset_in_group), count, builder.getInt32(0))
         );
       }
-      generate(before, max_workload_count * patch_per_group, workloads_at(builder.getInt32(0)), nullptr);
+      generate(before, max_workload_count * patch_per_group, workloads_at(builder.getInt32(0)));
 
       builder.CreateCondBr(
           builder.CreateICmp(llvm::CmpInst::ICMP_EQ, patch_offset_in_group, builder.getInt32(0)), dispatch_mesh,
@@ -1154,17 +1104,13 @@ convert_dxbc_tesselator_domain_shader(
   uint32_t thread_id_idx = func_signature.DefineInput(air::InputThreadPositionInThreadgroup{});
   uint32_t tg_id_idx = func_signature.DefineInput(air::InputThreadgroupPositionInGrid{});
 
-  // with groups, a threadgroup takes a group of workloads, one after another, of at most the vertices and primitives
-  // `group_limit` packs
-  uint32_t group_limit = tessellation_group_limit(pHullStage, pArgs, factor_int);
-  auto payload_struct_type = tessellation_payload_type(pHullStage, factor_int, types, context, group_limit);
+  bool parts = tessellation_parts(pHullStage, pArgs, factor_int);
+  auto payload_struct_type = tessellation_payload_type(pHullStage, factor_int, types, context, parts);
   uint32_t payload_struct_size = module.getDataLayout().getTypeAllocSize(payload_struct_type);
 
   uint32_t payload_idx = func_signature.DefineInput(air::InputPayload{.size = payload_struct_size});
   uint32_t templates_idx = ~0u;
-  // groups have no pieces (tessellation_group_limit)
-  bool templates = tessellation_templates(pHullStage, pArgs, factor_int);
-  if (templates)
+  if (parts)
     templates_idx = func_signature.DefineInput(air::ArgumentBindingBuffer{
         .buffer_size = {},
         .location_index = SM50_BINDING_INDEX_TESSELLATION_TEMPLATES,
@@ -1179,7 +1125,7 @@ convert_dxbc_tesselator_domain_shader(
   bool point_rasterization = false;
 
   // the most vertices a mesh threadgroup makes, which its primitives do not outnumber: its workload's, or those of
-  // the primitives it makes of a workload that several share (tessellation_pieces)
+  // the primitives it makes of a workload that several share (tessellation_pieces). a part's has its own
   SM50_SHADER_PSO_TESSELLATOR_DATA *pso_tess = nullptr;
   args_get_data<SM50_SHADER_PSO_TESSELLATOR, SM50_SHADER_PSO_TESSELLATOR_DATA>(pArgs, &pso_tess);
   uint32_t corners = get_primitive_vertices(pHullStage->tessellator_output_primitive);
@@ -1192,15 +1138,12 @@ convert_dxbc_tesselator_domain_shader(
   );
   if (conservative && !pieces.primitives)
     return llvm::make_error<UnsupportedFeature>("conservative rasterization of a domain shader of vertices too large");
+  auto part_mesh =
+      tessellation_part_mesh(factor_int, pHullStage->tessellation_domain, pHullStage->tessellator_output_primitive);
   uint32_t mesh_vertices = pieces.primitives ? pieces.primitives * corners
-                           : group_limit     ? group_limit & 0xffff
+                           : parts           ? part_mesh.vertices
                                              : get_max_workload_vertices(factor_int, pHullStage->tessellation_domain);
-  uint32_t mesh_primitives = pieces.primitives ? pieces.primitives : group_limit ? group_limit >> 16 : mesh_vertices;
-  // a template's meshlet takes the mesh too
-  if (templates) {
-    mesh_vertices = std::max(mesh_vertices, tessellation_template_vertices);
-    mesh_primitives = std::max(mesh_primitives, tessellation_template_primitives);
-  }
+  uint32_t mesh_primitives = pieces.primitives ? pieces.primitives : parts ? part_mesh.primitives : mesh_vertices;
   switch (pHullStage->tessellator_output_primitive) {
   case microsoft::D3D11_SB_TESSELLATOR_OUTPUT_POINT: {
     func_signature.DefineInput(air::InputMesh{mesh_vertices, mesh_primitives, air::MeshOutputTopology::Point});
@@ -1321,32 +1264,16 @@ convert_dxbc_tesselator_domain_shader(
           )
       )
   );
-  // with groups, the threadgroup's place is its group's: a group of the patch whose groups' first is the last at or
-  // before it (the patches before it have as many), in the patch's room. the group's first workload names its patch
-  llvm::Value *group_end = nullptr;
-  if (group_limit) {
-    auto payload = function->getArg(payload_idx);
-    uint32_t patch_per_group = next_pow2(32 / next_pow2(pHullStage->hull_maximum_threads_per_patch));
-    uint32_t room = get_max_potential_workload_count(factor_int, pHullStage->tessellation_domain, pHullStage->tessellation_partition);
-    auto group = workload_index;
-    llvm::Value *patch = builder.getInt32(0), *first_group = builder.getInt32(0);
-    for (uint32_t i = 1; i < patch_per_group; i++) {
-      auto groups_before = builder.CreateLoad(
-          types._int, builder.CreateGEP(payload_struct_type, payload, {builder.getInt32(0), builder.getInt32(7), builder.getInt32(i)})
-      );
-      auto at_or_after = builder.CreateICmpULE(groups_before, group);
-      patch = builder.CreateSelect(at_or_after, builder.getInt32(i), patch);
-      first_group = builder.CreateSelect(at_or_after, groups_before, first_group);
-    }
-    auto base = builder.CreateMul(patch, builder.getInt32(room));
-    auto entry = builder.CreateLoad(
-        types._int, builder.CreateGEP(
-                        payload_struct_type, payload,
-                        {builder.getInt32(0), builder.getInt32(6), builder.CreateAdd(base, builder.CreateSub(group, first_group))}
-                    )
+  // with parts, it is a part's place, of the last patch that has parts at or before it
+  auto payload = function->getArg(payload_idx);
+  llvm::Value *patch = builder.getInt32(0), *first_part = builder.getInt32(0);
+  for (uint32_t i = 1; parts && i < next_pow2(32 / next_pow2(pHullStage->hull_maximum_threads_per_patch)); i++) {
+    auto parts_before = builder.CreateLoad(
+        types._int, builder.CreateGEP(payload_struct_type, payload, {builder.getInt32(0), builder.getInt32(6), builder.getInt32(i)})
     );
-    workload_index = builder.CreateAdd(base, builder.CreateAnd(entry, builder.getInt32(0xffff)));
-    group_end = builder.CreateAdd(base, builder.CreateLShr(entry, builder.getInt32(16)));
+    auto at_or_after = builder.CreateICmpULE(parts_before, workload_index);
+    patch = builder.CreateSelect(at_or_after, builder.getInt32(i), patch);
+    first_part = builder.CreateSelect(at_or_after, parts_before, first_part);
   }
   auto thread_index = builder.CreateExtractElement(function->getArg(thread_id_idx), 0ull);
   // the first of the workload's primitives that are the threadgroup's, when several share them
@@ -1369,9 +1296,29 @@ convert_dxbc_tesselator_domain_shader(
   };
   dxbc::Converter dxbc(ctx.air, ctx, ctx.resource);
 
-  auto data = setup_domain_stage(
-      pShaderInternal, pHullStage, payload_struct_type, function->getArg(payload_idx), workload_index, ctx
-  );
+  // a part's threads keep what it is, and each makes its vertices until they run out
+  auto templates = parts ? (llvm::Value *)function->getArg(templates_idx) : nullptr;
+  llvm::Value *data = nullptr, *part = nullptr, *vertices = nullptr;
+  if (parts) {
+    setup_domain_registers(pShaderInternal, ctx);
+    auto first_patch = builder.CreateLoad(
+        types._int, builder.CreateGEP(payload_struct_type, payload, {builder.getInt32(0), builder.getInt32(2)})
+    );
+    setup_domain_patch(
+        pShaderInternal, pHullStage, payload_struct_type, payload, patch, builder.CreateAdd(first_patch, patch), ctx
+    );
+    part = builder.CreateAlloca(llvm::ArrayType::get(types._int, dxbc::Converter::kPartWords));
+    vertices = dxbc.DomainTakePart(
+        builder.CreateGEP(
+            payload_struct_type, payload,
+            {builder.getInt32(0), builder.getInt32(3), builder.CreateMul(patch, builder.getInt32(record_words))}
+        ),
+        part_domain(pHullStage), builder.CreateSub(workload_index, first_part), get_output_primitive(pHullStage), templates,
+        part
+    );
+  } else {
+    data = setup_domain_stage(pShaderInternal, pHullStage, payload_struct_type, payload, workload_index, ctx);
+  }
 
   // no corner is the piece's until it is made
   auto made_at = [&](pvalue i) {
@@ -1390,10 +1337,6 @@ convert_dxbc_tesselator_domain_shader(
     }
     air.CreateBarrier(llvm::air::MemFlags::Threadgroup);
   }
-  // where each of the group's workloads' points start, one a lane
-  auto templates_ptr = templates ? (llvm::Value *)function->getArg(templates_idx) : nullptr;
-  auto layout =
-      group_limit ? dxbc.DomainGetGroupLayout(workload_index, group_end, thread_index, data, templates_ptr) : nullptr;
   auto preheader = builder.GetInsertBlock();
   builder.CreateBr(vertex_start);
 
@@ -1404,16 +1347,21 @@ convert_dxbc_tesselator_domain_shader(
 
   auto actual_thread_index = builder.CreateAdd(phi_thread_index_base, thread_index);
 
-  auto [location, active, iterate] =
-      pieces.primitives ? dxbc.DomainGetPieceLocation(
-                              workload_index, first_primitive, actual_thread_index, pieces.primitives,
-                              get_output_primitive(pHullStage), data
-                          )
-                        : group_limit
-                            ? dxbc.DomainGetGroupLocation(
-                                  workload_index, group_end, actual_thread_index, layout, data, templates_ptr
-                              )
-                            : dxbc.DomainGetLocation(workload_index, actual_thread_index, data);
+  llvm::Value *location, *active, *iterate;
+  if (parts) {
+    auto vertex_in_part = llvm::BasicBlock::Create(context, "vertex_in_part", function, vertex_emit);
+    builder.CreateCondBr(builder.CreateICmpSLT(actual_thread_index, vertices), vertex_in_part, generate_primitive_pre);
+    builder.SetInsertPoint(vertex_in_part);
+    location = dxbc.DomainGetPartPoint(part, part_domain(pHullStage), actual_thread_index, templates);
+    active = iterate = builder.getTrue();
+  } else {
+    std::tie(location, active, iterate) =
+        pieces.primitives ? dxbc.DomainGetPieceLocation(
+                                workload_index, first_primitive, actual_thread_index, pieces.primitives,
+                                get_output_primitive(pHullStage), data
+                            )
+                          : dxbc.DomainGetLocation(workload_index, actual_thread_index, data);
+  }
 
   resource_map.domain = domain_location(location, builder, air);
 
@@ -1486,7 +1434,9 @@ convert_dxbc_tesselator_domain_shader(
     builder.CreateStore(mine, builder.CreateInBoundsGEP(behind->getValueType(), behind, {builder.getInt32(0), vertex_id}));
   }
 
-  air.CreateSetMeshPrimitiveID(primitive_id, resource_map.patch_id);
+  // a part's primitives, which are numbered apart from its vertices, get theirs where they are made
+  if (!parts)
+    air.CreateSetMeshPrimitiveID(primitive_id, resource_map.patch_id);
   if (point_rasterization) {
     air.CreateSetMeshPointSize(vertex_id, air.getFloat(1.0));
   }
@@ -1589,8 +1539,8 @@ convert_dxbc_tesselator_domain_shader(
   if (behind || viewports)
     air.CreateBarrier(llvm::air::MemFlags::Threadgroup);
   builder.CreateCondBr(
-      // a group's primitives are made by all its threads together
-      group_limit ? builder.getTrue() : builder.CreateICmp(llvm::CmpInst::ICMP_EQ, thread_index, builder.getInt32(0)),
+      // a part's primitives are made by all its threads together
+      parts ? builder.getTrue() : builder.CreateICmp(llvm::CmpInst::ICMP_EQ, thread_index, builder.getInt32(0)),
       generate_primitive, real_return
   );
   builder.SetInsertPoint(generate_primitive);
@@ -1600,27 +1550,11 @@ convert_dxbc_tesselator_domain_shader(
     dxbc.DomainGeneratePiece(
         workload_index, first_primitive, pieces.primitives, data, get_output_primitive(pHullStage), kept
     );
-  else if (group_limit) {
-    dxbc.DomainGenerateGroup(
-        workload_index, group_end, data, get_output_primitive(pHullStage), kept, thread_index, templates_ptr
+  else if (parts)
+    dxbc.DomainGeneratePart(
+        part, part_domain(pHullStage), get_output_primitive(pHullStage), kept, thread_index, templates, resource_map.patch_id
     );
-    // a group may have more primitives than vertices, and only as many have their patch's number from the vertices'
-    // threads: every primitive the mesh may have gets it here
-    for (uint32_t p = 0; p < mesh_primitives; p += 32) {
-      auto primitive = builder.CreateAdd(thread_index, builder.getInt32(p));
-      if (p + 32 > mesh_primitives) {
-        auto set = llvm::BasicBlock::Create(context, "group_primitive_id", function, real_return);
-        auto done = llvm::BasicBlock::Create(context, "group_primitive_ids", function, real_return);
-        builder.CreateCondBr(builder.CreateICmpULT(primitive, builder.getInt32(mesh_primitives)), set, done);
-        builder.SetInsertPoint(set);
-        air.CreateSetMeshPrimitiveID(primitive, resource_map.patch_id);
-        builder.CreateBr(done);
-        builder.SetInsertPoint(done);
-      } else {
-        air.CreateSetMeshPrimitiveID(primitive, resource_map.patch_id);
-      }
-    }
-  } else
+  else
     dxbc.DomainGeneratePrimitives(workload_index, data, get_output_primitive(pHullStage), kept);
 
   builder.CreateBr(real_return);

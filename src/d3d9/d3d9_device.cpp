@@ -3,6 +3,7 @@
 // depth-stencil surfaces are d3d9_device_targets.cpp's, the geometry a draw reads d3d9_device_draw.cpp's, and the
 // class itself d3d9_device.hpp's.
 #include "d3d9_device.hpp"
+#include "dxgi_swapchain_interfaces.hpp"
 #include "wsi_monitor.hpp"
 #include "wsi_window.hpp"
 
@@ -170,6 +171,7 @@ MTLD3D9Device::reset_state() {
   // back to the defaults a device is made with, and the three matrices to the identity
   state_.reset();
   current_palette_ = 0;
+  npatch_segments_ = 0.0f;
   scissor_rect_ = RECT{};
   in_scene_ = false;
   recording_ = false;
@@ -378,7 +380,8 @@ MTLD3D9Device::finish_reset(D3DPRESENT_PARAMETERS *parameters) {
   if (present_.EnableAutoDepthStencil) {
     ComPtr<IDirect3DSurface9> auto_depth;
     HRESULT hr = create_depth_stencil_surface(
-        width_, height_, present_.AutoDepthStencilFormat, present_.MultiSampleType, 0, TRUE, 0, &auto_depth, nullptr, true
+        width_, height_, present_.AutoDepthStencilFormat, present_.MultiSampleType, 0,
+        present_.Flags & D3DPRESENTFLAG_DISCARD_DEPTHSTENCIL, 0, &auto_depth, nullptr, true
     );
     if (SUCCEEDED(hr))
       hr = SetDepthStencilSurface(auto_depth.Get());
@@ -444,6 +447,25 @@ MTLD3D9Device::unbind_surface(IMTLD3D9Surface *surface) {
 void
 MTLD3D9Device::touch_textures(UINT slots) {
   dirty_textures_ |= slots;
+  attached_textures_ &= ~slots;
+}
+
+HRESULT STDMETHODCALLTYPE
+MTLD3D9Device::EvictManagedResources() {
+  for (auto *link = reset_targets_; link; link = link->next_)
+    std::visit([](auto *target) {
+      if constexpr (requires { target->evict(); })
+        target->evict();
+    }, link->resource_);
+  touch_textures(kAllTextures);
+  return S_OK;
+}
+
+void
+MTLD3D9Device::touch_texture(IMTLD3D9Texture *texture) {
+  for (UINT slot = 0; slot < kTotalTextureStages; slot++)
+    if (texture_sources_[slot] == texture)
+      touch_textures(1u << slot);
 }
 
 void
@@ -452,9 +474,23 @@ MTLD3D9Device::clear_texture(UINT slot) {
   textures_[slot] = nullptr;
   depth_textures_ &= ~(1u << slot);
   generated_textures_ &= ~(1u << slot);
+  fetch4_textures_ &= ~(1u << slot);
   touch_textures(1u << slot);
   if (old)
     old->release_private_ref();
+}
+
+// no calibrator is installed (D3DCAPS2_CANCALIBRATEGAMMA), which leaves the flags nothing to say
+void STDMETHODCALLTYPE
+MTLD3D9Device::SetGammaRamp(UINT swap_chain, DWORD, const D3DGAMMARAMP *ramp) {
+  if (auto *chain = swap_chain_at(swap_chain); chain && ramp)
+    chain->set_gamma_ramp(*ramp);
+}
+
+void STDMETHODCALLTYPE
+MTLD3D9Device::GetGammaRamp(UINT swap_chain, D3DGAMMARAMP *ramp) {
+  if (auto *chain = swap_chain_at(swap_chain); chain && ramp)
+    *ramp = chain->gamma_ramp();
 }
 
 HRESULT
@@ -493,10 +529,13 @@ MTLD3D9Device::create_chain(D3DPRESENT_PARAMETERS &p, IDirect3DSwapChain9 **addi
   fullscreen.RefreshRate.Denominator = 0;
   fullscreen.ScanlineOrdering = DXGI_MODE_SCANLINE_ORDER_UNSPECIFIED;
   fullscreen.Scaling = DXGI_MODE_SCALING_UNSPECIFIED;
-  ComPtr<IDXGISwapChain1> dxgi;
+  ComPtr<IDXGISwapChain1> made;
   HRESULT hr = factory_->CreateSwapChainForHwnd(
-      d3d11_device_.Get(), p.hDeviceWindow, &desc, dxgi_fullscreen ? &fullscreen : nullptr, nullptr, &dxgi
+      d3d11_device_.Get(), p.hDeviceWindow, &desc, dxgi_fullscreen ? &fullscreen : nullptr, nullptr, &made
   );
+  ComPtr<IMTLD3D11SwapChain> dxgi;
+  if (SUCCEEDED(hr))
+    hr = made.As(&dxgi);
   if (FAILED(hr))
     return hr == E_OUTOFMEMORY ? hr : D3DERR_NOTAVAILABLE;
 
@@ -696,12 +735,21 @@ MTLD3D9Device::apply_fullscreen_window_state(bool fullscreen) {
   }
 }
 
+void
+MTLD3D9Device::apply_frame_latency() {
+  ComPtr<IDXGIDevice1> dxgi;
+  // DXGI takes up to 16 (IDXGIDevice1::SetMaximumFrameLatency), Direct3D 9 up to 30
+  if (SUCCEEDED(d3d11_device_.As(&dxgi)))
+    dxgi->SetMaximumFrameLatency(std::min(max_frame_latency_, 16u));
+}
+
 HRESULT
 MTLD3D9Device::create_backend() {
   if (!d3d11_device_) {
     if (HRESULT hr = adapter_.create(&d3d11_device_); FAILED(hr))
       return hr == E_OUTOFMEMORY ? hr : D3DERR_NOTAVAILABLE;
   }
+  apply_frame_latency();
   d3d11_device_->GetImmediateContext(&context_);
   context_.As(&context1_);
   caps_ = caps_of(adapter_ordinal_, d3d11_device_->GetFeatureLevel());
@@ -731,7 +779,9 @@ MTLD3D9Device::init(IDXGIFactory2 *factory, ComPtr<ID3D11Device> prepared) {
   if (present_.EnableAutoDepthStencil) {
     ComPtr<IDirect3DSurface9> auto_depth;
     HRESULT depth_hr = create_depth_stencil_surface(width_, height_, present_.AutoDepthStencilFormat,
-                                                    present_.MultiSampleType, 0, TRUE, 0, &auto_depth, nullptr, true);
+                                                    present_.MultiSampleType, 0,
+                                                    present_.Flags & D3DPRESENTFLAG_DISCARD_DEPTHSTENCIL, 0,
+                                                    &auto_depth, nullptr, true);
     if (SUCCEEDED(depth_hr))
       depth_hr = SetDepthStencilSurface(auto_depth.Get());
     if (FAILED(depth_hr)) {
@@ -759,6 +809,7 @@ MTLD3D9Device::discard_backend() {
   vertex_constants_.discard_device();
   pixel_constants_.discard_device();
   ps_alpha_constants_ = {};
+  ps_bump_constants_ = {};
   vs_clip_planes_ = {};
   vs_viewport_ = {};
   fixed_vertex_ = {};
@@ -808,8 +859,9 @@ MTLD3D9Device::ensure_render_target() {
     return hr;
   auto *back = swap_chain_->buffers_[0].get();
   release_render_target(0);
-  if (HRESULT hr = surface_render_view(back, &render_target_views_[0]); FAILED(hr))
-    return hr;
+  render_target_views_[0] = surface_render_view(back);
+  if (!render_target_views_[0])
+    return D3DERR_INVALIDCALL;
   render_targets_[0] = back;
   back->add_private_ref();
   render_target_objects_[0] = back;
@@ -982,7 +1034,7 @@ MTLD3D9Device::display_mode(D3DDISPLAYMODE *mode) {
 }
 
 // the chains in the order D3D9 indexes them: the implicit one is 0 and CreateAdditionalSwapChain's follow it
-IDirect3DSwapChain9 *
+MTLD3D9SwapChain *
 MTLD3D9Device::swap_chain_at(UINT index) {
   if (index == 0)
     return swap_chain_.get();
@@ -1003,10 +1055,9 @@ MTLD3D9Device::display_mode_at(UINT swap_chain, D3DDISPLAYMODE *mode) {
   return chain->GetDisplayMode(mode);
 }
 
-// D3D9Ex's raster status: no Mac API reports where the display's raster is, so the blank and the scan line are counted
-// from the refresh the display mode names, which is how DXGI's own WaitForVBlank estimates it (src/dxgi/dxgi_output.cpp).
-// The last tenth of the period is the blank, and the lines before it are the visible ones (Microsoft Learn,
-// D3DRASTER_STATUS)
+// no Mac API reports where the display's raster is, so the blank and the scan line are counted from its last refresh, as
+// DXGI's own WaitForVBlank does (src/dxgi/dxgi_output.cpp). The first tenth of the period is the blank, whose scan line
+// is 0, and the lines follow (Microsoft Learn, D3DRASTER_STATUS)
 HRESULT STDMETHODCALLTYPE
 MTLD3D9Device::GetRasterStatus(UINT swap_chain, D3DRASTER_STATUS *status) {
   if (!status || !swap_chain_at(swap_chain))
@@ -1014,15 +1065,15 @@ MTLD3D9Device::GetRasterStatus(UINT swap_chain, D3DRASTER_STATUS *status) {
   D3DDISPLAYMODE mode{};
   if (FAILED(display_mode_at(swap_chain, &mode)))
     return D3DERR_INVALIDCALL;
-  const double hz = mode.RefreshRate > 1 ? mode.RefreshRate : 60.0;
-  const std::chrono::duration<double> period(1.0 / hz);
-  const auto now = std::chrono::steady_clock::now().time_since_epoch();
-  const double phase = std::fmod(std::chrono::duration<double>(now).count(), period.count()) / period.count();
-  const bool blank = phase >= 0.9;
-  status->InVBlank = blank ? TRUE : FALSE;
-  const double visible = blank ? 1.0 : phase / 0.9;
-  const UINT height = mode.Height ? mode.Height : 1;
-  status->ScanLine = (UINT)std::min<double>(visible * height, height - 1);
+  ComPtr<IDXGIOutput> output;
+  ComPtr<IMTLDXGIOutput> display;
+  if (FAILED(adapter_.dxgi->EnumOutputs(0, &output)) || FAILED(output.As(&display)))
+    return D3DERR_INVALIDCALL;
+  double period, since;
+  display->GetRefresh(&period, &since);
+  const double visible = since / period - 0.1;
+  status->InVBlank = visible < 0;
+  status->ScanLine = UINT(std::max(visible, 0.0) / 0.9 * mode.Height);
   return S_OK;
 }
 
@@ -1199,9 +1250,14 @@ MTLD3D9Device::CreateOffscreenPlainSurface(UINT width, UINT height, D3DFORMAT fo
   if (!width || !height || !valid_block_size(format, width, height))
     return D3DERR_INVALIDCALL;
   // the adapter has no plain surface of these (CheckDeviceFormat), and only a scratch one goes without
-  if (pool != D3DPOOL_SCRATCH && (blocks_unknown(format) || format == D3DFMT_YUY2 || format == D3DFMT_UYVY))
+  if (pool != D3DPOOL_SCRATCH && blocks_unknown(format))
     return D3DERR_INVALIDCALL;
-  if (pool != D3DPOOL_DEFAULT) {
+  if (pool == D3DPOOL_DEFAULT) {
+    if (HRESULT lost = lost_reason(); FAILED(lost))
+      return lost;
+  }
+  // a packed YUV surface is only written by the CPU and read by StretchRect, so its bytes stay on the CPU
+  if (pool != D3DPOOL_DEFAULT || packed_yuv(format)) {
     // the application supplies tightly packed storage. owned rows are DWORD-aligned.
     uint64_t pitch = format_row_pitch(format, width);
     if (!user_memory)
@@ -1216,8 +1272,6 @@ MTLD3D9Device::CreateOffscreenPlainSurface(UINT width, UINT height, D3DFORMAT fo
     }
     return S_OK;
   }
-  if (HRESULT lost = lost_reason(); FAILED(lost))
-    return lost;
   DXGI_FORMAT dxgi_format = to_dxgi_format(format);
   if (dxgi_format == DXGI_FORMAT_UNKNOWN)
     return D3DERR_INVALIDCALL;
@@ -1314,6 +1368,16 @@ create_device(IDirect3D9 *direct3d, IDXGIFactory2 *factory, const Adapter9 &adap
     return hr;
   }
   report_chain(present, result->present_parameters());
+#ifdef __i386__
+  // CreateDevice leaves its caller's x87 unit in single precision, rounding to nearest with every exception masked
+  // (Microsoft Learn, D3DCREATE_FPU_PRESERVE; Wine device.c test_fpu_setup)
+  if (!(behavior_flags & D3DCREATE_FPU_PRESERVE)) {
+    uint16_t control;
+    __asm__ volatile("fnstcw %0" : "=m"(control));
+    control = (control & ~0xf3f) | 0x3f;
+    __asm__ volatile("fldcw %0" : : "m"(control));
+  }
+#endif
   *device = result.Detach();
   return S_OK;
 }

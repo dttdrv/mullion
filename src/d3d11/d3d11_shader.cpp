@@ -12,11 +12,15 @@ namespace mullion {
 Shader::Shader(ShaderReflection &&info, ShaderSource &&source) : info_(std::move(info)), source_(std::move(source)) {
   if (!info_.reflection.UAVSlotMask)
     return;
-  // append and consume modify the counter even when the data is only read
-  for (const auto &arg : info_.arguments)
-    if (arg.Type == SM50BindingType::UAV && arg.SM50BindingSlot < D3D11_1_UAV_SLOT_COUNT &&
-        (arg.Flags & (MTL_SM50_SHADER_ARGUMENT_WRITE_ACCESS | MTL_SM50_SHADER_ARGUMENT_UAV_COUNTER)))
+  for (const auto &arg : info_.arguments) {
+    if (arg.Type != SM50BindingType::UAV || arg.SM50BindingSlot >= D3D11_1_UAV_SLOT_COUNT)
+      continue;
+    // append and consume modify the counter even when the data is only read
+    if (arg.Flags & (MTL_SM50_SHADER_ARGUMENT_WRITE_ACCESS | MTL_SM50_SHADER_ARGUMENT_UAV_COUNTER))
       uav_writes_ |= uint64_t(1) << arg.SM50BindingSlot;
+    if (arg.Flags & MTL_SM50_SHADER_ARGUMENT_LOAD_ACCESS)
+      uav_loads_ |= uint64_t(1) << arg.SM50BindingSlot;
+  }
 }
 
 SM50_SHADER_FLAG
@@ -187,6 +191,7 @@ CreateVariantShader(MTLD3D11Device *pDevice, ManagedShader shader,
   h.update(variant.unorm24_depth);
   h.update(variant.diamond_lines);
   h.update(variant.depth_bias);
+  h.update(variant.late_tests);
   h.update(variant.blend);
   h.update(variant.omitted_sampler_emulations);
 
@@ -210,7 +215,7 @@ CreateVariantShader(MTLD3D11Device *pDevice, ManagedShader shader,
     data.cull_depth = false;
     std::copy(variant.blend.begin(), variant.blend.end(), data.blend);
     data.depth_bounds = false;
-    data.late_tests = false;
+    data.late_tests = variant.late_tests;
     data.conservative = variant.forced_samples != 0;
     data.conservative_hull = variant.forced_hull;
     data.forced_samples = variant.forced_samples;

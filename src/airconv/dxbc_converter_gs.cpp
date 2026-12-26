@@ -18,7 +18,6 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
-#include <format>
 #include <optional>
 #include <utility>
 
@@ -26,32 +25,11 @@ namespace mullion::dxbc {
 
 using namespace microsoft;
 
-// the vertices of an input primitive
-static uint32_t
-vertices_per_primitive(D3D10_SB_PRIMITIVE primitive) {
-  switch (primitive) {
-  case D3D10_SB_PRIMITIVE_POINT:
-    return 1;
-  case D3D10_SB_PRIMITIVE_LINE:
-    return 2;
-  case D3D10_SB_PRIMITIVE_TRIANGLE:
-    return 3;
-  case D3D10_SB_PRIMITIVE_LINE_ADJ:
-    return 4;
-  case D3D10_SB_PRIMITIVE_TRIANGLE_ADJ:
-    return 6;
-  default:
-    return primitive >= D3D11_SB_PRIMITIVE_1_CONTROL_POINT_PATCH && primitive <= D3D11_SB_PRIMITIVE_32_CONTROL_POINT_PATCH
-               ? uint32_t(primitive) - uint32_t(D3D11_SB_PRIMITIVE_1_CONTROL_POINT_PATCH) + 1
-               : 0;
-  }
-}
-
 // an object threadgroup's warp (SM50GeometryWarp): how far on the next starts, its whole primitives, and the vertices
 // of one
 std::tuple<uint32_t, uint32_t, uint32_t>
 get_vertex_primitive_count_in_warp(D3D10_SB_PRIMITIVE primitive, bool strip, uint32_t registers) {
-  auto per_primitive = vertices_per_primitive(primitive);
+  auto per_primitive = SM50PrimitiveVertices(primitive);
   auto warp = SM50GeometryWarp(per_primitive ? per_primitive : 1, strip, registers);
   return {warp.vertices, warp.primitives, per_primitive};
 }
@@ -218,19 +196,18 @@ stream_output_counts(llvm::IRBuilder<> &builder, pvalue groups) {
   );
   return builder.CreateAdd(stream_output_blocks(builder, groups), builder.CreateMul(blocks, builder.getInt32(4)));
 }
-// the last words of the payload, of a vertex shader of `registers` output registers (SM50GeometryPayloadSize): the
-// primitives each stream wrote before the object threadgroup's, 64 bits each as the counters they end in are
-// (D3D11.3 14.5)
+// the last words of a payload of `size` bytes (SM50GeometryPayloadSize): the primitives each stream wrote before the
+// object threadgroup's, 64 bits each as the counters they end in are (D3D11.3 14.5)
 static uint32_t
-payload_stream_output_base(uint32_t registers) {
-  return SM50GeometryPayloadSize(registers) / 4 - 8;
+payload_stream_output_base(uint32_t size) {
+  return size / 4 - 8;
 }
 // what a strip's primitives need from before their object threadgroup: the whole primitives there, and how far into
 // its strip the group starts
 constexpr uint32_t kPayloadPrimitivesBefore = 3;
 static uint32_t
-payload_strip_offset(uint32_t registers) {
-  return payload_stream_output_base(registers) - 1;
+payload_strip_offset(uint32_t size) {
+  return payload_stream_output_base(size) - 1;
 }
 
 // a strip primitive's parity counts from its strip's start: the last invalid primitive below it in the group (a cut),
@@ -1100,12 +1077,14 @@ convert_dxbc_geometry_shader(
   // the hull stage's payload has the workloads whose primitives the mesh threadgroups take
   auto tessellation_payload =
       pHullStage ? tessellation_payload_type(
-                       pHullStage, get_final_maxtessfactor(pHullStage, pArgs).second, types, context, 0, so != nullptr
+                       pHullStage, get_final_maxtessfactor(pHullStage, pArgs).second, types, context, false, so != nullptr
                    )
                  : nullptr;
+  uint32_t payload_size =
+      SM50GeometryPayloadSize(pShaderInternal->gs_input_primitive, is_strip, pVertexStage->max_output_register);
   uint32_t payload_idx = func_signature.DefineInput(air::InputPayload{
       .size = pHullStage ? (uint32_t)module.getDataLayout().getTypeAllocSize(tessellation_payload)
-                         : SM50GeometryPayloadSize(pVertexStage->max_output_register)
+                         : payload_size
   });
   // conservative rasterization of the triangles the shader emits: each one Metal triangle of its own
   // (conservative_triangle), which the pipeline asks for only where they fit (MTL_GEOMETRY_SHADER_REFLECTION). after
@@ -1839,7 +1818,7 @@ convert_dxbc_geometry_shader(
   auto before = builder.CreateLoad(types._int, builder.CreateConstInBoundsGEP1_32(types._int, payload, kPayloadPrimitivesBefore));
   auto strip_offset = builder.CreateLoad(
       types._int,
-      builder.CreateConstInBoundsGEP1_32(types._int, payload, payload_strip_offset(pVertexStage->max_output_register))
+      builder.CreateConstInBoundsGEP1_32(types._int, payload, payload_strip_offset(payload_size))
   );
   bool restarts = is_strip && pShaderInternal->gs_input_primitive != D3D10_SB_PRIMITIVE_POINT;
   resource_map.patch_id = restarts
@@ -1985,7 +1964,7 @@ convert_dxbc_geometry_shader(
       // group's invocations before this one
       auto before = builder.CreateLoad(
           types._long, builder.CreateConstInBoundsGEP1_32(
-                               types._int, payload, payload_stream_output_base(pVertexStage->max_output_register) + 2 * s
+                               types._int, payload, payload_stream_output_base(payload_size) + 2 * s
                            )
       );
       // in one pass every invocation of the group's whole primitives, the first ones, completes the same
@@ -2131,59 +2110,26 @@ convert_dxbc_geometry_shader(
     corner->addIncoming(following, builder.GetInsertBlock());
     builder.CreateCondBr(builder.CreateICmpULT(following, builder.getInt32(vertex_per_primitive)), next_corner, assembled);
     builder.SetInsertPoint(assembled);
-    // an adjacency strip's triangles come assembled, as a list's
-  } else if (restarts && pShaderInternal->gs_input_primitive != D3D10_SB_PRIMITIVE_TRIANGLE_ADJ) {
-    auto leading_vertex_index = primitive_id_in_warp;
-    switch (pShaderInternal->gs_input_primitive) {
-    case microsoft::D3D10_SB_PRIMITIVE_TRIANGLE: {
-      /*
-      primitive 0: {0, 1, 2}
-      primitive 1: {1, 3, 2}
-      ...
-      primitive n: {n, n + 1 + (n & 1), n + 2 - (n & 1)}
+  } else if (restarts && pShaderInternal->gs_input_primitive == D3D10_SB_PRIMITIVE_TRIANGLE) {
+    /*
+    primitive 0: {0, 1, 2}
+    primitive 1: {1, 3, 2}
+    ...
+    primitive n: {n, n + 1 + (n & 1), n + 2 - (n & 1)}
 
-      counted from the strip's start, so a cut restarts the winding
-      */
-      auto odd_bit = strip_odd;
-      load_vertex(leading_vertex_index, 0);
-      load_vertex(builder.CreateAdd(builder.CreateAdd(leading_vertex_index, builder.getInt32(1)), odd_bit), 1);
-      load_vertex(builder.CreateSub(builder.CreateAdd(leading_vertex_index, builder.getInt32(2)), odd_bit), 2);
-      break;
-    }
-    case microsoft::D3D10_SB_PRIMITIVE_LINE: {
-      /*
-      primitive 0: {0, 1}
-      primitive 1: {1, 2}
-      ...
-      primitive n: {n, n+1}
-      */
-      load_vertex(leading_vertex_index, 0);
-      load_vertex(builder.CreateAdd(leading_vertex_index, builder.getInt32(1)), 1);
-      break;
-    }
-    case microsoft::D3D10_SB_PRIMITIVE_LINE_ADJ: {
-      /*
-      primitive 0: {0, 1, 2, 3}
-      primitive 1: {1, 2, 3, 4}
-      ...
-      primitive n: {n, n+1, n+2, n+3}
-      */
-      load_vertex(leading_vertex_index, 0);
-      load_vertex(builder.CreateAdd(leading_vertex_index, builder.getInt32(1)), 1);
-      load_vertex(builder.CreateAdd(leading_vertex_index, builder.getInt32(2)), 2);
-      load_vertex(builder.CreateAdd(leading_vertex_index, builder.getInt32(3)), 3);
-      break;
-    }
-    default:
-      return llvm::make_error<UnsupportedFeature>(std::format(
-          "unhandled geometry shader input primitive strip: {}", (uint32_t)pShaderInternal->gs_input_primitive
-      ));
-    }
+    counted from the strip's start, so a cut restarts the winding
+    */
+    load_vertex(primitive_id_in_warp, 0);
+    load_vertex(builder.CreateAdd(builder.CreateAdd(primitive_id_in_warp, builder.getInt32(1)), strip_odd), 1);
+    load_vertex(builder.CreateSub(builder.CreateAdd(primitive_id_in_warp, builder.getInt32(2)), strip_odd), 2);
   } else {
-    auto leading_vertex_index = builder.CreateMul(builder.getInt32(vertex_per_primitive), primitive_id_in_warp);
-    for (uint32_t vid = 0; vid < vertex_per_primitive; vid++) {
-      load_vertex(builder.CreateAdd(leading_vertex_index, builder.getInt32(vid)), vid);
-    }
+    // the others' vertices follow each other: the shader reads those it uses from the payload. a strip's primitives
+    // start a vertex apart, but for an adjacency strip's triangles, which come assembled as a list's
+    bool shared = restarts && pShaderInternal->gs_input_primitive != D3D10_SB_PRIMITIVE_TRIANGLE_ADJ;
+    auto leading = shared ? primitive_id_in_warp
+                          : builder.CreateMul(builder.getInt32(vertex_per_primitive), primitive_id_in_warp);
+    resource_map.input.ptr_int4 = resource_map.input.ptr_float4 =
+        builder.CreateGEP(resource_map.input.type_int4->getElementType(), vertices_ptr, {leading});
   }
 
   struct context ctx{
@@ -2402,14 +2348,10 @@ convert_dxbc_geometry_shader(
 // the object stage's (SM50StreamOutputDirect)
 llvm::Error
 convert_null_geometry_shader(
-    const SM50ShaderInternal *pVertexStage, const char *name, llvm::LLVMContext &context, llvm::Module &module,
-    bool direct
+    const char *name, llvm::LLVMContext &context, llvm::Module &module, uint32_t payload_size
 ) {
   air::FunctionSignatureBuilder func_signature;
-  func_signature.DefineInput(air::InputPayload{
-      .size = direct ? uint32_t(SM50_STREAM_OUTPUT_DIRECT_PAYLOAD_SIZE)
-                     : SM50GeometryPayloadSize(pVertexStage->max_output_register)
-  });
+  func_signature.DefineInput(air::InputPayload{.size = payload_size});
   func_signature.DefineInput(air::InputMesh{1, 1, air::MeshOutputTopology::Point});
   auto [function, function_metadata] = func_signature.CreateFunction(name, context, module, 0, false);
   llvm::IRBuilder<> builder(llvm::BasicBlock::Create(context, "entry", function));
@@ -2441,7 +2383,7 @@ own_vertices(D3D10_SB_PRIMITIVE primitive) {
   case D3D10_SB_PRIMITIVE_TRIANGLE_ADJ:
     return {3, 0, 2};
   default:
-    return {vertices_per_primitive(primitive)};
+    return {SM50PrimitiveVertices(primitive)};
   }
 }
 static pvalue
@@ -2483,8 +2425,8 @@ convert_pass_through_geometry_shader(
 
   air::AirType types(context);
   air::FunctionSignatureBuilder func_signature;
-  uint32_t payload_idx =
-      func_signature.DefineInput(air::InputPayload{.size = SM50GeometryPayloadSize(pVertexStage->max_output_register)});
+  uint32_t payload_size = SM50GeometryPayloadSize(primitive, strip, pVertexStage->max_output_register);
+  uint32_t payload_idx = func_signature.DefineInput(air::InputPayload{.size = payload_size});
   // a quadrilateral line is a rectangle 1.4 pixels wide, two triangles whose corners take their end's attributes
   // (D3D11.3 3.4.5): what Metal's own lines are not. conservative rasterization of triangles: each the triangle
   // conservative_triangle makes of it
@@ -2644,7 +2586,7 @@ convert_pass_through_geometry_shader(
   for (uint32_t i = 0; !hull && i < primitives; i++)
     air.CreateSetMeshPrimitiveID(builder.getInt32(i), primitive_id);
   uint32_t registers = pVertexStage->max_output_register;
-  auto odd = strip_parity(builder, air, valid, lane, word(payload_strip_offset(registers)));
+  auto odd = strip_parity(builder, air, valid, lane, word(payload_strip_offset(payload_size)));
   // component `c` of register `reg` of the primitive's vertex `corner`
   auto component = [&](uint32_t corner, uint32_t reg, uint32_t c) {
     auto vertex = own_vertex(builder, primitive, strip, registers, lane, odd, corner);
@@ -3000,8 +2942,9 @@ stream_out_primitives(
     limit = builder.CreateSelect(builder.CreateICmpULT(fit, limit), fit, limit);
   }
   auto below = builder.CreateSub(builder.CreateShl(one, lane), one);
-  auto mine = builder.CreateAnd(builder.CreateICmpULT(lane, builder.getInt32(primitives)),
-                                builder.CreateICmpNE(builder.CreateAnd(valid, builder.CreateShl(one, lane)), zero));
+  // a lane past the primitives may be past the mask's bits too
+  auto mine = builder.CreateLogicalAnd(builder.CreateICmpULT(lane, builder.getInt32(primitives)),
+                                       builder.CreateICmpNE(builder.CreateAnd(valid, builder.CreateShl(one, lane)), zero));
   when(mine, [&] {
     auto g = builder.CreateAdd(before, builder.CreateZExt(air.CreateIntUnOp(llvm::air::AIRBuilder::popcount, builder.CreateAnd(valid, below)), types._long));
     when(builder.CreateICmpULT(g, limit), [&] {
@@ -3013,9 +2956,12 @@ stream_out_primitives(
           auto &e = so->elements[i];
           if (e.reg_id == ~0u || e.stream)
             continue;
-          auto value = builder.CreateLoad(
-              types._int, builder.CreateGEP(types._int, vertices, {builder.CreateAdd(builder.CreateMul(position, builder.getInt32(registers * 4)), builder.getInt32(e.reg_id * 4 + e.component))})
-          );
+          // the layout can come from other bytecode than the stage's, with more registers
+          pvalue value = zero;
+          if (e.reg_id < registers)
+            value = builder.CreateLoad(
+                types._int, builder.CreateGEP(types._int, vertices, {builder.CreateAdd(builder.CreateMul(position, builder.getInt32(registers * 4)), builder.getInt32(e.reg_id * 4 + e.component))})
+            );
           auto vertex = builder.CreateAdd(builder.CreateMul(g, builder.getInt64(per_primitive)), builder.getInt64(j));
           builder.CreateStore(value, device(builder.CreateAdd(
                                                             builder.CreateAdd(field(0, e.output_slot), snapshot[e.output_slot]),
@@ -3239,7 +3185,7 @@ stream_out_vertex(
   auto &context = builder.getContext();
   auto own = own_vertices(primitive);
   uint32_t per_primitive = own.count;
-  if (!per_primitive || own.first || per_primitive != vertices_per_primitive(primitive))
+  if (!per_primitive || own.first || per_primitive != SM50PrimitiveVertices(primitive))
     return llvm::make_error<UnsupportedFeature>("direct stream output of a primitive with adjacency or of a patch");
   auto function = builder.GetInsertBlock()->getParent();
   auto targets_type = stream_output_targets_type(context, types);
@@ -3286,12 +3232,15 @@ stream_out_vertex(
         auto &e = so->elements[i];
         if (e.reg_id == ~0u || e.stream)
           continue;
-        auto value = builder.CreateLoad(
-            types._int, builder.CreateGEP(
-                            llvm::ArrayType::get(types._int4, registers), outputs,
-                            {builder.getInt32(0), builder.getInt32(e.reg_id), builder.getInt32(e.component)}
-                        )
-        );
+        // the layout can come from other bytecode than the stage's, with more registers
+        pvalue value = builder.getInt32(0);
+        if (e.reg_id < registers)
+          value = builder.CreateLoad(
+              types._int, builder.CreateGEP(
+                              llvm::ArrayType::get(types._int4, registers), outputs,
+                              {builder.getInt32(0), builder.getInt32(e.reg_id), builder.getInt32(e.component)}
+                          )
+          );
         builder.CreateStore(value, device(builder.CreateAdd(
                                                          builder.CreateAdd(field(0, e.output_slot), snapshot[e.output_slot]),
                                                          builder.CreateAdd(builder.CreateMul(vertex, builder.getInt64(so->strides[e.output_slot])), builder.getInt64(e.offset))
@@ -3416,11 +3365,23 @@ convert_dxbc_vertex_for_geometry_shader(
   if (!binding_map)
     return llvm::make_error<UnsupportedFeature>("invalid root signature or missing resource binding");
 
+  // the group's threads: a strip's primitives share vertices with the next group's, unless they are assembled here
+  // (adjacency strips), each of a primitive's vertices by a thread. named to Metal, whose limit is otherwise what the
+  // function's registers leave
+  uint32_t vertex_per_primitive = SM50PrimitiveVertices(input_primitive);
+  auto [threads, warp_vertex_count, warp_primitive_count] =
+      SM50GeometryWarp(std::max(vertex_per_primitive, 1u), is_strip, max_output_register);
+  if (!warp_primitive_count)
+    return llvm::make_error<UnsupportedFeature>(
+        "a primitive whose vertices' output registers do not fit an object threadgroup's payload"
+    );
+  func_signature.UseMaxWorkgroupSize(threads);
+  uint32_t payload_size = SM50GeometryPayloadSize(input_primitive, is_strip, max_output_register);
   uint32_t payload_idx =
       mesh_only ? ~0u
                 : func_signature.DefineInput(air::InputPayload{
                       .size = direct ? uint32_t(SM50_STREAM_OUTPUT_DIRECT_PAYLOAD_SIZE)
-                                     : SM50GeometryPayloadSize(max_output_register)
+                                     : payload_size
                   });
   // (warp_size, 1, 1)
   uint32_t thread_id_idx = func_signature.DefineInput(air::InputThreadPositionInThreadgroup{});
@@ -3447,10 +3408,9 @@ convert_dxbc_vertex_for_geometry_shader(
                                 !outputs(D3D10_SB_NAME_VIEWPORT_ARRAY_INDEX);
   bool mesh_clip_varyings = mesh_only && pso_data->clip_distance_varyings;
   if (mesh_only) {
-    auto [vertices, primitives, per_primitive] = get_vertex_primitive_count_in_warp(
-        input_primitive, false, pShaderInternal->max_output_register
+    func_signature.DefineInput(
+        air::InputMesh{warp_vertex_count, warp_primitive_count, air::MeshOutputTopology::Triangle}
     );
-    func_signature.DefineInput(air::InputMesh{primitives * 3, primitives, air::MeshOutputTopology::Triangle});
     func_signature.DefineMeshPrimitiveOutput(air::OutputPrimitiveID{});
     // viewport 0 with a layer and no viewport index, as SM50ShaderInternal::mesh_handlers, and both in a view
     // instanced draw
@@ -3607,13 +3567,6 @@ convert_dxbc_vertex_for_geometry_shader(
   resource_map.input = alloca_registers(builder, types._int4, types._float4, max_input_register);
   resource_map.input_element_count = max_input_register;
 
-  auto [warp_vertex_count, warp_primitive_count, vertex_per_primitive] =
-      get_vertex_primitive_count_in_warp(input_primitive, is_strip, max_output_register);
-  if (!warp_primitive_count)
-    return llvm::make_error<UnsupportedFeature>(
-        "a primitive whose vertices' output registers do not fit an object threadgroup's payload"
-    );
-
   // the mesh stage alone keeps the warp's vertices' output registers in threadgroup memory
   auto out_int4_type = llvm::ArrayType::get(types._int4, max_output_register);
   auto out_float4_type = llvm::ArrayType::get(types._float4, max_output_register);
@@ -3668,11 +3621,6 @@ convert_dxbc_vertex_for_geometry_shader(
 
   resource_map.output_element_count = max_output_register;
 
-  llvm::GlobalVariable *valid_vertex_mask = new llvm::GlobalVariable(
-      module, types._int, false, llvm::GlobalValue::InternalLinkage, llvm::Constant::getNullValue(types._int),
-      "valid_vertex_mask", nullptr, llvm::GlobalValue::NotThreadLocal, (uint32_t)air::AddressSpace::threadgroup
-  );
-
   setup_temp_register(shader_info, resource_map, types, module, builder);
   setup_immediate_constant_buffer(shader_info, resource_map, air);
 
@@ -3722,13 +3670,8 @@ convert_dxbc_vertex_for_geometry_shader(
     );
   };
 
-  // the group's threads: a strip's primitives share vertices with the next group's, unless they are assembled here
-  // (adjacency strips), each of a primitive's vertices by a thread
   uint32_t step = warp_vertex_count / warp_primitive_count;
   bool assembled = strip && step != 1;
-  uint32_t threads = assembled ? warp_primitive_count * vertex_per_primitive
-                     : strip   ? warp_vertex_count + vertex_per_primitive - step
-                               : warp_vertex_count;
   auto group_start = builder.CreateMul(warp_id, builder.getInt32(warp_vertex_count));
 
   // what the group's primitives need from before it (kPayloadPrimitivesBefore, payload_strip_offset). only cuts make
@@ -3797,9 +3740,27 @@ convert_dxbc_vertex_for_geometry_shader(
     single_before = builder.CreateMul(builder.CreateZExt(instance_id, types._long), single_whole);
   }
 
-  // explicit initialization
-  if (!direct)
+  // what the groups' threads share out: the draw's vertices, or a packed point's instances
+  pvalue elements = vertex_count;
+  if (can_pack_instances)
+    elements = builder.CreateSelect(
+        is_packed_instances,
+        builder.CreateSelect(
+            builder.CreateICmpNE(vertex_count, builder.getInt32(0)), builder.CreateLoad(types._int, argument(1)),
+            builder.getInt32(0)
+        ),
+        vertex_count
+    );
+  // how many are left tells which of the group's primitives are whole. only where indices may cut a strip, or its
+  // triangles are assembled, do the threads collect which vertices are there
+  llvm::GlobalVariable *valid_vertex_mask = nullptr;
+  if (cuts || assembled) {
+    valid_vertex_mask = new llvm::GlobalVariable(
+        module, types._int, false, llvm::GlobalValue::InternalLinkage, llvm::UndefValue::get(types._int),
+        "valid_vertex_mask", nullptr, llvm::GlobalValue::NotThreadLocal, (uint32_t)air::AddressSpace::threadgroup
+    );
     air.CreateAtomicRMW(llvm::AtomicRMWInst::BinOp::And, valid_vertex_mask, builder.getInt32(0));
+  }
 
   if (assembled) {
     // a triangle strip with adjacency (D3D11.3 functional spec, 8.15): triangle n of a strip leads at its index 2n and
@@ -3854,14 +3815,7 @@ convert_dxbc_vertex_for_geometry_shader(
   } else {
     auto position = builder.CreateAdd(group_start, warp_vertex_id);
     auto global_index_id = builder.CreateSelect(is_packed_instances, builder.getInt32(0), position);
-    auto in_bounds = builder.CreateICmpULT(position, vertex_count);
-    if (can_pack_instances) {
-      auto packed_in_bounds = builder.CreateAnd(
-          builder.CreateICmpNE(vertex_count, builder.getInt32(0)),
-          builder.CreateICmpULT(position, builder.CreateLoad(types._int, argument(1)))
-      );
-      in_bounds = builder.CreateSelect(is_packed_instances, packed_in_bounds, in_bounds);
-    }
+    auto in_bounds = builder.CreateICmpULT(position, elements);
     // a partial last group can wrap back to the first vertices or instances
     if (!std::has_single_bit(warp_vertex_count) || threads > warp_vertex_count)
       in_bounds = builder.CreateAnd(in_bounds, builder.CreateICmpUGE(position, group_start));
@@ -3875,7 +3829,7 @@ convert_dxbc_vertex_for_geometry_shader(
 
   builder.SetInsertPoint(active);
 
-  if (!direct)
+  if (valid_vertex_mask)
     air.CreateAtomicRMW(
         llvm::AtomicRMWInst::BinOp::Or, valid_vertex_mask, builder.CreateShl(builder.getInt32(1), warp_vertex_id)
     );
@@ -3943,11 +3897,15 @@ convert_dxbc_vertex_for_geometry_shader(
     return llvm::Error::success();
   }
 
-  air.CreateBarrier(llvm::air::MemFlags::Threadgroup);
+  // the threads that pass the primitives on read each other's vertices
+  if (valid_vertex_mask || mesh_only || (so && !pGeometryStage))
+    air.CreateBarrier(llvm::air::MemFlags::Threadgroup);
 
   // the primitives each stream had before this object threadgroup: the group's threads sum the totals of the blocks
-  // before its block, then of its block's groups before it, in turn, then over the SIMD group
+  // before its block, then of its block's groups before it, in turn, then over the first SIMD group, whose threads
+  // alone use the sum
   pvalue so_before[4] = {};
+  uint32_t adders = std::min<uint32_t>(threads, SM50_GEOMETRY_WARP_THREADS);
   if (so_base && so->single_pass) {
     // in one pass, the group's place gives them (single_before). each of the geometry shader's invocations completes
     // the same on a stream, and without one each primitive is one
@@ -3981,7 +3939,7 @@ convert_dxbc_vertex_for_geometry_shader(
     auto head = builder.GetInsertBlock();
     auto loop = llvm::BasicBlock::Create(context, "so_before", function, dispatch);
     auto done = llvm::BasicBlock::Create(context, "so_summed", function, dispatch);
-    builder.CreateCondBr(builder.CreateICmpULT(warp_vertex_id, items), loop, done);
+    builder.CreateCondBr(builder.CreateICmpULT(warp_vertex_id, umin(items, builder.getInt32(adders))), loop, done);
     builder.SetInsertPoint(loop);
     auto g = builder.CreatePHI(types._int, 2);
     g->addIncoming(warp_vertex_id, head);
@@ -4010,7 +3968,7 @@ convert_dxbc_vertex_for_geometry_shader(
                )
       );
     }
-    auto next_g = builder.CreateAdd(g, builder.getInt32(threads));
+    auto next_g = builder.CreateAdd(g, builder.getInt32(adders));
     g->addIncoming(next_g, loop);
     for (uint32_t s = 0; s < 4; s++)
       sums[s]->addIncoming(next_sums[s], loop);
@@ -4023,7 +3981,7 @@ convert_dxbc_vertex_for_geometry_shader(
       partials[s]->addIncoming(next_sums[s], loop);
     }
     // Metal sums 32-bit values over a SIMD group: pieces small enough that every thread's fit one sum
-    uint32_t bits = 32 - std::bit_width(threads - 1);
+    uint32_t bits = 32 - std::bit_width(adders - 1);
     for (uint32_t s = 0; s < 4; s++) {
       so_before[s] = builder.getInt64(0);
       for (uint32_t shift = 0; shift < 64; shift += bits) {
@@ -4035,55 +3993,28 @@ convert_dxbc_vertex_for_geometry_shader(
     }
   }
 
-  // TODO: dispatch phase
-
-  /*
-   * calculate valid primitive mask
-   * calculate primitive indices
-   * pass instance id
-   * pass primitive_id_base
-   */
-
   pvalue valid_primitive_mask = builder.getInt32(0);
-  auto valid_vertex_result = builder.CreateLoad(types._int, valid_vertex_mask);
-
-  for (unsigned primitive_id = 0; primitive_id < warp_primitive_count; primitive_id++) {
-    pvalue primitive_valid_result = builder.getInt1(1);
-    uint32_t primitive_vertices_mask = 0;
-    // TODO: check primitive is valid
-    if (strip && !assembled) {
-      switch (input_primitive) {
-      case microsoft::D3D10_SB_PRIMITIVE_TRIANGLE: {
-        primitive_vertices_mask = 0b111 << primitive_id;
-        break;
-      }
-      case microsoft::D3D10_SB_PRIMITIVE_LINE: {
-        primitive_vertices_mask = 0b11 << primitive_id;
-        break;
-      }
-      case microsoft::D3D10_SB_PRIMITIVE_LINE_ADJ: {
-        primitive_vertices_mask = 0b1111 << primitive_id;
-        break;
-      }
-      default:
-        return llvm::make_error<UnsupportedFeature>(std::format(
-            "unhandled geometry shader input primitive strip: {}", (uint32_t)input_primitive
-        ));
-      }
-    } else {
-      // primitive is valid if all vertex is valid
-      for (unsigned vid_in_prim = 0; vid_in_prim < vertex_per_primitive; vid_in_prim++) {
-        primitive_vertices_mask |= (1 << (vid_in_prim + vertex_per_primitive * primitive_id));
-      }
+  if (valid_vertex_mask) {
+    auto valid_vertices = builder.CreateLoad(types._int, valid_vertex_mask);
+    for (uint32_t p = 0; p < warp_primitive_count; p++) {
+      auto own = builder.getInt32(((1u << vertex_per_primitive) - 1) << (assembled ? p * vertex_per_primitive : p));
+      auto whole = builder.CreateICmpEQ(builder.CreateAnd(valid_vertices, own), own);
+      valid_primitive_mask =
+          builder.CreateOr(valid_primitive_mask, builder.CreateShl(builder.CreateZExt(whole, types._int), builder.getInt32(p)));
     }
-    primitive_valid_result = builder.CreateICmpEQ(
-        builder.CreateAnd(builder.getInt32(primitive_vertices_mask), valid_vertex_result),
-        builder.getInt32(primitive_vertices_mask)
+  } else {
+    auto left_of = [&](pvalue a, pvalue b) {
+      return builder.CreateSelect(builder.CreateICmpUGT(a, b), builder.CreateSub(a, b), builder.getInt32(0));
+    };
+    auto left = left_of(elements, group_start);
+    auto whole = umin(
+        strip ? left_of(left, builder.getInt32(vertex_per_primitive - 1))
+              : builder.CreateUDiv(left, builder.getInt32(vertex_per_primitive)),
+        builder.getInt32(warp_primitive_count)
     );
-
-    valid_primitive_mask = builder.CreateOr(
-        valid_primitive_mask,
-        builder.CreateShl(builder.CreateZExt(primitive_valid_result, ctx.types._int), builder.getInt32(primitive_id))
+    valid_primitive_mask = builder.CreateTrunc(
+        builder.CreateSub(builder.CreateShl(builder.getInt64(1), builder.CreateZExt(whole, types._long)), builder.getInt64(1)),
+        types._int
     );
   }
 
@@ -4102,8 +4033,10 @@ convert_dxbc_vertex_for_geometry_shader(
     // each of the group's first threads passes one of its triangles on, compacted after those before it that are
     // valid and that no cull distance culls (D3D11.3 15.4.2: every vertex behind one, negative or NaN), its ID counting
     // every primitive before it in the draw's instance (8.17)
-    auto is_lane = builder.CreateICmpULT(warp_vertex_id, builder.getInt32(warp_primitive_count));
-    auto lane = builder.CreateSelect(is_lane, warp_vertex_id, builder.getInt32(0));
+    auto lanes = llvm::BasicBlock::Create(context, "mesh_lanes", function);
+    auto lane = warp_vertex_id;
+    builder.CreateCondBr(builder.CreateICmpULT(lane, builder.getInt32(warp_primitive_count)), lanes, return_);
+    builder.SetInsertPoint(lanes);
     auto component = [&](pvalue vertex, uint32_t reg, uint32_t c) {
       return builder.CreateLoad(
           types._int, builder.CreateGEP(
@@ -4115,8 +4048,8 @@ convert_dxbc_vertex_for_geometry_shader(
     auto real = [&](pvalue bits) { return builder.CreateBitCast(bits, types._float); };
     auto corner = [&](uint32_t k) { return builder.CreateAdd(builder.CreateMul(lane, builder.getInt32(3)), builder.getInt32(k)); };
     auto one = builder.getInt32(1);
-    pvalue keep = builder.CreateAnd(
-        is_lane, builder.CreateICmpNE(builder.CreateAnd(builder.CreateLShr(valid_primitive_mask, lane), one), builder.getInt32(0))
+    pvalue keep = builder.CreateICmpNE(
+        builder.CreateAnd(builder.CreateLShr(valid_primitive_mask, lane), one), builder.getInt32(0)
     );
     for (auto &distance : pShaderInternal->cull_distance_scalars) {
       pvalue behind = builder.getTrue();
@@ -4202,7 +4135,7 @@ convert_dxbc_vertex_for_geometry_shader(
   for (uint32_t s = 0; so_base && s < 4; s++)
     builder.CreateStore(
         so_before[s], builder.CreateConstInBoundsGEP1_32(
-                              types._int, payload, payload_stream_output_base(max_output_register) + 2 * s
+                              types._int, payload, payload_stream_output_base(payload_size) + 2 * s
                           )
     );
 
@@ -4217,25 +4150,21 @@ convert_dxbc_vertex_for_geometry_shader(
 
   builder.CreateStore(primitives_before, builder.CreateConstInBoundsGEP1_32(types._int, payload, kPayloadPrimitivesBefore));
   builder.CreateStore(
-      strip_offset, builder.CreateConstInBoundsGEP1_32(types._int, payload, payload_strip_offset(max_output_register))
+      strip_offset, builder.CreateConstInBoundsGEP1_32(types._int, payload, payload_strip_offset(payload_size))
   );
 
   // a mesh threadgroup takes as many of the primitives as it runs invocations (geometry_mesh_invocations)
   uint32_t mesh_invocations = pGeometryStage ? geometry_mesh_invocations(pGeometryStage, pArgs) : 1;
-  uint32_t mesh_threadgroups = (warp_primitive_count + mesh_invocations - 1) / mesh_invocations;
-  // stream output needs the full grid. the last logical invocation writes filled sizes and statistics.
-  if (can_pack_instances) {
-    auto active_prims = air.CreateIntUnOp(llvm::air::AIRBuilder::popcount, valid_primitive_mask);
-    auto dynamic_tgs = builder.CreateUDiv(
-        builder.CreateAdd(active_prims, builder.getInt32(mesh_invocations - 1)), builder.getInt32(mesh_invocations)
-    );
-    auto grid = builder.CreateInsertElement(
-        air.getInt3(0, gs_instances, 1), gs_instances ? dynamic_tgs : builder.getInt32(0), (uint64_t)0
-    );
-    air.CreateSetMeshProperties(grid);
-  } else {
-    air.CreateSetMeshProperties(air.getInt3(gs_instances ? mesh_threadgroups : 0, gs_instances, 1));
-  }
+  // up to the last valid one: past it none would run. stream output's grid is full, its last invocation moving the
+  // filled sizes on
+  auto primitives = so ? (pvalue)builder.getInt32(warp_primitive_count)
+                       : builder.CreateSub(builder.getInt32(32), air.CreateCountZero(valid_primitive_mask, false));
+  auto mesh_threadgroups = builder.CreateUDiv(
+      builder.CreateAdd(primitives, builder.getInt32(mesh_invocations - 1)), builder.getInt32(mesh_invocations)
+  );
+  air.CreateSetMeshProperties(builder.CreateInsertElement(
+      air.getInt3(0, gs_instances, 1), gs_instances ? mesh_threadgroups : builder.getInt32(0), (uint64_t)0
+  ));
 
   builder.CreateBr(return_);
 

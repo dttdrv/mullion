@@ -120,7 +120,9 @@ store_at_vec4_array_masked(
 }
 
 IREffect
-init_input_reg(uint32_t with_fnarg_at, uint32_t to_reg, uint32_t mask, bool fix_w_component, uint32_t sample_index_at) {
+init_input_reg(
+    uint32_t with_fnarg_at, uint32_t to_reg, uint32_t mask, bool fix_w_component, PositionPlace place, uint32_t place_at
+) {
   return [=](context ctx) {
     pvalue arg = ctx.function->getArg(with_fnarg_at);
     auto const_index = llvm::ConstantInt::get(ctx.llvm, llvm::APInt{32, to_reg, false});
@@ -131,10 +133,12 @@ init_input_reg(uint32_t with_fnarg_at, uint32_t to_reg, uint32_t mask, bool fix_
       store_at_vec4_array_masked(ctx, ctx.resource.input.type_int4, ctx.resource.input.ptr_int4, const_index, arg, mask);
       return;
     }
-    if (~sample_index_at) {
+    // a shader that may run once a coarse pixel has its position at that pixel's center (VariableRateShading.md)
+    if (place == PositionPlace::sample || (place == PositionPlace::centroid && !ctx.resource.shading_rate)) {
       // Metal's position is the pixel center. x, y, z and 1/w are all affine in screen space, so one step along
-      // each derivative moves the whole position to the sample
-      auto offset = ctx.air.CreateRasterizerSamplePos(ctx.function->getArg(sample_index_at));
+      // each derivative moves the whole position to its place
+      auto at = ctx.function->getArg(place_at);
+      auto offset = place == PositionPlace::sample ? ctx.air.CreateRasterizerSamplePos(at) : ctx.air.CreateCentroidOffset(at);
       auto ddx = ctx.air.CreateDerivative(arg, false), ddy = ctx.air.CreateDerivative(arg, true);
       auto step = [&](pvalue d, uint64_t i) {
         return ctx.builder.CreateFMul(d, ctx.builder.CreateVectorSplat(4, ctx.builder.CreateExtractElement(offset, i)));
@@ -145,6 +149,8 @@ init_input_reg(uint32_t with_fnarg_at, uint32_t to_reg, uint32_t mask, bool fix_
         cast<llvm::FixedVectorType>(arg->getType())->getNumElements() == 4) {
       auto w_component = ctx.builder.CreateExtractElement(arg, 3);
       auto rcp_w = ctx.builder.CreateFDiv(llvm::ConstantFP::get(ctx.types._float, 1), w_component);
+      // the reciprocal a shader's own rcp gets, not a correctly rounded division
+      llvm::cast<llvm::Instruction>(rcp_w)->setHasAllowReciprocal(true);
       arg = ctx.builder.CreateInsertElement(arg, rcp_w, 3);
     }
     store_at_vec4_array_masked(ctx, ctx.resource.input.type_float4, ctx.resource.input.ptr_float4, const_index, arg, mask);
@@ -371,7 +377,7 @@ pull_vertex_input(
     );
     auto vec4 = air::pull_vec4_from_addr(
       {ctx.llvm, ctx.module, ctx.builder, ctx.types, ctx.air}, (air::MTLAttributeFormat)element_info.format, base_addr, byte_offset,
-      builder.CreateExtractValue(vertex_buffer_entry, {2})
+      builder.CreateExtractValue(vertex_buffer_entry, {2}), ctx.function->getArg(vbuf_table)
     );
     if (vec4->getType() == types._float4) {
       store_at_vec4_array_masked(

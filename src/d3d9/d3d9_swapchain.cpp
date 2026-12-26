@@ -1,6 +1,5 @@
 #include "d3d9_swapchain.hpp"
 #include "d3d9_device.hpp"
-#include "dxgi_swapchain_interfaces.hpp"
 
 // the Windows SDK's D3D9Ex present flags are missing in MinGW.
 #ifndef D3DPRESENT_FORCEIMMEDIATE
@@ -9,8 +8,15 @@
 
 namespace mullion::d3d9 {
 
+static D3DGAMMARAMP identity_ramp() {
+  D3DGAMMARAMP ramp;
+  for (UINT i = 0; i < std::size(ramp.red); i++)
+    ramp.red[i] = ramp.green[i] = ramp.blue[i] = WORD(i * 0x101);
+  return ramp;
+}
+
 MTLD3D9SwapChain::MTLD3D9SwapChain(MTLD3D9Device &device, bool additional)
-    : device_(device), device_ref_(&device, additional) {
+    : device_(device), device_ref_(&device, additional), ramp_(identity_ramp()) {
   if (!additional)
     set_implicit();
 }
@@ -40,6 +46,30 @@ void MTLD3D9SwapChain::release_buffers() {
   presentation_target_.Reset();
   window_view_.Reset();
   present_count_ = 0;
+}
+
+void MTLD3D9SwapChain::set_gamma_ramp(const D3DGAMMARAMP &ramp) {
+  ramp_ = ramp;
+  gamma_.reset();
+  // applications also write the identity as i << 8
+  auto identity = [](const WORD(&curve)[256]) {
+    return std::all_of(std::begin(curve), std::end(curve), [&](const WORD &w) { return w >> 8 == &w - curve; });
+  };
+  if (identity(ramp.red) && identity(ramp.green) && identity(ramp.blue))
+    return;
+  gamma_ = std::make_unique<MullionGammaRamp>();
+  gamma_->version = ++gamma_version_;
+  // a ramp has 256 entries over the range the presenter's points cover
+  auto spread = [](const WORD(&curve)[256], float(&points)[MULLION_GAMMA_CP_COUNT]) {
+    for (UINT i = 0; i < std::size(points); i++) {
+      const float at = float(i) * (std::size(curve) - 1) / (std::size(points) - 1);
+      const UINT low = UINT(at), high = std::min<UINT>(low + 1, std::size(curve) - 1);
+      points[i] = (curve[low] + (float(curve[high]) - curve[low]) * (at - low)) / 0xffff;
+    }
+  };
+  spread(ramp.red, gamma_->red);
+  spread(ramp.green, gamma_->green);
+  spread(ramp.blue, gamma_->blue);
 }
 
 HRESULT MTLD3D9SwapChain::ensure_buffer(UINT index) {
@@ -87,6 +117,8 @@ HRESULT MTLD3D9SwapChain::copy_to_front(const RECT *source, const RECT *destinat
   if (parameters_.MultiSampleType != D3DMULTISAMPLE_NONE) {
     context->ResolveSubresource(presentation_target_.Get(), 0, back->texture(), 0,
                                 to_dxgi_format(parameters_.BackBufferFormat));
+    // a multisampled chain is D3DSWAPEFFECT_DISCARD's, so its samples need no store
+    device_.context1_->DiscardResource(back->texture());
     return S_OK;
   }
   if (!source && !destination) {
@@ -111,6 +143,26 @@ HRESULT MTLD3D9SwapChain::copy_to_front(const RECT *source, const RECT *destinat
   MTLD3D9Surface front(&device_, presentation_target_, parameters_.BackBufferFormat, D3DPOOL_DEFAULT, false,
                        device_.context_, D3DUSAGE_RENDERTARGET);
   return device_.StretchRect(back, source, &front, &dst, D3DTEXF_LINEAR);
+}
+
+// a present shows buffer zero and moves the buffers after it up, which the DXGI chain does for the buffers it has. a
+// buffer past the last one the application asked for holds nothing to move
+HRESULT MTLD3D9SwapChain::rotate_multisampled() {
+  UINT last = UINT(buffers_.size()) - 1;
+  while (last && !buffers_[last])
+    last--;
+  if (!last)
+    return S_OK;
+  for (UINT at = 1; at <= last; at++) {
+    if (HRESULT hr = ensure_buffer(at); FAILED(hr))
+      return hr;
+    buffers_[at - 1]->swap_texture(*buffers_[at]);
+  }
+  for (UINT at = 0; at < device_.render_target_count_; at++)
+    if (auto *target = device_.render_target_objects_[at])
+      device_.render_target_views_[at] = device_.surface_render_view(target);
+  device_.state_.render().invalidate(RenderState::Binding::Targets);
+  return S_OK;
 }
 
 HRESULT STDMETHODCALLTYPE MTLD3D9SwapChain::QueryInterface(REFIID riid, void **object) {
@@ -152,22 +204,32 @@ HRESULT STDMETHODCALLTYPE MTLD3D9SwapChain::Present(const RECT *source, const RE
     if (window_view_)
       window_view_->GetHwnd(&current);
     if (window != current) {
-      ComPtr<IMTLD3D11SwapChain> base;
-      if (HRESULT hr = dxgi_.As(&base); FAILED(hr))
-        return hr;
-      ComPtr<IDXGISwapChain1> view;
-      if (HRESULT hr = base->CreateWindowView(window, &view); FAILED(hr))
+      ComPtr<IMTLD3D11SwapChain> view;
+      if (HRESULT hr = dxgi_->CreateWindowView(window, &view); FAILED(hr))
         return hr == DXGI_ERROR_INVALID_CALL ? D3DERR_INVALIDCALL : hr;
       window_view_ = std::move(view);
     }
     chain = window_view_.Get();
   }
+  const UINT interval = flags & D3DPRESENT_FORCEIMMEDIATE ? 0 : to_sync_interval(parameters_.PresentationInterval);
+  const UINT wait = flags & D3DPRESENT_DONOTWAIT ? DXGI_PRESENT_DO_NOT_WAIT : 0;
+  // asked before the frame's buffers are resolved and discarded: a refused present is made again with them
+  if (wait && chain->Present1(interval, DXGI_PRESENT_TEST | wait, nullptr) == DXGI_ERROR_WAS_STILL_DRAWING)
+    return D3DERR_WASSTILLDRAWING;
+  // before the resolve, while the pass that drew the depth is the last one and can still leave out its store
+  if (auto *depth = device_.depth_stencil_; implicit() && depth && depth->undefined_after_present())
+    device_.context1_->DiscardResource(depth->texture());
   if (presentation_target_) {
     if (HRESULT hr = copy_to_front(source, destination, window ? window : parameters_.hDeviceWindow); FAILED(hr))
       return hr;
   }
-  const UINT interval = flags & D3DPRESENT_FORCEIMMEDIATE ? 0 : to_sync_interval(parameters_.PresentationInterval);
-  HRESULT hr = chain->Present1(interval, (flags & D3DPRESENT_DONOTWAIT) ? DXGI_PRESENT_DO_NOT_WAIT : 0, nullptr);
+  // D3DCAPS2_FULLSCREENGAMMA: a windowed chain keeps its ramp and is shown without
+  // D3DPRESENT_LINEAR_CONTENT: ignored in full screen, and for back buffers other than X8R8G8B8
+  chain->SetPresentation(
+      parameters_.Windowed ? nullptr : gamma_.get(),
+      flags & D3DPRESENT_LINEAR_CONTENT && parameters_.Windowed && parameters_.BackBufferFormat == D3DFMT_X8R8G8B8
+  );
+  HRESULT hr = chain->Present1(interval, wait, nullptr);
   if (hr == DXGI_ERROR_WAS_STILL_DRAWING)
     return D3DERR_WASSTILLDRAWING;
   if (FAILED(hr))
@@ -177,6 +239,9 @@ HRESULT STDMETHODCALLTYPE MTLD3D9SwapChain::Present(const RECT *source, const RE
       if (surface)
         surface->invalidate_readback();
   ++present_count_;
+  if (parameters_.MultiSampleType != D3DMULTISAMPLE_NONE)
+    if (HRESULT rotated = rotate_multisampled(); FAILED(rotated))
+      return rotated;
   return device_.extended_ && device_.exclusive_occluded() ? S_PRESENT_OCCLUDED : S_OK;
 }
 
@@ -233,7 +298,15 @@ HRESULT STDMETHODCALLTYPE MTLD3D9SwapChain::GetPresentStats(D3DPRESENTSTATS *sta
   if (!stats)
     return D3DERR_INVALIDCALL;
   *stats = {};
-  stats->PresentCount = UINT(present_count_);
+  DXGI_FRAME_STATISTICS shown;
+  UINT last;
+  if (!dxgi_ || FAILED(dxgi_->GetShownFrames(&shown)) || FAILED(dxgi_->GetLastPresentCount(&last)))
+    return S_OK;
+  // GetLastPresentCount's numbers start again with a Reset, which may keep the DXGI chain and its own
+  const UINT waiting = last - shown.PresentCount;
+  if (waiting >= present_count_)
+    return S_OK;
+  *stats = {UINT(present_count_) - waiting, shown.PresentRefreshCount, shown.SyncRefreshCount, shown.SyncQPCTime, {}};
   return S_OK;
 }
 

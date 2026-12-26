@@ -1012,6 +1012,12 @@ llvm::Error convert_dxbc_pixel_shader(
     }
   }
 
+  // before the first discard, which clears it
+  if (writes) {
+    air.Live = builder.CreateAlloca(builder.getInt1Ty());
+    builder.CreateStore(builder.getTrue(), air.Live);
+  }
+
   // under a forced sample count the shader runs only where the sample mask has one of the targets' samples (D3D11.3
   // 3.5.6.2): a target-independent rasterizer's one, or with ForcedSampleCount 1 (single_raster_sample) the targets'
   // count. a pass without targets has no mask (3.5.6.4)
@@ -1282,23 +1288,27 @@ llvm::Error convert_dxbc_pixel_shader(
       counts = builder.CreateAnd(counts, builder.CreateTrunc(builder.CreateLShr(samples, function->getArg(sample)), builder.getInt1Ty()));
     return counts;
   };
-  // a run counts for a kept sample only
-  llvm::Value *counts = first(kept);
-  if (writes) {
-    air.Live = builder.CreateAlloca(builder.getInt1Ty());
-    builder.CreateStore(counts, air.Live);
-  }
-  // and the statistics leave out a run the tests before it discarded (DepthBoundsTest)
+  // a run counts and writes for a kept sample only
+  llvm::Value *samples = kept;
+  // of the sample mask's, which Metal applies only after the run; a target-independent rasterizer's was applied above
+  if (pso_sample_mask != 0xffffffff && !forced && !pso_data->single_raster_sample)
+    samples = builder.CreateAnd(kept ? kept : function->getArg(input_coverage), pso_sample_mask);
+  // and one in the depth bounds, where they are tested before it (DepthBoundsTest)
   if (bounded && early_tests) {
-    llvm::Value *covered = kept ? kept : coverage != ~0u ? function->getArg(coverage) : nullptr;
-    counts = first(covered ? builder.CreateAnd(covered, bounded) : bounded);
+    llvm::Value *covered = samples ? samples : coverage != ~0u ? function->getArg(coverage) : nullptr;
+    samples = covered ? builder.CreateAnd(covered, bounded) : bounded;
+  }
+  llvm::Value *counts = first(samples);
+  if (writes) {
+    counts = builder.CreateAnd(counts, builder.CreateLoad(builder.getInt1Ty(), air.Live));
+    builder.CreateStore(counts, air.Live);
   }
   // a coarse pixel's leader alone counts and writes (CoarseShading)
   if (coarse)
     coarse->Enter(function, builder, air, resource_map);
   resource_map.input = alloca_registers(builder, types._int4, types._float4, max_input_register);
   resource_map.input_element_count = max_input_register;
-  resource_map.output = alloca_registers(builder, types._int4, types._float4, max_output_register);
+  resource_map.output = alloca_registers(builder, types._int4, types._float4, max_output_register, true);
   resource_map.output_element_count = max_output_register;
 
   setup_temp_register(shader_info, resource_map, types, module, builder);
@@ -2216,6 +2226,9 @@ static int SM50InitializeUncached(
     if (uav.written) {
       flags |= MTL_SM50_SHADER_ARGUMENT_WRITE_ACCESS;
     }
+    if (uav.loaded && !uav.rasterizer_order) {
+      flags |= MTL_SM50_SHADER_ARGUMENT_LOAD_ACCESS;
+    }
     if (uav.with_counter) {
       flags |= MTL_SM50_SHADER_ARGUMENT_UAV_COUNTER;
     }
@@ -2270,6 +2283,7 @@ static int SM50InitializeUncached(
       pRefl->ThreadgroupSize[2] = sm50_shader->threadgroup_size[2];
     }
     pRefl->GroupsWorkTogether = sm50_shader->groups_work_together;
+    pRefl->GroupsStateAcrossBarrier = sm50_shader->groups_meet_in_loop;
     pRefl->DeviceAtomics64 = sm50_shader->device_atomics64;
     pRefl->DeviceAtomics64Native = sm50_shader->device_atomics64_native;
     // a mesh shader's conservative triangles: its outputs wait in threadgroup memory, 16 KB of it, for a mesh of its
@@ -2324,7 +2338,7 @@ static int SM50InitializeUncached(
 
       pRefl->ThreadsPerPatch = sm50_shader->hull_maximum_threads_per_patch;
       // an upper bound of the payload a draw's object threadgroup declares, for the draw's memory budget
-      pRefl->MeshPayloadSize = uint32_t(estimate_payload_size(sm50_shader, max_tesselation_factor, patch_per_group, true));
+      pRefl->MeshPayloadSize = uint32_t(estimate_payload_size(sm50_shader, max_tesselation_factor, patch_per_group));
       pRefl->Tessellator = {
         .Partition = sm50_shader->tessellation_partition,
         .MaxFactor = sm50_shader->max_tesselation_factor,
@@ -2807,7 +2821,12 @@ AIRCONV_API int SM50CompileGeometryPipelineGeometry(
                     (dxbc::SM50ShaderInternal *)pVertexShader, FunctionName, c.context, *c.module, pGeometryShaderArgs
                 )
               : mullion::dxbc::convert_null_geometry_shader(
-                    (dxbc::SM50ShaderInternal *)pVertexShader, FunctionName, c.context, *c.module, direct
+                    FunctionName, c.context, *c.module,
+                    direct ? uint32_t(SM50_STREAM_OUTPUT_DIRECT_PAYLOAD_SIZE)
+                           : SM50GeometryPayloadSize(
+                                 pso_data ? pso_data->input_primitive : 0, pso_data && pso_data->strip_topology,
+                                 ((dxbc::SM50ShaderInternal *)pVertexShader)->max_output_register
+                             )
                 ))
     return c.Fail(std::move(err));
 

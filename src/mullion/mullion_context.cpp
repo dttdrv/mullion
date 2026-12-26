@@ -63,16 +63,11 @@ ArgumentEncodingContext::ArgumentEncodingContext(CommandQueue &queue, WMT::Devic
   dummy_sampler_info_.lod_average = false;
   dummy_sampler_info_.reduction_mode = WMTSamplerReductionModeWeightedAverage;
   dummy_sampler_ = device.newSamplerState(dummy_sampler_info_);
-  dummy_cbuffer_info_.length = SM50_CONSTANT_BUFFER_ROWS * sizeof(float[4]);
-  dummy_cbuffer_info_.options = WMTResourceOptionCPUCacheModeWriteCombined | WMTResourceStorageModeShared |
-                                WMTResourceHazardTrackingModeUntracked;
-  dummy_cbuffer_host_ = AllocateBufferPages(dummy_cbuffer_info_);
-  if (!dummy_cbuffer_host_)
+  dummy_cbuffer_ = new Buffer(SM50_CONSTANT_BUFFER_ROWS * sizeof(float[4]), device);
+  dummy_cbuffer_->rename(dummy_cbuffer_->allocate(BufferAllocationFlag::CpuWriteCombined));
+  if (!dummy_cbuffer_->current()->buffer())
     throw std::bad_alloc();
-  dummy_cbuffer_ = device.newBuffer(dummy_cbuffer_info_);
-  if (!dummy_cbuffer_)
-    throw std::bad_alloc();
-  std::memset(dummy_cbuffer_host_.get(), 0, dummy_cbuffer_info_.length);
+  std::memset(dummy_cbuffer_->current()->mappedMemory(0), 0, dummy_cbuffer_->length());
   so_statistics_ = new Buffer(sizeof(uint64_t) * 2 * kStreamOutputSlots, device);
   so_statistics_->rename(so_statistics_->allocate({}));
   // the scratch area is made at the first indirect draw with stream output, this size until a draw needs more
@@ -146,7 +141,7 @@ ArgumentEncodingContext::encodeVertexBuffers(std::span<const VertexBufferBinding
     uint32_t length = buffer->length() > state.offset ? buffer->length() - state.offset : 0;
     auto [allocation, base] = access<PipelineStage::Vertex>(buffer, state.offset, length, ResourceAccess::Read);
     *entry++ = {allocation->gpuAddress() + base + state.offset, state.stride, length};
-    makeResident<PipelineStage::Vertex, kind>(buffer.ptr());
+    makeResident<PipelineStage::Vertex, kind>(buffer);
   }
   encodeBufferOffset<PipelineStage::Vertex, kind>(
       offset, SM50_BINDING_INDEX_VERTEX_BUFFER, SM50_BINDING_INDEX_VERTEX_BUFFER
@@ -321,16 +316,16 @@ ArgumentEncodingContext::encodeConstantBuffers(
     // if the lowest possible read misses the window or the buffer, every read returns zero (D3D11.3 5.3.4.3, 7.5).
     auto lowest = arg.Flags >> MTL_SM50_SHADER_ARGUMENT_FIRST_ROW_SHIFT;
     if (!buffer || lowest >= count || begin + row * (lowest + 1) > buffer->length()) {
-      slot[0] = dummy_cbuffer_info_.gpu_address;
+      slot[0] = dummy_cbuffer_->current()->gpuAddress();
       slot[1] = 0;
-      makeResident<stage, kind>(dummy_cbuffer_, GetResidencyMask<kind>(stage, true, false));
+      makeResident<stage, kind>(dummy_cbuffer_.ptr());
       continue;
     }
     auto bytes = std::min(row * count, buffer->length() - begin);
     auto [allocation, base] = access<stage>(buffer, begin, bytes, ResourceAccess::Read);
     slot[0] = allocation->gpuAddress() + base + begin;
     slot[1] = bytes;
-    makeResident<stage, kind>(buffer.ptr());
+    makeResident<stage, kind>(buffer);
   }
   encodeBufferOffset<stage, kind>(offset, SM50_BINDING_INDEX_CONSTANT_BUFFER, SM50_BINDING_INDEX_CONSTANT_BUFFER2);
 }
@@ -399,9 +394,9 @@ ArgumentEncodingContext::encodeResourceView(const MTL_SM50_SHADER_ARGUMENT &arg,
       makeResident<stage, kind>(binding.buffer.ptr(), read, write);
     } else {
       // a length of zero drops every store and atomic and returns zero for loads.
-      entry[0] = dummy_cbuffer_info_.gpu_address;
+      entry[0] = dummy_cbuffer_->current()->gpuAddress();
       entry[1] = 0;
-      makeResident<stage, kind>(dummy_cbuffer_, GetResidencyMask<kind>(stage, true, false));
+      makeResident<stage, kind>(dummy_cbuffer_.ptr());
     }
     return;
   }
@@ -412,7 +407,7 @@ ArgumentEncodingContext::encodeResourceView(const MTL_SM50_SHADER_ARGUMENT &arg,
     auto [view, first] = accessView<stage>(binding.buffer, binding.viewId, flags, binding.slice.firstElement);
     entry[0] = view.gpu_resource_id;
     entry[1] = (uint64_t(binding.slice.elementCount) << 32) | first;
-    makeResident<stage, kind>(view, read, write);
+    makeResident<stage, kind>(binding.buffer.ptr(), view, read, write);
     return;
   }
 
@@ -421,10 +416,12 @@ ArgumentEncodingContext::encodeResourceView(const MTL_SM50_SHADER_ARGUMENT &arg,
         WMTTextureType((arg.Flags >> MTL_SM50_SHADER_ARGUMENT_TEXTURE_TYPE_SHIFT) & 0xf),
         SM50_SAMPLE_TYPE((arg.Flags >> MTL_SM50_SHADER_ARGUMENT_SAMPLE_TYPE_SHIFT) & 0x3), output
     );
-    auto mask = GetResidencyMask<kind>(stage, true, output);
-    makeResident<stage, kind>(stand_in.texture, mask);
-    if (stand_in.backing)
-      makeResident<stage, kind>(stand_in.backing, mask);
+    if (!resident(stand_in.kept)) {
+      auto mask = GetResidencyMask<kind>(stage, true, output);
+      makeResident<stage, kind>(stand_in.texture, mask);
+      if (stand_in.backing)
+        makeResident<stage, kind>(stand_in.backing, mask);
+    }
     entry[0] = stand_in.id;
     entry[1] = SM50_TEXTURE_METADATA_UNBOUND;
   };
@@ -444,7 +441,7 @@ ArgumentEncodingContext::encodeResourceView(const MTL_SM50_SHADER_ARGUMENT &arg,
   auto id = currentEncoderId();
   auto requested = GetResidencyMask<kind>(stage, read, write);
   auto first = CheckResourceResidency(view.residency, id, requested);
-  if (first)
+  if (first && !resident(view.allocation->kept()))
     makeResident<stage, kind>(view.texture, requested);
   // only a shader-readonly view keeps its earlier read valid throughout this stage of the encoder.
   if (first || view.residency.last_encoder_id != id ||
@@ -552,6 +549,7 @@ ArgumentEncodingContext::clearColor(
   encoder_info->height = texture->height(viewId);
   encoder_current = encoder_info;
 
+  dropOverwrittenStores(*encoder_info, texture->view(viewId));
   encoder_info->attachment = access(texture, viewId, ResourceAccess::Write);
 
 #ifdef MULLION_DEBUG
@@ -621,6 +619,7 @@ ArgumentEncodingContext::clearDepthStencil(
   encoder_info->height = texture->height(viewId);
   encoder_current = encoder_info;
 
+  dropOverwrittenStores(*encoder_info, texture->view(viewId));
   encoder_info->attachment = access(texture, viewId, ResourceAccess::Write);
 
 #ifdef MULLION_DEBUG
@@ -870,15 +869,17 @@ ArgumentEncodingContext::endPass() {
 void
 ArgumentEncodingContext::discardTexture(Texture *texture) {
   const TextureAllocation *allocation = texture->current();
-  // a resolve just before, of the pass before it, joins that pass when the chunk is flushed
-  // (checkEncoderRelation): it resolves without storing the samples then
-  if (!encoder_current && encoder_last && encoder_last->type == EncoderType::Resolve) {
-    auto resolve = static_cast<ResolveEncoderData *>(encoder_last);
-    if (resolve->src && resolve->src->allocation == allocation)
-      resolve->discards_src = true;
+  // an earlier reader may yet be merged into a pass after this and read what was not stored (dropOverwrittenStores)
+  if (!encoder_current && std::ranges::all_of(allocation->fenceTrackers, [&](auto &tracker) {
+        return tracker.lastAlone() == encoder_last->id;
+      })) {
+    if (encoder_last->type == EncoderType::Resolve) {
+      auto resolve = static_cast<ResolveEncoderData *>(encoder_last);
+      resolve->discards_src |= resolve->src->allocation == allocation;
+    } else if (encoder_last->type == EncoderType::Render) {
+      static_cast<RenderEncoderData *>(encoder_last)->discard(allocation);
+    }
   }
-  if (!encoder_current && encoder_last && encoder_last->type == EncoderType::Render)
-    static_cast<RenderEncoderData *>(encoder_last)->discard(allocation);
   if (encoder_current) {
     discarded_.clear();
     return;
@@ -976,7 +977,7 @@ void ArgumentEncodingContext::countPipelineStatistics(PipelineStatisticsDraw dra
   retainAllocation(allocation);
   draw.result = allocation->gpuAddress() + statistics_offset_;
   for (auto &query : pipeline_queries_)
-    query->statistics.emplace_back(statistics_page_, statistics_offset_);
+    query->statistics.push_back({statistics_page_, statistics_offset_, encoder->clips});
   if (!gpu_counts) {
     std::memset(static_cast<char *>(allocation->mappedMemory(0)) + statistics_offset_, 0, sizeof(PipelineStatisticsResult));
     EncodePipelineStatisticsBinding(
@@ -1606,7 +1607,8 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
         WMT::InitializeRenderPassInfo(info);
         info.colors[0].texture = data->src.texture();
         info.colors[0].load_action = WMTLoadActionLoad;
-        info.colors[0].store_action = WMTStoreActionStoreAndMultisampleResolve;
+        info.colors[0].store_action =
+            data->discards_src ? WMTStoreActionMultisampleResolve : WMTStoreActionStoreAndMultisampleResolve;
         info.colors[0].resolve_texture = data->dst.texture();
 
         auto encoder = samples.sample_buffer ? cmdbuf.renderCommandEncoder(info, samples)
@@ -1757,6 +1759,43 @@ clearColorCompatible(WMTPixelFormat clear_format, WMTPixelFormat render_format, 
 
 } // namespace
 
+// what a clear is about to overwrite, the encoder that used it last keeps none of. only one that used it alone: an
+// earlier reader merged into a later pass (checkEncoderRelation) would read what was not stored
+void
+ArgumentEncodingContext::dropOverwrittenStores(const ClearEncoderData &clear, TextureView &view) {
+  std::optional<EncoderId> last;
+  forEachTracker(view, [&](auto &tracker) {
+    auto id = tracker.lastAlone();
+    last = last.value_or(id) == id ? id : 0;
+  });
+  EncoderData *used = nullptr;
+  for (auto encoder = encoder_head.next; encoder; encoder = encoder->next) {
+    if (encoder->id == last)
+      used = encoder;
+    else if (encoder->type == EncoderType::SignalEvent)
+      used = nullptr; // whoever waits for the event may read it
+  }
+  if (!used)
+    return;
+  TextureViewRef target = &view;
+  if (used->type == EncoderType::Resolve) {
+    auto resolve = static_cast<ResolveEncoderData *>(used);
+    resolve->discards_src |= sameTextureSubresource(resolve->src, target);
+  }
+  if (used->type != EncoderType::Render)
+    return;
+  auto render = static_cast<RenderEncoderData *>(used);
+  if (render->render_target_array_length != clear.array_length)
+    return;
+  if ((clear.clear_dsv & 1) && sameTextureSubresource(render->depth.attachment, target))
+    render->depth.store_action = WMTStoreActionDontCare;
+  if ((clear.clear_dsv & 2) && sameTextureSubresource(render->stencil.attachment, target))
+    render->stencil.store_action = WMTStoreActionDontCare;
+  for (auto &color : render->colors)
+    if (sameTextureSubresource(color.attachment, target) && color.depth_plane == clear.depth_plane)
+      color.store_action = WMTStoreActionDontCare;
+}
+
 // `gone`'s work is `kept`'s now: kept waits for and updates gone's fences, and gone is left a null encoder
 template <typename Gone>
 void
@@ -1836,28 +1875,6 @@ ArgumentEncodingContext::checkEncoderRelation(EncoderData *former, EncoderData *
         }
       }
       break;
-    }
-    if (latter->type == EncoderType::Clear && former->type == EncoderType::Render) {
-      auto render = reinterpret_cast<RenderEncoderData *>(former);
-      auto clear = reinterpret_cast<ClearEncoderData *>(latter);
-
-      // DontCare can be used because it's going to be cleared anyway
-      // just keep in mind DontCare != DontStore
-      if (render->render_target_array_length == clear->array_length) {
-        if (clear->clear_dsv) {
-          if ((clear->clear_dsv & 1) && sameTextureSubresource(render->depth.attachment, clear->attachment))
-            render->depth.store_action = WMTStoreActionDontCare;
-          if ((clear->clear_dsv & 2) && sameTextureSubresource(render->stencil.attachment, clear->attachment))
-            render->stencil.store_action = WMTStoreActionDontCare;
-        } else {
-          for (unsigned i = 0; i < render->render_target_count; i++) {
-            auto &color = render->colors[i];
-            if (color.store_action == WMTStoreActionStore && color.depth_plane == clear->depth_plane &&
-                sameTextureSubresource(color.attachment, clear->attachment))
-              color.store_action = WMTStoreActionDontCare;
-          }
-        }
-      }
     }
     if (former->type == EncoderType::Render && latter->type == EncoderType::Resolve) {
       auto render = reinterpret_cast<RenderEncoderData *>(former);

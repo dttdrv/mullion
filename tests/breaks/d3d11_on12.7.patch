@@ -1,11 +1,15 @@
 # a device's release drops the command buffers it committed but has not run
 --- a/src/mullion/mullion_command_queue.cpp
 +++ b/src/mullion/mullion_command_queue.cpp
-@@ -176,6 +176,5 @@
+@@ -162,11 +162,8 @@
      return;
    // after StopEncoding a cancelled wait and the chunks behind it have no completion callback.
 -  auto next = draining_.load() ? ready_for_commit.signaledValue() : CurrentSeqId();
--  WaitCPUFence(next - 1);
-+  ;
+   // at process exit the queue's threads have ended before a DLL releases its objects
+   const bool exiting = this_thread::isInModuleDetachment();
+-  if (!exiting)
+-    WaitCPUFence(next - 1);
    if (stopped.exchange(true))
      return;
+   TRACE("Destructing command queue");
+   ready_for_encode.advance();

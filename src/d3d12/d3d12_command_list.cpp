@@ -129,7 +129,8 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
 
   Flags<DirtyState> dirty_state_;
   D3D12_COMMAND_LIST_TYPE type_;
-  const bool shared_raster_table_;
+  // Metal 4 has one argument table for the vertex and fragment stages, and takes an index buffer by its address
+  const bool metal4_;
   HRESULT recording_error_ = S_OK;
   bool in_render_pass_ = false;
   // the resolves the render pass runs when it ends
@@ -142,6 +143,7 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
   std::array<D3D12_VERTEX_BUFFER_VIEW, D3D12_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT> vertex_buffers_;
 
   uint64_t index_buffer_address;
+  // none under Metal 4, where index_offset is the address
   WMT::Buffer index_buffer;
   WMTIndexType index_type;
   uint64_t index_offset;
@@ -190,7 +192,9 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
   D3D12_RECT
   scissors[D3D12_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE] = {{}};
 
-  Com<MTLD3D12GraphicsPipelineState, false> pso_graphics_;
+  // what draws use: pso_generic_, or a pipeline it owns that has more sampler emulations or is specialized (TakeFuller,
+  // TakeSpecialized)
+  MTLD3D12GraphicsPipelineState *pso_graphics_ = nullptr;
   // the allocator owns the commands. ClearState can release the list's current pipeline before Close.
   struct PendingPipeline {
     std::variant<Com<MTLD3D12GraphicsPipelineState, false>, Com<MTLD3D12ComputePipelineState, false>> state;
@@ -200,7 +204,7 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
   // structure passes wait for their predecessors. all builds in this recording can share its largest scratch range.
   std::vector<wmtcmd_accelerationstructure_build *> pending_builds_;
   uint64_t build_scratch_size_ = 0;
-  // the graphics pipeline the list set, which pso_graphics_ may be a specialization of (TakeSpecialized)
+  // the graphics pipeline the list set
   Com<MTLD3D12GraphicsPipelineState, false> pso_generic_;
   Com<MTLD3D12RootSignature, false> rootsig_graphics_;
   uint64_t rootarg_graphics_staging_[MTLD3D12RootSignature::kMaxUploadQwords];
@@ -344,6 +348,8 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
   // wrote, unless they wrote through UAVs or stream output (PassWrote)
   const EncoderData *targets_pass_ = nullptr;
   std::array<const Texture *, D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT + 1> targets_{};
+  // whether that pass's draws may have sampled its depth target (WritesReadDepth)
+  bool depth_read_ = false;
   // a blit or compute pass can write a discarded texture without changing either encoder
   struct DiscardPoint {
     const EncoderData *last, *current;
@@ -466,28 +472,106 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
   };
   std::vector<PendingClear> clears_;
 
+  // the last pass that drew to a texture nothing can have read since: a full clear or a discard leaves its store
+  // nothing to keep. a use that needs no barrier ends that (UsedTexture), and so does a barrier into or out of a state
+  // that reads it (BarrierNames)
+  struct Drawn {
+    const Texture *texture;
+    RenderEncoderData *pass;
+  };
+  std::vector<Drawn> drawn_;
+
+  RenderEncoderData *
+  DrawnBy(const Texture *texture) const {
+    auto drawn = std::ranges::find(drawn_, texture, &Drawn::texture);
+    return drawn == drawn_.end() ? nullptr : drawn->pass;
+  }
+
+  // a full clear of a view's `planes`, which predication may leave out
+  void
+  Overwrites(const MTL_RENDER_TARGET_DESC &Desc, unsigned planes) {
+    auto pass = DrawnBy(Desc.Texture);
+    if (!pass || predication_region_ || pass->render_target_array_length != Desc.RenderTargetArrayLength)
+      return;
+    auto &view = Desc.Texture->view(Desc.View);
+    pass->dropStores([&](auto &target, unsigned plane) {
+      return (plane & planes) && target.attachment.ptr() == &view && target.depth_plane == Desc.DepthPlane;
+    });
+  }
+
   // what the last barrier that named a resource left it in, and when, for
   // copies that need not end the render pass (PreCopy). a split barrier's beginning leaves no state
   struct Named {
+    ID3D12Resource *resource;
     UINT subresource;
     D3D12_RESOURCE_STATES state;
     uint64_t serial;
+    uint64_t epoch;
   };
-  std::unordered_map<ID3D12Resource *, Named> named_;
+  // a list names hundreds of resources: the slots stay from list to list, and those of another epoch are free
+  class NamedResources {
+    std::vector<Named> slots_ = std::vector<Named>(64);
+    size_t count_ = 0;
+    uint64_t epoch_ = 1;
+
+    // where `resource` is, or the free slot it would take
+    size_t
+    At(ID3D12Resource *resource) const {
+      size_t at = uint64_t(uintptr_t(resource)) * 0x9e3779b97f4a7c15 >> 32;
+      while (slots_[at &= slots_.size() - 1].epoch == epoch_ && slots_[at].resource != resource)
+        at++;
+      return at;
+    }
+
+  public:
+    void
+    clear() {
+      epoch_++;
+      count_ = 0;
+    }
+
+    const Named *
+    Find(ID3D12Resource *resource) const {
+      auto &slot = slots_[At(resource)];
+      return slot.epoch == epoch_ ? &slot : nullptr;
+    }
+
+    void
+    Set(ID3D12Resource *resource, UINT subresource, D3D12_RESOURCE_STATES state, uint64_t serial) {
+      if (!Find(resource) && ++count_ * 2 > slots_.size()) {
+        auto old = std::exchange(slots_, std::vector<Named>(slots_.size() * 2));
+        for (auto &named : old)
+          if (named.epoch == epoch_)
+            slots_[At(named.resource)] = named;
+      }
+      slots_[At(resource)] = {resource, subresource, state, serial, epoch_};
+    }
+  } named_;
   // the textures the list resolved into: a pass after that may sample one (Resolve)
   std::vector<const Texture *> resolved_;
-  // ResourceBarrier calls so far, and how many there had been when the open render pass began
-  uint64_t barrier_serial_ = 0, render_serial_ = 0;
+  // ResourceBarrier calls so far, how many there had been when the last render pass began, and at the last barrier that
+  // named no resource
+  uint64_t barrier_serial_ = 0, render_serial_ = 0, unnamed_serial_ = 0;
   // the blit pass before the render pass hoisted_for_ that copies hoisted out of it run in
   BlitEncoderData *hoisted_ = nullptr;
   const EncoderData *hoisted_for_ = nullptr;
 
   void
   BarrierLeaves(ID3D12Resource *resource, UINT subresource, D3D12_RESOURCE_STATES state) {
-    if (!resource)
+    if (!resource) {
       named_.clear();
-    else
-      named_[resource] = {subresource, state, barrier_serial_};
+      unnamed_serial_ = barrier_serial_;
+    } else {
+      named_.Set(resource, subresource, state, barrier_serial_);
+    }
+  }
+
+  // whether a barrier since the last render pass began may have named `resource`: the pass may have used it in a state
+  // it has left
+  bool
+  NamedInPass(ID3D12Resource *resource) const {
+    auto named = named_.Find(resource);
+    return unnamed_serial_ > render_serial_ || (named && named->serial > render_serial_);
   }
 
   // a texture used where no barrier says so: no clear of it before may fold into a later pass. a clear that stays
@@ -495,6 +579,13 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
   // would come after it (a clear pass whose other attachments a render pass took no longer names those)
   void
   UsedTexture(const Texture *texture) {
+    std::erase_if(drawn_, [&](auto &drawn) { return drawn.texture == texture; });
+    KeepClears(texture);
+  }
+
+  // as UsedTexture, where nothing reads the texture
+  void
+  KeepClears(const Texture *texture) {
     if (clears_.empty())
       return;
     std::vector<const Texture *> fixed{texture};
@@ -538,7 +629,7 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
     uint32_t first_draw, draw_count;
   };
   struct PredicatedStatistics {
-    uint64_t vertices, primitives, threads, skips;
+    uint64_t vertices, primitives, clipped, threads, skips;
   };
   std::vector<std::pair<MTLD3D12QueryHeap *, StatisticsSum>> active_statistics_;
   std::vector<std::pair<obj_handle_t, StatisticsSum>> statistics_sums_;
@@ -548,6 +639,7 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
   };
   std::vector<IndirectInvocations> indirect_dispatches_;
   std::vector<PredicatedStatistics> predicated_statistics_;
+  // the address of each draw's counters, whose low bit says that the draw's primitives do not reach the clipper
   std::vector<uint64_t> draw_statistics_;
 
   // the primitives `vertices` vertices of the current topology make
@@ -607,7 +699,7 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
       // nothing to correct for strip cuts: its counters were zeroed with the pass's others (FinishStatistics), so the
       // draw only binds its own
       auto slot = allocator_->NextStatisticsSlot();
-      draw_statistics_.push_back(slot.address);
+      draw_statistics_.push_back(slot.address | !pso_graphics_->clips);
       // through EncodeBuffer, so a draw after the first moves the offset alone
       EncodePipelineStatisticsBinding(
           [&]<typename T>() -> T & { return allocator_->EncodeRenderCommand<T>(); },
@@ -623,7 +715,7 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
         allocator_->RecordGPUHeap(result, sizeof(PipelineStatisticsResult), "draw statistics", 0,
                                   sizeof(PipelineStatisticsResult));
       draw.result = allocator_->gpu_heap_buffer_address_ + result_offset;
-      draw_statistics_.push_back(draw.result);
+      draw_statistics_.push_back(draw.result | !pso_graphics_->clips);
       auto [mapped, offset] = allocator_->AllocateGPUHeap(sizeof(draw), alignof(PipelineStatisticsDraw));
       if (allocator_->records_)
         allocator_->RecordGPUHeap(mapped, sizeof(draw), "statistics draw");
@@ -636,20 +728,20 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
       // it binds a fragment buffer of its own
       ForgetBuffers();
     }
-    uint64_t primitives = draw.primitives * instances;
+    uint64_t primitives = draw.primitives * instances, clipped = pso_graphics_->clips ? primitives : 0;
     vertices *= instances;
     if (predication_region_) {
       auto skips = allocator_->gpu_heap_buffer_address_ +
                    (reinterpret_cast<char *>(&predication_region_->skips) - static_cast<char *>(allocator_->gpu_heap_));
-      predicated_statistics_.push_back({vertices, primitives, 0, skips});
+      predicated_statistics_.push_back({vertices, primitives, clipped, 0, skips});
       return;
     }
     for (auto &[_, sum] : active_statistics_) {
       sum.counts[0] += vertices;
       sum.counts[1] += primitives;
       sum.counts[2] += vertices;
-      sum.counts[5] += primitives;
-      sum.counts[6] += primitives;
+      sum.counts[5] += clipped;
+      sum.counts[6] += clipped;
     }
   }
 
@@ -894,7 +986,7 @@ public:
   MTLD3D12GraphicsCommandListImpl(MTLD3D12Device *pDevice, D3D12_COMMAND_LIST_TYPE Type) :
       MTLD3D12DeviceChild<MTLD3D12GraphicsCommandList>(pDevice),
       type_(Type),
-      shared_raster_table_(pDevice->UsesMetal4()) {}
+      metal4_(pDevice->UsesMetal4()) {}
 
   // a list created closed, which records once Reset gives it an allocator (CreateCommandList1)
   void
@@ -914,7 +1006,7 @@ public:
     pso_compute_ = nullptr;
     if (auto pso = static_cast<MTLD3D12PipelineState *>(pInitialPipelineState)) {
       if (!pso->IsComputePipelineState)
-        pso_graphics_ = pso_generic_ = static_cast<MTLD3D12GraphicsPipelineState *>(pInitialPipelineState);
+        pso_generic_ = pso_graphics_ = static_cast<MTLD3D12GraphicsPipelineState *>(pInitialPipelineState);
       else
         pso_compute_ = static_cast<MTLD3D12ComputePipelineState *>(pInitialPipelineState);
     }
@@ -989,6 +1081,8 @@ public:
     in_render_pass_ = false;
     bundle_.clear();
     clears_.clear();
+    drawn_.clear();
+    compute_copy_ = {};
     discarded_.clear();
     stores_.clear();
     markers_.clear();
@@ -1409,7 +1503,7 @@ public:
       render->previous_write = old;
       return;
     }
-    while (old && old->colors[0].attachment == color.attachment && old->colors[0].store_action == WMTStoreActionStore &&
+    while (old && old->colors[0].attachment == color.attachment && !old->colors[0].resolve_attachment &&
            !old->stamps && !old->statistics && !old->visibility_buffer && !old->before_head.next.ptr)
       RemovePass(std::exchange(old, old->previous_write));
   }
@@ -1417,7 +1511,9 @@ public:
   bool
   PreDraw(bool SkipResourceBinding = false, bool IndirectRootArguments = false) {
     TakeSpecialized(IndirectRootArguments);
-    if (!pso_graphics_ || !TakeFuller(pso_graphics_, DirtyState::GraphicsPipelineState) || pso_graphics_->failed)
+    if (!pso_graphics_ ||
+        !TakeFuller<MTLD3D12GraphicsPipelineState>(pso_graphics_, DirtyState::GraphicsPipelineState) ||
+        pso_graphics_->failed)
       return false;
     // a draw that tests the depth bounds where the GPU cannot finds the samples that pass first, unless the pass it is
     // in has them for this range and nothing has written depth since. coarse shading also reads pass-local data.
@@ -1449,7 +1545,7 @@ public:
         EncodeBuffer(WMTRenderCommandSetObjectBuffer, Offset, Index);
         if (pso_graphics_->mesh_reads_root_arguments || Index == SM50_BINDING_INDEX_VIEW_INSTANCE)
           EncodeBuffer(WMTRenderCommandSetMeshBuffer, Offset, Index);
-      } else if (!shared_raster_table_) {
+      } else if (!metal4_) {
         EncodeBuffer(WMTRenderCommandSetVertexBuffer, Offset, Index);
       }
       EncodeBuffer(WMTRenderCommandSetFragmentBuffer, Offset, Index);
@@ -1665,14 +1761,14 @@ public:
       render->dsv_readonly_flags = dsv.Flags & (D3D12_DSV_FLAG_READ_ONLY_DEPTH | D3D12_DSV_FLAG_READ_ONLY_STENCIL);
     }
     if (!attached) {
-      samples = render->default_raster_sample_count = std::max(1u, pso_graphics_->forced_sample_count);
+      samples = render->default_raster_sample_count = pso_graphics_->raster_samples;
       paired = pso_graphics_->paired_samples;
       if (pso_graphics_->rasterless) {
         render->rasterless = true;
         render->render_target_width = render->render_target_height = 1;
       }
     }
-    // SetSamplePositions' pattern is for its own sample count, the targets' or without targets the forced one; with
+    // SetSamplePositions' pattern is for its own sample count, the targets' or without targets the pipeline's; with
     // others what the draws sample is undefined, but for a target-independent rasterizer's, whose shader takes the
     // pattern (SM50_SAMPLE_PATTERN). paired samples lie where the even ones of their pairs do
     if (programmed_samples_ && programmed_samples_ == samples << paired) {
@@ -1683,7 +1779,11 @@ public:
 
     FoldClears(render);
     TrackStore(render);
+    for (auto texture : targets_)
+      if (texture)
+        drawn_.push_back({texture, render});
     targets_pass_ = render;
+    depth_read_ = false;
     Overlap(render, targets_);
 
     dirty_state_.clr(DirtyState::DrawWriteBarrier);
@@ -2115,7 +2215,7 @@ public:
   // a sampler that needs what the pipeline leaves out may have come since it was set (MTLD3D12PipelineState::left_out)
   template <typename Pipeline>
   bool
-  TakeFuller(Com<Pipeline, false> &state, DirtyState dirty) {
+  TakeFuller(auto &state, DirtyState dirty) {
     while (state->left_out & device_->sampler_emulations) {
       ID3D12PipelineState *variant;
       if (HRESULT hr = state->Fuller(device_, variant); FAILED(hr)) {
@@ -2123,8 +2223,7 @@ public:
           recording_error_ = hr;
         return false;
       }
-      // the old pipeline owns the variant. take a reference before dropping it.
-      state = Com<Pipeline, false>(static_cast<Pipeline *>(variant));
+      state = static_cast<Pipeline *>(variant);
       dirty_state_.set(dirty);
     }
     return true;
@@ -2182,11 +2281,11 @@ public:
         break;
       }
       }
-    } else if (pso_graphics_.ptr() != generic && !pso_graphics_->specialized_on) {
+    } else if (pso_graphics_ != generic && !pso_graphics_->specialized_on) {
       // a fuller pipeline TakeFuller took
       return;
     }
-    if (pso_graphics_.ptr() != want) {
+    if (pso_graphics_ != want) {
       pso_graphics_ = want;
       dirty_state_.set(DirtyState::GraphicsPipelineState);
     }
@@ -2279,6 +2378,16 @@ public:
     return pso_graphics_->mesh_only && !PassesAdjacency() && !pso_graphics_->patches && !Strip(topology_);
   }
 
+  // a geometry pipeline's object threadgroups (get_gs_vertex_count), a topology type's primitives with the adjacency
+  // the topology brings (TopologyPipeline)
+  std::pair<uint32_t, uint32_t>
+  GeometryWarp() {
+    auto primitive = pso_graphics_->input_primitive;
+    if (PassesAdjacency())
+      primitive = primitive == D3D_PRIMITIVE_LINE ? D3D_PRIMITIVE_LINE_ADJ : D3D_PRIMITIVE_TRIANGLE_ADJ;
+    return get_gs_vertex_count(topology_, pso_graphics_->vertex_registers, primitive);
+  }
+
   // a geometry-shader draw runs its vertices in warps of object threadgroups (airconv's layout), which read the draw's
   // D3D12 arguments and its index buffer view, empty for a draw without indices; or of mesh threadgroups (MeshOnly)
   template <typename Arguments>
@@ -2286,8 +2395,8 @@ public:
   EncodeGeometryDraw(const Arguments &Args, uint32_t Count, const D3D12_INDEX_BUFFER_VIEW &View) {
     if (!Count || !Args.InstanceCount)
       return;
-    auto [vertex_per_warp, increment] = get_gs_vertex_count(topology_, pso_graphics_->vertex_registers);
-    // not one primitive fits an object threadgroup's payload
+    auto [vertex_per_warp, increment] = GeometryWarp();
+    // not one primitive fits an object threadgroup's payload, or they are not the pipeline's
     if (!increment)
       return;
     const bool pack_instances = Count == 1 && Args.InstanceCount > 1 &&
@@ -2523,7 +2632,7 @@ public:
     BindVertexBase(uint32_t(BaseVertexLocation));
     // Metal reads behind the view; Direct3D reads zero there, including with no index buffer (D3D11.3 8.19.2)
     const uint64_t index_size = index_type == WMTIndexTypeUInt32 ? sizeof(uint32_t) : sizeof(uint16_t);
-    const UINT available = index_buffer ? index_view_.SizeInBytes / index_size : 0;
+    const UINT available = index_view_.SizeInBytes / index_size;
     auto draw = [=, this](WMT::Buffer indices, uint64_t indices_offset, UINT start, UINT count) {
       if (predication_region_) {
         auto offset = PredicateArguments(
@@ -2535,6 +2644,7 @@ public:
         cmd.index_type = index_type;
         cmd.index_buffer = indices;
         cmd.index_buffer_offset = indices_offset;
+        cmd.index_buffer_length = available * index_size;
         cmd.indirect_args_buffer = allocator_->gpu_heap_buffer_;
         cmd.indirect_args_offset = offset;
         return;
@@ -2616,7 +2726,7 @@ public:
     if (!allocator_->encoder_current || allocator_->encoder_current->type != EncoderType::Compute)
       Overlap(StartComputePass(), {});
 
-    if (!pso_compute_ || !TakeFuller(pso_compute_, DirtyState::ComputePipelineState))
+    if (!pso_compute_ || !TakeFuller<MTLD3D12ComputePipelineState>(pso_compute_, DirtyState::ComputePipelineState))
       return false;
 
     if (icb || dirty_state_.test(DirtyState::ComputePipelineState)) {
@@ -2723,7 +2833,7 @@ public:
     if (predication_region_ && !active_statistics_.empty()) {
       auto skips = allocator_->gpu_heap_buffer_address_ +
                    (reinterpret_cast<char *>(&predication_region_->skips) - static_cast<char *>(allocator_->gpu_heap_));
-      predicated_statistics_.push_back({0, 0, threads, skips});
+      predicated_statistics_.push_back({0, 0, 0, threads, skips});
     } else {
       for (auto &[_, sum] : active_statistics_)
         sum.counts[10] += threads;
@@ -2770,9 +2880,9 @@ public:
   // `state`: no draw of the pass can have touched it but to read it
   bool
   LeftBefore(ID3D12Resource *resource, UINT subresource, D3D12_RESOURCE_STATES state) {
-    auto named = named_.find(resource);
-    return named != named_.end() && (named->second.state & state) && named->second.serial <= render_serial_ &&
-           (named->second.subresource == D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES || named->second.subresource == subresource);
+    auto named = named_.Find(resource);
+    return named && (named->state & state) && named->serial <= render_serial_ &&
+           (named->subresource == D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES || named->subresource == subresource);
   }
 
   // the pass a copy goes in: a blit pass before the open render pass, when no draw in it can have read what the copy
@@ -2909,6 +3019,42 @@ public:
     return true;
   }
 
+  // the last copy CopyInComputePass made, the barrier after it, and where it ended in both buffers
+  struct ComputeCopy {
+    wmtcmd_compute_dispatch *dispatch;
+    const wmtcmd_base *barrier;
+    const BufferAllocation *src, *dst;
+    uint64_t src_end, dst_end;
+  } compute_copy_{};
+
+  // a small copy while a compute pass is open is a dispatch in it: a blit ends the pass, and the dispatches after it
+  // wait on a fence in an encoder of their own, some 8.5 us more than a barrier costs (measured with copies of 4 KB).
+  // false where the copy needs a blit
+  bool
+  CopyInComputePass(
+      BufferAllocation *src, uint64_t src_offset, BufferAllocation *dst, uint64_t dst_offset, uint64_t bytes
+  ) {
+    constexpr uint64_t kMostBytes = 4096, word = sizeof(uint32_t);
+    auto pass = static_cast<ComputeEncoderData *>(allocator_->encoder_current);
+    if (!pass || pass->type != EncoderType::Compute || !bytes || bytes > kMostBytes ||
+        (src_offset | dst_offset | bytes) % word || src->sparse_tile_bytes || dst->sparse_tile_bytes)
+      return false;
+    // one that goes on where the copy just before ended is that copy made longer, as in a blit pass (CopyBufferRegion)
+    if (auto &last = compute_copy_; last.dispatch && last.barrier == pass->cmd_tail && src != dst && last.src == src &&
+                                    last.dst == dst && last.src_end == src_offset && last.dst_end == dst_offset) {
+      last.dispatch->size.width += bytes / word;
+      last.src_end += bytes;
+      last.dst_end += bytes;
+      return true;
+    }
+    // copies in a row to one place need no barrier, wherever the passes they are in begin
+    OrderingPoint();
+    SharedComputePass shared(this);
+    auto dispatch = allocator_->CopyWords(src->buffer(), src_offset, dst->buffer(), dst_offset, bytes / word);
+    compute_copy_ = {dispatch, pass->cmd_tail, src, dst, src_offset + bytes, dst_offset + bytes};
+    return true;
+  }
+
   void STDMETHODCALLTYPE
   CopyBufferRegion(
       ID3D12Resource *pDstBuffer, UINT64 DstOffset, ID3D12Resource *pSrcBuffer, UINT64 SrcOffset, UINT64 ByteCount
@@ -2918,12 +3064,16 @@ public:
     PredicatedPasses predicated(this);
     if (!pDstBuffer || !pSrcBuffer)
       return;
+    auto from = static_cast<MTLD3D12Resource *>(pSrcBuffer)->buffer->current();
+    auto to = static_cast<MTLD3D12Resource *>(pDstBuffer)->buffer->current();
+    if (CopyInComputePass(from, SrcOffset, to, DstOffset, ByteCount))
+      return;
     Hoisted hoisted{this};
     if (!PreCopy(hoisted, pDstBuffer, 0, pSrcBuffer, 0))
       return;
 
-    obj_handle_t src = static_cast<MTLD3D12Resource *>(pSrcBuffer)->buffer->current()->buffer();
-    obj_handle_t dst = static_cast<MTLD3D12Resource *>(pDstBuffer)->buffer->current()->buffer();
+    obj_handle_t src = from->buffer();
+    obj_handle_t dst = to->buffer();
     // a copy that goes on where the pass's last command, a copy between the same two buffers, ended in both is that
     // copy made longer: Metal runs each copy as a blit of its own, and titles upload small blocks one after another
     // (per-object constants). the buffers differ, so neither part reads what the other writes
@@ -3607,7 +3757,7 @@ public:
       return (p->threads_per_patch || p->geometry_shader || p->mesh_shader || adjacency) |
              p->mesh_reads_root_arguments << 1 | p->mesh_only << 2;
     };
-    if (!pso_graphics_ || stages(pso_graphics_.ptr()) != stages(graphics_pso))
+    if (!pso_graphics_ || stages(pso_graphics_) != stages(graphics_pso))
       dirty_state_.set(DirtyState::GraphicsRootArguments, DirtyState::GraphicsRootSignature, DirtyState::VertexBuffer);
     // the vertex buffer table has an entry for each slot the pipeline reads, and is bound to the stages above
     if (!pso_graphics_ || pso_graphics_->slot_mask != graphics_pso->slot_mask)
@@ -3622,25 +3772,32 @@ public:
         restart = (colors & ~pass_rtvs_) || (planes & ~pass->dsv_planar_flags) || !(colors | planes) ||
                   colors != graphics_pso->rtv_mask || planes != graphics_pso->dsv_mask ||
                   (graphics_pso->dual_source_blending && colors != pass_rtvs_);
+      else if (!(colors | planes))
+        restart = pso_graphics_->raster_samples != graphics_pso->raster_samples;
     }
     if (restart)
       allocator_->InvalidateCurrentPass();
     if (graphics_pso->shader_blend || graphics_pso->forced)
       dirty_state_.set(DirtyState::BlendFactor);
-    pso_graphics_ = pso_generic_ = graphics_pso;
+    pso_generic_ = pso_graphics_ = graphics_pso;
     pso_compute_ = nullptr;
     dirty_state_.set(DirtyState::GraphicsPipelineState, DirtyState::ComputePipelineState);
     dirty_state_.set(DirtyState::DepthBounds);
   };
 
-  // a barrier on `resource`, or on any (null): a clear of it before can no longer fold into a pass after (PendingClear)
+  // a barrier on `resource`, or on any (null): a clear of it before can no longer fold into a pass after
+  // (PendingClear). `unread`: neither of its states lets a shader or a copy read it
   void
-  BarrierNames(ID3D12Resource *resource) {
+  BarrierNames(ID3D12Resource *resource, bool unread = false) {
     if (!resource) {
       clears_.clear();
+      drawn_.clear();
       return;
     }
-    if (auto texture = static_cast<MTLD3D12Resource *>(resource)->texture.ptr())
+    auto texture = static_cast<MTLD3D12Resource *>(resource)->texture.ptr();
+    if (texture && unread)
+      KeepClears(texture);
+    else if (texture)
       UsedTexture(texture);
   }
 
@@ -3655,12 +3812,16 @@ public:
     return texture && std::ranges::find(targets_, texture) != targets_.end();
   }
 
-  // a read-only depth target may have been sampled by another tile, even before an intervening read state.
-  // finish those reads before the pass that stores the new depth or stencil.
+  // a barrier on `resource` (null: any) out of a state shaders read it in (`read`) or into one draws write it in
+  // (`write`): true where the open render pass's depth target may have been sampled by another tile since the pass
+  // began, whatever barriers came between. those reads finish before the pass that stores the new depth or stencil
   bool
-  BoundDepth(ID3D12Resource *resource) {
-    return allocator_->encoder_current && allocator_->encoder_current == targets_pass_ && targets_.back() &&
-           (!resource || static_cast<MTLD3D12Resource *>(resource)->texture.ptr() == targets_.back());
+  WritesReadDepth(ID3D12Resource *resource, bool read, bool write) {
+    if (!allocator_->encoder_current || allocator_->encoder_current != targets_pass_ || !targets_.back() ||
+        (resource && static_cast<MTLD3D12Resource *>(resource)->texture.ptr() != targets_.back()))
+      return false;
+    depth_read_ |= read;
+    return write && depth_read_;
   }
 
   // when neither side names a target and earlier draws wrote only targets, the pass can keep reading.
@@ -3739,7 +3900,7 @@ public:
                                   D3D12_RESOURCE_STATE_DEPTH_WRITE | D3D12_RESOURCE_STATE_STREAM_OUT |
                                   D3D12_RESOURCE_STATE_COPY_DEST | D3D12_RESOURCE_STATE_RESOLVE_DEST |
                                   D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE;
-    enum class Scope { None, Pixels, All, DrawWrites, Aliasing };
+    enum class Scope { None, Pixels, All, Aliasing };
     auto scope = Scope::None;
     for (auto &barrier : std::span(barriers, Count)) {
       if (barrier.Type != D3D12_RESOURCE_BARRIER_TYPE_TRANSITION) {
@@ -3749,9 +3910,6 @@ public:
       if (begins(barrier))
         continue;
       auto before = barrier.Transition.StateBefore, after = barrier.Transition.StateAfter;
-      // a buffer in COMMON may become a UAV without a further transition
-      if (!after || (after & (D3D12_RESOURCE_STATE_UNORDERED_ACCESS | D3D12_RESOURCE_STATE_STREAM_OUT)))
-        scope = std::max(scope, Scope::DrawWrites);
       if (scope >= Scope::All)
         continue;
       bool pixel_only = after && !(after & ~pixels);
@@ -3763,10 +3921,12 @@ public:
     WriteMarkers();
     if (scope != Scope::None)
       OrderingPoint(scope >= Scope::All);
-    if (scope >= Scope::DrawWrites)
-      dirty_state_.set(DirtyState::DrawWriteBarrier);
-    constexpr auto uav = D3D12_RESOURCE_STATE_UNORDERED_ACCESS, draw_writes = uav | D3D12_RESOURCE_STATE_RENDER_TARGET |
-                       D3D12_RESOURCE_STATE_DEPTH_WRITE | D3D12_RESOURCE_STATE_STREAM_OUT;
+    barrier_serial_++;
+    constexpr auto uav = D3D12_RESOURCE_STATE_UNORDERED_ACCESS, uav_writes = uav | D3D12_RESOURCE_STATE_STREAM_OUT,
+                   draw_writes = uav_writes | D3D12_RESOURCE_STATE_RENDER_TARGET | D3D12_RESOURCE_STATE_DEPTH_WRITE,
+                   not_read = draw_writes | D3D12_RESOURCE_STATE_COPY_DEST | D3D12_RESOURCE_STATE_RESOLVE_DEST,
+                   unread = D3D12_RESOURCE_STATE_RENDER_TARGET | D3D12_RESOURCE_STATE_DEPTH_WRITE |
+                            D3D12_RESOURCE_STATE_RESOLVE_SOURCE;
     // Metal orders passes that reach one memory through a reserved buffer, or through two buffers over the
     // application's memory, and through another resource only with what the queue encodes for an aliasing barrier
     // between them (EncoderType::Settle; d3d12_sparse_remap, d3d12_alias_imported)
@@ -3774,22 +3934,30 @@ public:
       va_found_ = nullptr;
       // one Settle before and one after the pass cover all retained aliases. PreDraw splits it at the first writer.
       if (std::ranges::all_of(std::span(barriers, Count), [&](auto &barrier) { return KeptByAliasing(barrier); })) {
-        clears_.clear();
-        named_.clear();
+        BarrierNames(nullptr);
+        BarrierLeaves(nullptr, 0, D3D12_RESOURCE_STATES(0));
         allocator_->encoder_current->late = false;
+        dirty_state_.set(DirtyState::DrawWriteBarrier);
         allocator_->SettleAround();
         return;
       }
-      clears_.clear();
+      BarrierNames(nullptr);
       named_.clear();
       allocator_->InvalidateCurrentPass();
       allocator_->AllocatePass<EncoderData>()->type = EncoderType::Settle;
       allocator_->InvalidateCurrentPass();
       return;
     }
-    barrier_serial_++;
     bool ordered = false;
     for (auto &barrier : std::span(barriers, Count)) {
+      auto &states = barrier.Transition;
+      // a draw after the barrier may write through a UAV or stream output what one before it reads. a buffer in COMMON
+      // is written so without a further transition
+      const bool overwrites =
+          barrier.Type == D3D12_RESOURCE_BARRIER_TYPE_ALIASING ||
+          (barrier.Type == D3D12_RESOURCE_BARRIER_TYPE_TRANSITION &&
+           (!states.StateAfter || (states.StateAfter & uav_writes)) &&
+           (!states.StateBefore || (states.StateBefore & ~not_read) || NamedInPass(states.pResource)));
       if (barrier.Type == D3D12_RESOURCE_BARRIER_TYPE_ALIASING)
         clear_joinable_ = false, va_found_ = nullptr;
       if (barrier.Type == D3D12_RESOURCE_BARRIER_TYPE_TRANSITION)
@@ -3799,12 +3967,15 @@ public:
       else
         BarrierLeaves(barrier.Type == D3D12_RESOURCE_BARRIER_TYPE_UAV ? barrier.UAV.pResource : nullptr,
                       D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATES(0));
-      if (!clears_.empty())
-        BarrierNames(barrier.Type == D3D12_RESOURCE_BARRIER_TYPE_TRANSITION ? barrier.Transition.pResource
-                     : barrier.Type == D3D12_RESOURCE_BARRIER_TYPE_UAV      ? barrier.UAV.pResource
-                                                                            : nullptr);
+      if (barrier.Type == D3D12_RESOURCE_BARRIER_TYPE_TRANSITION)
+        BarrierNames(states.pResource, states.StateBefore && states.StateAfter &&
+                                           !((states.StateBefore | states.StateAfter) & ~unread));
+      else
+        BarrierNames(barrier.Type == D3D12_RESOURCE_BARRIER_TYPE_UAV ? barrier.UAV.pResource : nullptr);
       if (ordered || begins(barrier))
         continue;
+      if (overwrites)
+        dirty_state_.set(DirtyState::DrawWriteBarrier);
       if (KeptByAliasing(barrier)) {
         allocator_->encoder_current->late = false;
         continue;
@@ -3817,11 +3988,11 @@ public:
         continue;
       }
       bool other = barrier.Type != D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-      auto &states = barrier.Transition;
       ordered = Order(
           other || ((states.StateBefore & draw_writes) && PassWrote(states.pResource)) ||
-              ((states.StateAfter & D3D12_RESOURCE_STATE_DEPTH_WRITE) && BoundDepth(states.pResource)),
-          other || !states.StateAfter || ((states.StateBefore | states.StateAfter) & uav)
+              WritesReadDepth(states.pResource, states.StateBefore & D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE,
+                              states.StateAfter & D3D12_RESOURCE_STATE_DEPTH_WRITE),
+          other || overwrites || ((states.StateBefore | states.StateAfter) & uav)
       );
     }
   };
@@ -4014,18 +4185,16 @@ public:
     // the view bound already: games set one per draw
     if (pView ? index_buffer_address && !memcmp(pView, &index_view_, sizeof(*pView)) : !index_buffer_address)
       return;
-    auto index_buffer_allocation = pView ? LookupBuffer(pView->BufferLocation, &index_offset) : nullptr;
-    index_view_ = index_buffer_allocation ? *pView : D3D12_INDEX_BUFFER_VIEW{};
-    if (index_buffer_allocation) {
-      index_buffer_address = pView->BufferLocation;
-      index_buffer = index_buffer_allocation->buffer();
-      index_type = pView->Format == DXGI_FORMAT_R32_UINT ? WMTIndexTypeUInt32 : WMTIndexTypeUInt16;
-    } else {
-      index_buffer_address = 0;
-      index_buffer = {};
-      index_type = {};
-      index_offset = {};
+    index_view_ = pView && pView->BufferLocation ? *pView : D3D12_INDEX_BUFFER_VIEW{};
+    index_offset = index_view_.BufferLocation;
+    if (!metal4_) {
+      auto allocation = LookupBuffer(index_view_.BufferLocation, &index_offset);
+      index_buffer = allocation ? allocation->buffer() : WMT::Buffer{};
+      if (!allocation)
+        index_view_ = {};
     }
+    index_buffer_address = index_view_.BufferLocation;
+    index_type = index_view_.Format == DXGI_FORMAT_R32_UINT ? WMTIndexTypeUInt32 : WMTIndexTypeUInt16;
   };
 
   void STDMETHODCALLTYPE
@@ -4201,6 +4370,7 @@ public:
         }
       }
     }
+    Overwrites(AttachmentDesc, CheckedFlags);
     auto encoder_info = JoinableClear(AttachmentDesc);
     if (encoder_info && (encoder_info->depth.attachment || encoder_info->stencil.attachment ||
                          ClearTextures(encoder_info, AttachmentDesc.Texture)))
@@ -4257,6 +4427,7 @@ public:
       allocator_->clear_rtv_.end();
       return;
     }
+    Overwrites(AttachmentDesc, ~0u);
     // the first free color of a clear pass of the same size, which has no view of the texture yet
     auto encoder_info = JoinableClear(AttachmentDesc);
     unsigned slot = 0;
@@ -4418,7 +4589,7 @@ public:
     return true;
   }
 
-  // the clear's kernel joins the open compute pass (share_compute_), and the list's next dispatch binds its own
+  // a clear's or copy's kernel joins the open compute pass (share_compute_), and the list's next dispatch binds its own
   // pipeline and arguments again
   struct SharedComputePass {
     MTLD3D12GraphicsCommandListImpl *list;
@@ -4552,7 +4723,7 @@ public:
   }
 
   // DiscardResource of a whole texture: its contents are undefined from here (ID3D12GraphicsCommandList::
-  // DiscardResource), so the render pass that drew it last, with nothing after it, stores none of it (an MSAA target
+  // DiscardResource), so the render pass that drew it last, if nothing read it since, stores none of it (an MSAA target
   // resolved in that pass resolves without storing its samples), and the next one loads none. a discard of rectangles
   // or of some subresources does nothing, as before
   void STDMETHODCALLTYPE DiscardResource(ID3D12Resource *pResource, const D3D12_DISCARD_REGION *pRegion) {
@@ -4580,19 +4751,12 @@ public:
   void
   DiscardTexture(Texture *texture) {
     const TextureAllocation *allocation = texture->current();
-    auto uses = [&](const EncoderData *encoder) {
-      if (!encoder || encoder->type != EncoderType::Render)
-        return false;
-      auto pass = static_cast<const RenderEncoderData *>(encoder);
-      auto of = [&](const TextureViewRef &view) { return view && view->allocation == allocation; };
-      return std::ranges::any_of(pass->colors, [&](auto &color) { return of(color.attachment); }) ||
-             of(pass->depth.attachment) || of(pass->stencil.attachment);
-    };
-    // a pass that draws to it still ends here: what it drew is discarded, and a draw after starts the next
-    if (uses(allocator_->encoder_current))
-      allocator_->InvalidateCurrentPass();
-    if (!allocator_->encoder_current && allocator_->encoder_last && allocator_->encoder_last->type == EncoderType::Render)
-      static_cast<RenderEncoderData *>(allocator_->encoder_last)->discard(allocation);
+    if (auto pass = DrawnBy(texture)) {
+      // it ends here if it is still open: what it drew is discarded, and a draw after starts the next
+      if (pass == allocator_->encoder_current)
+        allocator_->InvalidateCurrentPass();
+      pass->discard(allocation);
+    }
     auto point = RecordingPoint();
     if (!discarded_.empty() && point != discard_point_)
       discarded_.clear();
@@ -4706,8 +4870,7 @@ public:
       // goes on, and its end is the clock, later than the query but not by more than its own work, as MoltenVK's
       // timestamps in a pass are: ending it for the query costs a pass. other work gets a blit encoder: Metal
       // samples only encoders that do something, and can sample a pass without draws before its clear. a clear before
-      // the query stays before it
-      clears_.clear();
+      // the query may still become a later pass's load action (FoldClears), whose time is then that pass's
       if (auto open = allocator_->encoder_current;
           open && (open->type == EncoderType::Render || open->type == EncoderType::Compute ||
                    open->type == EncoderType::Blit)) {
@@ -5113,7 +5276,7 @@ public:
       statistics = allocator_->gpu_heap_buffer_address_ + offset;
       pixel_statistics = statistics + uint64_t(MaxCommandCount) * sizeof(PipelineStatisticsResult);
       for (uint64_t i = 0; i <= MaxCommandCount; i++)
-        draw_statistics_.push_back(statistics + i * sizeof(PipelineStatisticsResult));
+        draw_statistics_.push_back((statistics + i * sizeof(PipelineStatisticsResult)) | !pso_graphics_->clips);
       EncodeBuffer(WMTRenderCommandSetFragmentBuffer, pixel_statistics - allocator_->gpu_heap_buffer_address_,
                    SM50_BINDING_INDEX_PIPELINE_STATISTICS);
     }
@@ -5125,7 +5288,7 @@ public:
     // a count buffer and predication change the count on the GPU, and an indexed signature's extras add to it
     bool runs_max_count =
         !CountBufferAddress && !predication_region_ && sig->CommandType != D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED;
-    auto cmd = allocator_->EncodeIndirectRenderCommand(sig, pso_graphics_.ptr(), MaxCommandCount, tessellation,
+    auto cmd = allocator_->EncodeIndirectRenderCommand(sig, pso_graphics_, MaxCommandCount, tessellation,
                                                        statistics_cuts, runs_max_count, fragment_bindings_);
     if (!cmd) {
       recording_error_ = E_OUTOFMEMORY;
@@ -5168,7 +5331,7 @@ public:
       cmd->control_points = cp_count;
     }
     if (geometry) {
-      std::tie(cmd->geometry_threads, cmd->geometry_increment) = get_gs_vertex_count(topology_, pso_graphics_->vertex_registers);
+      std::tie(cmd->geometry_threads, cmd->geometry_increment) = GeometryWarp();
       cmd->geometry_max_warps = std::min<uint64_t>(
           get_gs_max_object_threadgroups(
               topology_, pso_graphics_->vertex_registers, pso_graphics_->mesh_instances, -1ull,
@@ -5201,7 +5364,8 @@ public:
       cmd->vertex_argbuf_stride = VBStride;
     }
     ResetIndirectState(sig, false);
-    if (!cmd->draws)
+    // nor does a geometry pipeline draw a topology it was not made for (GeometryWarp)
+    if (!cmd->draws || (geometry && !cmd->geometry_increment))
       return;
     // stream output runs each command as a direct draw (StreamOut), one after another in the list's scratch area
     if (pso_graphics_->stream_output) {
@@ -5468,6 +5632,8 @@ public:
       auto *single = static_cast<MTLD3D12Resource *>(pSrcResource);
       if (single->texture && single->texture->sampleCount() <= 1 &&
           static_cast<MTLD3D12Resource *>(pDstResource)->texture) {
+        // EndRenderPass's resolves have no barrier before them
+        UsedTexture(single->texture.ptr());
         D3D12_TEXTURE_COPY_LOCATION to{pDstResource, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {.SubresourceIndex = DstSubresource}};
         D3D12_TEXTURE_COPY_LOCATION from{pSrcResource, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {.SubresourceIndex = SrcSubresource}};
         D3D12_BOX box{};
@@ -5544,11 +5710,13 @@ public:
       auto &source = src->texture->view(src_view), &destination = dst->texture->view(dst_view);
       // the view the render pass just before drew to is resolved as that pass stores it, as D3D11's are
       // (ArgumentEncodingContext::isResolveSignatureMatched): nothing came between to write it. a pass after an earlier
-      // resolve into the same texture may sample that one's result, so it does not store over it while it draws
+      // resolve into the same texture may sample that one's result, so it does not store over it while it draws, unless
+      // no barrier since it began can have taken the texture out of RESOLVE_DEST
       const bool again = std::ranges::find(resolved_, dst->texture.ptr()) != resolved_.end();
       if (!again)
         resolved_.push_back(dst->texture.ptr());
-      if (auto last = allocator_->encoder_last; !again && last->type == EncoderType::Render) {
+      if (auto last = allocator_->encoder_last;
+          last->type == EncoderType::Render && !(again && NamedInPass(pDstResource))) {
         for (auto &color : static_cast<RenderEncoderData *>(last)->colors) {
           if (!color.attachment || color.store_action != WMTStoreActionStore || color.resolve_attachment ||
               color.attachment->allocation != source.allocation || !(color.attachment->key == source.key))
@@ -5556,6 +5724,8 @@ public:
           color.store_action = WMTStoreActionStoreAndMultisampleResolve;
           JoinLast(last, dst->texture.ptr());
           color.resolve_attachment = destination;
+          // the pass still is the last to use the samples (UsedTexture above)
+          drawn_.push_back({src->texture.ptr(), static_cast<RenderEncoderData *>(last)});
           return;
         }
       }
@@ -5759,6 +5929,8 @@ public:
     for (UINT i = 0; i < NumRenderTargets; i++) {
       if (bound(pRenderTargets[i].BeginningAccess, false))
         targets[target_count++] = pRenderTargets[i].cpuDescriptor;
+      else
+        UsedTexture(texture_of(pRenderTargets[i].cpuDescriptor)); // a local access reads it without a barrier
       resolve(pRenderTargets[i].EndingAccess);
       discards(pRenderTargets[i].BeginningAccess, pRenderTargets[i].EndingAccess, pRenderTargets[i].cpuDescriptor);
     }
@@ -5769,6 +5941,10 @@ public:
         return texture ? DepthStencilPlanarFlags(texture->pixelFormat()) : 0u;
       }();
       auto &db = pDepthStencil->DepthBeginningAccess, &sb = pDepthStencil->StencilBeginningAccess;
+      // a plane read locally may be bound too, but by none of the pass's pipelines
+      for (UINT type : {db.Type, sb.Type})
+        if (type == sdk::D3D12_RENDER_PASS_BEGINNING_ACCESS_TYPE_PRESERVE_LOCAL_SRV)
+          UsedTexture(texture_of(pDepthStencil->cpuDescriptor));
       auto &de = pDepthStencil->DepthEndingAccess, &se = pDepthStencil->StencilEndingAccess;
       auto discarding_begin = [](auto &b) { return b.Type == D3D12_RENDER_PASS_BEGINNING_ACCESS_TYPE_DISCARD; };
       auto discarding_end = [](auto &e) {
@@ -6763,8 +6939,14 @@ public:
           SyncPlanes(barrier.pResource, range.FirstArraySlice, after, range.NumArraySlices);
       }
     }
-    // as ResourceBarrier gives a compressed texture its blocks' writes, after access that may have written them: a
-    // layout that needs no barrier for its writes is refused (WritesWithoutBarriers in d3d12_device.cpp)
+    // as ResourceBarrier gives a compressed texture its blocks' writes as it leaves the layouts that take them: the
+    // access before is NO_ACCESS where an earlier ExecuteCommandLists wrote (Enhanced Barriers), and a layout that
+    // needs no barrier for its writes is refused (WritesWithoutBarriers in d3d12_device.cpp)
+    auto writes_blocks = [](D3D12_BARRIER_LAYOUT layout) {
+      return layout == D3D12_BARRIER_LAYOUT_RENDER_TARGET || layout == D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS ||
+             layout == D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_UNORDERED_ACCESS ||
+             layout == D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_UNORDERED_ACCESS;
+    };
     for (auto &group : std::span(pBarrierGroups, NumBarrierGroups)) {
       if (group.Type != D3D12_BARRIER_TYPE_TEXTURE)
         continue;
@@ -6779,12 +6961,13 @@ public:
           recording_error_ = E_INVALIDARG;
           continue;
         }
-        if (barrier.SyncAfter == D3D12_BARRIER_SYNC_SPLIT || barrier.LayoutBefore == D3D12_BARRIER_LAYOUT_UNDEFINED ||
-            (barrier.AccessBefore & D3D12_BARRIER_ACCESS_NO_ACCESS) ||
-            (barrier.AccessBefore != D3D12_BARRIER_ACCESS_COMMON &&
-             !(barrier.AccessBefore & (D3D12_BARRIER_ACCESS_UNORDERED_ACCESS | D3D12_BARRIER_ACCESS_RENDER_TARGET))))
-          continue;
-        SyncTwins(barrier.pResource, barrier.Subresources, CastSource::Blocks);
+        // a texture of simultaneous access takes writes in the common layout too
+        const bool written = writes_blocks(barrier.LayoutBefore) ||
+                             (barrier.LayoutBefore == D3D12_BARRIER_LAYOUT_COMMON &&
+                              barrier.AccessBefore &
+                                  (D3D12_BARRIER_ACCESS_UNORDERED_ACCESS | D3D12_BARRIER_ACCESS_RENDER_TARGET));
+        if (barrier.SyncAfter != D3D12_BARRIER_SYNC_SPLIT && written && !writes_blocks(barrier.LayoutAfter))
+          SyncTwins(barrier.pResource, barrier.Subresources, CastSource::Blocks);
       }
     }
   }
@@ -6838,15 +7021,20 @@ public:
     if (aliasing)
       clear_joinable_ = false, va_found_ = nullptr;
     if (activates && (device_->HasSparseBuffers() || device_->ImportedAliases())) {
-      clears_.clear();
+      BarrierNames(nullptr);
       named_.clear();
       allocator_->InvalidateCurrentPass();
       allocator_->AllocatePass<EncoderData>()->type = EncoderType::Settle;
       allocator_->InvalidateCurrentPass();
       return;
     }
-    constexpr auto uav = D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, draw_writes = uav | D3D12_BARRIER_ACCESS_RENDER_TARGET |
-                       D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE | D3D12_BARRIER_ACCESS_STREAM_OUTPUT;
+    constexpr auto uav = D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, uav_writes = uav | D3D12_BARRIER_ACCESS_STREAM_OUTPUT,
+                   draw_writes = uav_writes | D3D12_BARRIER_ACCESS_RENDER_TARGET |
+                                 D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE,
+                   not_read = draw_writes | D3D12_BARRIER_ACCESS_COPY_DEST | D3D12_BARRIER_ACCESS_RESOLVE_DEST |
+                              D3D12_BARRIER_ACCESS_NO_ACCESS,
+                   unread = D3D12_BARRIER_ACCESS_RENDER_TARGET | D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE |
+                            D3D12_BARRIER_ACCESS_RESOLVE_SOURCE;
     // common access is any access, writes included
     auto any = [](D3D12_BARRIER_ACCESS access, D3D12_BARRIER_ACCESS of) {
       return access == D3D12_BARRIER_ACCESS_COMMON || (access != D3D12_BARRIER_ACCESS_NO_ACCESS && (access & of));
@@ -6865,19 +7053,20 @@ public:
                                                                    : group.pBufferBarriers[i].pResource;
         bool alias = (before == D3D12_BARRIER_ACCESS_NO_ACCESS || after == D3D12_BARRIER_ACCESS_NO_ACCESS) &&
                      sync_before(group, i) != D3D12_BARRIER_SYNC_NONE;
-        if (!clears_.empty())
-          BarrierNames(alias ? nullptr : resource);
+        const bool overwrites = alias || (any(after, uav_writes) && (any(before, ~not_read) || NamedInPass(resource)));
+        BarrierNames(alias ? nullptr : resource, before && after && !((before | after) & ~unread));
         BarrierLeaves(alias ? nullptr : resource, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATES(0));
         if (ordered || sync_after(group, i) == D3D12_BARRIER_SYNC_SPLIT)
           continue;
-        if (alias || any(after, uav | D3D12_BARRIER_ACCESS_STREAM_OUTPUT))
+        if (overwrites)
           dirty_state_.set(DirtyState::DrawWriteBarrier);
         // a global barrier names no resource: it may alias any placed or reserved target
         if (alias && KeptByAliasing(resource, resource))
           allocator_->encoder_current->late = false;
         else
           ordered = Order(alias || (any(before, draw_writes) && PassWrote(resource)) ||
-                              (any(after, D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE) && BoundDepth(resource)),
+                              WritesReadDepth(resource, any(before, D3D12_BARRIER_ACCESS_SHADER_RESOURCE),
+                                              any(after, D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE)),
                           alias || any(before, uav) || any(after, uav));
       }
   }

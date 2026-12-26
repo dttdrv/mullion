@@ -65,6 +65,11 @@ Converter::LoadOperandIndex(const IndexByIndexableTempComponent &SrcOpIndex) {
 }
 
 llvm::Value *
+Converter::LoadOperandIndex(const IndexByOutputControlPointId &SrcOpIndex) {
+  return ir.CreateAdd(res.thread_id_in_patch, ir.getInt32(SrcOpIndex.offset));
+}
+
+llvm::Value *
 Converter::LoadOperand(const SrcOperandConstantBuffer &SrcOp, mask_t Mask) {
 
   auto RangeId = SrcOp.rangeid;
@@ -1508,7 +1513,7 @@ Converter::operator()(const InstLoad &load) {
   for (uint8_t i = 0; i < 4; i++)
     if (GetMask(load.dst) & (1 << i))
       Used |= 1 << Tex->Swizzle[i];
-  auto [Value, Residency] = ReadTexel(*Tex, Address, ArrayIndex, SampleIndex, LOD, Used);
+  auto [Value, Residency] = ReadTexel(*Tex, Address, ArrayIndex, SampleIndex, LOD, load.feedback.has_value(), Used);
 
   StoreOperand(load.dst, MaskSwizzle(Value, GetMask(load.dst), Tex->Swizzle));
   StoreFeedback(load.feedback, Residency);
@@ -1929,7 +1934,7 @@ Converter::WriteTexel(
 std::pair<llvm::Value *, llvm::Value *>
 Converter::ReadTexel(
     const TextureResourceHandle &Tex, llvm::Value *Address, llvm::Value *ArrayIndex, llvm::Value *SampleIndex,
-    llvm::Value *Level, mask_t Used
+    llvm::Value *Level, bool Feedback, mask_t Used
 ) {
   if (Tex.Logical == llvm::air::Texture::texture_buffer && Tex.Range) {
     auto From = ir.GetInsertBlock();
@@ -1941,6 +1946,23 @@ Converter::ReadTexel(
 
     ir.SetInsertPoint(SparseBB);
     auto SparseVal = ReadSparseTexelBuffer(Tex, Address);
+    llvm::Value *SparseRes = nullptr;
+    if (Feedback) {
+      // one tile holds an element whole, which is at most 16 bytes and aligned to its size: 1, 2, 4, 8 or 16 by where
+      // its MTLPixelFormat lies among them. a read past the view is of no buffer
+      auto Format = ir.CreateAnd(ir.CreateTrunc(Tex.Metadata, ir.getInt32Ty()), ir.getInt32(0x7fffffff));
+      llvm::Value *Log2 = ir.getInt64(0);
+      for (auto First : {20 /* R16Unorm */, 53 /* R32Uint */, 100 /* past the 32-bit ones */, 120 /* past RGBA16 */})
+        Log2 = ir.CreateAdd(Log2, ir.CreateZExt(ir.CreateICmpUGE(Format, ir.getInt32(First)), ir.getInt64Ty()));
+      auto Element = ir.CreateAdd(
+          ir.CreateLoad(ir.getInt64Ty(), ir.CreateConstGEP1_32(ir.getInt64Ty(), Tex.Range, 1)),
+          ir.CreateShl(ir.CreateZExt(Address, ir.getInt64Ty()), Log2)
+      );
+      auto Past = ir.CreateICmpEQ(Address, llvm::ConstantInt::getAllOnesValue(Address->getType()));
+      SparseRes = BufferResidency(
+          ir.CreateIntToPtr(ir.CreateSelect(Past, ir.getInt64(0), Element), ir.getPtrTy(1))
+      );
+    }
     auto SparseEnd = ir.GetInsertBlock();
     ir.CreateBr(Done);
 
@@ -1971,6 +1993,8 @@ Converter::ReadTexel(
       P->addIncoming(Wide, ThreeEnd);
       HWOut = P;
     }
+    if (Feedback)
+      HWRes = HWRes ? ir.CreateZExtOrTrunc(HWRes, ir.getInt32Ty()) : ir.getInt32(0);
     auto HWEnd = ir.GetInsertBlock();
     ir.CreateBr(Done);
 
@@ -1979,9 +2003,9 @@ Converter::ReadTexel(
     Merged->addIncoming(SparseVal, SparseEnd);
     Merged->addIncoming(HWOut, HWEnd);
     llvm::Value *MergedRes = nullptr;
-    if (HWRes) {
-      auto ResPhi = ir.CreatePHI(HWRes->getType(), 2);
-      ResPhi->addIncoming(llvm::ConstantInt::get(HWRes->getType(), 0), SparseEnd);
+    if (Feedback) {
+      auto ResPhi = ir.CreatePHI(ir.getInt32Ty(), 2);
+      ResPhi->addIncoming(SparseRes, SparseEnd);
       ResPhi->addIncoming(HWRes, HWEnd);
       MergedRes = ResPhi;
     }
@@ -2029,7 +2053,8 @@ Converter::operator()(const InstLoadUAVTyped &load) {
   const int32_t NoOffset[3] = {};
   auto [Address, ArrayIndex] = TexelAddress(*Tex, LoadOperand(load.src_address, kMaskAll), NoOffset, nullptr);
 
-  auto [Value, Residency] = ReadTexel(*Tex, Address, ArrayIndex, nullptr, air.getInt(0));
+  auto [Value, Residency] =
+      ReadTexel(*Tex, Address, ArrayIndex, nullptr, air.getInt(0), load.feedback.has_value());
 
   StoreOperand(load.dst, MaskSwizzle(Value, GetMask(load.dst), Tex->Swizzle));
   StoreFeedback(load.feedback, Residency);
@@ -3906,15 +3931,15 @@ Converter::operator()(const InstStoreRaw &store) {
     return;
   }
 
-  bool Volatile = cast<llvm::PointerType>(Buf->Pointer->getType())->getAddressSpace() == 3;
-  if (air.DiscardWrites && !Volatile)
+  bool Threadgroup = cast<llvm::PointerType>(Buf->Pointer->getType())->getAddressSpace() == 3;
+  if (air.DiscardWrites && !Threadgroup)
     return;
 
   auto Index = ir.CreateLShr(LoadOperand(store.dst_byte_offset, kMaskComponentX), 2);
 
   auto Value = LoadOperand(store.src, Buf->Mask);
   unsigned Span = std::popcount(Buf->Mask);
-  if (!Volatile && !Buf->GlobalCoherent && Span >= 2) {
+  if (!Threadgroup && !Buf->GlobalCoherent && Span >= 2) {
     auto EmitVec = [&](llvm::Value *BaseIdx) {
       auto VecTy = llvm::FixedVectorType::get(ir.getInt32Ty(), Span);
       llvm::Value *Vec = llvm::UndefValue::get(VecTy);
@@ -3955,7 +3980,7 @@ Converter::operator()(const InstStoreRaw &store) {
     if (Buf->GlobalCoherent)
       air.CreateDeviceCoherentStore(ExtractElement(Value, DstComp), Ptr);
     else
-      ir.CreateStore(ExtractElement(Value, DstComp), Ptr, Volatile);
+      ir.CreateStore(ExtractElement(Value, DstComp), Ptr);
   }
 }
 
@@ -3976,15 +4001,15 @@ Converter::operator()(const InstStoreStructured &store) {
     return;
   }
 
-  bool Volatile = cast<llvm::PointerType>(Buf->Pointer->getType())->getAddressSpace() == 3;
-  if (air.DiscardWrites && !Volatile)
+  bool Threadgroup = cast<llvm::PointerType>(Buf->Pointer->getType())->getAddressSpace() == 3;
+  if (air.DiscardWrites && !Threadgroup)
     return;
 
   auto Element = LoadOperand(store.dst_address, kMaskComponentX);
   auto Inner = LoadOperand(store.dst_byte_offset, kMaskComponentX);
   auto Value = LoadOperand(store.src, Buf->Mask);
   unsigned Span = std::popcount(Buf->Mask);
-  if (!Volatile && !Buf->GlobalCoherent && Span >= 2) {
+  if (!Threadgroup && !Buf->GlobalCoherent && Span >= 2) {
     auto EmitVec = [&](llvm::Value *BaseIdx) {
       auto VecTy = llvm::FixedVectorType::get(ir.getInt32Ty(), Span);
       llvm::Value *Vec = llvm::UndefValue::get(VecTy);
@@ -4026,7 +4051,7 @@ Converter::operator()(const InstStoreStructured &store) {
     if (Buf->GlobalCoherent)
       air.CreateDeviceCoherentStore(ExtractElement(Value, DstComp), Ptr);
     else
-      ir.CreateStore(ExtractElement(Value, DstComp), Ptr, Volatile);
+      ir.CreateStore(ExtractElement(Value, DstComp), Ptr);
   }
 }
 
@@ -4253,31 +4278,38 @@ Converter::operator()(const InstCut &Inst) {
   res.call_cut(ctx, Inst.stream);
 }
 
+static uint32_t
+PrimitiveVertices(TessellatorOutputPrimitive Primitive) {
+  return Primitive == TessellatorOutputPrimitive::point ? 1 : Primitive == TessellatorOutputPrimitive::line ? 2 : 3;
+}
+
 void
 Converter::HullGenerateWorkload(
     const char *Domain, llvm::Value *PatchIndex, llvm::Value *CountPtr, llvm::Value *DataPtr, uint32_t Capacity,
-    llvm::Value *GroupsPtr, uint32_t GroupLimit, TessellatorPartitioning Partitioning,
+    TessellatorPartitioning Partitioning, llvm::ArrayRef<llvm::Value *> TessFactors
+) {
+  using namespace llvm;
+
+  auto Attrs = air.AirAttributes({{3, Attribute::WriteOnly}});
+
+  SmallVector<Value *> Ops{PatchIndex, CountPtr, DataPtr, ir.getInt32(Capacity), ir.getInt32((uint32_t)Partitioning)};
+  Ops.append(TessFactors.begin(), TessFactors.end());
+
+  air.AirCall(std::string("mullion.generate_workload.") + Domain, air.getVoidTy(), Ops, Attrs);
+}
+
+llvm::Value *
+Converter::HullWritePatch(
+    const char *Domain, llvm::Value *RecordPtr, TessellatorOutputPrimitive Primitive, TessellatorPartitioning Partitioning,
     llvm::ArrayRef<llvm::Value *> TessFactors, llvm::Value *Templates
 ) {
   using namespace llvm;
 
-  // with groups the workloads are read back too (a workload's edges shared with the one before it)
-  auto Attrs = GroupLimit ? air.AirAttributes({{5, Attribute::WriteOnly}})
-                          : air.AirAttributes({{3, Attribute::WriteOnly}, {5, Attribute::WriteOnly}});
-
-  SmallVector<Value *> Ops{
-      PatchIndex,
-      CountPtr,
-      DataPtr,
-      ir.getInt32(Capacity),
-      GroupsPtr ? GroupsPtr : llvm::Constant::getNullValue(DataPtr->getType()),
-      ir.getInt32(GroupLimit),
-      ir.getInt32((uint32_t)Partitioning)
-  };
+  auto Attrs = air.AirAttributes({{1, Attribute::WriteOnly}});
+  SmallVector<Value *> Ops{RecordPtr, air.getInt(PrimitiveVertices(Primitive)), air.getInt((uint32_t)Partitioning)};
   Ops.append(TessFactors.begin(), TessFactors.end());
-  Ops.push_back(Templates ? Templates : llvm::Constant::getNullValue(ir.getPtrTy(1)));
-
-  air.AirCall(std::string("mullion.generate_workload.") + Domain, air.getVoidTy(), Ops, Attrs);
+  Ops.push_back(Templates);
+  return air.AirCall(std::string("mullion.write_patch.") + Domain, air.getIntTy(), Ops, Attrs);
 }
 
 llvm::Value *
@@ -4328,59 +4360,43 @@ Converter::DomainGetLocation(llvm::Value *WorkloadIndex, llvm::Value *ThreadInde
 }
 
 llvm::Value *
-Converter::DomainGetGroupLayout(
-    llvm::Value *First, llvm::Value *End, llvm::Value *Lane, llvm::Value *DataPtr, llvm::Value *Templates
+Converter::DomainTakePart(
+    llvm::Value *RecordPtr, uint32_t Domain, llvm::Value *Index, TessellatorOutputPrimitive Primitive,
+    llvm::Value *Templates, llvm::Value *PartPtr
 ) {
   using namespace llvm;
 
-  auto Attrs = air.AirAttributes({{4, Attribute::ReadOnly}, {4, Attribute::Captures}}, MemoryEffects::readOnly());
+  auto Attrs = air.AirAttributes({{1, Attribute::ReadOnly}, {5, Attribute::ReadOnly}, {6, Attribute::WriteOnly}});
   SmallVector<Value *> Ops{
-      First, End, Lane, DataPtr, Templates ? Templates : llvm::Constant::getNullValue(ir.getPtrTy(1))
+      RecordPtr, air.getInt(Domain), Index, air.getInt(PrimitiveVertices(Primitive)), Templates, PartPtr
   };
-  return air.AirCall("mullion.get_group_layout", air.getIntTy(4), Ops, Attrs);
+  return air.AirCall("mullion.take_part", air.getIntTy(), Ops, Attrs);
 }
 
-std::tuple<llvm::Value *, llvm::Value *, llvm::Value *>
-Converter::DomainGetGroupLocation(
-    llvm::Value *First, llvm::Value *End, llvm::Value *ThreadIndex, llvm::Value *Layout, llvm::Value *DataPtr,
-    llvm::Value *Templates
-) {
+llvm::Value *
+Converter::DomainGetPartPoint(llvm::Value *PartPtr, uint32_t Domain, llvm::Value *VertexIndex, llvm::Value *Templates) {
   using namespace llvm;
 
-  auto Attrs = air.AirAttributes({{5, Attribute::ReadOnly}, {5, Attribute::Captures}}, MemoryEffects::readOnly());
-  SmallVector<Value *> Ops{
-      First, End, ThreadIndex, Layout, DataPtr,
-      Templates ? Templates : llvm::Constant::getNullValue(ir.getPtrTy(1))
-  };
-  auto Return = air.AirCall(
-      "mullion.get_group_location",
-      GetDomainLocationType(air), Ops, Attrs
-  );
-  return {
-      ir.CreateExtractValue(Return, 0ull), ir.CreateIsNotNull(ir.CreateExtractValue(Return, 1)),
-      ir.CreateIsNotNull(ir.CreateExtractValue(Return, 2))
-  };
+  auto Attrs = air.AirAttributes({{1, Attribute::ReadOnly}, {4, Attribute::ReadOnly}}, MemoryEffects::readOnly());
+  SmallVector<Value *> Ops{PartPtr, air.getInt(Domain), VertexIndex, Templates};
+  return air.AirCall("mullion.get_part_point", air.getFloatTy(2), Ops, Attrs);
 }
 
 void
-Converter::DomainGenerateGroup(
-    llvm::Value *First, llvm::Value *End, llvm::Value *DataPtr, TessellatorOutputPrimitive Primitive,
-    const DomainKept &Kept, llvm::Value *Lane, llvm::Value *Templates
+Converter::DomainGeneratePart(
+    llvm::Value *PartPtr, uint32_t Domain, TessellatorOutputPrimitive Primitive, const DomainKept &Kept,
+    llvm::Value *Lane, llvm::Value *Templates, llvm::Value *PatchId
 ) {
   using namespace llvm;
 
-  auto Attrs = air.AirAttributes({{3, Attribute::ReadOnly}, {3, Attribute::Captures}, {5, Attribute::Captures}});
+  auto Attrs = air.AirAttributes({{1, Attribute::ReadOnly}, {5, Attribute::Captures}, {7, Attribute::ReadOnly}});
   llvm::Value *None = llvm::Constant::getNullValue(ir.getPtrTy(3));
   SmallVector<Value *> Ops{
-      First, End, DataPtr, air.getMeshHandle(), Kept.Behind ? Kept.Behind : None, Lane,
-      Templates ? Templates : llvm::Constant::getNullValue(ir.getPtrTy(1)), Kept.Layers ? Kept.Layers : None,
+      PartPtr, air.getInt(Domain), Lane, air.getInt(Primitive == TessellatorOutputPrimitive::triangle_ccw),
+      air.getMeshHandle(), PatchId, Templates, Kept.Behind ? Kept.Behind : None, Kept.Layers ? Kept.Layers : None,
       Kept.Viewports ? Kept.Viewports : None
   };
-  const char *Suffix = Primitive == TessellatorOutputPrimitive::point          ? ".point"
-                       : Primitive == TessellatorOutputPrimitive::line         ? ".line"
-                       : Primitive == TessellatorOutputPrimitive::triangle_ccw ? ".triangle_ccw"
-                                                                               : ".triangle";
-  air.AirCall(std::string("mullion.domain_generate_group") + Suffix, air.getVoidTy(), Ops, Attrs);
+  air.AirCall("mullion.domain_generate_part", air.getVoidTy(), Ops, Attrs);
 }
 
 // the domain location of a corner of the workload's primitive, and whether the workload has that primitive
@@ -4393,11 +4409,8 @@ Converter::DomainGetPrimitiveLocation(
 
   auto Attrs = air.AirAttributes({{6, Attribute::ReadOnly}, {6, Attribute::Captures}}, MemoryEffects::readOnly());
 
-  uint32_t Vertices = Primitive == TessellatorOutputPrimitive::point ? 1
-                      : Primitive == TessellatorOutputPrimitive::line ? 2
-                                                                      : 3;
   SmallVector<Value *> Ops{
-      WorkloadIndex, PrimitiveIndex, Corner, air.getInt(Vertices),
+      WorkloadIndex, PrimitiveIndex, Corner, air.getInt(PrimitiveVertices(Primitive)),
       air.getInt(Primitive == TessellatorOutputPrimitive::triangle_ccw), DataPtr
   };
 
@@ -4406,11 +4419,6 @@ Converter::DomainGetPrimitiveLocation(
       GetDomainLocationType(air), Ops, Attrs
   );
   return {ir.CreateExtractValue(Return, 0ull), ir.CreateIsNotNull(ir.CreateExtractValue(Return, 1))};
-}
-
-static uint32_t
-PrimitiveVertices(TessellatorOutputPrimitive Primitive) {
-  return Primitive == TessellatorOutputPrimitive::point ? 1 : Primitive == TessellatorOutputPrimitive::line ? 2 : 3;
 }
 
 std::tuple<llvm::Value *, llvm::Value *, llvm::Value *>
@@ -4563,9 +4571,10 @@ Converter::UseFastMath(bool OptOut) {
   the same expression give the same depth (a depth prepass's); ContractOutsidePosition (airconv_context.cpp) frees
   what the position, clip and cull distances do not depend on once the module is optimized. two versions of an
   expression (mul+add in one shader, mad in another) round alike too, as MultiplyAdd splits a mad there
+
+  no contract flag: a mad that may fuse is an fma already (MultiplyAdd), and a separate mul and add round twice
   */
   if (ctx.shader_type == microsoft::D3D11_SB_COMPUTE_SHADER || ctx.shader_type == microsoft::D3D10_SB_PIXEL_SHADER) {
-    FMF.setAllowContract();
     FMF.setAllowReassoc();
     FMF.setAllowReciprocal();
   }

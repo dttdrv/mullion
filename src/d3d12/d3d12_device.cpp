@@ -26,6 +26,7 @@
 #include "d3d12_device_child.hpp"
 #include "d3d12_pipeline.hpp"
 #include "Metal.hpp"
+#include "d3d12_compute_groups.hpp"
 #include "com/com_pointer.hpp"
 #include "com/com_object.hpp"
 #include "dxgi_interfaces.h"
@@ -687,7 +688,7 @@ public:
   }
 
   uint64_t
-  GroupsAtOnce(WMT::ComputePipelineState pipeline, uint64_t threads) {
+  GroupsAtOnce(WMT::ComputePipelineState pipeline, uint64_t threads, bool groups_state_across_barrier) override {
     // MULLION_D3D12_THREADS_AT_ONCE gives the threads, for a test or to tell what a part's size does
     static const uint64_t given = strtoull(env::getEnvVar("MULLION_D3D12_THREADS_AT_ONCE").c_str(), nullptr, 10);
     if (given)
@@ -696,11 +697,15 @@ public:
     // as many of these groups as fit in those threads (not the pipeline's own most: the converter declares it as its
     // group's size), and in the core's threadgroup memory where that is fixed: dynamic caching (Apple9 on) gives
     // threadgroups their memory from the core's cache, where groups that took the most each still kept that many
-    uint64_t per_core = GetMTLDevice().maxThreadsPerThreadgroup() / threads;
+    const bool apple9 = GetMTLDevice().supportsFamily(WMTGPUFamilyApple9);
+    uint64_t per_core = mullion::GroupsPerCore(
+        GetMTLDevice().maxThreadsPerThreadgroup(), threads, groups_state_across_barrier, apple9,
+        GetMTLDevice().supportsFamily(WMTGPUFamilyApple10)
+    );
     auto memory = pipeline.staticThreadgroupMemoryLength();
-    if (memory && !GetMTLDevice().supportsFamily(WMTGPUFamilyApple9))
+    if (memory && !apple9)
       per_core = std::min<uint64_t>(per_core, GetMTLDevice().maxThreadgroupMemoryLength() / memory);
-    return std::max<uint64_t>(per_core, 1) * GetMTLDevice().gpuCoreCount();
+    return per_core * GetMTLDevice().gpuCoreCount();
   }
 
   SM50_SHADER_METAL_VERSION
@@ -1028,7 +1033,7 @@ public:
 
   D3D12_DEVICE_CONFIGURATION_DESC *STDMETHODCALLTYPE
   GetDesc(D3D12_DEVICE_CONFIGURATION_DESC *desc) {
-    *desc = {D3D12_DEVICE_FLAG_NONE, 0, D3D12_SDK_VERSION, UINT(experimental_shader_models_)};
+    *desc = {D3D12_DEVICE_FLAG_NONE, 0, D3D12SDKVersion, UINT(experimental_shader_models_)};
     return desc;
   }
 
@@ -3368,6 +3373,21 @@ public:
     return spare_tile_;
   }
 
+  // whether a shader reads the mips of a sparse block compressed texture where Metal wrote them (macOS 27.3). it reads
+  // a mip as if its sides were level 0's blocks, up to a power of two, halved each time, and writes it by the mip's own
+  // blocks, up to a power of two: 1080 texels are 270 blocks, up to 512, and 8 in mip 6, whose 16 texels are 4 blocks.
+  // of a texture of one block it finds no mip resident when there are several
+  static bool
+  ReadsBlocksWhereWritten(const WMTTextureInfo &Info) {
+    if (Info.mipmap_level_count > 1 && std::max(Info.width, Info.height) <= 4)
+      return false;
+    for (uint32_t mip = 1; mip < Info.mipmap_level_count; mip++)
+      for (uint32_t side : {Info.width, Info.height})
+        if (side >> mip > 4 && std::bit_ceil(((side >> mip) + 3) / 4) != std::bit_ceil((side + 3) / 4) >> mip)
+          return false;
+    return true;
+  }
+
   bool
   SparseTailHolds(const WMTTextureInfo &Info, DXGI_FORMAT Format, std::pair<uint64_t, uint64_t> &Tail) final {
     std::array<uint64_t, 7> key{uint64_t(Info.type), uint64_t(Info.pixel_format), Info.width, Info.height,
@@ -3381,10 +3401,11 @@ public:
     MTL_DXGI_FORMAT_DESC format{};
     bool compressed = SUCCEEDED(MTLQueryDXGIFormat(GetMTLDevice(), Format, format)) && (format.Flag & MTL_DXGI_FORMAT_BC);
     // a format with no size of its own, a planar one, tests nothing and holds
-    bool holds = GetMTLDevice().sparseTailHolds(Info, compressed ? 4 : 1, compressed ? 4 : 1, format.BytesPerTexel, Tail);
+    bool holds = GetMTLDevice().sparseTailHolds(Info, compressed ? 4 : 1, compressed ? 4 : 1, format.BytesPerTexel, Tail) &&
+                 (!compressed || ReadsBlocksWhereWritten(Info));
     if (!holds)
-      WARN("D3D12Device: Metal keeps nothing in some mips of the sparse tail of a ", Info.width, "x", Info.height,
-           " texture of format ", uint32_t(Format), " with ", Info.mipmap_level_count, " mips, from mip ", Tail.first,
+      WARN("D3D12Device: Metal loses some mips of a sparse ", Info.width, "x", Info.height,
+           " texture of format ", uint32_t(Format), " with ", Info.mipmap_level_count, " mips, tail from mip ", Tail.first,
            ": such reserved textures hold all their memory");
     sparse_tails_[key] = {holds, Tail};
     return holds;

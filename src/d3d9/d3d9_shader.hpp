@@ -90,8 +90,12 @@ struct VertexElementsLess {
 };
 using VertexElements = Interned<std::vector<D3DVERTEXELEMENT9>, VertexElementsLess>;
 
-// the parameter count a shader model 1 instruction's opcode carries (d3d9_shader_translator.cpp's own table)
-UINT sm1_instruction_tokens(UINT opcode, UINT minor);
+// how many tokens follow the one at `at` in its instruction. shader model 2 counts them there. shader model 1 does not:
+// its parameters are the words with bit 31 set, and a def's four floats, which can be any word, are counted by opcode
+UINT instruction_length(const DWORD *tokens, UINT at, UINT count, UINT major);
+
+// the number of the constant register a token names: c2048 and up are in three more register files of 2048
+UINT constant_register(DWORD token);
 
 // a d3dbc program of D3D9's: its tokens, whether it is a pixel shader's, and the version that names it
 struct ShaderCode {
@@ -99,6 +103,9 @@ struct ShaderCode {
   bool pixel = false;
   UINT major = 0;
   UINT minor = 0;
+  // a vertex program only software vertex processing runs: a vs_2_sw or vs_3_sw, or one that names a constant past the
+  // hardware's
+  bool software = false;
 
   bool operator==(const ShaderCode &other) const {
     return pixel == other.pixel && major == other.major && minor == other.minor && tokens == other.tokens;
@@ -149,18 +156,21 @@ struct TexProjectState {
 };
 
 // the bump-environment matrix of each texture stage (D3DTSS_BUMPENVMAT00/01/10/11) and the luminance scale and offset
-// D3DTSS_BUMPENVLSCALE / LOFFSET carry. ps_1.x `bem` and `texbem` offset a coordinate by the matrix times a source's
-// red and green, so a stage's values are part of what the translated program means and of its variant
+// D3DTSS_BUMPENVLSCALE / LOFFSET carry, as a ps_1.x `bem`, `texbem` or `texbeml` reads them at b4: two registers a stage
 struct BumpEnvState {
   static constexpr UINT kStages = 8;
-  float matrix[kStages][4] = {}; // m00, m01, m10, m11
-  float lscale[kStages] = {};
-  float loffset[kStages] = {};
+  struct {
+    float matrix[4];    // m00, m01, m10, m11
+    float luminance[4]; // the scale, the offset
+  } stages[kStages] = {};
+};
 
-  // by its bytes, so a NaN a game sets equals itself
-  bool operator==(const BumpEnvState &other) const {
-    return !memcmp(this, &other, sizeof(*this));
-  }
+// ATI's FETCH4, a stage a bit: a sample answers one channel of the four texels around the coordinate
+struct Fetch4 {
+  UINT stages = 0;
+  UINT alpha = 0; // those that read alpha, not red
+
+  bool operator==(const Fetch4 &) const = default;
 };
 
 // what a pixel shader is translated for besides its program: each combination a draw uses is a program of its own
@@ -177,13 +187,9 @@ struct PixelVariant {
   // answers 1.0 when the reference is at most the texel's depth). the reference is the coordinate's third component,
   // divided by the fourth for a projected sample
   UINT shadow = 0;
+  Fetch4 fetch4;
   // the texture stage state a ps_1.x program is translated with; a later model reads none of it
-  struct Stages {
-    TexProjectState project;
-    BumpEnvState bump;
-    bool operator==(const Stages &) const = default;
-  };
-  std::optional<Stages> stages;
+  std::optional<TexProjectState> stages;
 
   bool operator==(const PixelVariant &) const = default;
 
@@ -191,11 +197,13 @@ struct PixelVariant {
   void
   keep_sampled(UINT sampled) {
     shadow &= sampled;
+    fetch4.stages &= sampled;
+    fetch4.alpha &= sampled;
     if (stages) {
-      stages->project.projected &= sampled;
-      stages->project.force_alpha_one &= sampled;
-      stages->project.cube &= sampled;
-      stages->project.volume &= sampled;
+      stages->projected &= sampled;
+      stages->force_alpha_one &= sampled;
+      stages->cube &= sampled;
+      stages->volume &= sampled;
     }
   }
 
@@ -217,13 +225,18 @@ struct PixelInputSlot {
 using PixelInputs = Interned<std::vector<PixelInputSlot>>;
 
 inline constexpr UINT kFloatSlot = 0, kIntSlot = 1, kBoolSlot = 2;
-inline constexpr UINT kAlphaSlot = 3, kClipSlot = 3, kViewportSlot = 4;
+inline constexpr UINT kAlphaSlot = 3, kBumpSlot = 4;
+inline constexpr UINT kClipSlot = 3, kViewportSlot = 4;
+// c4096 and up, which a program software vertex processing runs reads: one constant buffer has 4096 rows
+inline constexpr UINT kFarFloatSlot = 5;
 
 struct ShaderBindings {
   UINT samplers = 0;
   UINT buffers = 0;
-  // one past the highest float register the program reads, every register when it indexes them by a0 or aL
+  // one past the highest register of each kind the program reads, every register when it indexes them by a0 or aL
   UINT floats = 0;
+  UINT ints = 0;
+  UINT bools = 0;
   // the samplers declared as cubes and as volumes: every other one is 2D
   UINT cubes = 0;
   UINT volumes = 0;
@@ -251,12 +264,14 @@ template <typename Layout, typename Inputs> struct VertexSignature {
   // the setting of each per-instance stream the declaration reads, 0 for any other
   StreamFrequencies instanced_streams{};
   bool clip_planes = false;
+  // whether c[a0.x] reaches software vertex processing's registers
+  bool software = false;
 
   template <typename L, typename I>
   bool
   operator==(const VertexSignature<L, I> &other) const {
     return declaration == other.declaration && pixel_inputs == other.pixel_inputs &&
-           instanced_streams == other.instanced_streams && clip_planes == other.clip_planes;
+           instanced_streams == other.instanced_streams && clip_planes == other.clip_planes && software == other.software;
   }
 };
 using VertexVariant = VertexSignature<const VertexElements &, const PixelInputs &>;
@@ -273,6 +288,7 @@ struct VertexHash {
     for (const UINT setting : variant.instanced_streams)
       state.add(setting);
     state.add(variant.clip_planes);
+    state.add(variant.software);
     return state;
   }
 };
@@ -297,6 +313,7 @@ struct IMTLD3D9VertexShader {
   ) = 0;
   // what fogs the pixels while FOGTABLEMODE is NONE
   virtual FogSource vertex_fog() = 0;
+  virtual bool software() = 0;
   // SetVertexShader holds a private reference so the public count is unchanged (Wine device.c) while the object
   // survives a public Release that leaves it bound (Wine visual.c alphatest_test Releases then draws)
   virtual void incRef() = 0;
@@ -317,22 +334,12 @@ struct IMTLD3D9PixelShader {
   virtual void decRef() = 0;
 };
 
-// Set*Shader must recognise a Mullion shader without calling through its public vtbl (Wine device.c replaces lpVtbl
-// with 0xdeadbeef and still expects SetPixelShader to succeed)
-void register_vertex_shader(IDirect3DVertexShader9 *iface, IMTLD3D9VertexShader *impl);
-void unregister_vertex_shader(IDirect3DVertexShader9 *iface);
-void register_pixel_shader(IDirect3DPixelShader9 *iface, IMTLD3D9PixelShader *impl);
-void unregister_pixel_shader(IDirect3DPixelShader9 *iface);
-
 extern const IID IID_IMTLD3D9VertexShader;
 extern const IID IID_IMTLD3D9PixelShader;
 
 class MTLD3D9VertexShader final : private Object9, public IDirect3DVertexShader9, public IMTLD3D9VertexShader {
 public:
   MTLD3D9VertexShader(IDirect3DDevice9 *device, ShaderCode code, bool counted_device = true);
-  ~MTLD3D9VertexShader() override {
-    unregister_vertex_shader(static_cast<IDirect3DVertexShader9 *>(this));
-  }
 
   // IUnknown
   HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void **object) override;
@@ -342,7 +349,7 @@ public:
     const ULONG previous = public_references();
     const ULONG now = Object9::AddRef();
     if (previous == 0 && now == 1)
-      device_ref_.attach(device_, counted_device_);
+      device_ref_.attach(counted_device_ ? device_ : nullptr, true);
     return now;
   }
   ULONG STDMETHODCALLTYPE Release() override { return Object9::Release(); }
@@ -361,6 +368,7 @@ public:
       const std::vector<D3D11_INPUT_ELEMENT_DESC> &layout, const VertexProgram *&result
   ) override;
   FogSource vertex_fog() override { return vertex_fog_; }
+  bool software() override { return code_.software; }
   // the def instructions the program carries, in the constant register file binding it sets (wined3d applies a
   // shader's def constants when it is bound, so a relative address reads them from the constant buffer it reads)
   void
@@ -378,12 +386,11 @@ public:
         at += 1 + ((token >> 16) & 0x7FFF);
         continue;
       }
-      // shader model 1 counts no length: the opcode's own count is what its instruction carries
-      const UINT length = (token >> 24) & 0xF ? (token >> 24) & 0xF : sm1_instruction_tokens(opcode, code_.minor);
+      const UINT length = instruction_length(tokens, at, count, code_.major);
       if (at + 1 + length > count)
         break;
       if (length >= 5) {
-        const UINT reg = tokens[at + 1] & D3DSP_REGNUM_MASK;
+        const UINT reg = constant_register(tokens[at + 1]);
         if (opcode == kDef) { // c# with the four floats the program carries
           float value[4];
           memcpy(value, &tokens[at + 2], sizeof(value));
@@ -402,17 +409,19 @@ public:
   }
 
 private:
-  // the device that made the shader is held through a private reference (DeviceChildRef), so a shader kept after the
-  // application released its device still has one to answer GetDevice with
+  // a game's shader holds the device that made it, so one kept after the application released its device still has one
+  // to answer GetDevice with
   IDirect3DDevice9 *device_ = nullptr;
   DeviceChildRef device_ref_;
   ShaderCode code_;
-  // false for the device's own passthrough shader: the device holds that object, so it must not count the device
+  // false for a shader the device made for itself. the device holds it, so a reference back would keep both forever
   bool counted_device_ = true;
 
   // a refused variant is kept without a shader. a game draws it every frame, and translating it each time made the
   // frames slow as well as wrong
   std::unordered_map<VertexKey, VertexProgram, VertexHash, std::equal_to<>> variants_;
+  // the last draw's, found again without hashing the key
+  const decltype(variants_)::value_type *recent_ = nullptr;
   VertexProgram translate(
       ID3D11Device *device, const VertexVariant &variant, const std::vector<VertexInput> &inputs,
       const std::vector<D3D11_INPUT_ELEMENT_DESC> &layout
@@ -420,20 +429,19 @@ private:
   DeviceResourceRef resources_{counted_device_ ? device_ : nullptr, this};
 
 public:
-  void discard_device() { variants_.clear(); }
+  void
+  discard_device() {
+    recent_ = nullptr;
+    variants_.clear();
+  }
   FogSource vertex_fog_ = FogSource::None;
 };
 
 class MTLD3D9PixelShader final : private Object9, public IDirect3DPixelShader9, public IMTLD3D9PixelShader {
 public:
   MTLD3D9PixelShader(IDirect3DDevice9 *device, ShaderCode code, bool counted_device = true)
-      : device_(device), device_ref_(device, counted_device),
-        code_(std::move(code)), counted_device_(counted_device) {
-    register_pixel_shader(static_cast<IDirect3DPixelShader9 *>(this), this);
-  }
-  ~MTLD3D9PixelShader() override {
-    unregister_pixel_shader(static_cast<IDirect3DPixelShader9 *>(this));
-  }
+      : device_(device), device_ref_(counted_device ? device : nullptr, true),
+        code_(std::move(code)), counted_device_(counted_device) {}
 
   // IUnknown
   HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void **object) override;
@@ -441,7 +449,7 @@ public:
     const ULONG previous = public_references();
     const ULONG now = Object9::AddRef();
     if (previous == 0 && now == 1)
-      device_ref_.attach(device_, counted_device_);
+      device_ref_.attach(counted_device_ ? device_ : nullptr, true);
     return now;
   }
   ULONG STDMETHODCALLTYPE Release() override { return Object9::Release(); }
@@ -465,17 +473,22 @@ private:
   IDirect3DDevice9 *device_ = nullptr;
   DeviceChildRef device_ref_;
   ShaderCode code_;
-  // false for the device's own passthrough shader: the device holds that object, so it must not count the device
+  // false for a shader the device made for itself. the device holds it, so a reference back would keep both forever
   bool counted_device_ = true;
   // a refused variant is kept without a shader, as a vertex shader's is
   std::unordered_map<PixelVariant, PixelProgram, PixelVariant::Hash> variants_;
+  const decltype(variants_)::value_type *recent_ = nullptr;
   // the stages the program samples: every stage until a translation has read it
   UINT sampled_ = ~0u;
   PixelProgram translate(ID3D11Device *device, const PixelVariant &variant);
   DeviceResourceRef resources_{counted_device_ ? device_ : nullptr, this};
 
 public:
-  void discard_device() { variants_.clear(); }
+  void
+  discard_device() {
+    recent_ = nullptr;
+    variants_.clear();
+  }
 };
 
 } // namespace mullion::d3d9

@@ -18,7 +18,9 @@
 // resolves preserve the ended value in the heap, both when repeated and when recorded in another list.
 // "when a NULL pixel shader is bound to the pipeline, PSInvocations does not increment" (20.4.7). a geometry shader
 // that passes each triangle on, without a pixel shader, runs once per triangle and outputs one: "Number of times a
-// geometry shader was invoked", "Number of primitives output by a geometry shader" (20.4.7).
+// geometry shader was invoked", "Number of primitives output by a geometry shader" (20.4.7). neither it nor the draw
+// without a pixel shader has a depth or stencil test, so nothing rasterizes, and the clipper's counts do not update
+// (16.9.1).
 // "The value of PSInvocations may include or exclude helper pixels for 2x2 stamps" (20.4.7). Each triangle
 // can invoke at most all four lanes of every stamp touching the target, so two such stamp grids bound a quad.
 // "OCCLUSION measures multi-samples (not pixels)"; "If the Pixel Shader outputs depth, then PSInvocations
@@ -315,10 +317,11 @@ main(int argc, char **argv) {
              primitives);
       expect(got.VSInvocations == vertices_per_triangle * primitives, "query %u: VS invocations %llu, want %llu", q,
              got.VSInvocations, vertices_per_triangle * primitives);
-      expect(got.CInvocations == primitives && got.CPrimitives == primitives,
+      const UINT64 shaded_quads = q == NoPixel || q == Geometry ? 0 : quads[q],
+                   clipped = triangles_per_quad * shaded_quads;
+      expect(got.CInvocations == clipped && got.CPrimitives == clipped,
              "query %u: clip invocations %llu, primitives %llu, want %llu", q, got.CInvocations, got.CPrimitives,
-             primitives);
-      const UINT64 shaded_quads = q == NoPixel || q == Geometry ? 0 : quads[q];
+             clipped);
       const UINT stamp_width = 2, stamp_height = 2;
       const UINT64 minimum_pixels = UINT64(width) * height * shaded_quads,
                    maximum_pixels = UINT64((width + stamp_width - 1) / stamp_width) *

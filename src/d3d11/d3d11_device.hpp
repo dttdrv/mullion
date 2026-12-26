@@ -29,7 +29,7 @@ DEFINE_COM_INTERFACE("3a3f085a-d0fe-4324-b0ae-fe04de18571c",
   virtual void WaitUntilGPUIdle() = 0;
   virtual void PrepareFlush() = 0;
   virtual void UnbindResource(ID3D11Resource *pResource) = 0;
-  virtual UINT ReleasedRenderTargets(ID3D11Resource *pResource, bool unbind) = 0;
+  virtual UINT ReleasedViews(ID3D11Resource *pResource, bool unbind) = 0;
   virtual void UnbindReleasedD3D10(mullion::D3D10UnbindKind kind) = 0;
   virtual void Commit() = 0;
   virtual HRESULT WaitEvent(WMT::SharedEvent event, UINT64 value, ID3D12Fence *fence) = 0;
@@ -143,6 +143,8 @@ public:
 
   d3d11_device_mutex mutex;
   bool shares_with_d3d12 = false;
+  // the device has made a resource whose uses by draws and dispatches are recorded (WrappedResourceState)
+  std::atomic<bool> records_uses = false;
 
   // a view of `texture` in `format` that casts it without Metal's format view (Texture::deferFormatView) makes the
   // allocation with it the immediate context moves the texture to at its next operation, before the view's first use

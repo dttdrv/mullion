@@ -195,6 +195,13 @@ struct MullionClearTextureBufferUInt {
   }
 }
 
+[[kernel]] void copy_uint(
+    device const uint &src [[buffer(kCustomBufferArgumentIndex0)]],
+    device uint &dst [[buffer(kCustomBufferArgumentIndex1)]]
+) {
+  dst = src;
+}
+
 [[kernel]] void clear_texture_1d_float(
     texture1d<float, access::read_write> tex [[texture(0)]],
     constant float4& value [[buffer(1)]],
@@ -457,16 +464,14 @@ float3 pq_to_linear(float3 norm) {
   return 10000 * pow(abs(max(pow(norm, 1.0 / PQ_M2) -PQ_C1, 0.0f) / (PQ_C2 - PQ_C3 * pow(abs(norm), 1.0f / PQ_M2))), 1.0f / PQ_M1 );
 }
 
-// See BT.2408 Annex 5
-float EETF(float E, float Lw, float Lb, float Lmax, float Lmin) {
-  float pq_Lb = linear_to_pq(Lb);
-  float pqdiff_LwLb = linear_to_pq(Lw) - pq_Lb;
-  float min_lum = (linear_to_pq(Lmin) - pq_Lb) / pqdiff_LwLb;
-  float max_lum = (linear_to_pq(Lmax) - pq_Lb) / pqdiff_LwLb;
-  E = (E - pq_Lb) / pqdiff_LwLb;
+// BT.2408 Annex 5, with black at 0 for the content and the display, where Lw is at least Lmax
+float EETF(float E, float Lw, float Lmax) {
+  float pq_Lw = linear_to_pq(Lw);
+  float max_lum = linear_to_pq(Lmax) / pq_Lw;
   float KS = 1.5 * max_lum - 0.5;
-  float b = min_lum;
-  if (E >= KS) {
+  E = min(E / pq_Lw, 1.0f);
+  // no knee is left where the display shows all of the content: KS is 1
+  if (E > KS) {
     float T = (E - KS) /  (1 - KS);
     float T_2 = T * T;
     float T_3 = T_2 * T;
@@ -474,8 +479,7 @@ float EETF(float E, float Lw, float Lb, float Lmax, float Lmin) {
         + (T_3 - 2 * T_2 + T) * (1 - KS)
         + (- 2 * T_3 + 3 * T_2) * max_lum;
   }
-  E = E + b * pow(1 - E, 4);
-  return E * pqdiff_LwLb + pq_Lb;
+  return E * pq_Lw;
 }
 
 constant bool present_backbuffer_size_matched [[function_constant(kPresentFCIndex_BackbufferSizeMatched)]];
@@ -537,7 +541,7 @@ float3 to_srgb(float3 linear) {
   if (any(at >= 1))
     output = meta.background;
   float3 output_rgb = output.xyz;
-  if (present_gamma_enabled && !present_hdr_pq && !present_with_hdr_metadata) {
+  if (present_gamma_enabled) {
     output_rgb = float3(
         gamma_lut.sample(gamma_sampler, float2(output_rgb.r, 0.5)).r,
         gamma_lut.sample(gamma_sampler, float2(output_rgb.g, 0.5)).g,
@@ -551,18 +555,10 @@ float3 to_srgb(float3 linear) {
   else if (present_with_hdr_metadata)
     output_rgb = output_rgb * 80; // to nits
   if (present_with_hdr_metadata) {
-    // tone mapping: BT.2408 EETF + maxRGB
-    float max_content_luminance = meta.max_content_luminance;
-    float min_content_luminance = 1; // in case of division by 0
-    float max_display_luminance = meta.max_display_luminance;
-    float min_display_luminance = 0;
-    float3 clamped = clamp(output_rgb, float3(min_content_luminance), float3(max_content_luminance));
-    float3 clamped_pq = linear_to_pq(clamped);
-    float maxRGB = max3(clamped_pq.x, clamped_pq.y, clamped_pq.z);
-    float maxRGB2 = EETF(
-      maxRGB, max_content_luminance, min_content_luminance, max_display_luminance, min_display_luminance
-    );
-    output_rgb = pq_to_linear(maxRGB2) / pq_to_linear(maxRGB) * clamped;
+    // tone mapping: BT.2408 EETF + maxRGB. a nit is below every knee
+    float peak = max(max3(output_rgb.x, output_rgb.y, output_rgb.z), 1.0f);
+    output_rgb *=
+        pq_to_linear(EETF(linear_to_pq(peak), meta.max_content_luminance, meta.max_display_luminance)) / peak;
   }
   output_rgb *= edr_scale;
   if (present_hdr_pq)
@@ -827,9 +823,10 @@ struct linear_texture_desc {
   uint buffer_offset = pos.x * sizeof(packed_d32s8x24) 
                         + pos.y * desc.bytes_per_row;
   if (width > pos.x && height > pos.y) {
-    auto dst = reinterpret_cast<device packed_d32s8x24 *>(buffer + buffer_offset);
-    dst->depth = tex_depth.read(pos).x;
-    dst->stencil = tex_stencil.read(pos).x;
+    // the unused bytes too: the buffer can hold an older texel there
+    *reinterpret_cast<device packed_d32s8x24 *>(buffer + buffer_offset) = {
+      tex_depth.read(pos).x, uchar(tex_stencil.read(pos).x), {0, 0, 0}
+    };
   }
 }
 
@@ -972,6 +969,12 @@ struct MullionClearUintMetadata {
   buffer[meta.offset.x + pos] = meta.value.x;
 }
 
+[[kernel]] void cs_copy_words(
+    device const uint *src [[buffer(0)]], device uint *dst [[buffer(1)]], uint pos [[thread_position_in_grid]]
+) {
+  dst[pos] = src[pos];
+}
+
 [[kernel]] void cs_clear_sparse_tbuffer(
     device uchar *buffer [[buffer(0)]],
     constant SparseTexelClear &meta [[buffer(1)]],
@@ -1082,12 +1085,8 @@ struct IndirectInvocations {
 };
 
 struct PredicatedStatistics {
-  ulong vertices, primitives, threads;
+  ulong vertices, primitives, clipped, threads;
   device const uint *skips;
-};
-
-struct DrawStatisticsSlot {
-  device const PipelineStatisticsResult *count;
 };
 
 // the threads of a query's group (SumStatistics dispatches one group per query): each sums every
@@ -1098,18 +1097,20 @@ constant constexpr uint kStatisticsSumThreads = 256;
                                         constant IndirectInvocations *dispatches [[buffer(1)]],
                                         device ulong *results [[buffer(2)]],
                                         constant PredicatedStatistics *predicated [[buffer(3)]],
-                                        constant DrawStatisticsSlot *draws [[buffer(4)]],
+                                        constant ulong *draws [[buffer(4)]],
                                         uint i [[threadgroup_position_in_grid]],
                                         uint t [[thread_index_in_threadgroup]]) {
   constant PipelineStatisticsSum &sum = sums[i];
   enum { Pixels, Primitives, Clipped, GSInvocations, GSPrimitives, Vertices, Threads, Totals };
   ulong total[Totals] = {};
   for (uint k = sum.first_draw + t; k < sum.first_draw + sum.draw_count; k += kStatisticsSumThreads) {
-    device const PipelineStatisticsResult &count = *draws[k].count;
+    device const PipelineStatisticsResult &count =
+        *reinterpret_cast<device const PipelineStatisticsResult *>(draws[k] & ~1ul);
     total[Pixels] += count.pixels;
     total[Primitives] += count.primitives;
     // a geometry shader's primitives reach the rasterizer in place of its inputs
-    total[Clipped] += count.primitives + count.rasterized - count.gs_inputs;
+    if (!(draws[k] & 1))
+      total[Clipped] += count.primitives + count.rasterized - count.gs_inputs;
     total[GSInvocations] += count.gs_invocations;
     total[GSPrimitives] += count.gs_primitives;
     total[Vertices] += count.vertices;
@@ -1147,8 +1148,8 @@ constant constexpr uint kStatisticsSumThreads = 256;
     result[0] += count.vertices;
     result[1] += count.primitives;
     result[2] += count.vertices;
-    result[5] += count.primitives;
-    result[6] += count.primitives;
+    result[5] += count.clipped;
+    result[6] += count.clipped;
     result[10] += count.threads;
   }
 }

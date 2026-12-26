@@ -999,6 +999,27 @@ MTLD3D12CommandAllocatorImpl::CopyD24(
   return true;
 }
 
+wmtcmd_compute_dispatch *
+MTLD3D12CommandAllocatorImpl::CopyWords(
+    WMT::Buffer src, uint64_t src_offset, WMT::Buffer dst, uint64_t dst_offset, uint64_t words
+) {
+  SimpleCommandContext<MTLD3D12CommandAllocatorImpl> ctx{*this};
+  if (!copy_words_pso_)
+    copy_words_pso_ = ctx.getComputePipeline("cs_copy_words");
+  if (!copy_words_pso_) {
+    exhausted_ = true;
+    return nullptr;
+  }
+  ctx.startComputePass();
+  ctx.setComputePSO(copy_words_pso_, {copy_words_pso_.threadExecutionWidth(), 1, 1});
+  ctx.setComputeBuffer(0, src, src_offset);
+  ctx.setComputeBuffer(1, dst, dst_offset);
+  ctx.dispatch({words, 1, 1});
+  auto dispatch = static_cast<ComputeEncoderData *>(encoder_current)->cmd_tail;
+  ctx.endPass();
+  return reinterpret_cast<wmtcmd_compute_dispatch *>(dispatch);
+}
+
 template <>
 void
 SimpleCommandContext<MTLD3D12CommandAllocatorImpl>::startRenderPass() {

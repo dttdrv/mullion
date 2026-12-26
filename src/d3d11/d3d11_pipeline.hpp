@@ -7,6 +7,12 @@
 #include "d3d11_state_object.hpp"
 #include "util_hash.hpp"
 
+// the tables each draw or dispatch writes to the argument ring once, which Metal may read ahead of a shader
+constexpr uint32_t kImmutableTables =
+    (1u << SM50_BINDING_INDEX_CONSTANT_BUFFER) | (1u << SM50_BINDING_INDEX_ARGUMENT_TABLE) |
+    (1u << SM50_BINDING_INDEX_VERTEX_BUFFER) | (1u << SM50_BINDING_INDEX_CONSTANT_BUFFER2) |
+    (1u << SM50_BINDING_INDEX_ARGUMENT_TABLE2);
+
 struct MTL_GRAPHICS_PIPELINE_DESC {
   ManagedShader VertexShader;
   ManagedShader HullShader;
@@ -224,6 +230,12 @@ struct PipelineTargets {
         .clip_distances = pDesc->ClipDistances,
         .unorm24_depth = pDesc->DepthUnorm24
     };
+    // Metal drops the texture and typed buffer stores of a shader with early tests at more than one sample. they change
+    // nothing without a test, unless samples go later, which an occlusion query would no longer count
+    auto &shader = pDesc->PixelShader->reflection().PixelShader;
+    variant.late_tests = shader.EarlyTests && sample_count > 1 && depth_stencil_format == WMTPixelFormatInvalid &&
+                         !shader.Discards && !coverage_output && !variant.alpha_to_coverage &&
+                         !(~variant.sample_mask & ((1ull << sample_count) - 1));
     adjust(variant);
     PixelShader =
         pDesc->PixelShader->get_pixel_shader(variant, {rtv_formats, num_rtvs}, pDesc->BlendState, pDesc->PixelSamplerEmulations);

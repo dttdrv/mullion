@@ -1425,7 +1425,7 @@ struct wmtcmd_render_draw_indexed {
   enum WMTPrimitiveType primitive_type;
   enum WMTIndexType index_type;
   uint64_t index_count;
-  obj_handle_t index_buffer;
+  obj_handle_t index_buffer; // none under Metal 4: index_buffer_offset is the GPU address
   uint64_t index_buffer_offset;
   uint32_t instance_count;
   int32_t base_vertex;
@@ -1438,8 +1438,9 @@ struct wmtcmd_render_draw_indexed_indirect {
   struct WMTMemoryPointer next;
   enum WMTPrimitiveType primitive_type;
   enum WMTIndexType index_type;
-  obj_handle_t index_buffer;
+  obj_handle_t index_buffer; // none under Metal 4: index_buffer_offset is the GPU address
   uint64_t index_buffer_offset;
+  uint64_t index_buffer_length; // of the bytes at a GPU address
   obj_handle_t indirect_args_buffer;
   uint64_t indirect_args_offset;
 };
@@ -2077,6 +2078,9 @@ WINEMETAL_API bool MetalLayer_setColorSpace(obj_handle_t layer, enum WMTColorSpa
 
 WINEMETAL_API uint32_t WMTGetSecondaryDisplayId();
 
+// the display of Wine's `\\.\DISPLAY<number>`; 0 for none
+WINEMETAL_API uint32_t WMTGetDisplayId(uint32_t number);
+
 struct WMTDisplayDescription {
   float red_primaries[2];
   float blue_primaries[2];
@@ -2090,6 +2094,9 @@ struct WMTDisplayDescription {
 };
 
 WINEMETAL_API void WMTGetDisplayDescription(uint32_t display_id, struct WMTDisplayDescription *desc);
+
+// another number once a display, its mode or its color profile has changed
+WINEMETAL_API uint64_t WMTGetDisplayGeneration();
 
 // how a screen refreshes: the one most of a view's window is on (NSWindow.screen), or with no view, or a window on no
 // screen yet, the display `display_id` names on the way in. on the way out display_id is the display read, 0 where
@@ -2115,8 +2122,6 @@ struct WMTEDRValue {
   float maximum_edr_color_component_value;
   float maximum_potential_edr_color_component_value;
 };
-
-WINEMETAL_API void MetalLayer_getEDRValue(obj_handle_t layer, struct WMTEDRValue *value);
 
 enum WMTDataType : uint16_t {
   WMTDataTypeNone = 0,
@@ -2713,7 +2718,7 @@ WINEMETAL_API void WMTFlightRecord(const void *site, uint64_t a, uint64_t b, uin
 WINEMETAL_API void WMTFlightDump(const char *reason);
 
 // what a presenter's frames did on screen, in host seconds (CACurrentMediaTime): the number of the last frame shown
-// (frames count from 1) and when it was, when counting began, and the time the statistics were read
+// (frames count from 1) and when it was, when the first was, and the time the statistics were read
 struct WMTPresentStatistics {
   uint64_t shown;
   double shown_time, since, now;

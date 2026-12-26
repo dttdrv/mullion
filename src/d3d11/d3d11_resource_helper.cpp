@@ -224,8 +224,9 @@ CreateMTLTextureDescriptorInternal(
   }
 
   auto shared_flag = D3D11_RESOURCE_MISC_SHARED | D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX;
-  // 10Level9 ID3D11Device::CreateTexture2D excludes shared RGBA8 textures below feature level 10_0.
-  if ((MiscFlags & shared_flag) == shared_flag ||
+  // 10Level9 ID3D11Device::CreateTexture2D excludes shared RGBA8 textures below feature level 10_0. Windows refuses a
+  // shared dynamic texture (Wine's test_shared_resource)
+  if ((MiscFlags & shared_flag) == shared_flag || ((MiscFlags & shared_flag) && Usage == D3D11_USAGE_DYNAMIC) ||
       ((MiscFlags & D3D11_RESOURCE_MISC_SHARED_NTHANDLE) && !(MiscFlags & shared_flag)) ||
       ((MiscFlags & shared_flag) && pDevice->GetFeatureLevel() < D3D_FEATURE_LEVEL_10_0 &&
        (Format == DXGI_FORMAT_R8G8B8A8_UNORM || Format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB)))

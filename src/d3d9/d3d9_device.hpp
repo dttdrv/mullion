@@ -129,6 +129,7 @@ public:
       reset_targets_->previous_ = &target.next_;
     reset_targets_ = &target;
   }
+  void touch_texture(IMTLD3D9Texture *texture) override;
   void unbind_buffer(IMTLD3D9Buffer *buffer) override {
     if (!buffer)
       return;
@@ -144,7 +145,7 @@ public:
   HRESULT display_mode(D3DDISPLAYMODE *mode);
   // what the implicit chain was made with
   const D3DPRESENT_PARAMETERS &present_parameters() const { return present_; }
-  IDirect3DSwapChain9 *swap_chain_at(UINT index);
+  MTLD3D9SwapChain *swap_chain_at(UINT index);
   HRESULT display_mode_at(UINT swap_chain, D3DDISPLAYMODE *mode);
 
   // the device's own
@@ -276,7 +277,7 @@ public:
   HRESULT read_front_buffer(IDXGISwapChain1 *chain, D3DFORMAT format, IDirect3DSurface9 *destination);
 
   // managed resources stay in Metal memory for the life of the device, so there is nothing to give back
-  HRESULT STDMETHODCALLTYPE EvictManagedResources() override { return D3D_OK; }
+  HRESULT STDMETHODCALLTYPE EvictManagedResources() override;
   HRESULT STDMETHODCALLTYPE SetCursorProperties(UINT XHotSpot, UINT YHotSpot,
                                                 IDirect3DSurface9 *cursor_bitmap) override;
   void STDMETHODCALLTYPE SetCursorPosition(int X, int Y, DWORD Flags) override;
@@ -284,8 +285,8 @@ public:
   HRESULT STDMETHODCALLTYPE CreateAdditionalSwapChain(D3DPRESENT_PARAMETERS *pPresentationParameters,
                                                       IDirect3DSwapChain9 **pSwapChain) override;
   HRESULT STDMETHODCALLTYPE SetDialogBoxMode(WINBOOL bEnableDialogs) override { return D3DERR_INVALIDCALL; }
-  void STDMETHODCALLTYPE SetGammaRamp(UINT swapchain_idx, DWORD flags, const D3DGAMMARAMP *ramp) override {}
-  void STDMETHODCALLTYPE GetGammaRamp(UINT iSwapChain, D3DGAMMARAMP *pRamp) override {}
+  void STDMETHODCALLTYPE SetGammaRamp(UINT swap_chain, DWORD flags, const D3DGAMMARAMP *ramp) override;
+  void STDMETHODCALLTYPE GetGammaRamp(UINT swap_chain, D3DGAMMARAMP *ramp) override;
   HRESULT STDMETHODCALLTYPE CreateTexture(UINT Width, UINT Height, UINT Levels, DWORD Usage, D3DFORMAT Format,
                                           D3DPOOL Pool, IDirect3DTexture9 **ppTexture, HANDLE *pSharedHandle) override;
   HRESULT STDMETHODCALLTYPE CreateVolumeTexture(UINT Width, UINT Height, UINT Depth, UINT Levels, DWORD Usage,
@@ -406,16 +407,14 @@ public:
   HRESULT STDMETHODCALLTYPE GetCurrentTexturePalette(UINT *PaletteNumber) override;
   HRESULT STDMETHODCALLTYPE SetScissorRect(const RECT *rect) override;
   HRESULT STDMETHODCALLTYPE GetScissorRect(RECT *pRect) override;
-  HRESULT STDMETHODCALLTYPE SetSoftwareVertexProcessing(WINBOOL bSoftware) override {
-    // MIXED devices accept the switch (Wine device.c CREATE_DEVICE_MIXED_ONLY); HW/SW-only refuse it.
-    if (!(behavior_flags_ & D3DCREATE_MIXED_VERTEXPROCESSING))
-      return D3DERR_INVALIDCALL;
-    software_vertex_processing_ = bSoftware ? TRUE : FALSE;
+  HRESULT STDMETHODCALLTYPE SetSoftwareVertexProcessing(WINBOOL software) override;
+  WINBOOL STDMETHODCALLTYPE GetSoftwareVertexProcessing() override { return software_vertex_processing_; }
+  // the value is kept and nothing is tessellated: the caps have no D3DDEVCAPS_NPATCHES
+  HRESULT STDMETHODCALLTYPE SetNPatchMode(float segments) override {
+    npatch_segments_ = segments;
     return D3D_OK;
   }
-  WINBOOL STDMETHODCALLTYPE GetSoftwareVertexProcessing() override { return software_vertex_processing_; }
-  HRESULT STDMETHODCALLTYPE SetNPatchMode(float nSegments) override { return D3DERR_INVALIDCALL; }
-  float STDMETHODCALLTYPE GetNPatchMode() override { return 0.0f; }
+  float STDMETHODCALLTYPE GetNPatchMode() override { return npatch_segments_; }
   HRESULT STDMETHODCALLTYPE DrawPrimitive(D3DPRIMITIVETYPE type, UINT start_vertex, UINT primitive_count) override;
   HRESULT STDMETHODCALLTYPE DrawIndexedPrimitive(
       D3DPRIMITIVETYPE type, INT base_vertex, UINT min_vertex, UINT vertex_count, UINT start_index,
@@ -558,6 +557,9 @@ public:
     if (max_latency > 30)
       return D3DERR_INVALIDCALL;
     max_frame_latency_ = max_latency ? max_latency : 3;
+    // a lost device takes it with its next backend
+    if (d3d11_device_)
+      apply_frame_latency();
     return S_OK;
   }
 
@@ -629,8 +631,10 @@ private:
   class On12;
   HRESULT query_on12(void **out);
   HRESULT create_backend();
+  void apply_frame_latency();
   friend class MTLD3D9SwapChain;
   friend class MTLD3D9Surface;
+  friend class MTLD3D9StateBlock;
   HRESULT create_chain(D3DPRESENT_PARAMETERS &parameters, IDirect3DSwapChain9 **additional = nullptr);
   // the device once its chain is the present parameters': the state is lost, the viewport and the scissor rectangle are
   // the whole of the new frame, a chain with an automatic depth-stencil surface gets one of the new size, and the
@@ -667,9 +671,11 @@ private:
   HRESULT device_surface(IDirect3DSurface9 *surface, bool depth_stencil, IMTLD3D9Surface **out);
   // the render target view of the level and slice a surface is, and the scaled copy StretchRect draws into it
   // (d3d9_device_transfer.cpp)
-  HRESULT surface_render_view(IMTLD3D9Surface *surface, ID3D11RenderTargetView **view);
+  ID3D11RenderTargetView *surface_render_view(IMTLD3D9Surface *surface);
   HRESULT stretch_blit(IMTLD3D9Surface *source, const D3D11_BOX &source_box, IMTLD3D9Surface *target,
                        const RECT &destination, bool linear);
+  HRESULT stretch_yuv(IDirect3DSurface9 *source, const RECT &src, IDirect3DSurface9 *destination, const RECT &dst,
+                      bool linear);
   HRESULT ensure_blit_objects();
   void release_blit_objects();
   HRESULT read_surface(ID3D11Texture2D *source, UINT subresource, IDirect3DSurface9 *destination,
@@ -696,6 +702,11 @@ private:
   }
   DWORD behavior_flags_ = 0;
   WINBOOL software_vertex_processing_ = FALSE;
+  static constexpr DWORD kSoftwareProcessing = D3DCREATE_SOFTWARE_VERTEXPROCESSING | D3DCREATE_MIXED_VERTEXPROCESSING;
+  // the GPU processes the vertices all the same. what the mode gives a program is its larger register files
+  bool processes_in_software() const {
+    return software_vertex_processing_ || (behavior_flags_ & D3DCREATE_SOFTWARE_VERTEXPROCESSING);
+  }
   // Fullscreen focus-loss: DEVICELOST while another window is foreground; DEVICENOTRESET once focus returns until Reset.
   enum class Cooperative { Ok, Lost, NotReset };
   Cooperative cooperative_ = Cooperative::Ok;
@@ -730,6 +741,7 @@ private:
   using Palette = std::array<PALETTEENTRY, UINT8_MAX + 1>;
   std::map<UINT16, Palette> palettes_;
   UINT16 current_palette_ = 0;
+  float npatch_segments_ = 0.0f;
 
   // the factory the device makes its chain through: a Reset that recreates the device makes a new chain, since a DXGI
   // chain belongs to the device that made it
@@ -764,9 +776,7 @@ private:
   // own and has none, so binding it is not counted in the slot
   IMTLD3D9Surface *render_target_objects_[kMaxRenderTargets]{};
   ComPtr<ID3D11RenderTargetView> render_target_views_[kMaxRenderTargets];
-  // each target's sRGB view, which a draw under D3DRS_SRGBWRITEENABLE writes through, and the view it was made of
-  ComPtr<ID3D11RenderTargetView> srgb_target_views_[kMaxRenderTargets];
-  ComPtr<ID3D11RenderTargetView> srgb_target_sources_[kMaxRenderTargets];
+  // the sRGB view of a target, which a draw under D3DRS_SRGBWRITEENABLE writes through
   ID3D11RenderTargetView *srgb_target_view(UINT at);
   UINT render_target_count_ = 0;
   // whether the targets were last bound through their sRGB views: Metal keeps a render pass's attachments, so binding
@@ -796,10 +806,10 @@ private:
 
   // the state a draw reads: the FVF or the declaration, the streams a declaration names and the indices
   DWORD fvf_ = 0;
-  // Neither pointer is a counted reference: SetVertexDeclaration must not change the application's refcount (Wine's
-  // device test checks it), and GetVertexDeclaration is what AddRefs. SetFVF's declarations are the device's cache.
+  // held through a private reference: SetVertexDeclaration must not change the application's refcount (Wine's device
+  // test checks it), and a declaration released while it is set still draws (Wine visual.c test_color_vertex)
   IDirect3DVertexDeclaration9 *declaration_ = nullptr;
-  IMTLD3D9VertexDeclaration *declaration_inputs_ = nullptr;
+  Rc<IMTLD3D9VertexDeclaration> declaration_inputs_;
   // SetFVF's declarations, one per format for the device's lifetime, as D3D9 keeps them: the application's counts on
   // them are its own (they can fall to zero while the device still holds the format), and the cache frees them.
   std::map<DWORD, MTLD3D9VertexDeclaration *> fvf_declarations_;
@@ -813,6 +823,8 @@ private:
   };
   StreamSlot streams_[kMaxStreams];
   UINT dirty_streams_ = 0;
+  // read by the buffers' locks (Buffer9Storage)
+  std::atomic<UINT> draws_ = 0;
   HRESULT upload_open_buffers();
   void bind_streams();
   // stream zero of one draw: what vertex_ring_ was last given
@@ -827,10 +839,13 @@ private:
   // SetTexture holds a private reference: the application's public count is unchanged (Wine's test_refcount)
   IDirect3DBaseTexture9 *textures_[kTotalTextureStages]{};
   IMTLD3D9Texture *texture_sources_[kTotalTextureStages]{};
-  // the slots whose texture a pixel shader of model 2.0 and above comparison-samples, a bit each
+  // the slots whose texture is comparison-sampled, a bit each
   UINT depth_textures_ = 0;
   // the slots whose texture has levels of the device's making under the game's one (D3DUSAGE_AUTOGENMIPMAP), a bit each
   UINT generated_textures_ = 0;
+  // the slots whose sampler asks for FETCH4 of a texture that has it
+  UINT fetch4_textures_ = 0;
+  void update_fetch4(UINT slot);
   void generate_levels();
   void clear_texture(UINT slot);
   static constexpr UINT kPixelTextures = (1u << kTextureStages) - 1;
@@ -838,6 +853,10 @@ private:
   // the slots a program's draw has to bind again, and those where D3D11 may still hold a texture and sampler
   UINT dirty_textures_ = kAllTextures;
   UINT bound_textures_ = 0;
+  // the slots whose texture is a target of the draw too. they stay dirty, since each draw changes what the next samples
+  UINT attached_textures_ = 0;
+  bool attached(IMTLD3D9Texture &texture) const;
+  void mark_attached_written();
   // the slots bound to a blank view, for want of a texture, and that view's colour and dimension
   UINT blank_textures_ = 0;
   UINT blank_whites_ = 0;
@@ -852,24 +871,33 @@ private:
   TextureStageState9 texture_stages_[kMaxBlendStages];
   StreamFrequencies stream_freq_{};
   // the shaders a game made and set, and the constants it set for them: D3D9's tables are 256 float4s, 16 int4s and
-  // 16 bools for a vertex shader, and the same for a pixel shader (IDirect3DDevice9::Set*ShaderConstant*)
+  // 16 bools for a vertex shader, and the same for a pixel shader (IDirect3DDevice9::Set*ShaderConstant*). a device with
+  // software vertex processing has more for a vertex shader
   // D3D9 SetVertexShader/SetPixelShader do not AddRef publicly (Wine device.c); they hold a private reference so a
   // bound shader survives a public Release (Wine visual.c alphatest_test).
   IDirect3DVertexShader9 *vertex_shader_ = nullptr;
   IDirect3DPixelShader9 *pixel_shader_ = nullptr;
   Rc<IMTLD3D9VertexShader> bound_vertex_;
   Rc<IMTLD3D9PixelShader> bound_pixel_;
+  // the vertex shader a draw runs. one that needs software vertex processing fails the first draw without it, and the
+  // fixed function makes the ones after (Wine visual.c test_mvp_software_vertex_shaders)
+  IMTLD3D9VertexShader *drawn_vertex_ = nullptr;
+  bool refused_vertex_ = false;
+  void select_vertex_shader();
   void clear_bound_shaders() {
     vertex_shader_ = nullptr;
     bound_vertex_ = nullptr;
+    select_vertex_shader();
     pixel_shader_ = nullptr;
     bound_pixel_ = nullptr;
   }
-  ShaderConstants vertex_constants_, pixel_constants_;
+  ShaderConstants vertex_constants_{(behavior_flags_ & kSoftwareProcessing) != 0}, pixel_constants_;
 
   // what a pixel program with D3D9's alpha test and fog reads (register b3: c0 = ALPHAREF, c1 = fog
   // start/end/density, c2 = fog colour)
   ConstantBlock ps_alpha_constants_;
+  // the BumpEnvState a ps_1.x bump instruction reads (register b4)
+  ConstantBlock ps_bump_constants_;
   // the viewport a transformed (POSITIONT) vertex shader maps its screen-space position through (d3d9_shader_translator.cpp)
   ConstantBlock vs_viewport_;
   // the user clip planes, in clip space, a vertex program translated with them reads (register b3)
@@ -947,6 +975,8 @@ private:
   static bool topology_count(D3DPRIMITIVETYPE type, UINT primitive_count, UINT &count);
   // the triangle list a D3DPT_TRIANGLEFAN draw is expanded into, in index_ring_ (D3D11 has no fan topology)
   HRESULT bind_fan_triangle_list(const void *indices, UINT index_size, UINT start_index, UINT primitive_count);
+  static bool needs_wide_strip(D3DPRIMITIVETYPE type, UINT index_size, UINT min_vertex, UINT vertex_count);
+  HRESULT bind_wide_strip(const uint16_t *indices, UINT count);
   // whether a primitive count is within D3DCAPS9::MaxPrimitiveCount
   bool primitive_count_fits(UINT primitive_count) const;
   HRESULT upload_up_vertices(const void *data, UINT first, UINT count, UINT stride);

@@ -52,6 +52,7 @@ struct UnorderedAccessViewInfo {
   shader::common::ScalerDataType scaler_type;
   shader::common::ResourceType resource_type;
   bool read = false;
+  bool loaded = false; // read by other than an atomic
   bool written = false;
   bool global_coherent = false;
   bool rasterizer_order = false;
@@ -329,9 +330,13 @@ void store_at_vec4_array_masked(
   context ctx, llvm::ArrayType *array_type, llvm::Value *array, pvalue index, pvalue maybe_vec4, uint32_t mask
 );
 
+// where in the pixel a position is, which Metal gives at the center alone: the sample of the index, or the centroid of
+// the coverage, that the function's argument `place_at` has
+enum class PositionPlace { center, sample, centroid };
+
 IREffect init_input_reg(
   uint32_t with_fnarg_at, uint32_t to_reg, uint32_t mask,
-  bool fix_w_component = false, uint32_t sample_index_at = ~0u
+  bool fix_w_component = false, PositionPlace place = PositionPlace::center, uint32_t place_at = ~0u
 );
 
 IREffect init_input_reg_with_interpolation(
@@ -557,6 +562,8 @@ public:
   // dispatch comes in parts (MTL_SHADER_REFLECTION::GroupsWorkTogether), each part's groups numbered from the
   // stage-in grid's origin
   bool groups_work_together = false;
+  // one of them whose loop also has a group barrier (MTL_SHADER_REFLECTION::GroupsStateAcrossBarrier)
+  bool groups_meet_in_loop = false;
   // a shader with 64-bit atomics on resources that take locks, which wait for the threadgroups that hold them: its
   // dispatch comes in parts too (MTL_SHADER_REFLECTION::DeviceAtomics64), but where each is a `native_extreme`
   // (device_atomics64_native) on a GPU that has those
@@ -751,8 +758,8 @@ std::vector<std::unique_ptr<BasicBlock>> read_control_flow(
 
 uint32_t next_pow2(uint32_t x);
 
-// the payload a hull shader's object threadgroup leaves: with `groups`, with the groups of workloads too
-size_t estimate_payload_size(SM50ShaderInternal *pHullStage, float factor, uint32_t patch_per_group, bool groups = false);
+// the payload a hull shader's object threadgroup leaves, at most
+size_t estimate_payload_size(SM50ShaderInternal *pHullStage, float factor, uint32_t patch_per_group);
 // what stream output adds to a tessellated draw's payload (tessellation_payload_type): the object threadgroup's group
 // and a qword a stream
 constexpr size_t stream_output_payload_size = sizeof(uint32_t) * 9;
@@ -775,24 +782,15 @@ bool tessellation_geometry(SM50_SHADER_COMPILATION_ARGUMENT_DATA *pArgs);
 std::pair<uint32_t, uint32_t>
 mesh_threadgroups_per_workload(SM50ShaderInternal *pHullStage, SM50_SHADER_COMPILATION_ARGUMENT_DATA *pArgs, uint32_t factor_int);
 
-// the most vertices and primitives of a group of workloads that one mesh threadgroup takes (tessellation_group_size),
-// or 0 where each workload takes its own (air_tessellation.metal's tess_output)
-uint32_t tessellation_group_limit(
-    SM50ShaderInternal *pHullStage, SM50_SHADER_COMPILATION_ARGUMENT_DATA *pArgs, uint32_t factor_int
-);
+// whether each mesh threadgroup makes a part of a patch from the patch's factors (air_tessellation.metal's tess_part),
+// not a workload the object stage wrote
+bool tessellation_parts(SM50ShaderInternal *pHullStage, SM50_SHADER_COMPILATION_ARGUMENT_DATA *pArgs, uint32_t factor_int);
 
-// whether a pipeline's patches whose factors all have the same points are drawn from the device's templates, whose
-// meshlets have at most these vertices and triangles (air_tessellation.metal's tess_template)
-constexpr uint32_t tessellation_template_vertices = 128, tessellation_template_primitives = 256;
-bool tessellation_templates(
-    SM50ShaderInternal *pHullStage, SM50_SHADER_COMPILATION_ARGUMENT_DATA *pArgs, uint32_t factor_int
-);
-
-// the payload's fields where stream output keeps its own (tessellation_payload_type's `so`): there are no groups then
+// the payload's fields where stream output keeps its own (tessellation_payload_type's `so`): there are no parts then
 enum { kTessellationPayloadGroup = 6, kTessellationPayloadBefore = 7 };
 llvm::StructType *tessellation_payload_type(
     SM50ShaderInternal *pHullStage, uint32_t factor_int, air::AirType &types, llvm::LLVMContext &context,
-    uint32_t group_limit = 0, bool so = false
+    bool parts = false, bool so = false
 );
 
 // a geometry shader that passes each primitive the tessellator makes on as the domain shader outputs it, for stream
@@ -882,8 +880,7 @@ void setup_immediate_constant_buffer(
 );
 
 llvm::Error convert_null_geometry_shader(
-  const SM50ShaderInternal *pVertexStage, const char *name, llvm::LLVMContext &context, llvm::Module &module,
-  bool direct
+  const char *name, llvm::LLVMContext &context, llvm::Module &module, uint32_t payload_size
 );
 llvm::Error convert_pass_through_geometry_shader(
   const SM50ShaderInternal *pVertexStage, const char *name, llvm::LLVMContext &context, llvm::Module &module,

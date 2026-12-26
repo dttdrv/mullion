@@ -47,6 +47,7 @@
 #include "transforms/lower_16bit_texread.hpp"
 #include "transforms/merge_sample_branches.hpp"
 #include "transforms/merge_minmax_branches.hpp"
+#include "transforms/order_texture_atomics.hpp"
 #include "transforms/simdgroup_implicit_membarrier.hpp"
 #include "transforms/hoist_loads.hpp"
 
@@ -230,7 +231,7 @@ MeshRegisterVaryings(const MDNode *Node, StringRef Kind, std::set<uint64_t> &Ind
 // read_dxil), and so Metal contracts none of them. what nothing of that depends on may: in each vertex and mesh
 // function, an operation the front end left free (it has afn, as every one that was not precise does) on which no
 // output but a register varying (dxbc::varying_name) and no branch depends gets contract, reassoc and arcp, as a
-// pixel shader's operations have. what the position depends on stays as written, so any two shaders that compute it
+// DXIL pixel shader's operations have. what the position depends on stays as written, so any two shaders that compute it
 // the same way still give the same: a value it takes from memory that the function also writes could depend on
 // anything, so such a function stays as it is. object and kernel functions, a later stage's inputs, stay as written.
 // MULLION_AIRCONV_SKIP=position-contraction keeps every operation of those stages as written
@@ -471,6 +472,7 @@ runOptimizationPasses(llvm::Module &M, llvm::raw_ostream &Error) {
     };
     GlobalCleanupPM.addPass(AdaptiveEarlyCSEPass());
     GlobalCleanupPM.addPass(ADCEPass());
+    GlobalCleanupPM.addPass(llvm::air::OrderTextureAtomicsPass());
     // loads move ahead of what uses them, at most 32 registers of values ahead: more, and Metal's compiler spills them
     if (!skip || !strstr(skip, "hoist-loads"))
       GlobalCleanupPM.addPass(llvm::air::HoistLoadsPass(32));

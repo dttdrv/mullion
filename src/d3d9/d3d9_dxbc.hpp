@@ -128,13 +128,13 @@ inline std::vector<DWORD> src_input(
   );
 }
 
-// the resource (texture) and sampler a sampling instruction reads: a program's own registers, named by number. both are
-// read with their components in order, as a compiler writes them
-inline std::vector<DWORD> src_resource(UINT reg) {
+// the resource (texture) and sampler a sampling instruction reads: a program's own registers, named by number. the
+// texel's components are read through the resource's swizzle
+inline std::vector<DWORD> src_resource(UINT reg, DWORD swizzle = 0xE4) {
   return {detail::operand_token(
               D3D10_SB_OPERAND_TYPE_RESOURCE,
               ENCODE_D3D10_SB_OPERAND_4_COMPONENT_SELECTION_MODE(D3D10_SB_OPERAND_4_COMPONENT_SWIZZLE_MODE) |
-                  detail::swizzle_bits(0xE4),
+                  detail::swizzle_bits(swizzle),
               D3D10_SB_OPERAND_INDEX_1D
           ),
           reg};
@@ -145,6 +145,17 @@ inline std::vector<DWORD> src_sampler(UINT reg) {
               D3D10_SB_OPERAND_TYPE_SAMPLER,
               ENCODE_D3D10_SB_OPERAND_4_COMPONENT_SELECTION_MODE(D3D10_SB_OPERAND_4_COMPONENT_SWIZZLE_MODE) |
                   detail::swizzle_bits(0xE4),
+              D3D10_SB_OPERAND_INDEX_1D
+          ),
+          reg};
+}
+
+// the sampler of a gather, which names the one channel it reads
+inline std::vector<DWORD> src_gather_sampler(UINT reg, UINT channel) {
+  return {detail::operand_token(
+              D3D10_SB_OPERAND_TYPE_SAMPLER,
+              ENCODE_D3D10_SB_OPERAND_4_COMPONENT_SELECTION_MODE(D3D10_SB_OPERAND_4_COMPONENT_SELECT_1_MODE) |
+                  ENCODE_D3D10_SB_OPERAND_4_COMPONENT_SELECT_1(channel),
               D3D10_SB_OPERAND_INDEX_1D
           ),
           reg};
@@ -391,23 +402,43 @@ public:
   UINT buffer_mask() const { return buffer_mask_; }
 
   // a texture sample: the texels the resource holds at the coordinate, read through the sampler
-  void sample(const std::vector<DWORD> &dest, const std::vector<DWORD> &coord, UINT resource, UINT sampler) {
-    instruction(D3D10_SB_OPCODE_SAMPLE, false, {dest, coord, src_resource(resource), src_sampler(sampler)});
+  void sample(
+      const std::vector<DWORD> &dest, const std::vector<DWORD> &coord, UINT resource, UINT sampler, DWORD swizzle = 0xE4
+  ) {
+    instruction(D3D10_SB_OPCODE_SAMPLE, false, {dest, coord, src_resource(resource, swizzle), src_sampler(sampler)});
+  }
+  // one channel of the four texels around the coordinate
+  void gather4(
+      const std::vector<DWORD> &dest, const std::vector<DWORD> &coord, UINT resource, UINT sampler, UINT channel,
+      DWORD swizzle
+  ) {
+    instruction(
+        D3D10_1_SB_OPCODE_GATHER4, false,
+        {dest, coord, src_resource(resource, swizzle), src_gather_sampler(sampler, channel)}
+    );
+  }
+  // the size of a texel of the top level, in coordinates
+  void texel_size(const std::vector<DWORD> &dest, UINT resource) {
+    const auto start = program_.size();
+    instruction(D3D10_SB_OPCODE_RESINFO, false, {dest, src_immediate_int(0), src_resource(resource)});
+    program_[start] |= ENCODE_D3D10_SB_RESINFO_INSTRUCTION_RETURN_TYPE(D3D10_SB_RESINFO_INSTRUCTION_RETURN_RCPFLOAT);
   }
   // texldl: the texels at an explicit level of detail (Microsoft Learn, texldl)
   void sample_l(
       const std::vector<DWORD> &dest, const std::vector<DWORD> &coord, UINT resource, UINT sampler,
-      const std::vector<DWORD> &lod
+      const std::vector<DWORD> &lod, DWORD swizzle
   ) {
-    instruction(D3D10_SB_OPCODE_SAMPLE_L, false, {dest, coord, src_resource(resource), src_sampler(sampler), lod});
+    instruction(
+        D3D10_SB_OPCODE_SAMPLE_L, false, {dest, coord, src_resource(resource, swizzle), src_sampler(sampler), lod}
+    );
   }
   // texldd: the texels at an explicit gradient (Microsoft Learn, texldd)
   void sample_d(
       const std::vector<DWORD> &dest, const std::vector<DWORD> &coord, UINT resource, UINT sampler,
-      const std::vector<DWORD> &ddx, const std::vector<DWORD> &ddy
+      const std::vector<DWORD> &ddx, const std::vector<DWORD> &ddy, DWORD swizzle
   ) {
     instruction(
-        D3D10_SB_OPCODE_SAMPLE_D, false, {dest, coord, src_resource(resource), src_sampler(sampler), ddx, ddy}
+        D3D10_SB_OPCODE_SAMPLE_D, false, {dest, coord, src_resource(resource, swizzle), src_sampler(sampler), ddx, ddy}
     );
   }
 
@@ -486,17 +517,23 @@ public:
       program_.insert(program_.end(), operand.begin(), operand.end());
     program_[start] = ENCODE_D3D10_SB_OPCODE_TYPE(opcode) |
                       ENCODE_D3D10_SB_TOKENIZED_INSTRUCTION_LENGTH((DWORD)(program_.size() - start)) |
-                      ENCODE_D3D10_SB_INSTRUCTION_SATURATE(saturate);
+                      ENCODE_D3D10_SB_INSTRUCTION_SATURATE(saturate) |
+                      // factors stay in the order written: rcp(0) * 0 * 2 is 0, and (rcp(0) * 2) * 0 is NaN
+                      ENCODE_D3D11_SB_INSTRUCTION_PRECISE_VALUES(opcode == D3D10_SB_OPCODE_MUL ? 0xF : 0);
   }
 
   // the container: the two signatures, then the program and its ret
   std::vector<DWORD> container() const {
     // buffer references become known while emitting the body. declarations precede its first instruction.
-    const auto words = 2 + buffers_.size() + program_.size() + 1;
+    const auto words = 2 + 1 + buffers_.size() + program_.size() + 1;
     std::vector<DWORD> shex;
     shex.reserve(words);
     shex.push_back(ENCODE_D3D10_SB_TOKENIZED_PROGRAM_VERSION_TOKEN((UINT)stage_, 5, 0));
     shex.push_back((DWORD)words);
+    // as HLSL's compiler declares unless it is told /Gis. a position is still computed as written (airconv's UseFastMath)
+    shex.push_back(ENCODE_D3D10_SB_OPCODE_TYPE(D3D10_SB_OPCODE_DCL_GLOBAL_FLAGS) |
+                   ENCODE_D3D10_SB_TOKENIZED_INSTRUCTION_LENGTH(1) |
+                   ENCODE_D3D10_SB_GLOBAL_FLAGS(D3D10_SB_GLOBAL_FLAG_REFACTORING_ALLOWED));
     shex.insert(shex.end(), buffers_.begin(), buffers_.end());
     shex.insert(shex.end(), program_.begin(), program_.end());
     shex.push_back(ENCODE_D3D10_SB_OPCODE_TYPE(D3D10_SB_OPCODE_RET) |

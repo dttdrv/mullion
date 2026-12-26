@@ -153,6 +153,7 @@ public:
   }
   llvm::Value *LoadOperandIndex(const IndexByIndexableTempComponent &SrcOpIndex);
   llvm::Value *LoadOperandIndex(const IndexByTempComponent &SrcOpIndex);
+  llvm::Value *LoadOperandIndex(const IndexByOutputControlPointId &SrcOpIndex);
 
   llvm::Value *
   LoadOperandIndex(const OperandIndex &SrcOpIndex) {
@@ -297,6 +298,8 @@ public:
         air.CreateBarrier(SupportsNonExecutionBarrier() ? MemFlags::None : mem_flag);
     } else if (sync.tgsm_execution_barrier) {
       air.CreateBarrier(mem_flag);
+    } else if (sync.tgsm_memory_barrier && SupportsNonExecutionBarrier()) {
+      air.CreateAtomicFence(mem_flag, ThreadScope::Threadgroup);
     }
   }
 
@@ -660,10 +663,10 @@ public:
       const TextureResourceHandle &Tex, llvm::Value *Address, llvm::Value *ArrayIndex, llvm::Value *Level,
       llvm::Value *Residency
   );
-  // `Used`: the components the caller takes of the texel
+  // `Used`: the components the caller takes of the texel. `Feedback`: whether it takes the residency
   std::pair<llvm::Value *, llvm::Value *> ReadTexel(
       const TextureResourceHandle &Tex, llvm::Value *Address, llvm::Value *ArrayIndex, llvm::Value *SampleIndex,
-      llvm::Value *Level, mask_t Used = kMaskAll
+      llvm::Value *Level, bool Feedback, mask_t Used = kMaskAll
   );
   void WriteTexel(
       const TextureResourceHandle &Tex, llvm::Value *Address, llvm::Value *ArrayIndex, llvm::Value *Value
@@ -821,33 +824,38 @@ public:
   bool IsCubeSample(const TextureResourceHandle &Tex);
 
 
-  // `Domain`: quad, triangle or isoline. `Capacity`: the workloads `DataPtr` has room for. `GroupsPtr`: where
-  // groups of workloads of at most `GroupLimit` vertices begin (null and 0: no groups). `TessFactors`: the inside's,
+  // `Domain`: quad, triangle or isoline. `Capacity`: the workloads `DataPtr` has room for. `TessFactors`: the inside's,
   // then the edges'; an isoline's density, then its detail
   void HullGenerateWorkload(
       const char *Domain, llvm::Value *PatchIndex, llvm::Value *CountPtr, llvm::Value *DataPtr, uint32_t Capacity,
-      llvm::Value *GroupsPtr, uint32_t GroupLimit, TessellatorPartitioning Partitioning,
+      TessellatorPartitioning Partitioning, llvm::ArrayRef<llvm::Value *> TessFactors
+  );
+  // writes a patch's record and returns the mesh threadgroups that make it, each a part (air_tessellation.metal's
+  // tess_record). `Templates`: the device's tessellation templates (SM50_BINDING_INDEX_TESSELLATION_TEMPLATES)
+  llvm::Value *HullWritePatch(
+      const char *Domain, llvm::Value *RecordPtr, TessellatorOutputPrimitive Primitive, TessellatorPartitioning Partitioning,
       llvm::ArrayRef<llvm::Value *> TessFactors, llvm::Value *Templates
   );
 
-  // a mesh threadgroup's group of workloads, `First` to `End`: its vertex `ThreadIndex`'s domain location, whether
-  // the group has it, and whether every thread of the SIMD group has one; and its primitives, which all its threads
-  // make together, `Lane` being each one's
-  // `Templates`: the device's tessellation templates (SM50_BINDING_INDEX_TESSELLATION_TEMPLATES), or null
-  llvm::Value *
-  DomainGetGroupLayout(llvm::Value *First, llvm::Value *End, llvm::Value *Lane, llvm::Value *DataPtr, llvm::Value *Templates);
-  std::tuple<llvm::Value *, llvm::Value *, llvm::Value *> DomainGetGroupLocation(
-      llvm::Value *First, llvm::Value *End, llvm::Value *ThreadIndex, llvm::Value *Layout, llvm::Value *DataPtr,
-      llvm::Value *Templates
+  // part `Index` of the patch whose record is at `RecordPtr`, kept in `PartPtr`, kPartWords words of the thread's:
+  // returns its vertices. `Domain`: a patch's sides, or 2 for an isoline's
+  static constexpr uint32_t kPartWords = 23;
+  llvm::Value *DomainTakePart(
+      llvm::Value *RecordPtr, uint32_t Domain, llvm::Value *Index, TessellatorOutputPrimitive Primitive,
+      llvm::Value *Templates, llvm::Value *PartPtr
   );
+  // the domain location of the part's vertex `VertexIndex`
+  llvm::Value *
+  DomainGetPartPoint(llvm::Value *PartPtr, uint32_t Domain, llvm::Value *VertexIndex, llvm::Value *Templates);
   // what a mesh threadgroup keeps of each vertex for its primitives (air_tessellation.metal's tess_kept), in threadgroup
   // memory, each null where the domain shader has no such output
   struct DomainKept {
     llvm::Value *Behind, *Layers, *Viewports;
   };
-  void DomainGenerateGroup(
-      llvm::Value *First, llvm::Value *End, llvm::Value *DataPtr, TessellatorOutputPrimitive Primitive,
-      const DomainKept &Kept, llvm::Value *Lane, llvm::Value *Templates
+  // the part's primitives, which all its threads make together, `Lane` being each one's
+  void DomainGeneratePart(
+      llvm::Value *PartPtr, uint32_t Domain, TessellatorOutputPrimitive Primitive, const DomainKept &Kept,
+      llvm::Value *Lane, llvm::Value *Templates, llvm::Value *PatchId
   );
 
   llvm::Value *DomainGetPatchIndex(llvm::Value *WorkloadIndex, llvm::Value *DataPtr);

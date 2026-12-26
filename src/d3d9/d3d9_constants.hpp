@@ -3,7 +3,6 @@
 #pragma once
 #include "d3d9_common.hpp"
 #include <algorithm>
-#include <array>
 #include <bit>
 #include <vector>
 
@@ -17,8 +16,26 @@ HRESULT update_constants(
 );
 
 // the registers of one type a Set*ShaderConstant* call writes and a stage's program reads
-template <typename T, UINT Registers, UINT Width> class ConstantTable {
+template <typename T, UINT Width> class ConstantTable {
 public:
+  explicit ConstantTable(UINT registers) : values_(size_t(registers) * Width) {}
+
+  UINT
+  registers() const {
+    return UINT(values_.size() / Width);
+  }
+
+  bool
+  holds(UINT start, UINT count) const {
+    return count <= registers() && start <= registers() - count;
+  }
+
+  // one past the last register that is not zero, at most
+  UINT
+  written() const {
+    return written_;
+  }
+
   const T *
   read(UINT start) const {
     return &values_[size_t(start) * Width];
@@ -33,12 +50,18 @@ public:
       return;
     memcpy(registers, data, bytes);
     current_ = std::min(current_, start);
+    // a state block restores the whole table, most of it registers no one wrote
+    const auto zero = [](T value) { return value == T{}; };
+    UINT end = start + count;
+    while (end > written_ && std::all_of(read(end - 1), read(end - 1) + Width, zero))
+      end--;
+    written_ = std::max(written_, end);
   }
 
   void
   reset() {
-    values_.fill(T{});
-    current_ = 0;
+    std::ranges::fill(values_, T{});
+    current_ = written_ = 0;
   }
 
   void
@@ -55,7 +78,7 @@ public:
     // each discard takes a slice the size of the buffer, even for a shader that reads one row
     constexpr UINT stride = Width * sizeof(T);
     if (registers > capacity_) {
-      const UINT capacity = std::min(Registers, std::bit_ceil(registers));
+      const UINT capacity = std::min(this->registers(), std::bit_ceil(registers));
       ComPtr<ID3D11Buffer> next;
       HRESULT hr = update_constants(device, context, next, values_.data(), capacity * stride, capacity * stride);
       if (FAILED(hr))
@@ -76,19 +99,28 @@ public:
   }
 
 private:
-  std::array<T, size_t(Registers) * Width> values_{};
+  std::vector<T> values_;
   ComPtr<ID3D11Buffer> buffer_;
   UINT capacity_ = 0;
   // how many registers from the first the buffer holds as the table has them
   UINT current_ = 0;
+  UINT written_ = 0;
 };
 
 inline constexpr UINT kFloatConstants = 256, kIntConstants = 16, kBoolConstants = 16;
 
+// and those of a vertex shader under software vertex processing (Microsoft Learn, "vs_2_sw")
+inline constexpr UINT kSoftwareFloatConstants = 8192, kSoftwareIntConstants = 2048, kSoftwareBoolConstants = 2048;
+
 struct ShaderConstants {
-  ConstantTable<float, kFloatConstants, 4> floats;
-  ConstantTable<int32_t, kIntConstants, 4> ints;
-  ConstantTable<WINBOOL, kBoolConstants, 1> bools;
+  explicit ShaderConstants(bool software = false)
+      : floats(software ? kSoftwareFloatConstants : kFloatConstants),
+        ints(software ? kSoftwareIntConstants : kIntConstants),
+        bools(software ? kSoftwareBoolConstants : kBoolConstants) {}
+
+  ConstantTable<float, 4> floats;
+  ConstantTable<int32_t, 4> ints;
+  ConstantTable<WINBOOL, 1> bools;
 
   void
   reset() {

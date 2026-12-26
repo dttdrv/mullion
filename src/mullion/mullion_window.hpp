@@ -5,7 +5,6 @@
 #include "winemetal.h"
 #include <algorithm>
 #include <chrono>
-#include <cmath>
 #include <cstring>
 #include <windows.h>
 
@@ -121,13 +120,6 @@ private:
   bool read_ = false;
   std::chrono::steady_clock::time_point read_at_{};
 };
-
-inline uint32_t
-occludedPresentIntervalMs(double refresh_rate_hz) {
-  if (!(refresh_rate_hz >= 1.0 && refresh_rate_hz <= 1000.0))
-    return 16;
-  return std::clamp<uint32_t>(static_cast<uint32_t>(std::lround(1000.0 / refresh_rate_hz)), 1u, 100u);
-}
 
 inline bool
 isWindowOccluded(WMT::Object view, bool minimized) {

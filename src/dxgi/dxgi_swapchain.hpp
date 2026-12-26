@@ -13,7 +13,6 @@
 #include "mullion_pacing.hpp"
 #include "mullion_presenter.hpp"
 #include "mullion_window.hpp"
-#include "util_cpu_fence.hpp"
 #include "util_env.hpp"
 #include "util_hotpatch.h"
 #include "util_string.hpp"
@@ -24,13 +23,12 @@
 
 namespace mullion {
 
-inline WMTColorSpace ConvertColorSpace(DXGI_COLOR_SPACE_TYPE color_space,
-                                       bool hdr) {
+inline WMTColorSpace ConvertColorSpace(DXGI_COLOR_SPACE_TYPE color_space) {
   switch (color_space) {
   case DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709:
     return WMTColorSpaceSRGB;
   case DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709:
-    return hdr ? WMTColorSpaceHDR_scRGB : WMTColorSpaceSRGBLinear;
+    return WMTColorSpaceHDR_scRGB;
   case DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020:
     return WMTColorSpaceHDR_PQ;
   case DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P2020:
@@ -128,7 +126,7 @@ public:
 
   ~SwapChain() {
     if (!fullscreen_desc_.Windowed)
-      static_cast<MTLDXGIOutput *>(target_.ptr())->SetFullscreen(false);
+      static_cast<MTLDXGIOutput *>(target_.ptr())->SetFullscreen(this, false);
     WMT::ReleaseMetalView(native_view_);
   }
 
@@ -300,7 +298,7 @@ public:
     }
     std::lock_guard<mullion::mutex> lock(mutex_);
     fullscreen_desc_.Windowed = FALSE;
-    static_cast<MTLDXGIOutput *>(output.ptr())->SetFullscreen(true);
+    static_cast<MTLDXGIOutput *>(output.ptr())->SetFullscreen(this, true);
     monitor_ = desc.Monitor;
     target_ = std::move(output);
     return S_OK;
@@ -321,7 +319,7 @@ public:
     auto monitor = wsi::getWindowMonitor(hWnd);
     std::lock_guard<mullion::mutex> lock(mutex_);
     fullscreen_desc_.Windowed = TRUE;
-    static_cast<MTLDXGIOutput *>(target_.ptr())->SetFullscreen(false);
+    static_cast<MTLDXGIOutput *>(target_.ptr())->SetFullscreen(this, false);
     target_ = nullptr;
     monitor_ = monitor;
     presenter->changeGammaRamp(nullptr);
@@ -499,6 +497,13 @@ public:
            double(mode.refreshRate.denominator);
   }
 
+  HRESULT ShownFrames(DXGI_FRAME_STATISTICS *stats) {
+    // any thread asks: the presenting one has the screen_ read
+    WindowScreen screen;
+    screen.follow(hWnd, native_view_);
+    return presenter->frameStatistics(stats, screen.modeRate(ModeRefreshRate()));
+  }
+
   // a sync interval's duration of the display mode's refreshes, or a frame rate
   // limit's, as the screen shows it (PacingRate, PaceToScreen,
   // PaceLimitToScreen). frames drawn through GDI wait for it on the CPU
@@ -526,8 +531,6 @@ public:
     frame_latency = waitable ? FrameLatency::WaitableDefault : FrameLatency::Default;
     if (waitable || internal_pacing)
       latency_ = new FrameLatency(waitable);
-    if (waitable && !internal_pacing)
-      frame_latency_fence_ = std::make_unique<CpuFence>();
   }
 
   // Present and Present1 validate the same way in both APIs
@@ -543,23 +546,32 @@ public:
     return S_OK;
   }
 
-  // a frame's duration, once a frame. a sync interval is of the display mode's refreshes, shown on the screen's; a
-  // frame rate limit's frames, at least one a sync interval, are too
+  // the rate a sync interval counts in: the display mode's refreshes, or a frame rate limit
   double
-  VsyncDuration(UINT SyncInterval, bool occluded) {
-    if (!SyncInterval && !preferred_max_frame_rate && !occluded)
-      return 0;
+  IntervalRate() {
     // Wine can change the emulated mode without changing the host display
-    if (screen_.follow(hWnd, native_view_) && (!preferred_max_frame_rate || !screen_.rate()))
+    if (screen_.follow(hWnd, native_view_) && !preferred_max_frame_rate)
       reported_refresh_rate_ = ModeRefreshRate();
-    return preferred_max_frame_rate
-               ? PacedDuration(std::max(SyncInterval, 1u) * 1.0 / preferred_max_frame_rate, true)
-               : PacedDuration(SyncInterval / screen_.modeRate(reported_refresh_rate_), false);
+    return preferred_max_frame_rate ? preferred_max_frame_rate : screen_.modeRate(reported_refresh_rate_);
   }
 
-  uint32_t
-  OccludedWaitMs() {
-    return occludedPresentIntervalMs(screen_.rate() > 0 ? screen_.rate() : reported_refresh_rate_);
+  // a frame's duration, once a frame, as the screen shows it. a limit's frames are at least one interval
+  double
+  VsyncDuration(UINT SyncInterval) {
+    if (!SyncInterval && !preferred_max_frame_rate)
+      return 0;
+    return PacedDuration(std::max(SyncInterval, 1u) / IntervalRate(), preferred_max_frame_rate);
+  }
+
+  // a covered window's frame takes no drawable, so nothing else holds it: it is given its interval here, at least one,
+  // from the end of the last one's
+  void
+  WaitOccluded(UINT SyncInterval) {
+    using namespace std::chrono;
+    const auto now = steady_clock::now();
+    const duration<double> interval(std::max(SyncInterval, 1u) / IntervalRate());
+    occluded_until_ = std::max(now, occluded_until_ + duration_cast<steady_clock::duration>(interval));
+    waitWindowVisible(hWnd, native_view_, ceil<milliseconds>(occluded_until_ - now).count());
   }
 
   void
@@ -620,10 +632,7 @@ public:
     if (desc_.SwapEffect < DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL &&
         fullscreen_desc_.Windowed)
       return DXGI_ERROR_INVALID_CALL;
-    auto rate = ModeRefreshRate();
-    if (!rate)
-      return DXGI_ERROR_FRAME_STATISTICS_DISJOINT;
-    return presenter->frameStatistics(stats, rate);
+    return ShownFrames(stats);
   };
 
   HRESULT
@@ -792,10 +801,16 @@ public:
       DXGI_COLOR_SPACE_TYPE ColorSpace, UINT *pColorSpaceSupport) override {
     if (!pColorSpaceSupport)
       return FAIL(E_INVALIDARG);
-    *pColorSpaceSupport = CGColorSpace_checkColorSpaceSupported(
-                              ConvertColorSpace(ColorSpace, false))
-                              ? DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT
-                              : 0;
+    const auto space = ConvertColorSpace(ColorSpace);
+    // a floating-point buffer holds scRGB alone, and only it does (Microsoft
+    // Learn, Use DirectX with Advanced Color). a window without a layer is
+    // drawn through GDI, which shows sRGB
+    const bool scrgb = desc_.Format == DXGI_FORMAT_R16G16B16A16_FLOAT;
+    const bool shown = scrgb == (space == WMTColorSpaceHDR_scRGB) &&
+                       (scrgb || space == WMTColorSpaceSRGB || !hWnd || layer_weak_) &&
+                       CGColorSpace_checkColorSpaceSupported(space);
+    *pColorSpaceSupport =
+        shown ? DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT : 0;
     return S_OK;
   };
 
@@ -805,10 +820,9 @@ public:
     CheckColorSpaceSupport(ColorSpace, &support);
     if (!(support & DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT))
       return FAIL(E_INVALIDARG);
-    auto target_color_space = ConvertColorSpace(ColorSpace, LayerSupportEDR());
-    if (presenter->changeLayerColorSpace(target_color_space))
-      LayerChanged();
     colorspace_ = ColorSpace;
+    if (presenter->changeLayerColorSpace(LayerColorSpace()))
+      LayerChanged();
     return S_OK;
   }
 
@@ -833,11 +847,15 @@ public:
   // the layer's properties changed under the frames already queued
   virtual void LayerChanged() = 0;
 
-  bool LayerSupportEDR() {
-    WMTEDRValue edr_value;
-    MetalLayer_getEDRValue(layer_weak_, &edr_value);
-    return edr_value.maximum_potential_edr_color_component_value > 1.0f;
-  };
+  // the color space set, or the format's own after a resize to a format that
+  // does not hold it
+  WMTColorSpace LayerColorSpace() const {
+    if (desc_.Format == DXGI_FORMAT_R16G16B16A16_FLOAT)
+      return WMTColorSpaceHDR_scRGB;
+    return colorspace_ == DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709
+               ? WMTColorSpaceSRGB
+               : ConvertColorSpace(colorspace_);
+  }
 
 protected:
   Com<Device> device_;
@@ -854,7 +872,6 @@ protected:
   SwapChainSettings settings_;
   DXGI_SWAP_CHAIN_FULLSCREEN_DESC fullscreen_desc_;
   Rc<FrameLatency> latency_;
-  std::unique_ptr<CpuFence> frame_latency_fence_;
   WMT::Object native_view_;
   WindowFollower follower_;
   WMT::MetalLayer layer_weak_;
@@ -869,6 +886,7 @@ protected:
   // the screen the window is on, which frames are paced on
   WindowScreen screen_;
   double paced_[2]{};
+  std::chrono::steady_clock::time_point occluded_until_{};
   int preferred_max_frame_rate = 0;
   bool handle_alt_tab_;
   ModeSetGuard modeset_guard_;

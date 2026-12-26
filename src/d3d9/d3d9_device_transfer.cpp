@@ -90,6 +90,40 @@ shared_texels(const Desc &source, const Desc &destination) {
   return box;
 }
 
+// UpdateTexture copies a source's dirty regions alone, each scaled to the level
+template <typename Copy>
+void
+for_each_dirty_part(const IMTLD3D9Texture &source, UINT face, UINT level, const D3D11_BOX &shared, Copy copy) {
+  for (const auto &region : source.dirty_regions().regions) {
+    if (region.face != face)
+      continue;
+    const D3D11_BOX part = level_region(source.d3d9_format(), region.box, level, shared);
+    if (part.left < part.right && part.top < part.bottom && part.front < part.back)
+      copy(part);
+  }
+}
+
+D3DLOCKED_RECT
+rows_at(D3DFORMAT format, D3DLOCKED_RECT rows, const D3D11_BOX &part) {
+  return {rows.Pitch, static_cast<char *>(rows.pBits) + lock_offset(format, rows.Pitch, part.left, part.top)};
+}
+
+// BT.601 at video range (Microsoft Learn, "Recommended 8-Bit YUV Formats for Video Rendering"), in its integer form
+void
+yuv_to_rgb(D3DFORMAT format, UINT width, UINT height, const D3DLOCKED_RECT &from, const D3D11_MAPPED_SUBRESOURCE &to) {
+  const UINT luma = format == D3DFMT_UYVY, chroma = 1 - luma;
+  const auto byte = [](int value) { return uint32_t(std::clamp(value >> 8, 0, 255)); };
+  for (UINT y = 0; y < height; ++y) {
+    const auto *source = static_cast<const BYTE *>(from.pBits) + size_t(y) * from.Pitch;
+    auto *target = reinterpret_cast<uint32_t *>(static_cast<BYTE *>(to.pData) + size_t(y) * to.RowPitch);
+    for (UINT x = 0; x < width; ++x) {
+      const BYTE *pair = source + size_t(x / 2) * 4;
+      const int c = 298 * (pair[(x & 1) * 2 + luma] - 16) + 128, d = pair[chroma] - 128, e = pair[chroma + 2] - 128;
+      target[x] = 0xFF000000 | byte(c + 409 * e) << 16 | byte(c - 100 * d - 208 * e) << 8 | byte(c + 516 * d);
+    }
+  }
+}
+
 bool
 overlaps(const RECT &a, const RECT &b) {
   return a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom;
@@ -99,8 +133,11 @@ overlaps(const RECT &a, const RECT &b) {
 
 // The render target view of one surface: the level and slice of its texture the surface is, which is how a surface of a
 // cube face or a mip is drawn into at its own size. A format with no render target view has none.
-HRESULT
-MTLD3D9Device::surface_render_view(IMTLD3D9Surface *surface, ID3D11RenderTargetView **view) {
+ID3D11RenderTargetView *
+MTLD3D9Device::surface_render_view(IMTLD3D9Surface *surface) {
+  auto &view = surface->views().target;
+  if (view)
+    return view.Get();
   D3D11_TEXTURE2D_DESC texture_desc{};
   surface->texture()->GetDesc(&texture_desc);
   D3D11_RENDER_TARGET_VIEW_DESC view_desc{};
@@ -122,9 +159,8 @@ MTLD3D9Device::surface_render_view(IMTLD3D9Surface *surface, ID3D11RenderTargetV
     view_desc.Texture2DArray.FirstArraySlice = surface->array_slice();
     view_desc.Texture2DArray.ArraySize = 1;
   }
-  if (FAILED(d3d11_device_->CreateRenderTargetView(surface->texture(), &view_desc, view)))
-    return D3DERR_INVALIDCALL;
-  return S_OK;
+  d3d11_device_->CreateRenderTargetView(surface->texture(), &view_desc, &view);
+  return view.Get();
 }
 
 HRESULT
@@ -165,15 +201,29 @@ MTLD3D9Device::ColorFill(IDirect3DSurface9 *surface, const RECT *rect, D3DCOLOR 
     return S_OK;
   }
 
-  ComPtr<ID3D11RenderTargetView> view;
-  if (FAILED(surface_render_view(ours.Get(), &view))) {
+  if (packed_yuv(desc.Format)) {
+    // the colour's red, green and blue are Y, U and V (Wine visual.c yuv_layout_test)
+    const RECT part{LONG(box.left), LONG(box.top), LONG(box.right), LONG(box.bottom)};
+    D3DLOCKED_RECT locked{};
+    if (FAILED(surface->LockRect(&locked, &part, 0)))
+      return D3DERR_INVALIDCALL;
+    const uint32_t y = (colour >> 16) & 0xFF, u = (colour >> 8) & 0xFF, v = colour & 0xFF;
+    const uint32_t pair = desc.Format == D3DFMT_YUY2 ? y | u << 8 | y << 16 | v << 24 : u | y << 8 | v << 16 | y << 24;
+    for (UINT row = 0; row < box.bottom - box.top; ++row)
+      std::fill_n(reinterpret_cast<uint32_t *>(static_cast<BYTE *>(locked.pBits) + size_t(row) * locked.Pitch),
+                  (box.right - box.left + 1) / 2, pair);
+    return surface->UnlockRect();
+  }
+
+  ID3D11RenderTargetView *view = surface_render_view(ours.Get());
+  if (!view) {
     ERR_ONCE("D3D9: this surface's format takes no render target view, so ColorFill cannot fill it.");
     return D3DERR_INVALIDCALL;
   }
   ours->invalidate_readback();
   const float rgba[4] = {channel(colour, 16), channel(colour, 8), channel(colour, 0), channel(colour, 24)};
   if (!rect) {
-    context_->ClearRenderTargetView(view.Get(), rgba);
+    context_->ClearRenderTargetView(view, rgba);
     return S_OK;
   }
   // a part of the surface is a clear of part of the view, which the 11.1 context has
@@ -183,7 +233,7 @@ MTLD3D9Device::ColorFill(IDirect3DSurface9 *surface, const RECT *rect, D3DCOLOR 
     return D3DERR_INVALIDCALL;
   }
   const D3D11_RECT region{(LONG)box.left, (LONG)box.top, (LONG)box.right, (LONG)box.bottom};
-  context1_->ClearView(view.Get(), rgba, &region, 1);
+  context1_->ClearView(view, rgba, &region, 1);
   return S_OK;
 }
 
@@ -285,6 +335,8 @@ MTLD3D9Device::blit_scratch(UINT width, UINT height, DXGI_FORMAT format, D3D11_U
     desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
   else
     desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+  if (usage == D3D11_USAGE_DYNAMIC)
+    desc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
   if (FAILED(d3d11_device_->CreateTexture2D(&desc, nullptr, &blit_scratch_)))
     return nullptr;
   return blit_scratch_.Get();
@@ -307,8 +359,8 @@ MTLD3D9Device::stretch_blit(IMTLD3D9Surface *source, const D3D11_BOX &box, IMTLD
   const UINT source_sub = source->subresource();
   const UINT target_sub = target->subresource();
 
-  ComPtr<ID3D11RenderTargetView> target_view;
-  if (FAILED(surface_render_view(target, &target_view))) {
+  ID3D11RenderTargetView *target_view = surface_render_view(target);
+  if (!target_view) {
     ERR_ONCE("D3D9: StretchRect's destination takes no render target view, so a scaled copy cannot be drawn into it.");
     return D3DERR_INVALIDCALL;
   }
@@ -375,9 +427,8 @@ MTLD3D9Device::stretch_blit(IMTLD3D9Surface *source, const D3D11_BOX &box, IMTLD
   const D3D11_VIEWPORT viewport{(float)destination.left, (float)destination.top,
                                 (float)(destination.right - destination.left),
                                 (float)(destination.bottom - destination.top), 0.0f, 1.0f};
-  ID3D11RenderTargetView *views[1] = {target_view.Get()};
   state_.render().invalidate();
-  context_->OMSetRenderTargets(1, views, nullptr);
+  context_->OMSetRenderTargets(1, &target_view, nullptr);
   context_->OMSetBlendState(blit_blend_.Get(), nullptr, 0xFFFFFFFF);
   context_->OMSetDepthStencilState(blit_depth_.Get(), 0);
   context_->RSSetState(blit_raster_.Get());
@@ -402,6 +453,45 @@ MTLD3D9Device::stretch_blit(IMTLD3D9Surface *source, const D3D11_BOX &box, IMTLD
   return S_OK;
 }
 
+// a packed YUV source: its bytes go to a surface of its own format as they are, and to any other as RGB
+HRESULT
+MTLD3D9Device::stretch_yuv(IDirect3DSurface9 *source, const RECT &src, IDirect3DSurface9 *destination, const RECT &dst,
+                           bool linear) {
+  D3DSURFACE_DESC from{}, to{};
+  source->GetDesc(&from);
+  destination->GetDesc(&to);
+  if (source == destination || (packed_yuv(to.Format) && to.Format != from.Format))
+    return D3DERR_INVALIDCALL;
+  const UINT width = src.right - src.left, height = src.bottom - src.top;
+  D3DLOCKED_RECT read{};
+  if (FAILED(source->LockRect(&read, &src, D3DLOCK_READONLY)))
+    return D3DERR_INVALIDCALL;
+  if (to.Format == from.Format) {
+    D3DLOCKED_RECT written{};
+    HRESULT hr = destination->LockRect(&written, &dst, 0);
+    if (SUCCEEDED(hr)) {
+      copy_texture_rows(from.Format, width, height, written, read);
+      hr = destination->UnlockRect();
+    }
+    source->UnlockRect();
+    return hr;
+  }
+  ComPtr<ID3D11Texture2D> frame = blit_scratch(width, height, DXGI_FORMAT_B8G8R8A8_UNORM, D3D11_USAGE_DYNAMIC);
+  D3D11_MAPPED_SUBRESOURCE mapped{};
+  const bool made = frame && SUCCEEDED(context_->Map(frame.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped));
+  if (made) {
+    yuv_to_rgb(from.Format, width, height, read, mapped);
+    context_->Unmap(frame.Get(), 0);
+  }
+  source->UnlockRect();
+  ComPtr<IMTLD3D9Surface> target;
+  if (!made || FAILED(device_surface(destination, false, &target)))
+    return D3DERR_INVALIDCALL;
+  target->invalidate_readback();
+  MTLD3D9Surface rgb(this, frame, D3DFMT_A8R8G8B8, D3DPOOL_DEFAULT, false, context_);
+  return stretch_blit(&rgb, D3D11_BOX{0, 0, 0, width, height, 1}, target.Get(), dst, linear);
+}
+
 HRESULT
 MTLD3D9Device::StretchRect(IDirect3DSurface9 *src_surface, const RECT *src_rect, IDirect3DSurface9 *dst_surface,
                            const RECT *dst_rect, D3DTEXTUREFILTERTYPE filter) {
@@ -423,6 +513,12 @@ MTLD3D9Device::StretchRect(IDirect3DSurface9 *src_surface, const RECT *src_rect,
       FAILED(device_surface(dst_surface, dst_depth, &target)))
     return D3DERR_INVALIDCALL;
 
+  const auto whole_rect = [](const RECT *rect, const D3DSURFACE_DESC &desc) {
+    return !rect ||
+           (rect->left == 0 && rect->top == 0 && rect->right == (LONG)desc.Width && rect->bottom == (LONG)desc.Height);
+  };
+  const bool whole = whole_rect(src_rect, src_desc) && whole_rect(dst_rect, dst_desc);
+
   // a depth-stencil surface is not a render target: it is copied to another of the same format and size, or a
   // multisampled one resolves into a single-sample one, and no rectangle is a part of it (Microsoft Learn,
   // IDirect3DDevice9::StretchRect: a depth-stencil surface supports only these, and Wine visual.c depth_blit_test and
@@ -431,12 +527,7 @@ MTLD3D9Device::StretchRect(IDirect3DSurface9 *src_surface, const RECT *src_rect,
     if (!src_depth || !dst_depth || src_desc.Format != dst_desc.Format || src_desc.Width != dst_desc.Width ||
         src_desc.Height != dst_desc.Height)
       return D3DERR_INVALIDCALL;
-    const auto whole_rect = [](const RECT *rect, UINT width, UINT height) {
-      return !rect ||
-             (rect->left == 0 && rect->top == 0 && rect->right == (LONG)width && rect->bottom == (LONG)height);
-    };
-    if (!whole_rect(src_rect, src_desc.Width, src_desc.Height) ||
-        !whole_rect(dst_rect, dst_desc.Width, dst_desc.Height))
+    if (!whole)
       return D3DERR_INVALIDCALL;
     D3D11_TEXTURE2D_DESC source_texture{}, target_texture{};
     source->texture()->GetDesc(&source_texture);
@@ -447,6 +538,7 @@ MTLD3D9Device::StretchRect(IDirect3DSurface9 *src_surface, const RECT *src_rect,
     const UINT target_sub = target->subresource();
     if (source->texture() == target->texture() && source_sub == target_sub)
       return D3DERR_INVALIDCALL;
+    target->invalidate_readback();
     if (source_texture.SampleDesc.Count > 1)
       context_->ResolveSubresource(
           target->texture(), target_sub, source->texture(), source_sub, to_dxgi_depth_format(src_desc.Format)
@@ -473,6 +565,9 @@ MTLD3D9Device::StretchRect(IDirect3DSurface9 *src_surface, const RECT *src_rect,
   if (scaled && (block_size(src_desc.Format) || block_size(dst_desc.Format)))
     return D3DERR_INVALIDCALL;
 
+  if (packed_yuv(src_desc.Format) || packed_yuv(dst_desc.Format))
+    return stretch_yuv(src_surface, src, dst_surface, dst, filter == D3DTEXF_LINEAR);
+
   const UINT source_sub = source->subresource();
   const UINT target_sub = target->subresource();
   const D3D11_BOX source_box{UINT(src.left), UINT(src.top), 0, UINT(src.right), UINT(src.bottom), 1};
@@ -490,7 +585,7 @@ MTLD3D9Device::StretchRect(IDirect3DSurface9 *src_surface, const RECT *src_rect,
     // the whole of a surface resolves in place; a rectangle of one resolves into a texture of the source's size and
     // is copied from there, since a resolve takes no rectangle. A scaled copy is the blit, which resolves the source
     // itself (Wine visual.c test_multisample_stretch_rect stretches a 128 by 128 multisampled surface into 64 by 64)
-    if (!src_rect && !dst_rect) {
+    if (whole) {
       context_->ResolveSubresource(target->texture(), target_sub, source->texture(), source_sub, source_texture.Format);
       return S_OK;
     }
@@ -511,8 +606,8 @@ MTLD3D9Device::StretchRect(IDirect3DSurface9 *src_surface, const RECT *src_rect,
 
 // A system-memory texture's levels copied into a default-pool texture's, which is D3D9's UpdateTexture (Wine
 // device.c test_update_texture_pool: only SYSTEMMEM → DEFAULT succeeds). The source's top levels larger than the
-// destination are skipped (wined3d_device_update_texture's src_skip_levels), and the levels both have are copied, each
-// as shared_texels has it. A cube copies its six faces level by level; a volume locks each level and uploads into the
+// destination are skipped (wined3d_device_update_texture's src_skip_levels), and of the levels both have the regions
+// changed since the last copy are copied, each as shared_texels has it. A cube copies its six faces level by level; a volume locks each level and uploads into the
 // default-pool resource.
 HRESULT
 MTLD3D9Device::UpdateTexture(IDirect3DBaseTexture9 *source, IDirect3DBaseTexture9 *destination) {
@@ -573,12 +668,18 @@ MTLD3D9Device::UpdateTexture(IDirect3DBaseTexture9 *source, IDirect3DBaseTexture
         locked = packed_rows(source_desc.Format, source_desc.Width, locked);
         D3DLOCKED_RECT dest_locked{};
         if (SUCCEEDED(destination_cube->LockRect((D3DCUBEMAP_FACES)face, level, &dest_locked, nullptr, 0))) {
-          copy_texture_rows(source_desc.Format, box.right, box.bottom,
-                            packed_rows(destination_desc.Format, destination_desc.Width, dest_locked), locked);
+          dest_locked = packed_rows(destination_desc.Format, destination_desc.Width, dest_locked);
+          for_each_dirty_part(*source_ours.Get(), face, level + skip, box, [&](const D3D11_BOX &part) {
+            copy_texture_rows(source_desc.Format, part.right - part.left, part.bottom - part.top,
+                              rows_at(destination_desc.Format, dest_locked, part),
+                              rows_at(source_desc.Format, locked, part));
+          });
           destination_cube->UnlockRect((D3DCUBEMAP_FACES)face, level);
         } else if (target && !(destination_desc.Usage & D3DUSAGE_DYNAMIC)) {
-          context_->UpdateSubresource(target, D3D11CalcSubresource(level, face, resource.MipLevels), &box, locked.pBits,
-                                      (UINT)locked.Pitch, 0);
+          for_each_dirty_part(*source_ours.Get(), face, level + skip, box, [&](const D3D11_BOX &part) {
+            context_->UpdateSubresource(target, D3D11CalcSubresource(level, face, resource.MipLevels), &part,
+                                        rows_at(source_desc.Format, locked, part).pBits, (UINT)locked.Pitch, 0);
+          });
         } else {
           source_cube->UnlockRect((D3DCUBEMAP_FACES)face, level + skip);
           return D3DERR_INVALIDCALL;
@@ -586,6 +687,7 @@ MTLD3D9Device::UpdateTexture(IDirect3DBaseTexture9 *source, IDirect3DBaseTexture
         source_cube->UnlockRect((D3DCUBEMAP_FACES)face, level + skip);
       }
     }
+    source_ours->clear_dirty_regions();
     destination_ours->sampling_changed();
     return S_OK;
   }
@@ -635,20 +737,26 @@ MTLD3D9Device::UpdateTexture(IDirect3DBaseTexture9 *source, IDirect3DBaseTexture
       };
       D3DLOCKED_BOX dest_locked{};
       if (SUCCEEDED(destination_volume->LockBox(level, &dest_locked, nullptr, 0))) {
-        for (UINT z = 0; z < box.back; ++z)
-          copy_texture_rows(source_top.Format, box.right, box.bottom, slice(destination_top, dest_locked, z),
-                            slice(source_top, locked, z));
+        for_each_dirty_part(*source_ours.Get(), 0, level + skip, box, [&](const D3D11_BOX &part) {
+          for (UINT z = part.front; z < part.back; ++z)
+            copy_texture_rows(source_top.Format, part.right - part.left, part.bottom - part.top,
+                              rows_at(destination_top.Format, slice(destination_top, dest_locked, z), part),
+                              rows_at(source_top.Format, slice(source_top, locked, z), part));
+        });
         destination_volume->UnlockBox(level);
       } else if (target && !(destination_top.Usage & D3DUSAGE_DYNAMIC)) {
-        const INT row_pitch = slice(source_top, locked, 0).Pitch;
-        context_->UpdateSubresource(target, level, &box, locked.pBits, row_pitch,
-                                    row_pitch * format_height_blocks(source_top.Format, source_top.Height));
+        for_each_dirty_part(*source_ours.Get(), 0, level + skip, box, [&](const D3D11_BOX &part) {
+          const D3DLOCKED_RECT rows = slice(source_top, locked, part.front);
+          context_->UpdateSubresource(target, level, &part, rows_at(source_top.Format, rows, part).pBits, rows.Pitch,
+                                      rows.Pitch * format_height_blocks(source_top.Format, source_top.Height));
+        });
       } else {
         source_volume->UnlockBox(level + skip);
         return D3DERR_INVALIDCALL;
       }
       source_volume->UnlockBox(level + skip);
     }
+    source_ours->clear_dirty_regions();
     destination_ours->sampling_changed();
     return S_OK;
   }
@@ -711,11 +819,18 @@ MTLD3D9Device::UpdateTexture(IDirect3DBaseTexture9 *source, IDirect3DBaseTexture
     locked = packed_rows(source_desc.Format, source_desc.Width, locked);
     D3DLOCKED_RECT dest_locked{};
     if (SUCCEEDED(destination_texture->LockRect(level, &dest_locked, nullptr, 0))) {
-      copy_texture_rows(source_desc.Format, box.right, box.bottom,
-                        packed_rows(destination_desc.Format, destination_desc.Width, dest_locked), locked);
+      dest_locked = packed_rows(destination_desc.Format, destination_desc.Width, dest_locked);
+      for_each_dirty_part(*source_ours.Get(), 0, level + skip, box, [&](const D3D11_BOX &part) {
+        copy_texture_rows(source_desc.Format, part.right - part.left, part.bottom - part.top,
+                          rows_at(destination_desc.Format, dest_locked, part),
+                          rows_at(source_desc.Format, locked, part));
+      });
       destination_texture->UnlockRect(level);
     } else if (target && !(destination_desc.Usage & D3DUSAGE_DYNAMIC)) {
-      context_->UpdateSubresource(target, level, &box, locked.pBits, (UINT)locked.Pitch, 0);
+      for_each_dirty_part(*source_ours.Get(), 0, level + skip, box, [&](const D3D11_BOX &part) {
+        context_->UpdateSubresource(target, level, &part, rows_at(source_desc.Format, locked, part).pBits,
+                                    (UINT)locked.Pitch, 0);
+      });
     } else {
       if (unlock_source)
         source_texture->UnlockRect(level + skip);
@@ -725,6 +840,7 @@ MTLD3D9Device::UpdateTexture(IDirect3DBaseTexture9 *source, IDirect3DBaseTexture
       source_texture->UnlockRect(level + skip);
   }
   // a destination written through texture() has changed under any sampling twin (an L8 texture's)
+  source_ours->clear_dirty_regions();
   destination_ours->sampling_changed();
   return S_OK;
 }
@@ -778,7 +894,8 @@ MTLD3D9Device::UpdateSurface(IDirect3DSurface9 *src_surface, const RECT *src_rec
   if (whole)
     locked = at(src_desc, locked, src_rect ? src_rect->left : 0, src_rect ? src_rect->top : 0);
   // a dynamic level's next lock reads its CPU copy, including partial updates. a level of ATI1 or ATI2 has one too.
-  if ((dst_desc.Usage & D3DUSAGE_DYNAMIC) || whole) {
+  // a packed YUV surface has nothing else.
+  if ((dst_desc.Usage & D3DUSAGE_DYNAMIC) || whole || packed_yuv(dst_desc.Format)) {
     RECT dest{LONG(x), LONG(y), LONG(x + width), LONG(y + height)};
     D3DLOCKED_RECT output{};
     HRESULT hr = dst_surface->LockRect(&output, whole ? nullptr : &dest, 0);

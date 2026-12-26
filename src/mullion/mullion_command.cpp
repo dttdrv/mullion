@@ -293,8 +293,9 @@ InternalCommandLibrary::UnboundTexture(WMTTextureType type, SM50_SAMPLE_TYPE sam
     if (!unbound.texture)
       ERR("Failed to create the stand-in of an unbound texture of type ", type);
     unbound.id = info.gpu_resource_id;
+    unbound.kept.Keep(unbound.backing ? WMT::Allocation(unbound.backing) : WMT::Allocation(unbound.texture));
   }
-  return {unbound.texture, unbound.id, unbound.backing, fresh};
+  return {unbound.texture, unbound.id, unbound.backing, fresh, bool(unbound.kept)};
 }
 
 void
@@ -303,6 +304,14 @@ EmulatedCommandContext::setComputePipelineState(WMT::ComputePipelineState state,
   cmd.type = WMTComputeCommandSetPSO;
   cmd.pso = state;
   cmd.threadgroup_size = threadgroup_size;
+}
+
+void
+EmulatedCommandContext::CopyUint(WMT::Buffer src, uint64_t src_offset, WMT::Buffer dst, uint64_t dst_offset) {
+  setComputePipelineState(ctx.lib.ComputePipeline("copy_uint"), {1, 1, 1});
+  setComputeBuffer(src, src_offset, kCustomBufferArgumentIndex0);
+  setComputeBuffer(dst, dst_offset, kCustomBufferArgumentIndex1);
+  dispatchThreads({1, 1, 1});
 }
 
 void EmulatedCommandContext::dispatchThreads(const WMTSize &grid_size) {
@@ -646,6 +655,7 @@ TileBarrierContext::dispatch() {
     cmd_dispatch.type = WMTRenderCommandDispatchThreadsPerTile;
     cmd_dispatch.width = kBarrierTileSize;
     cmd_dispatch.height = kBarrierTileSize;
+    ctx_.currentRenderEncoder()->scissors += kScissors;
 
     // the pass's pipeline again, also when it is none
     auto &cmd_recover = ctx_.encodeRenderCommand<wmtcmd_render_setpso>();

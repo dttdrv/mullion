@@ -597,7 +597,7 @@ HRESULT CSignatureParser::ReadSignature11_1(const void* pSignature, UINT BlobSiz
     }
 
     // If parameter count is less than MaxParameters calculation of SignatureAndParameterInfoSize will not overflow.
-    const UINT MaxParameters = ((UINT_MAX - sizeof(D3D10_INTERNALSHADER_SIGNATURE)) / sizeof(D3D10_INTERNALSHADER_PARAMETER));
+    const UINT MaxParameters = ((UINT_MAX - sizeof(D3D10_INTERNALSHADER_SIGNATURE)) / sizeof(D3D11_INTERNALSHADER_PARAMETER_11_1));
 
     if (pHeader->Parameters > MaxParameters)
     {
@@ -607,7 +607,7 @@ HRESULT CSignatureParser::ReadSignature11_1(const void* pSignature, UINT BlobSiz
     UINT ParameterInfoSize = pHeader->Parameters * sizeof(D3D11_INTERNALSHADER_PARAMETER_11_1);
     UINT SignatureAndParameterInfoSize = ParameterInfoSize + sizeof(D3D10_INTERNALSHADER_SIGNATURE);
     
-    if (BlobSize < SignatureAndParameterInfoSize)
+    if (BlobSize < SignatureAndParameterInfoSize || BlobSize - ParameterInfoSize < pHeader->ParameterInfo)
     {
         return E_FAIL;
     }
@@ -717,7 +717,7 @@ HRESULT CSignatureParser::ReadSignature4(const void* pSignature, UINT BlobSize, 
     UINT ParameterInfoSize = pHeader->Parameters * sizeof(D3D10_INTERNALSHADER_PARAMETER);
     UINT SignatureAndParameterInfoSize = ParameterInfoSize + sizeof(D3D10_INTERNALSHADER_SIGNATURE);
     
-    if (BlobSize < SignatureAndParameterInfoSize)
+    if (BlobSize < SignatureAndParameterInfoSize || BlobSize - ParameterInfoSize < pHeader->ParameterInfo)
     {
         return E_FAIL;
     }
@@ -900,7 +900,7 @@ HRESULT CSignatureParser5::ReadSignature11_1(const void* pSignature, UINT BlobSi
     UINT ParameterInfoSize = pHeader->Parameters * sizeof(D3D11_INTERNALSHADER_PARAMETER_11_1);
     UINT SignatureAndParameterInfoSize = ParameterInfoSize + sizeof(D3D10_INTERNALSHADER_SIGNATURE);
     
-    if (BlobSize < SignatureAndParameterInfoSize)
+    if (BlobSize < SignatureAndParameterInfoSize || BlobSize - ParameterInfoSize < pHeader->ParameterInfo)
     {
         return E_FAIL;
     }
@@ -1033,7 +1033,7 @@ HRESULT CSignatureParser5::ReadSignature5(const void* pSignature, UINT BlobSize,
     UINT ParameterInfoSize = pHeader->Parameters * sizeof(D3D11_INTERNALSHADER_PARAMETER_FOR_GS);
     UINT SignatureAndParameterInfoSize = ParameterInfoSize + sizeof(D3D10_INTERNALSHADER_SIGNATURE);
     
-    if (BlobSize < SignatureAndParameterInfoSize)
+    if (BlobSize < SignatureAndParameterInfoSize || BlobSize - ParameterInfoSize < pHeader->ParameterInfo)
     {
         return E_FAIL;
     }

@@ -35,6 +35,8 @@ fvf_texcoord_width(DWORD fvf, UINT set = 0) {
 struct IMTLD3D9VertexDeclaration {
   virtual ULONG STDMETHODCALLTYPE AddRef() = 0;
   virtual ULONG STDMETHODCALLTYPE Release() = 0;
+  virtual void incRef() = 0;
+  virtual void decRef() = 0;
   virtual const std::vector<D3DVERTEXELEMENT9> &elements() = 0;
   virtual const VertexElements &interned_elements() = 0;
   virtual const FixedInputs &fixed_inputs() const = 0;
@@ -61,8 +63,17 @@ public:
 
   // IUnknown
   HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void **object) override;
-  ULONG STDMETHODCALLTYPE AddRef() override { return Object9::AddRef(); }
+  ULONG STDMETHODCALLTYPE AddRef() override {
+    const ULONG now = Object9::AddRef();
+    if (now == 1)
+      device_ref_.attach(device_, counted_device_);
+    return now;
+  }
   ULONG STDMETHODCALLTYPE Release() override { return Object9::Release(); }
+  // the device's reference goes with the application's last one, though the device may still draw with the declaration
+  void on_last_reference() override { device_ref_.detach(); }
+  void incRef() override { Object9::AddRefPrivate(); }
+  void decRef() override { Object9::ReleasePrivate(); }
 
   // IDirect3DVertexDeclaration9
   HRESULT STDMETHODCALLTYPE GetDevice(IDirect3DDevice9 **device) override;
@@ -87,8 +98,8 @@ public:
   void free_device_cache() override;
 
 private:
-  // the device that made the declaration is held through a private reference (DeviceChildRef)
   IDirect3DDevice9 *device_ = nullptr;
+  bool counted_device_ = true;
   DeviceChildRef device_ref_;
   VertexElements elements_;
   FixedInputs fixed_inputs_;

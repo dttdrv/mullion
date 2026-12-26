@@ -823,6 +823,9 @@ WMT_THUNK(
     colorspace
 )
 WMT_THUNK(uint32_t, WMTGetSecondaryDisplayId, obj_ret, ())
+WMT_THUNK(uint32_t, WMTGetDisplayId, obj_uint64_ret, (uint32_t number), number)
+
+WMT_THUNK(uint64_t, WMTGetDisplayGeneration, obj_ret, ())
 
 WINEMETAL_API void
 WMTGetDisplayDescription(uint32_t display_id, struct WMTDisplayDescription *desc) {
@@ -838,14 +841,6 @@ WMTGetScreenTiming(obj_handle_t view, struct WMTScreenTiming *timing) {
   params.handle = view;
   WMT_MEMPTR_SET(params.arg, timing);
   UNIX_CALL(WMTUnix_WMTGetScreenTiming, &params);
-}
-
-WINEMETAL_API void
-MetalLayer_getEDRValue(obj_handle_t layer, struct WMTEDRValue *value) {
-  struct unixcall_generic_obj_constptr_noret params;
-  params.handle = layer;
-  WMT_MEMPTR_SET(params.arg, value);
-  UNIX_CALL(WMTUnix_MetalLayer_getEDRValue, &params);
 }
 
 WINEMETAL_API obj_handle_t

@@ -37,6 +37,7 @@ struct TranslatedProgram {
 // `shadow_mask` is the pixel stages whose bound texture is a depth-stencil one: Direct3D 9 comparison-samples a depth
 // texture in a pixel shader of model 2.0 and above, so that stage's texld/texldp emit the comparison the sample answers
 // (d3d9_shader.hpp PixelVariant), not the texel. vertex shaders and ps_1.x keep the plain sample
+// `software` is whether c[a0.x] of a vertex shader reaches the registers past c255 of software vertex processing
 // whether `opcode` is an instruction this build's translator reads: CreateVertexShader and CreatePixelShader refuse a
 // program naming one it does not, as D3D9 refuses it, rather than at the first draw that translates it
 bool opcode_readable(UINT opcode);
@@ -44,8 +45,8 @@ bool opcode_readable(UINT opcode);
 bool translate_shader(
     const ShaderCode &code, const std::vector<VertexInput> *vertex_inputs,
     const std::vector<dxbc::SignatureElement> *pixel_inputs, const AlphaTest *alpha, const FogState *fog,
-    const TexProjectState *project, const BumpEnvState *bump, bool clip_planes, TranslatedProgram &out,
-    std::string &reason, bool flat = false, UINT shadow_mask = 0, bool srgb_out = false
+    const TexProjectState *project, bool clip_planes, TranslatedProgram &out, std::string &reason,
+    bool flat = false, UINT shadow_mask = 0, bool srgb_out = false, bool software = false, Fetch4 fetch4 = {}
 );
 
 // the semantic name a D3D9 declaration usage is written as in a signature

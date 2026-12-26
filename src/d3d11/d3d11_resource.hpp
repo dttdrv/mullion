@@ -104,7 +104,7 @@ struct WrappedResourceState {
 constexpr UINT kSharedResourceFlags =
     D3D11_RESOURCE_MISC_SHARED | D3D11_RESOURCE_MISC_SHARED_NTHANDLE | D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX;
 
-enum class PassUse : uint8_t { Read, Write, FragmentRead, FragmentWrite, VertexTable };
+enum class PassUse : uint8_t { Read, Write, FragmentRead, FragmentWrite, VertexTable, Held };
 
 struct VertexTable {
   uint64_t arguments;
@@ -246,6 +246,7 @@ public:
     if (this->mappable_default_) {
       this->wrapped_state = std::make_shared<WrappedResourceState>();
       this->wrapped_state->uses.resize(1);
+      device->records_uses = true;
     }
   }
 

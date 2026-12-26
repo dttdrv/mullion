@@ -4,4 +4,4 @@
      const auto present_id = ++presentation_count_;
 -    chunk->emitcc([this, vsync_duration, backbuffer = backbuffers_[0]->texture(), eye,
 +    chunk->emitcc([this, vsync_duration, backbuffer = backbuffers_.back()->texture(), eye,
-                    sync_state = SyncFrame(present_id),
+                    upscaled = upscaled_backbuffer_ ? upscaled_backbuffer_->texture() : Rc<Texture>(),

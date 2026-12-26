@@ -165,11 +165,11 @@ public:
       return FAIL(DXGI_ERROR_INVALID_CALL);
     if ((flags ^ desc_.Flags) &
         (DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING | DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT))
-      return FAIL(DXGI_ERROR_INVALID_CALL);
+      return FAIL(E_INVALIDARG);
     desc.Flags = flags;
     auto backbuffer_desc = backbuffer_desc_;
-    backbuffer_desc.Width = std::max(desc.Width, 1u);
-    backbuffer_desc.Height = std::max(desc.Height, 1u);
+    backbuffer_desc.Width = desc.Width;
+    backbuffer_desc.Height = desc.Height;
     backbuffer_desc.Format = desc.Format;
     decltype(backbuffers_) backbuffers;
     std::vector<PresentQueue> present_queues(ppPresentQueue || presentation_queue_ ? desc.BufferCount : 0);
@@ -264,6 +264,7 @@ public:
         .input_height = desc.Height,
         .output_width = width,
         .output_height = height,
+        .hdr = format == WMTPixelFormatRGBA16Float,
     };
     scaler = upscaled ? new SpatialScaler(device_->GetMTLDevice(), scaler_info, device_->UsesMetal4()) : nullptr;
     if (!upscaled || !scaler->scaler()) {
@@ -304,14 +305,10 @@ public:
   void
   ApplyLayerProps() {
     settings_.Update(desc_, fullscreen_desc_.Windowed, hWnd, *presenter);
-    auto target_color_space = ConvertColorSpace(
-        desc_.Format == DXGI_FORMAT_R16G16B16A16_FLOAT ? DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709 : colorspace_,
-        LayerSupportEDR()
-    );
     // the target scaled as MetalFX scales the buffer: a window the picture keeps its size in has its own size
     double width = settings_.target_width * (upscaled_ ? double(upscaled_.width()) / desc_.Width : scale_factor),
            height = settings_.target_height * (upscaled_ ? double(upscaled_.height()) / desc_.Height : scale_factor);
-    if (presenter->changeLayerProperties(desc_.Format, target_color_space, width, height, desc_.SampleDesc.Count))
+    if (presenter->changeLayerProperties(desc_.Format, LayerColorSpace(), width, height, desc_.SampleDesc.Count))
       LayerChanged();
   };
 
@@ -322,13 +319,10 @@ public:
       return hr;
     if (FAILED(device_->RemovedReason()))
       return FAIL(DXGI_ERROR_DEVICE_REMOVED);
-    HRESULT hr = S_OK;
     follower_.follow(hWnd, native_view_);
     bool window_occluded = isWindowOccluded(native_view_, wsi::isMinimized(hWnd));
-    if (desc_.Width == 0 || desc_.Height == 0)
-      hr = DXGI_STATUS_OCCLUDED;
     if (PresentFlags & DXGI_PRESENT_TEST)
-      return hr;
+      return S_OK;
     auto began = diag::profile ? diag::Now() : 0;
     const bool no_wait = PresentFlags & DXGI_PRESENT_DO_NOT_WAIT;
     if (!latency_->reserve(no_wait, [&] {
@@ -343,7 +337,7 @@ public:
     if (presentation_count_ % 16 == 0)
       FollowLayerSize();
 
-    double vsync_duration = VsyncDuration(SyncInterval, window_occluded);
+    double vsync_duration = VsyncDuration(SyncInterval);
 
     auto &backbuffer = backbuffers_[current_buffer_];
     // the frame presented last is the buffer before this one, which the frame shown keeps where it is not new
@@ -361,6 +355,7 @@ public:
     auto *assigned = present_queues_.empty() ? nullptr : &present_queues_[current_buffer_];
     auto *target = assigned ? presentation_queue_.ptr() : queue_.ptr();
     const auto sequence = assigned ? ++presentation_sequence_ : 0;
+    HRESULT hr;
     if ((assigned && (FAILED(hr = assigned->queue->Signal(assigned->ready.ptr(), sequence)) ||
                       FAILED(hr = target->Wait(assigned->ready.ptr(), sequence)))) ||
         FAILED(hr = target->Present(
@@ -380,7 +375,7 @@ public:
     presentation_count_ += 1;
     current_buffer_ = (current_buffer_ + 1) % backbuffers_.size();
     if (window_occluded && !no_wait)
-      waitWindowVisible(hWnd, native_view_, OccludedWaitMs());
+      WaitOccluded(SyncInterval);
     if (began) {
       diag::Write(diag::Line("span", "present", "", GetCurrentThreadId(), began, diag::Now() - began));
       if (latency_->handle())

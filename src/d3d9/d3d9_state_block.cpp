@@ -157,9 +157,9 @@ MTLD3D9StateBlock::capture_all() {
     keys_.push_back(StateKey{StateKey::Declaration, 0, 0});
     keys_.push_back(StateKey{StateKey::FVF, 0, 0});
     keys_.push_back(StateKey{StateKey::VertexShader, 0, 0});
-    keys_.push_back(StateKey{StateKey::VertexConstantF, 0, 256});
-    keys_.push_back(StateKey{StateKey::VertexConstantI, 0, 16});
-    keys_.push_back(StateKey{StateKey::VertexConstantB, 0, 16});
+    keys_.push_back(StateKey{StateKey::VertexConstantF, 0, device_->vertex_constants_.floats.registers()});
+    keys_.push_back(StateKey{StateKey::VertexConstantI, 0, device_->vertex_constants_.ints.registers()});
+    keys_.push_back(StateKey{StateKey::VertexConstantB, 0, device_->vertex_constants_.bools.registers()});
   }
   if (type_ == D3DSBT_ALL) {
     // The transforms are all-state: Wine's d3d9 stateblock contract keeps vertex-only and pixel-only blocks from

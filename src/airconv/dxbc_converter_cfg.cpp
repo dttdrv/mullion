@@ -86,6 +86,10 @@ read_control_flow(
   std::stack<BasicBlock *> bb_endif;
   std::stack<BasicBlock *> bb_continue_target;
   std::stack<BasicBlock *> bb_break_target;
+  struct Loop {
+    bool reads_coherent = false, group_barrier = false;
+  };
+  std::vector<Loop> loops;
   std::stack<BasicBlockSwitch *> switch_ctx;
   std::stack<BasicBlockInstanceBarrier *> instance_ctx;
 
@@ -129,7 +133,15 @@ read_control_flow(
       if (Inst.m_Operands[i].m_Type == D3D11_SB_OPERAND_TYPE_UNORDERED_ACCESS_VIEW)
         if (auto uav = shader_info.uavMap.find(Inst.m_Operands[i].m_Index[0].m_RegIndex);
             uav != shader_info.uavMap.end())
-          sm50_shader->groups_work_together |= uav->second.global_coherent;
+          if (uav->second.global_coherent) {
+            sm50_shader->groups_work_together = true;
+            for (auto &loop : loops)
+              loop.reads_coherent = true;
+          }
+
+    if (Inst.OpCode() == D3D11_SB_OPCODE_SYNC && Inst.m_SyncFlags.bThreadsInGroup)
+      for (auto &loop : loops)
+        loop.group_barrier = true;
 
     switch (Inst.OpCode()) {
 
@@ -164,6 +176,7 @@ read_control_flow(
       auto end_loop = fresh_bb("end_loop");
       bb_continue_target.push(loop_entrance);
       bb_break_target.push(end_loop);
+      loops.emplace_back();
 
       bb_current->target = BasicBlockUnconditionalBranch{loop_entrance};
       bb_current = loop_entrance;
@@ -174,6 +187,8 @@ read_control_flow(
       bb_current = bb_break_target.top();
       bb_continue_target.pop();
       bb_break_target.pop();
+      sm50_shader->groups_meet_in_loop |= loops.back().reads_coherent && loops.back().group_barrier;
+      loops.pop_back();
       break;
     }
     case D3D10_SB_OPCODE_BREAK: {

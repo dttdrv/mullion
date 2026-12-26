@@ -1,6 +1,6 @@
 // contract: work submitted after the GPU has idled for seconds completes about as fast as work submitted back to
-// back, as tests/d3d12/d3d12_idle_residency.cpp asks of D3D12. D3D11 has no residency set of its own; its buffers and
-// textures of a MiB or more stay wired while the GPU idles in the residency heartbeat's (src/mullion/mullion_heartbeat.hpp;
+// back, as tests/d3d12/d3d12_idle_residency.cpp asks of D3D12. D3D11's buffers and textures are in a residency set that
+// stays wired while the GPU idles, by the residency heartbeat (src/mullion/mullion_heartbeat.hpp;
 // MULLION_RESIDENCY_HEARTBEAT=0 turns that off and fails this test on a Mac that unwires). here a dispatch per 256 MB
 // buffer writes a word of each 16 KB page of 6 GiB of buffers; the first dispatch after 10 s idle must take at most
 // four times the median of three back to back, plus 20 ms.

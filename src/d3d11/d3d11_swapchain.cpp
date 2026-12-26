@@ -18,7 +18,6 @@
 #include "log/log.hpp"
 #include "d3d11_resource.hpp"
 #include "d3d11_device.hpp"
-#include "util_cpu_fence.hpp"
 #include "util_env.hpp"
 #include "util_string.hpp"
 #include "util_win32_compat.h"
@@ -124,16 +123,16 @@ public:
       return E_INVALIDARG;
     if ((flags ^ desc_.Flags) &
         (DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING | DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT))
-      return DXGI_ERROR_INVALID_CALL;
+      return E_INVALIDARG;
     if (BufferCount == 1 && desc_.SwapEffect >= DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL)
       return DXGI_ERROR_INVALID_CALL;
     // a composition swap chain has no window to take a size of 0 from
     if (!hWnd && (!Width || !Height))
       return DXGI_ERROR_INVALID_CALL;
-    // a view still bound as a render target that the application has released is not its reference: Dead Cells and
-    // other games of Heaps release the back buffer's view and resize without unbinding it
+    // a view still bound that the application has released is not its reference: Dead Cells and other games of Heaps
+    // release the back buffer's view and resize without unbinding it
     for (const auto &buffer : backbuffers_)
-      if (buffer->GetPrivateRefCount() > 1 + device_context_->ReleasedRenderTargets(buffer.ptr(), false))
+      if (buffer->GetPrivateRefCount() > 1 + device_context_->ReleasedViews(buffer.ptr(), false))
         return DXGI_ERROR_INVALID_CALL;
     if (!backbuffers_.empty()) {
       // queued commands can release their textures; retained command lists cannot (IDXGISwapChain::ResizeBuffers)
@@ -165,13 +164,8 @@ public:
          desc.SampleDesc.Count != 1))
       return DXGI_ERROR_INVALID_CALL;
 
-    if (desc.Width == 0 || desc.Height == 0) {
-      backbuffer_desc.Width = 1;
-      backbuffer_desc.Height = 1;
-    } else {
-      backbuffer_desc.Width = desc.Width;
-      backbuffer_desc.Height = desc.Height;
-    }
+    backbuffer_desc.Width = desc.Width;
+    backbuffer_desc.Height = desc.Height;
     backbuffer_desc.Format = desc.Format;
     backbuffer_desc.MiscFlags = flags & DXGI_SWAP_CHAIN_FLAG_GDI_COMPATIBLE ? D3D11_RESOURCE_MISC_GDI_COMPATIBLE : 0;
 
@@ -198,7 +192,7 @@ public:
     return SetBuffers(desc, backbuffer_desc, std::move(backbuffers));
   }
 
-  HRESULT STDMETHODCALLTYPE CreateWindowView(HWND window, IDXGISwapChain1 **view) final try {
+  HRESULT STDMETHODCALLTYPE CreateWindowView(HWND window, IMTLD3D11SwapChain **view) final try {
     if (!view)
       return E_POINTER;
     *view = nullptr;
@@ -217,6 +211,13 @@ public:
   } catch (const std::bad_alloc &) {
     return E_OUTOFMEMORY;
   }
+
+  void STDMETHODCALLTYPE SetPresentation(const MullionGammaRamp *gamma, BOOL linear) final {
+    presenter->changeGammaRamp(gamma);
+    presenter->changeLinearContent(linear);
+  }
+
+  HRESULT STDMETHODCALLTYPE GetShownFrames(DXGI_FRAME_STATISTICS *stats) final { return ShownFrames(stats); }
 
   HRESULT SetBuffers(const DXGI_SWAP_CHAIN_DESC1 &desc, const D3D11_TEXTURE2D_DESC1 &backbuffer_desc,
                      std::vector<Com<D3D11ResourceCommon, false>> backbuffers) {
@@ -237,7 +238,7 @@ public:
     desc_ = desc;
     backbuffer_desc_ = backbuffer_desc;
     for (const auto &buffer : backbuffers_)
-      device_context_->ReleasedRenderTargets(buffer.ptr(), true);
+      device_context_->ReleasedViews(buffer.ptr(), true);
     backbuffers_ = std::move(backbuffers);
     settings_.Resized();
     screen_.reread();
@@ -260,13 +261,14 @@ public:
         );
         FAILED(hr))
       return hr;
-    WMTFXSpatialScalerInfo info;
+    WMTFXSpatialScalerInfo info{};
     info.input_height = desc.Height;
     info.input_width = desc.Width;
     info.output_height = height;
     info.output_width = width;
     info.color_format = format;
     info.output_format = upscaled->texture()->pixelFormat();
+    info.hdr = format == WMTPixelFormatRGBA16Float;
     scaler = new SpatialScaler(device_->GetMTLDevice(), info);
     D3D11_ASSERT(scaler && "otherwise metalfx failed to initialize");
     return S_OK;
@@ -296,51 +298,14 @@ public:
 
   void ApplyLayerProps() {
     settings_.Update(desc_, fullscreen_desc_.Windowed, hWnd, *presenter);
-    auto target_color_space =
-        ConvertColorSpace(desc_.Format == DXGI_FORMAT_R16G16B16A16_FLOAT
-                              ? DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709
-                              : colorspace_,
-                          LayerSupportEDR());
     double width = settings_.target_width * scale_factor, height = settings_.target_height * scale_factor;
     // the target scaled as MetalFX scales the buffer: a window the picture keeps its size in has its own size
     if (upscaled_backbuffer_) {
       width = settings_.target_width * double(upscaled_backbuffer_->texture()->width()) / desc_.Width;
       height = settings_.target_height * double(upscaled_backbuffer_->texture()->height()) / desc_.Height;
     }
-    if (presenter->changeLayerProperties(desc_.Format, target_color_space, width, height, desc_.SampleDesc.Count))
+    if (presenter->changeLayerProperties(desc_.Format, LayerColorSpace(), width, height, desc_.SampleDesc.Count))
       LayerChanged();
-  };
-
-  class SyncFrameState {
-    uint64_t frame_id_ = 0;
-    CpuFence *frame_latency_fence_ = nullptr;
-
-  public:
-    SyncFrameState() {}
-    SyncFrameState(uint64_t frame_id, CpuFence *frame_latency_fence)
-        : frame_id_(frame_id), frame_latency_fence_(frame_latency_fence) {}
-
-    SyncFrameState(const SyncFrameState &) = delete;
-    SyncFrameState(SyncFrameState &&move) {
-      frame_id_ = move.frame_id_;
-      frame_latency_fence_ = move.frame_latency_fence_;
-      move.frame_latency_fence_ = nullptr;
-    };
-    ~SyncFrameState() {
-      if (frame_latency_fence_) {
-        frame_latency_fence_->signal(frame_id_);
-        frame_latency_fence_ = nullptr;
-      }
-    }
-  };
-
-  SyncFrameState SyncFrame(uint64_t current_frame_id) {
-    if (frame_latency_fence_) {
-      if (current_frame_id > frame_latency)
-        frame_latency_fence_->wait(current_frame_id - frame_latency);
-      return SyncFrameState(current_frame_id, frame_latency_fence_.get());
-    }
-    return SyncFrameState();
   };
 
   HRESULT
@@ -361,14 +326,20 @@ public:
     bool window_minimized = wsi::isMinimized(hWnd);
     bool window_occluded = isWindowOccluded(native_view_, window_minimized);
     // a covered window is still composed on Windows, and a game told otherwise stops drawing
-    if ((window_minimized || desc_.Width == 0 || desc_.Height == 0)
-        // MSDN: You will not receive DXGI_STATUS_OCCLUDED if you're using a flip model swap chain.
-        && desc_.SwapEffect <= DXGI_SWAP_EFFECT_SEQUENTIAL)
+    // MSDN: You will not receive DXGI_STATUS_OCCLUDED if you're using a flip model swap chain.
+    if (window_minimized && desc_.SwapEffect <= DXGI_SWAP_EFFECT_SEQUENTIAL)
       hr = DXGI_STATUS_OCCLUDED;
     bool should_exit_fs = handle_alt_tab_ // At the moment this is still broken for certain games
                           && !fullscreen_desc_.Windowed && !window_minimized && !wsi::isForeground(hWnd);
     if (hr == S_OK && should_exit_fs)
       hr = DXGI_STATUS_OCCLUDED;
+    auto &cmd_queue = device_->GetMullionDevice().queue();
+    const bool no_wait = PresentFlags & DXGI_PRESENT_DO_NOT_WAIT;
+    if (no_wait) {
+      std::lock_guard<d3d11_device_mutex> lock(device_->mutex);
+      if (!cmd_queue.FrameDone(cmd_queue.PresentBoundary()))
+        return DXGI_ERROR_WAS_STILL_DRAWING;
+    }
     if (PresentFlags & DXGI_PRESENT_TEST)
       return hr;
     // a window the picture keeps its size in may have another size by now
@@ -407,20 +378,33 @@ public:
     if (hr == DXGI_STATUS_OCCLUDED) {
       // flush commands without presenting, still rotating sequential backbuffers
       if (!(PresentFlags & DXGI_PRESENT_DO_NOT_SEQUENCE))
-        rotate_backbuffers(device_->GetMullionDevice().queue().CurrentChunk());
+        rotate_backbuffers(cmd_queue.CurrentChunk());
       device_context_->Commit();
+      lock.unlock();
+      // no frame's end will: its application waits for the object before the next
+      if (latency_)
+        latency_->release();
+      if (SyncInterval && !no_wait)
+        WaitOccluded(SyncInterval);
       return hr;
     }
 
-    double vsync_duration = VsyncDuration(SyncInterval, window_occluded);
-    uint32_t occluded_wait_ms = window_occluded ? OccludedWaitMs() : 0;
+    // the present waits for the display to free a drawable while its command buffer is encoded. the frame's own work goes
+    // to the GPU before that
+    device_context_->Flush();
 
-    auto &cmd_queue = device_->GetMullionDevice().queue();
+    double vsync_duration = VsyncDuration(SyncInterval);
+
     auto chunk = cmd_queue.CurrentChunk();
     chunk->signal_frame_latency_fence_ = cmd_queue.CurrentFrameSeq();
     if (!native_view_ && !window_occluded)
       chunk->completed = [presenter = presenter, vsync_duration] { presenter->drawToWindow(vsync_duration); };
-    ApplyGammaRamp();
+    // the application may start its next frame once the GPU is done with this one, as in d3d12
+    if (latency_)
+      cmd_queue.OnCompletion(cmd_queue.CurrentSeqId(), [latency = latency_] { latency->release(); });
+    // D3D9's ramp is its chain's own (SetPresentation)
+    if (device_->GetDirectXVersion() != 9)
+      ApplyGammaRamp();
     // the output is mono: a stereo buffer shows its left eye, or its right one when the present prefers it
     auto &shown = backbuffers_[0]->texture();
     auto eye = shown->createView(
@@ -428,7 +412,6 @@ public:
     );
     const auto present_id = ++presentation_count_;
     chunk->emitcc([this, vsync_duration, backbuffer = backbuffers_[0]->texture(), eye,
-                   sync_state = SyncFrame(present_id),
                    upscaled = upscaled_backbuffer_ ? upscaled_backbuffer_->texture() : Rc<Texture>(),
                    scaler = metalfx_scaler, state = presenter->synchronizeLayerProperties(present_id),
 #ifdef MULLION_DEBUG
@@ -450,8 +433,6 @@ public:
         ctx.upscale(backbuffer, eye, upscaled, scaler);
         ctx.present(upscaled, upscaled->fullView, presenter, vsync_duration, std::move(state));
       }
-      if (latency_)
-        latency_->release();
 #ifdef MULLION_DEBUG
       ctx.frame.recording = recording;
       UpdateStatistics(ctx.history);
@@ -465,6 +446,7 @@ public:
     device_context_->Commit();
 
     const auto target = cmd_queue.PresentBoundary();
+    cmd_queue.EndFrame();
     lock.unlock();
 #ifdef MULLION_DEBUG
     auto start = clock::now();
@@ -477,8 +459,8 @@ public:
     cmd_queue.recording.latency = cmd_queue.GetMaxLatency();
     lock.unlock();
 #endif
-    if (window_occluded)
-      waitWindowVisible(hWnd, native_view_, occluded_wait_ms);
+    if (window_occluded && !no_wait)
+      WaitOccluded(SyncInterval);
     if (diag::profile) {
       diag::Write(diag::Line("span", "present", "", GetCurrentThreadId(), began, diag::Now() - began));
       if (latency_)

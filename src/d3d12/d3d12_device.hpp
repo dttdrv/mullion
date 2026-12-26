@@ -112,6 +112,9 @@ ID3D12GraphicsCommandList9 : public ID3D12GraphicsCommandList8 {
 __CRT_UUID_DECL(ID3D12GraphicsCommandList9, 0x34ed2808, 0xffe6, 0x4c2b, 0xb1, 0x1a, 0xca, 0xbd, 0x2b, 0x0c, 0x59, 0xe1)
 #endif
 
+// the Agility SDK version this core implements (d3d12.cpp), which a device's configuration tells too
+extern "C" __declspec(dllexport) const UINT D3D12SDKVersion;
+
 namespace mullion {
 
 class SpatialScaler;
@@ -260,8 +263,8 @@ public:
   Rc<Buffer> buffer;
   // which of a reserved texture's tiles are mapped, as D3D12 numbers them (MTLD3D12CommandQueue::Settle)
   std::vector<bool> mapped_tiles;
-  // a reserved texture whose Metal texture is not sparse, as Metal would keep nothing in some mips of the sparse one's
-  // tail (MTLD3D12Device::SparseTailHolds): it holds all of its memory, and mapping its tiles changes nothing in Metal
+  // a reserved texture whose Metal texture is not sparse, as Metal would lose some mips of the sparse one
+  // (MTLD3D12Device::SparseTailHolds): it holds all of its memory, and mapping its tiles changes nothing in Metal
   bool dense_tiles = false;
   // a sampler feedback map's description as its application gave it: `texture` has one R32_UINT texel per mip region
   // (TranscodeFeedback in mullion_command_feedback.hpp)
@@ -478,9 +481,12 @@ public:
     WMT::Reference<WMT::SharedEvent> event;
     uint64_t seq = 0;
     bool committed = false;
-    // a GPU event precedes the CPU's timestamp writes, GDI draw and latency release. a Wait that needs any of
-    // those follows the fence value the completion thread publishes
+    // the CPU has yet to write timestamps up to `seq` to a readback buffer, which work behind a GPU wait could write
+    // first: a Wait waits until the CPU sees the value
     bool cpu = false;
+    // the queue's retirement, where the CPU stores its timestamps, draws through GDI and releases the frame latency.
+    // work behind a GPU wait retires after it (MTLD3D12CommandQueue's Gate::Retire)
+    std::shared_ptr<Reached> retired;
   };
   // a Wait whose queue holds its work behind a gate until the fence is at `value`: the first Signal to that value
   // opens it once the Signal's command buffer is committed, and the queue waits for it on the GPU
@@ -488,7 +494,7 @@ public:
     uint64_t value;
     const void *device;
     std::shared_ptr<std::atomic<bool>> closed;
-    std::function<void(const WMT::Reference<WMT::SharedEvent> &, uint64_t)> open;
+    std::function<void(const Following &)> open;
   };
   mullion::mutex following_mutex;
   // the Signals of Metal 4 queues not yet seen reached, in the order of their values, each from when its queue comes
@@ -843,7 +849,9 @@ public:
   // copied (SM50StreamOutputSinglePass); and whether the pipeline's draws rasterize nothing, stream output to no
   // rasterized stream (D3D11.3 14.1), so that a pass without attachments they begin covers no pixels
   bool so_single = false, so_single_strip = false, rasterless = false;
-  // the geometry shader's instances, 1 without one
+  // the geometry shader's input primitive (D3D10_SB_PRIMITIVE), or without one the topology type, whose point, line and
+  // triangle are the same, and its instances, 1 without one
+  uint32_t input_primitive = 0;
   uint32_t gs_instances = 1;
   // the mesh threadgroups an object threadgroup starts for each primitive: the geometry shader's instances, 1 when
   // the mesh stage only passes primitives on, 0 when it starts none (stream output alone)
@@ -866,6 +874,9 @@ public:
   uint64_t mesh_grid_limit = 0;
   // whether it has a pixel shader, which PSInvocations count
   bool pixel_shader = false;
+  // whether its primitives reach the clipper, which CInvocations and CPrimitives count: with neither a pixel shader
+  // nor a depth or stencil test, or without a rasterized stream, nothing rasterizes (D3D11.3 15.2, 16.9.1)
+  bool clips = true;
   // view instancing (ViewInstancing.md, tier 1): a draw runs once for each view the mask leaves, with the view and its
   // location bound to every stage (SM50_BINDING_INDEX_VIEW_INSTANCE). 0 views without it, which draw once as view 0;
   // without masking every view draws whatever the mask
@@ -889,8 +900,10 @@ public:
   // it rasterizes points or lines, which take no depth bias (D3D11.3 15.10); Metal gives them one with a stray slope
   // when an indirect command buffer draws them, so none is set
   bool unbiased = false;
-  // the samples a pass without targets rasterizes (RasterSampleCount of ForcedSampleCount), 0 for its targets'
+  // RasterSampleCount of ForcedSampleCount, 0 without one
   uint32_t forced_sample_count = 0;
+  // the samples its Metal pipeline rasterizes, which a pass without targets takes
+  uint8_t raster_samples = 1;
   // a pipeline that could not be made, given to the application with d3d12.ignoreFailedPipelines: its draws are dropped
   // before they reach a pass
   bool failed = false;
@@ -1207,8 +1220,12 @@ public:
   virtual HRESULT RemovedReason() = 0;
   // how many threadgroups of `threads` each of a compute pipeline go to the GPU at once when they wait for one
   // another: those its cores keep (an Apple GPU takes turns among the ones it does not keep, which a group that waits
-  // makes take seconds); MULLION_D3D12_THREADS_AT_ONCE overrides the threads a part holds instead
-  virtual uint64_t GroupsAtOnce(WMT::ComputePipelineState pipeline, uint64_t threads) = 0;
+  // makes take seconds); MULLION_D3D12_THREADS_AT_ONCE overrides the threads a part holds instead.
+  // `groups_state_across_barrier` is true when a coherent loop keeps per-thread state across a group barrier, rather
+  // than only reading globally coherent memory or taking a device-wide lock (MTL_SHADER_REFLECTION)
+  virtual uint64_t GroupsAtOnce(
+      WMT::ComputePipelineState pipeline, uint64_t threads, bool groups_state_across_barrier
+  ) = 0;
   // the Metal language version the device's shaders are converted for (ShaderMetalVersion)
   virtual SM50_SHADER_METAL_VERSION GetMetalVersion() = 0;
   // the shader compiler's flags for what this GPU lacks (GPUShaderFlags)
@@ -1410,9 +1427,9 @@ public:
   // a tile of memory that sparse resources map where they hold none of their own (MTLD3D12CommandQueueImpl::Settle):
   // the device's, as they may outlive the queue that mapped them
   virtual WMT::Heap SpareTile() = 0;
-  // whether Metal keeps what a placement sparse texture described by `Info` holds in its tail, and the tail: its first
-  // mip and its bytes. a test on the GPU the first time a texture of its shape and format is reserved
-  // (MTLDevice_sparseTailHolds)
+  // whether Metal keeps what a placement sparse texture described by `Info` holds, and its tail: the first mip and the
+  // bytes. a test on the GPU the first time a texture of its shape and format is reserved (MTLDevice_sparseTailHolds),
+  // and for block compressed ones a rule for what copies cannot find
   virtual bool SparseTailHolds(const WMTTextureInfo &Info, DXGI_FORMAT Format, std::pair<uint64_t, uint64_t> &Tail) = 0;
 
   virtual FormatCapability GetMTLPixelFormatCapability(WMTPixelFormat Format) = 0;

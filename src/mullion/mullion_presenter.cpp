@@ -70,20 +70,6 @@ Presenter::changeLayerColorSpace(WMTColorSpace colorspace) {
 }
 
 void
-Presenter::changeHDRMetadata(const WMTHDRMetadata *metadata) {
-  if (metadata) {
-    has_hdr_metadata_ = true;
-    hdr_metadata_ = *metadata;
-    pso_valid.clear();
-  } else {
-    if (has_hdr_metadata_) {
-      has_hdr_metadata_ = false;
-      pso_valid.clear();
-    }
-  }
-}
-
-void
 Presenter::changeGammaRamp(const MullionGammaRamp *gamma_ramp) {
   if (!gamma_ramp && gamma_version_ != 0) {
     gamma_version_ = 0;
@@ -127,20 +113,24 @@ Presenter::synchronizeLayerProperties(uint64_t present_id) {
       layer_.handle, &display_setting_version, &display_colorspace_, &display_hdr_metadata_, &display_edr_value_
   );
 
-  if (display_setting_version != display_setting_version_) {
+  auto final_colorspace = display_setting_version > 0 ? display_colorspace_ : colorspace_;
+  // Microsoft Learn, Use DirectX with Advanced Color: scRGB's 1.0 is 80 nits on an HDR display, and an SDR display's
+  // own white. the window may have moved to the other kind since the last frame
+  if (final_colorspace == WMTColorSpaceHDR_scRGB && display_edr_value_.maximum_potential_edr_color_component_value <= 1)
+    final_colorspace = WMTColorSpaceSRGBLinear;
+
+  if (display_setting_version != display_setting_version_ || final_colorspace != presented_colorspace_) {
     display_setting_version_ = display_setting_version;
+    presented_colorspace_ = final_colorspace;
     pso_valid.clear();
   }
 
-  auto final_colorspace = display_setting_version_ > 0 ? display_colorspace_ : colorspace_;
   auto is_hdr = WMT_COLORSPACE_IS_HDR(final_colorspace);
-  auto hdr_metadata = display_setting_version_ > 0 ? &display_hdr_metadata_
-                      : has_hdr_metadata_          ? &hdr_metadata_
-                                                   : nullptr;
+  auto hdr_metadata = display_setting_version_ > 0 ? &display_hdr_metadata_ : nullptr;
   if (unlikely(!pso_valid.test_and_set()))
     buildRenderPipelineState(
         final_colorspace == WMTColorSpaceHDR_PQ, is_hdr && hdr_metadata != nullptr, sample_count_ > 1,
-        gamma_version_ != 0
+        !is_hdr && gamma_version_ != 0
     );
 
   MullionPresentMetadata metadata;
@@ -318,17 +308,18 @@ template void Presenter::encodeCommandsToTarget(
 
 void
 Presenter::drawToWindow(double after) {
-  std::this_thread::sleep_until(window_last_draw_ + std::chrono::duration_cast<std::chrono::steady_clock::duration>(
-                                                        std::chrono::duration<double>(after)
-                                                    ));
+  // from when the last frame was due, not from the end of its copy, which would add to every interval
+  window_due_ = std::max(
+      std::chrono::steady_clock::now(),
+      window_due_ + std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::duration<double>(after))
+  );
+  std::this_thread::sleep_until(window_due_);
   WindowFrame frame;
   {
     std::lock_guard lock(window_mutex_);
     // with no window nothing was encoded, and the sync interval is waited out all the same (IDXGISwapChain::Present)
-    if (window_frames_.empty()) {
-      window_last_draw_ = std::chrono::steady_clock::now();
+    if (window_frames_.empty())
       return;
-    }
     frame = std::move(window_frames_.front());
     window_frames_.pop_front();
   }
@@ -347,7 +338,6 @@ Presenter::drawToWindow(double after) {
       SRCCOPY
   );
   ReleaseDC(window_, dc);
-  window_last_draw_ = std::chrono::steady_clock::now();
   WMT::MetalDrawable{}.countPresent(statistics_, frame.number);
 }
 
@@ -379,9 +369,10 @@ Presenter::buildRenderPipelineState(bool is_pq, bool with_hdr_metadata, bool is_
       {{&true_data}, WMTDataTypeBool, kPresentFCIndex_BackbufferSizeMatched},
       {{is_pq ? &true_data : &false_data}, WMTDataTypeBool, kPresentFCIndex_HDRPQ},
       {{with_hdr_metadata ? &true_data : &false_data}, WMTDataTypeBool, kPresentFCIndex_WithHDRMetadata},
-      // linear values the target takes as sRGB bytes: an sRGB back buffer's, or a linear color space's in a GDI
-      // bitmap, where an sRGB target's own encoding misses D3D11.3 3.2.3.8 by up to 0.8 of a code
-      {{Is_sRGBVariant(ConvertSwapChainFormat(source_format_)) || (!layer_ && colorspace_ & WMTColorSpaceSRGBLinear)
+      // linear values the target takes as sRGB bytes: an sRGB back buffer's, one said to be linear, or a linear color
+      // space's in a GDI bitmap, where an sRGB target's own encoding misses D3D11.3 3.2.3.8 by up to 0.8 of a code
+      {{Is_sRGBVariant(ConvertSwapChainFormat(source_format_)) || linear_content_ ||
+                (!layer_ && colorspace_ & WMTColorSpaceSRGBLinear)
             ? &true_data
             : &false_data},
        WMTDataTypeBool, kPresentFCIndex_BackbufferIsSRGB},
