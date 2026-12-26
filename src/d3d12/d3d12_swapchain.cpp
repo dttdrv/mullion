@@ -48,8 +48,6 @@ class MTLD3D12SwapChain final : public SwapChain<MTLD3D12Device> {
   // the back buffer the next Present shows
   UINT current_buffer_ = 0;
   D3D12_RESOURCE_DESC backbuffer_desc_;
-  // Presents that went ahead without a frame's count (PresentFrame)
-  uint32_t latency_owed_ = 0;
   // the MetalFX scaler and the texture it upscales into
   Rc<SpatialScaler> metalfx_scaler_;
   WMT::Reference<WMT::Texture> upscaled_;
@@ -96,9 +94,6 @@ public:
       async_presenter_ = new AsyncPresenter(presenter, std::move(residency));
     }
 
-    // the application waits on the semaphore where the swap chain has the waitable object, Present does otherwise. a
-    // Present that goes ahead without a count still gives one back when its frame is done: no count may be lost to
-    // the semaphore's most (PresentFrame takes it back)
     InitFrameLatency(true);
 
     hud.initialize(GetVersionDescriptionText(12, device_->GetFeatureLevel()));
@@ -190,11 +185,11 @@ public:
       return FAIL(DXGI_ERROR_INVALID_CALL);
     if ((flags ^ desc_.Flags) &
         (DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING | DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT))
-      return FAIL(DXGI_ERROR_INVALID_CALL);
+      return FAIL(E_INVALIDARG);
     desc.Flags = flags;
     auto backbuffer_desc = backbuffer_desc_;
-    backbuffer_desc.Width = std::max(desc.Width, 1u);
-    backbuffer_desc.Height = std::max(desc.Height, 1u);
+    backbuffer_desc.Width = desc.Width;
+    backbuffer_desc.Height = desc.Height;
     backbuffer_desc.Format = desc.Format;
     decltype(backbuffers_) backbuffers;
     std::vector<PresentQueue> present_queues(ppPresentQueue || presentation_queue_ ? desc.BufferCount : 0);
@@ -293,6 +288,7 @@ public:
         .input_height = desc.Height,
         .output_width = width,
         .output_height = height,
+        .hdr = format == WMTPixelFormatRGBA16Float,
     };
     scaler = upscaled ? new SpatialScaler(device_->GetMTLDevice(), scaler_info, device_->UsesMetal4()) : nullptr;
     if (!upscaled || !scaler->scaler()) {
@@ -333,14 +329,10 @@ public:
   void
   ApplyLayerProps() {
     settings_.Update(desc_, fullscreen_desc_.Windowed, hWnd, *presenter);
-    auto target_color_space = ConvertColorSpace(
-        desc_.Format == DXGI_FORMAT_R16G16B16A16_FLOAT ? DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709 : colorspace_,
-        LayerSupportEDR()
-    );
     // the target scaled as MetalFX scales the buffer: a window the picture keeps its size in has its own size
     double width = settings_.target_width * (upscaled_ ? double(upscaled_.width()) / desc_.Width : scale_factor),
            height = settings_.target_height * (upscaled_ ? double(upscaled_.height()) / desc_.Height : scale_factor);
-    if (presenter->changeLayerProperties(desc_.Format, target_color_space, width, height, desc_.SampleDesc.Count))
+    if (presenter->changeLayerProperties(desc_.Format, LayerColorSpace(), width, height, desc_.SampleDesc.Count))
       LayerChanged();
   };
 
@@ -351,58 +343,25 @@ public:
       return hr;
     if (FAILED(device_->RemovedReason()))
       return FAIL(DXGI_ERROR_DEVICE_REMOVED);
-    HRESULT hr = S_OK;
     follower_.follow(hWnd, native_view_);
     bool window_occluded = isWindowOccluded(native_view_, wsi::isMinimized(hWnd));
-    if (desc_.Width == 0 || desc_.Height == 0)
-      hr = DXGI_STATUS_OCCLUDED;
     if (PresentFlags & DXGI_PRESENT_TEST)
-      return hr;
+      return S_OK;
     auto began = diag::profile ? diag::Now() : 0;
-    // without the waitable object, Present waits while kPresentLatency frames are queued, as DXGI's does: a game that
-    // records a frame per Present runs no further ahead of the GPU (each frame's allocators hold what its lists
-    // recorded until it completes). the queue releases a frame's count once it is shown or dropped. it stops waiting
-    // for frames a queue has held for 50 ms behind a fence value the application has yet to signal, which may complete
-    // only after it goes on (it may queue many Presents first): a hold that a thread of its own opens soon, as the
-    // D3DX12 residency library's paging fence is, is waited out. and no more than a second for a GPU that stopped
-    bool took = false;
-    if (!(desc_.Flags & DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT)) {
-      // the counts of frames that went ahead without one: taken back as their frames give them
-      while (latency_owed_ && WaitForSingleObject(present_semaphore_, 0) == WAIT_OBJECT_0)
-        latency_owed_--;
-      auto held = [&] {
-        return queue_->HoldsWork() || (presentation_queue_ && presentation_queue_->HoldsWork()) ||
-               (!present_queues_.empty() && static_cast<MTLD3D12CommandQueue *>(present_queues_[current_buffer_].queue.ptr())->HoldsWork());
-      };
-      for (uint64_t start = GetTickCount64(), held_since = 0;;) {
-        if (WaitForSingleObject(present_semaphore_, 4) == WAIT_OBJECT_0) {
-          took = true;
-          break;
-        }
-        uint64_t now = GetTickCount64();
-        held_since = !held() ? 0 : held_since ? held_since : now;
-        if ((held_since && now - held_since >= 50) || now - start >= 1000) {
-          latency_owed_++;
-          break;
-        }
-      }
-      if (took && diag::profile)
-        diag::LatencyTaken(present_semaphore_);
-    }
-    // a frame the queue did not take never gives its count back
-    bool queued = false;
-    auto unqueued = [&](HRESULT result) {
-      if (took && !queued)
-        ReleaseSemaphore(present_semaphore_, 1, nullptr);
-      return result;
-    };
+    const bool no_wait = PresentFlags & DXGI_PRESENT_DO_NOT_WAIT;
+    if (!latency_->reserve(no_wait, [&] {
+          return queue_->HoldsWork() || (presentation_queue_ && presentation_queue_->HoldsWork()) ||
+                 (!present_queues_.empty() &&
+                  static_cast<MTLD3D12CommandQueue *>(present_queues_[current_buffer_].queue.ptr())->HoldsWork());
+        }))
+      return DXGI_ERROR_WAS_STILL_DRAWING;
     // a window the picture keeps its size in may have another size by now
     if (settings_.Update(desc_, fullscreen_desc_.Windowed, hWnd, *presenter))
       ApplyLayerProps();
     if (presentation_count_ % 16 == 0)
       FollowLayerSize();
 
-    double vsync_duration = VsyncDuration(SyncInterval, window_occluded);
+    double vsync_duration = VsyncDuration(SyncInterval);
 
     auto &backbuffer = backbuffers_[current_buffer_];
     // the frame presented last is the buffer before this one, which the frame shown keeps where it is not new
@@ -416,40 +375,35 @@ public:
     );
     // full screen, the output's gamma ramp
     ApplyGammaRamp();
-    if (present_queues_.empty()) {
-      hr = queue_->Present(
-          this, this->presenter.ptr(), backbuffer.ptr(), eye, present_semaphore_, vsync_duration, dump_id_,
-          presentation_count_, previous.ptr(), std::move(copies), metalfx_scaler_.ptr(), upscaled_, window_occluded,
-          async_presenter_.ptr()
-      );
-      queued = SUCCEEDED(hr);
-    } else {
-      // one presentation order, bracketed by the assigned queue's work (IDXGISwapChain3::ResizeBuffers1).
-      auto &present = present_queues_[current_buffer_];
-      auto sequence = ++presentation_sequence_;
-      if (FAILED(hr = present.queue->Signal(present.ready.ptr(), sequence)) ||
-          FAILED(hr = presentation_queue_->Wait(present.ready.ptr(), sequence)) ||
-          FAILED(
-              hr = presentation_queue_->Present(
-                  this, presenter.ptr(), backbuffer.ptr(), eye, present_semaphore_, vsync_duration, dump_id_,
-                  presentation_count_, previous.ptr(), std::move(copies), metalfx_scaler_.ptr(), upscaled_,
-                  window_occluded, async_presenter_.ptr()
-              )
-          ) ||
-          !(queued = true) || FAILED(hr = presentation_queue_->Signal(present_finished_.ptr(), sequence)) ||
-          FAILED(hr = present.queue->Wait(present_finished_.ptr(), sequence)))
-        return unqueued(hr);
+    // ResizeBuffers1 brackets a single presentation order with work from the assigned queue.
+    auto *assigned = present_queues_.empty() ? nullptr : &present_queues_[current_buffer_];
+    auto *target = assigned ? presentation_queue_.ptr() : queue_.ptr();
+    const auto sequence = assigned ? ++presentation_sequence_ : 0;
+    HRESULT hr;
+    if ((assigned && (FAILED(hr = assigned->queue->Signal(assigned->ready.ptr(), sequence)) ||
+                      FAILED(hr = target->Wait(assigned->ready.ptr(), sequence)))) ||
+        FAILED(hr = target->Present(
+            this, presenter.ptr(), backbuffer.ptr(), eye, latency_.ptr(), vsync_duration, dump_id_,
+            presentation_count_, previous.ptr(), std::move(copies), metalfx_scaler_.ptr(), upscaled_, window_occluded,
+            PresentFlags, async_presenter_.ptr()
+        ))) {
+      if (!latency_->handle())
+        latency_->release();
+      return hr;
     }
-    if (FAILED(hr))
-      return unqueued(hr);
+    // completion owns the frame now, even when either side of the return fence fails.
+    if (assigned && (FAILED(hr = target->Signal(present_finished_.ptr(), sequence)) ||
+                     FAILED(hr = assigned->queue->Wait(present_finished_.ptr(), sequence))))
+      return hr;
 
     presentation_count_ += 1;
     current_buffer_ = (current_buffer_ + 1) % backbuffers_.size();
-    if (window_occluded)
-      waitWindowVisible(hWnd, native_view_, OccludedWaitMs());
+    if (window_occluded && !no_wait)
+      WaitOccluded(SyncInterval);
     if (began) {
       diag::Write(diag::Line("span", "present", "", GetCurrentThreadId(), began, diag::Now() - began));
-      diag::LatencyPresented(present_semaphore_);
+      if (latency_->handle())
+        diag::LatencyPresented(latency_->handle());
     }
 
     return hr;

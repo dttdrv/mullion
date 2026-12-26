@@ -4,7 +4,7 @@
 @@ -238,7 +238,7 @@
      InitReturnPtr(ppSwapChain);
  
-     if (!ppSwapChain || !pDesc || !pDevice)
+     if (!ppSwapChain || !pDesc || !pDevice || (hWnd && !wsi::isWindow(hWnd)))
 -      return FAIL_AS(caller, DXGI_ERROR_INVALID_CALL);
 +      return FAIL(DXGI_ERROR_INVALID_CALL);
  

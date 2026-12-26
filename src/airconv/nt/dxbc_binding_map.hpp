@@ -12,6 +12,7 @@ struct ConstantBufferDescriptor {
   llvm::Value *Metadata; // may be null
   // root constants: the root signature's 64-bit fields, each read whole (LoadConstantBuffer)
   bool Fields = false;
+  llvm::ConstantInt *ResidentRow = nullptr;
 };
 
 struct SamplerDescriptor {

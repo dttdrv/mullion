@@ -20,6 +20,7 @@
 #include "mullion_command_queue.hpp"
 #include "util_cpu_fence.hpp"
 #include "mullion_heartbeat.hpp"
+#include "mullion_memory.hpp"
 #include "Metal.hpp"
 #include "mullion_statistics.hpp"
 #include "util_env.hpp"
@@ -28,11 +29,6 @@
 #include "mullion_qos.hpp"
 
 namespace mullion {
-
-void *
-CommandChunk::allocate_cpu_heap(size_t size, size_t alignment) {
-  return queue->AllocateCommandData(size, alignment);
-}
 
 WMTSampleBufferAttachmentInfo
 CommandQueue::ProfilePass(EncoderData *pass, diag::ProfileBuffer *&profiled) {
@@ -132,16 +128,9 @@ CommandQueue::CommandQueue(WMT::Device device) :
     commandQueue(device.newCommandQueue(kCommandChunkCount)),
     shared_event_listener(SharedEventListener_create()),
     event_listener_thread([this]() { SharedEventListener_start(this->shared_event_listener); }),
-    staging_allocator({
-        device, WMTResourceOptionCPUCacheModeWriteCombined | WMTResourceHazardTrackingModeUntracked |
-                    WMTResourceStorageModeManaged, false
-    }),
+    staging_allocator(device),
     copy_temp_allocator({device, WMTResourceHazardTrackingModeUntracked | WMTResourceStorageModePrivate}),
-    argbuf_allocator({
-        device,
-        WMTResourceHazardTrackingModeUntracked | WMTResourceCPUCacheModeWriteCombined | WMTResourceStorageModeShared
-    }),
-    cpu_command_allocator({}),
+    argbuf_allocator(device),
     reftracker_storage_allocator({}),
     cmd_library(device),
     argument_encoding_ctx(*this, device, cmd_library),
@@ -160,7 +149,7 @@ CommandQueue::~CommandQueue() {
 }
 
 void
-CommandQueue::Drain() {
+CommandQueue::StopEncoding() {
   drain_last_seq_ = CurrentSeqId() - 1;
   draining_.store(true, std::memory_order_release);
   ready_for_encode.advance();
@@ -171,15 +160,19 @@ void
 CommandQueue::Shutdown() {
   if (stopped.load())
     return;
-  // after Drain a cancelled wait and the chunks behind it have no completion callback.
+  // after StopEncoding a cancelled wait and the chunks behind it have no completion callback.
   auto next = draining_.load() ? ready_for_commit.signaledValue() : CurrentSeqId();
-  WaitCPUFence(next - 1);
+  // at process exit the queue's threads have ended before a DLL releases its objects
+  const bool exiting = this_thread::isInModuleDetachment();
+  if (!exiting)
+    WaitCPUFence(next - 1);
   if (stopped.exchange(true))
     return;
   TRACE("Destructing command queue");
   ready_for_encode.advance();
   ready_for_commit.advance();
-  SharedEventListener_destroy(shared_event_listener);
+  if (!exiting)
+    SharedEventListener_destroy(shared_event_listener);
   if (encodeThread.joinable())
     encodeThread.join();
   finishThread.join();
@@ -200,8 +193,6 @@ CommandQueue::CommitCurrentChunk() {
   chunk.chunk_event_id = GetNextEventSeqId();
   chunk.frame_ = frame_count;
   chunk.resource_initializer_event_id = initializer.flushToWait();
-  auto& statistics = CurrentFrameStatistics();
-  statistics.command_buffer_count++;
   if (profile_) {
     profile_->buffers[chunk_id % kCommandChunkCount].submitted = began;
     if (chunk.signal_frame_latency_fence_ != ~0ull)
@@ -209,13 +200,17 @@ CommandQueue::CommitCurrentChunk() {
   }
   ready_for_encode.advance();
 
-  // the next recording can reuse a slot only after its previous chunk has been reset
-  auto completed = cpu_coherent.signaledValue();
+  // the next recording reuses the slot one ring behind it, after the completion thread has reset it.
+  auto completed = retired_.signaledValue();
   if (chunk_id - completed >= kCommandChunkCount) {
+#ifdef MULLION_DEBUG
     auto start = clock::now();
-    cpu_coherent.wait(chunk_id + 1 - kCommandChunkCount);
-    statistics.commit_interval += clock::now() - start;
-    completed = cpu_coherent.signaledValue();
+#endif
+    retired_.wait(chunk_id + 1 - kCommandChunkCount);
+#ifdef MULLION_DEBUG
+    recording.commit_interval += clock::now() - start;
+#endif
+    completed = retired_.signaledValue();
   }
   cpu_command_allocator.free_blocks(completed);
   if (profile_)
@@ -234,6 +229,9 @@ CommandQueue::CommitChunkInternal(CommandChunk &chunk, uint64_t seq) {
   if (chunk.resource_initializer_event_id) {
     cmdbuf.encodeWaitForEvent(initializer.event(), chunk.resource_initializer_event_id);
   }
+  // the set wires every allocation. past the budget the encoders name what they use, and macOS can page out the rest
+  const bool resident = device.currentAllocatedSize() <= memory::Budget(device);
+  argument_encoding_ctx.uses_residency_set = resident;
   auto began = profile_ ? diag::Now() : 0;
   chunk.encode(chunk.attached_cmdbuf, this->argument_encoding_ctx, encoding_cancelled_);
   if (encoding_cancelled_ || stopped.load(std::memory_order_acquire))
@@ -246,6 +244,10 @@ CommandQueue::CommitChunkInternal(CommandChunk &chunk, uint64_t seq) {
     buffer.committed = diag::Now();
   }
   FLIGHT_HEAVY(Gpu, "context queue %p: chunk %llu of frame %llu commits as %#llx", this, seq, chunk.frame_, cmdbuf.handle);
+  if (resident)
+    if (auto set = heartbeat::Settle(false))
+      cmdbuf.useResidencySet(set);
+  committing_event_.store(chunk.chunk_event_id, std::memory_order_relaxed);
   cmdbuf.commit();
   heartbeat::Submitted();
 
@@ -284,17 +286,21 @@ CommandQueue::WaitForFinishThread() {
     if (stopped.load())
       break;
     auto &chunk = chunks[internal_seq % kCommandChunkCount];
-    if (profile_ || chunk.attached_cmdbuf.status() <= WMTCommandBufferStatusScheduled) {
+    auto status = profile_ ? WMTCommandBufferStatusScheduled : chunk.attached_cmdbuf.status();
+    if (status <= WMTCommandBufferStatusScheduled) {
       chunk.attached_cmdbuf.waitUntilCompleted();
+      status = chunk.attached_cmdbuf.status();
     }
     auto completed = profile_ ? diag::Now() : 0;
     FLIGHT_HEAVY(Gpu, "context queue %p: chunk %llu completes, status %llu", this, internal_seq,
-           uint64_t(chunk.attached_cmdbuf.status()));
-    if (chunk.attached_cmdbuf.status() == WMTCommandBufferStatusError) {
+           uint64_t(status));
+    if (status == WMTCommandBufferStatusError) {
+      if (device_failed)
+        device_failed();
       ERR("Device error at frame ", chunk.frame_, ": ", chunk.attached_cmdbuf.error().description().getUTF8String());
       // the first: Metal fails the command buffers after a fault too
-      static bool dumped;
-      if (!std::exchange(dumped, true))
+      static std::atomic_flag dumped;
+      if (!dumped.test_and_set(std::memory_order_relaxed))
         WMTFlightDump("a command buffer error");
     }
     if (auto logs = chunk.attached_cmdbuf.logs()) {
@@ -348,8 +354,12 @@ CommandQueue::WaitForFinishThread() {
     if (chunk.signal_frame_latency_fence_ != ~0ull)
       frame_latency_fence_.signal(chunk.signal_frame_latency_fence_);
 
-    chunk.reset();
+    // a query ended in the chunk has its result by the time a map of what the chunk wrote returns
+    chunk.readback = {};
     cpu_coherent.signal(internal_seq);
+
+    chunk.reset();
+    retired_.signal(internal_seq);
 
     staging_allocator.free_blocks(internal_seq);
     copy_temp_allocator.free_blocks(internal_seq);
@@ -366,8 +376,8 @@ void CommandQueue::Retain(uint64_t seq, Allocation* allocation) {
   auto &tracker = chunk.ref_tracker;
   constexpr size_t block_size = decltype(reftracker_storage_allocator)::block_size;
   while (unlikely(!tracker.track(allocation))) {
-    auto [temp_buffer, _] = reftracker_storage_allocator.allocate(seq, cpu_coherent.signaledValue(), block_size, 1);
-    tracker.addStorage(temp_buffer.ptr, block_size);
+    auto [temp_buffer, _] = reftracker_storage_allocator.allocate(seq, retired_.signaledValue(), block_size, 1);
+    tracker.addStorage(temp_buffer.get(), block_size);
   }
 };
 

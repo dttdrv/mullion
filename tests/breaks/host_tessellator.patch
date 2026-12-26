@@ -1,13 +1,12 @@
-# a group takes workloads as long as their vertices fit, however many primitives they make
+# the frame inside the last ring is left out when no workload has a free place for it
 --- a/src/airconv/shaders/air_tessellation.metal
 +++ b/src/airconv/shaders/air_tessellation.metal
-@@ -251,8 +251,7 @@
-     shared = shared_vertices(before, workload);
-   }
-   // a group has fewer workloads than a SIMD group has lanes: one each, and one past them (get_group_layout)
--  if (out.next[2] && out.next[2] + added - shared <= (out.group_limit & 0xffff) &&
--      out.next[4] + added <= out.group_limit >> 16 && index - out.next[3] < 31) {
-+  if (out.next[2] && out.next[2] + added - shared <= (out.group_limit & 0xffff) && index - out.next[3] < 31) {
-     out.next[2] += added - shared;
-     out.next[4] += added;
-   } else {
+@@ -224,7 +224,7 @@
+       emit(out, patch.frame(i, t), !free ? patch.frame(i, t + 1) : last ? patch.last_frame() : no_frame);
+       last = last && !free;
+     }
+-  if (last)
++  if (last && (long_rings & 1))
+     emit(out, patch.last_frame(), no_frame);
+ }
+ 

@@ -2,12 +2,12 @@
 # family native
 --- a/src/airconv/dxbc_converter_ts.cpp
 +++ b/src/airconv/dxbc_converter_ts.cpp
-@@ -272,7 +272,7 @@
-       builder.CreateLoad(types._int, builder.CreateGEP(payload_type, payload, {builder.getInt32(0), builder.getInt32(2)}));
-   auto patch_index = dxbc::Converter(ctx.air, ctx, resource_map).DomainGetPatchIndex(workload_index, data);
-   setup_domain_patch(
--      pDomainStage, pHullStage, payload_type, payload, patch_index, builder.CreateAdd(batched_patch_start, patch_index), ctx
-+      pDomainStage, pHullStage, payload_type, payload, patch_index, patch_index, ctx
-   );
-   return data;
- }
+@@ -1305,7 +1305,7 @@
+         types._int, builder.CreateGEP(payload_struct_type, payload, {builder.getInt32(0), builder.getInt32(2)})
+     );
+     setup_domain_patch(
+-        pShaderInternal, pHullStage, payload_struct_type, payload, patch, builder.CreateAdd(first_patch, patch), ctx
++        pShaderInternal, pHullStage, payload_struct_type, payload, patch, patch, ctx
+     );
+     part = builder.CreateAlloca(llvm::ArrayType::get(types._int, dxbc::Converter::kPartWords));
+     vertices = dxbc.DomainTakePart(

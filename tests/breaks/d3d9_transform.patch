@@ -1,0 +1,12 @@
+# SetTransform keeps no matrix: the transform stage ignores the device's world, view and projection, so every
+# D3DFVF_XYZ draw is transformed by the identity the device started with
+--- a/src/d3d9/d3d9_device_targets.cpp
++++ b/src/d3d9/d3d9_device_targets.cpp
+@@ -541,7 +541,6 @@
+     return D3DERR_INVALIDCALL;
+   }
+   if (memcmp(held, matrix, sizeof(*matrix))) {
+-    *state_.transform(state) = *matrix;
+     // the lights are kept in eye space
+     touch_fixed(state == D3DTS_VIEW ? Stale::Constants : Stale::Matrices, Stale::No);
+   }

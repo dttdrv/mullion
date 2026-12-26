@@ -8,6 +8,7 @@
 #include <atomic>
 #include <cassert>
 #include <cstdint>
+#include <cstring>
 #include <memory>
 #include <optional>
 #include <utility>
@@ -19,6 +20,8 @@ public:
   // only the first 4096 counting segments of a pass store their counts (tests/native/visibility.swift and .txt);
   // later ones add to old contents or return zero. Apple documents only the offset limit
   static constexpr uint64_t kVisibilitySegments = 4096;
+  // of those, what pipeline statistics may take while a pass is encoded, which its recording cannot count
+  static constexpr uint64_t kPixelSegments = 1024, kRecordedSegments = kVisibilitySegments - kPixelSegments;
 
   void
   beginEncoder() {
@@ -88,11 +91,21 @@ private:
 };
 
 struct VisibilityResultWindow {
+#ifdef __i386__
+  BufferPages pages;
+#endif
   WMT::Reference<WMT::Buffer> buffer;
   const uint64_t *samples = nullptr;
 
   VisibilityResultWindow(WMT::Device device, uint64_t count) {
     WMTBufferInfo info{.length = count * sizeof(uint64_t), .options = WMTResourceHazardTrackingModeUntracked};
+#ifdef __i386__
+    pages = AllocateBufferPages(info);
+    if (!pages)
+      return;
+    // visibility counts accumulate into the previous contents.
+    std::memset(pages.get(), 0, count * sizeof(uint64_t));
+#endif
     buffer = device.newBuffer(info);
     if (buffer)
       samples = static_cast<const uint64_t *>(info.memory.get());
@@ -103,7 +116,12 @@ class VisibilityResultQuery {
 public:
   bool pipeline_statistics = false;
   size_t active_index = SIZE_MAX;
-  std::vector<std::pair<Rc<Buffer>, uint32_t>> statistics;
+  struct DrawStatistics {
+    Rc<Buffer> page;
+    uint32_t offset;
+    bool clips;
+  };
+  std::vector<DrawStatistics> statistics;
   std::vector<std::pair<Rc<Buffer>, uint32_t>> dispatch_statistics;
   void
   incRef() {
@@ -124,24 +142,18 @@ public:
   void end(uint64_t offset) { occlusion_counter_end = offset; }
 
   void
-  issue(uint64_t seqId, bool ended, const std::vector<VisibilityResultWindow> &windows, const std::vector<uint64_t> &offsets) {
+  issue(uint64_t seqId, bool ended, const std::vector<VisibilityResultWindow> &windows, const std::vector<uint64_t> &offsets,
+        const std::vector<uint64_t> &pixel_segments) {
     assert(seqId >= seq_id_begin);
     auto first = seqId == seq_id_begin ? occlusion_counter_begin : 0;
     auto end = ended ? occlusion_counter_end : offsets.back();
     assert(first <= end);
-    size_t window = 0;
-    if (offsets.size() > 2 && first)
-      window = std::upper_bound(offsets.begin(), offsets.end(), first) - offsets.begin() - 1;
-    while (first < end && accumulated_value_) {
-      auto data = windows[window].samples;
-      if (!data) {
-        accumulated_value_.reset();
-        break;
-      }
-      auto stop = std::min(end, offsets[window + 1]);
-      for (; first < stop; first++)
-        *accumulated_value_ += data[first - offsets[window]];
-      window++;
+    if (pipeline_statistics) {
+      for (auto segment : pixel_segments)
+        if (segment >= first && segment < end)
+          accumulate(segment, segment + 1, windows, offsets);
+    } else {
+      accumulate(first, end, windows, offsets);
     }
     if (ended)
       ready_.store(true, std::memory_order_release);
@@ -158,6 +170,24 @@ public:
   }
 
 private:
+  void
+  accumulate(uint64_t first, uint64_t end, const std::vector<VisibilityResultWindow> &windows, const std::vector<uint64_t> &offsets) {
+    size_t window = 0;
+    if (offsets.size() > 2 && first)
+      window = std::upper_bound(offsets.begin(), offsets.end(), first) - offsets.begin() - 1;
+    while (first < end && accumulated_value_) {
+      auto data = windows[window].samples;
+      if (!data) {
+        accumulated_value_.reset();
+        break;
+      }
+      auto stop = std::min(end, offsets[window + 1]);
+      for (; first < stop; first++)
+        *accumulated_value_ += data[first - offsets[window]];
+      window++;
+    }
+  }
+
   std::optional<uint64_t> accumulated_value_ = 0;
   uint64_t seq_id_begin = 0;
   uint64_t occlusion_counter_begin = 0;
@@ -170,22 +200,26 @@ class VisibilityResultReadback {
 public:
   VisibilityResultReadback(
       WMT::Device device, uint64_t seq_id, uint64_t num_results, std::vector<Rc<VisibilityResultQuery>> &&ended,
-      const std::vector<Rc<VisibilityResultQuery>> &active, std::vector<uint64_t> &&offsets
+      const std::vector<Rc<VisibilityResultQuery>> &active, const std::vector<Rc<VisibilityResultQuery>> &active_statistics,
+      std::vector<uint64_t> &&offsets, std::vector<uint64_t> &&pixel_segments
   ) :
       seq_id(seq_id),
       ended_count(ended.size()),
       queries(std::move(ended)),
-      visibility_result_offsets(std::move(offsets)) {
+      visibility_result_offsets(std::move(offsets)),
+      pixel_segments(std::move(pixel_segments)) {
     // only the prefix publishes results, in End order (D3D11.3 20.3.5).
-    if (num_results)
+    if (num_results) {
       queries.insert(queries.end(), active.begin(), active.end());
+      queries.insert(queries.end(), active_statistics.begin(), active_statistics.end());
+    }
     visibility_result_offsets.push_back(num_results);
     for (size_t i = 0; i + 1 < visibility_result_offsets.size(); ++i)
       windows.emplace_back(device, visibility_result_offsets[i + 1] - visibility_result_offsets[i]);
   }
   ~VisibilityResultReadback() {
     for (size_t i = 0; i < queries.size(); i++)
-      queries[i]->issue(seq_id, i < ended_count, windows, visibility_result_offsets);
+      queries[i]->issue(seq_id, i < ended_count, windows, visibility_result_offsets, pixel_segments);
   }
 
   VisibilityResultReadback(const VisibilityResultReadback &) = delete;
@@ -195,6 +229,8 @@ public:
   size_t ended_count;
   std::vector<Rc<VisibilityResultQuery>> queries;
   std::vector<uint64_t> visibility_result_offsets;
+  // the segments whose samples are pixel shader runs, for pipeline statistics
+  std::vector<uint64_t> pixel_segments;
   std::vector<VisibilityResultWindow> windows;
 };
 
@@ -300,15 +336,15 @@ public:
   TimestampQueryState(WMT::Device device) : device_(device) {}
 
   uint64_t
-  addQuery(TimestampQuery *query) {
-    queries_.push_back({query, num_samples_});
+  addQuery(Rc<TimestampQuery> &&query) {
+    queries_.emplace_back(std::move(query), num_samples_);
     return num_samples_++;
   }
 
   void
-  coalesceQuery(TimestampQuery *query) {
+  coalesceQuery(Rc<TimestampQuery> &&query) {
     assert(num_samples_);
-    queries_.push_back({query, num_samples_ - 1});
+    queries_.emplace_back(std::move(query), num_samples_ - 1);
   }
 
   std::unique_ptr<TimestampReadback>

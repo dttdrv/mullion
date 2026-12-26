@@ -55,6 +55,9 @@ static bool NvidiaExtensionRequested() {
 // has Mullion's nvngx.dll. A process without it leaves them as they are: they are the prefix's, and another process's
 // (Steam's, which loads this DXGI too) removal raced the game's
 static void InitializeVendorExtensionNV() {
+  // the bundled NGX core is a 64-bit DLL. a WOW64 client must leave the prefix's shared driver keys alone.
+  if constexpr (sizeof(void *) < sizeof(uint64_t))
+    return;
   if (!NvidiaExtensionRequested())
     return;
   HKEY key1 = nullptr, key2 = nullptr, key3 = nullptr, key4 = nullptr;

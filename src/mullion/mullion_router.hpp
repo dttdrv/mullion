@@ -49,6 +49,8 @@ inline const char *
 bitness() {
 #ifdef __arm64ec__
   return "ARM64EC";
+#elif defined(__i386__)
+  return "i386";
 #else
   return "arm64";
 #endif

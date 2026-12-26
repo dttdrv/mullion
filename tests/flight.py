@@ -145,7 +145,7 @@ def main():
                 env["MULLION_FLIGHT"] = "exit"
             if mode == "many":
                 env["FLIGHT_SIGNALS"] = str(SIGNALS)
-            status = run.finish([binary, exe, mode], env, args.seconds, out / "log.txt")
+            status, _ = run.finish([binary, exe, mode], env, args.seconds, out / "log.txt")
             text = (out / "log.txt").read_text(errors="replace")
             facts = {}
             for kind, rest in re.findall(r"^fact (\w+) ?(.*)$", text, re.M):
@@ -158,7 +158,7 @@ def main():
         out = (args.out / "unloaded").resolve()
         shutil.rmtree(out, ignore_errors=True)
         out.mkdir(parents=True)
-        status = run.finish([binary, unload], dict(base, MULLION_DIAG_PATH=str(out)), args.seconds, out / "log.txt")
+        status, _ = run.finish([binary, unload], dict(base, MULLION_DIAG_PATH=str(out)), args.seconds, out / "log.txt")
         text = (out / "log.txt").read_text(errors="replace")
         wrong = [f"exit status {status}"] if status else []
         if not re.search(r"^fact unloaded 1$", text, re.M):
@@ -169,7 +169,7 @@ def main():
         print(f"unloaded: {'failed' if wrong else 'passed'}", *(f"  {line}" for line in wrong[:8]), sep="\n", flush=True)
         out = (args.out / "cost").resolve()
         out.mkdir(parents=True, exist_ok=True)
-        status = run.finish([binary, exe, "cost"], dict(base), args.seconds, out / "log.txt")
+        status, _ = run.finish([binary, exe, "cost"], dict(base), args.seconds, out / "log.txt")
         cost = re.search(r"^fact cost (\S+)$", (out / "log.txt").read_text(errors="replace"), re.M)
         print(f"a record takes {cost[1]} ns" if cost and not status else f"cost: exit status {status}", flush=True)
         sys.exit(failed != 0 or status != 0)

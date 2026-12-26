@@ -17,6 +17,7 @@ DEFINE_COM_INTERFACE("03629ed8-bcdd-4582-8997-3817209a34f4",
   virtual mullion::MetalDepthBias DepthBias(mullion::DepthBiasFormat format, bool biased) = 0;
   virtual bool IsScissorEnabled() = 0;
   virtual uint32_t ForcedSampleCount() = 0;
+  virtual uint32_t ForcedRasterSamples() = 0;
   // lines are quadrilaterals (D3D11.3 15.14.1)
   virtual bool QuadrilateralLines() = 0;
   // triangles are drawn as their edges' lines (15.13)
@@ -171,7 +172,7 @@ namespace mullion {
 
 class D3D11SamplerState : public ID3D11SamplerState {
 public:
-  virtual Rc<Sampler> sampler() = 0;
+  virtual const Rc<Sampler> &sampler() const = 0;
   virtual bool HasPublicRef() const = 0;
 };
 

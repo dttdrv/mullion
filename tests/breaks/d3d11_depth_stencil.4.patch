@@ -2,13 +2,10 @@
 # family native
 --- a/src/d3d11/d3d11_context_impl.cpp
 +++ b/src/d3d11/d3d11_context_impl.cpp
-@@ -3562,7 +3562,7 @@
-     auto expected = com_cast<IMTLD3D11DepthStencilState>(pDepthStencilState);
-     // the state and reference the context has are encoded already, as RSSetState's are: every pass starts with them
-     // marked
--    if (state_.OutputMerger.DepthStencilState == expected.ptr() && state_.OutputMerger.StencilRef == StencilRef)
-+    if (state_.OutputMerger.DepthStencilState == expected.ptr())
+@@ -2853,5 +2853,5 @@
+     auto &om = state_.OutputMerger;
+-    if (om.DepthStencilState == pDepthStencilState && om.StencilRef == StencilRef)
++    if (om.DepthStencilState == pDepthStencilState)
        return;
-     state_.OutputMerger.DepthStencilState = expected.ptr();
-     state_.OutputMerger.StencilRef = StencilRef;
-
+     auto previous = DepthStencilState();
+     if (om.DepthStencilState != pDepthStencilState)

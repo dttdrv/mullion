@@ -124,7 +124,7 @@ main() {
   // what is refused
   expect(FAILED(swapchain->ResizeBuffers(0, wider, taller, DXGI_FORMAT_D32_FLOAT, 0)) && is(area.right, area.bottom, more, other, 0),
          "a resize to a format no swap chain has is taken, or changes the swap chain");
-  expect(swapchain->ResizeBuffers(0, wider, taller, DXGI_FORMAT_UNKNOWN, DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING) == DXGI_ERROR_INVALID_CALL &&
+  expect(swapchain->ResizeBuffers(0, wider, taller, DXGI_FORMAT_UNKNOWN, DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING) == E_INVALIDARG &&
              is(area.right, area.bottom, more, other, 0),
          "a resize adds tearing to a swap chain created without it");
   CHECK(shows("a frame after refused resizes is not in the window", yellow));

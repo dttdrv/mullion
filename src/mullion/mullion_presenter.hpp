@@ -2,7 +2,9 @@
 #include <cstring>
 #include "Metal.hpp"
 #include "dxgi.h"
+#include "mullion_buffer.hpp"
 #include "mullion_command.hpp"
+#include "mullion_gamma_ramp.hpp"
 #include "rc/util_rc.hpp"
 #include "thread.hpp"
 #include "winemetal.h"
@@ -47,15 +49,6 @@ struct MullionPresentMetadata {
   MullionPresentation presentation;
 };
 
-constexpr uint32_t MULLION_GAMMA_CP_COUNT = 1024;
-
-struct MullionGammaRamp {
-  float red[MULLION_GAMMA_CP_COUNT];
-  float green[MULLION_GAMMA_CP_COUNT];
-  float blue[MULLION_GAMMA_CP_COUNT];
-  uint64_t version;
-};
-
 class Presenter final : public RcObject<Presenter> {
 public:
   // without a layer (a Wine whose winemac.drv hides the Metal view exports), frames reach `window` through GDI; with
@@ -71,9 +64,15 @@ public:
 
   bool changeLayerColorSpace(WMTColorSpace colorspace);
 
-  void changeHDRMetadata(const WMTHDRMetadata *metadata);
-
   void changeGammaRamp(const MullionGammaRamp *gamma_ramp);
+
+  // whether the back buffer holds linear values, which its format does not say
+  void
+  changeLinearContent(bool linear) {
+    if (linear_content_ != linear)
+      pso_valid.clear();
+    linear_content_ = linear;
+  }
 
   class PresentState {
   public:
@@ -160,15 +159,15 @@ private:
   double native_contents_scale_ = 1.0;
   uint32_t sample_count_;
   WMTColorSpace colorspace_ = WMTColorSpaceSRGB;
-  WMTHDRMetadata hdr_metadata_;
-  bool has_hdr_metadata_ = false;
   DXGI_FORMAT source_format_ = DXGI_FORMAT_UNKNOWN;
   uint64_t display_setting_version_ = 0;
   WMTColorSpace display_colorspace_ = WMTColorSpaceSRGB;
+  WMTColorSpace presented_colorspace_ = WMTColorSpaceSRGB;
   WMTHDRMetadata display_hdr_metadata_;
   WMTEDRValue display_edr_value_{0.0, 1.0};
   MullionPresentation presentation_;
   uint64_t gamma_version_ = 0;
+  bool linear_content_ = false;
   std::array<float, MULLION_GAMMA_CP_COUNT * 4> gamma_lut_rgba_;
   WMT::Reference<WMT::Texture> gamma_lut_texture_;
   WMT::Reference<WMT::RenderPipelineState> present_blit_;
@@ -178,7 +177,7 @@ private:
   WMT::Reference<WMT::Texture> window_target_;
   struct WindowFrame {
     // placed here: a 32-bit process reads no memory Metal allocates
-    std::unique_ptr<void, void (*)(void *)> pixels{nullptr, wsi::aligned_free};
+    BufferPages pixels;
     WMT::Reference<WMT::Buffer> buffer;
     uint32_t width, height;
     uint64_t number;
@@ -186,7 +185,7 @@ private:
   WMT::Reference<WMT::PresentStatistics> statistics_ = WMT::MakePresentStatistics();
   // the frames encoded
   std::deque<WindowFrame> window_frames_;
-  std::chrono::steady_clock::time_point window_last_draw_;
+  std::chrono::steady_clock::time_point window_due_;
   mullion::mutex window_mutex_;
 };
 } // namespace mullion

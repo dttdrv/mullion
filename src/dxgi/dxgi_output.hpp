@@ -32,9 +32,10 @@ inline uint32_t GetMonitorFormatBpp(DXGI_FORMAT Format) {
   }
 }
 
-struct MTLDXGIOutput : public MTLDXGIObject<IDXGIOutput6> {
+struct MTLDXGIOutput : public MTLDXGIObject<IMTLDXGIOutput> {
   virtual const MullionGammaRamp *STDMETHODCALLTYPE GetGammaRamp() = 0;
-  virtual void STDMETHODCALLTYPE SetFullscreen(bool fullscreen) = 0;
+  // `chain` takes the monitor in full screen, or leaves it, which it does before it is destroyed
+  virtual void STDMETHODCALLTYPE SetFullscreen(IDXGISwapChain *chain, bool fullscreen) = 0;
 };
 
 } // namespace mullion

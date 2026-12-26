@@ -2,12 +2,12 @@
 # family native
 --- a/src/d3d12/d3d12_command_list.cpp
 +++ b/src/d3d12/d3d12_command_list.cpp
-@@ -1441,7 +1441,7 @@
-       allocator_->InvalidateCurrentPass();
-     if (!allocator_->encoder_current || allocator_->encoder_current->type != EncoderType::Render) {
-       // what was discarded with nothing since loads nothing (DiscardTexture)
--      bool discards = !discarded_.empty() && discard_point_ == RecordingPoint();
-+      bool discards = !discarded_.empty();
-       auto discarded = [&](const TextureViewRef &view) {
-         return discards && view && std::ranges::find(discarded_, view->allocation) != discarded_.end();
-       };
+@@ -1576,7 +1576,7 @@
+   void
+   StartRenderPass() {
+     // only a discard immediately preceding this pass suppresses a load
+-    bool discards = !discarded_.empty() && discard_point_ == RecordingPoint();
++    bool discards = !discarded_.empty();
+     auto attach = [&](auto &target, TextureView &view, UINT plane) {
+       target.attachment = view;
+       target.depth_plane = plane;

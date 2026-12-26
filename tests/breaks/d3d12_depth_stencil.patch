@@ -1,12 +1,12 @@
 # drops the front-face stencil read mask.
 --- a/src/d3d12/d3d12_pipeline_graphics.cpp
 +++ b/src/d3d12/d3d12_pipeline_graphics.cpp
-@@ -846,7 +846,7 @@
-       info.front_stencil.depth_fail_op = kStencilOperationMap[pDesc->DepthStencilState.FrontFace.StencilDepthFailOp];
-       info.front_stencil.stencil_compare_function = kCompareFunctionMap[pDesc->DepthStencilState.FrontFace.StencilFunc];
-       info.front_stencil.write_mask = pDesc->DepthStencilState.StencilWriteMask;
--      info.front_stencil.read_mask = pDesc->DepthStencilState.StencilReadMask;
-+      info.front_stencil.read_mask = 0;
- 
-       info.back_stencil.depth_stencil_pass_op = kStencilOperationMap[pDesc->DepthStencilState.BackFace.StencilPassOp];
-       info.back_stencil.stencil_fail_op = kStencilOperationMap[pDesc->DepthStencilState.BackFace.StencilFailOp];
+@@ -1419,7 +1419,7 @@
+                               kStencilOperationMap[ops.StencilDepthFailOp], kCompareFunctionMap[ops.StencilFunc],
+                               write_mask, read_mask};
+       };
+-      info.front_stencil = face(ds.FrontFace, ds.StencilWriteMask, ds.StencilReadMask);
++      info.front_stencil = face(ds.FrontFace, ds.StencilWriteMask, 0);
+       info.back_stencil = face(ds.BackFace, depth_stencil2 ? depth_stencil2->BackFace.StencilWriteMask : ds.StencilWriteMask,
+                                depth_stencil2 ? depth_stencil2->BackFace.StencilReadMask : ds.StencilReadMask);
+       stencil_mode_ = StencilMode::Test;

@@ -1,12 +1,12 @@
 # enhanced stream-output barriers leave the writer in the render pass
 --- a/src/d3d12/d3d12_command_list.cpp
 +++ b/src/d3d12/d3d12_command_list.cpp
-@@ -5159,7 +5159,7 @@ public:
+@@ -6915,7 +6915,7 @@
        return;
      }
-     constexpr auto uav = D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, draw_writes = uav | D3D12_BARRIER_ACCESS_RENDER_TARGET |
--                       D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE | D3D12_BARRIER_ACCESS_STREAM_OUTPUT;
-+                       D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE;
-     // common access is any access, writes included
-     auto any = [](D3D12_BARRIER_ACCESS access, D3D12_BARRIER_ACCESS of) {
-       return access == D3D12_BARRIER_ACCESS_COMMON || (access != D3D12_BARRIER_ACCESS_NO_ACCESS && (access & of));
+     constexpr auto uav = D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, uav_writes = uav | D3D12_BARRIER_ACCESS_STREAM_OUTPUT,
+-                   draw_writes = uav_writes | D3D12_BARRIER_ACCESS_RENDER_TARGET |
++                   draw_writes = uav | D3D12_BARRIER_ACCESS_RENDER_TARGET |
+                                  D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE,
+                    not_read = draw_writes | D3D12_BARRIER_ACCESS_COPY_DEST | D3D12_BARRIER_ACCESS_RESOLVE_DEST |
+                               D3D12_BARRIER_ACCESS_NO_ACCESS,

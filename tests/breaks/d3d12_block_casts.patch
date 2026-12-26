@@ -5,7 +5,7 @@
      }
      ~CopySync() {
        list->SyncPlanes(dst, dst_subresource, false);
--      list->SyncTwins(dst, dst_subresource, false);
+-      list->SyncTwins(dst, {dst_subresource}, CastSource::Compressed);
      }
    };
  

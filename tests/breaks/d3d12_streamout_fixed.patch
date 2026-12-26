@@ -9,4 +9,4 @@
 +    single_before = builder.getInt64(0);
    }
  
-   // explicit initialization
+   // what the groups' threads share out: the draw's vertices, or a packed point's instances

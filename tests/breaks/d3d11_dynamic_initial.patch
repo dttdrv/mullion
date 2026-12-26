@@ -1,12 +1,12 @@
 # initializes every dynamic texture row from source row zero.
 --- a/src/d3d11/d3d11_texture_linear.cpp
 +++ b/src/d3d11/d3d11_texture_linear.cpp
-@@ -64,7 +64,7 @@
-       for (unsigned row = 0; row < this->texture_->height(); row++) {
-         memcpy(
-             ptr_add(allocation->mappedMemory, row * bytes_per_row_),
--            ptr_add(pInitialData->pSysMem, row * pInitialData->SysMemPitch), row_bytes);
-+            pInitialData->pSysMem, row_bytes);
-       }
+@@ -58,7 +58,7 @@
+     if (pInitialData) {
+       const UINT row_bytes = this->texture_->width() * MTLGetTexelSize(descriptor.pixel_format);
+       CopyTextureRows(
+-          allocation->mappedMemory, bytes_per_row_, pInitialData->pSysMem, pInitialData->SysMemPitch, row_bytes,
++          allocation->mappedMemory, bytes_per_row_, pInitialData->pSysMem, 0, row_bytes,
+           this->texture_->height()
+       );
      }
-     dynamic_ = new DynamicLinearTexture(this->texture_.ptr(), flags);

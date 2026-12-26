@@ -2,8 +2,8 @@
 diff --git a/src/airconv/dxbc_converter.cpp b/src/airconv/dxbc_converter.cpp
 --- a/src/airconv/dxbc_converter.cpp
 +++ b/src/airconv/dxbc_converter.cpp
-@@ -768,7 +768,7 @@
-   resource_map.base_vertex_id = function->getArg(base_vertex_idx);
+@@ -1609,7 +1609,7 @@
+     resource_map.base_vertex_id = builder.CreateLoad(types._int, resource_map.base_vertex_id);
    resource_map.instance_id_with_base = function->getArg(instance_idx);
    resource_map.base_instance_id = function->getArg(base_instance_idx);
 -  resource_map.vertex_id = builder.CreateSub(

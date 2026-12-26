@@ -3,11 +3,9 @@
 # family native-metal3
 --- a/src/d3d12/d3d12_command_queue.cpp
 +++ b/src/d3d12/d3d12_command_queue.cpp
-@@ -2464,7 +2464,6 @@
-       cmdbuf.presentDrawable(drawable);
+@@ -3087,5 +3087,4 @@
      if (!dump_frames.empty()) {
        DumpFrame(backbuffer, *scope.inflight, id, number);
 -      scope.inflight->settles = true;
      }
-     scope.inflight->semaphore = hLantecyWaitable;
-     scope.inflight->presents = true;
+     scope.inflight->latency = latency;

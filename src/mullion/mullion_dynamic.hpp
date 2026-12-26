@@ -16,8 +16,8 @@ public:
   void recycle(uint64_t current_seq_id, Rc<BufferAllocation> &&allocation);
   uint32_t nextSuballocation();
 
-  Rc<BufferAllocation>
-  immediateName() {
+  const Rc<BufferAllocation> &
+  immediateName() const {
     return name_;
   }
 
@@ -63,8 +63,8 @@ public:
   void updateImmediateName(uint64_t current_seq_id, Rc<TextureAllocation> &&allocation, bool owned_by_command_list);
   void recycle(uint64_t current_seq_id, Rc<TextureAllocation> &&allocation);
 
-  Rc<TextureAllocation>
-  immediateName() {
+  const Rc<TextureAllocation> &
+  immediateName() const {
     return name_;
   };
 

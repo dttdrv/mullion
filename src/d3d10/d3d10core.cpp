@@ -42,7 +42,7 @@ D3D10CoreCreateDevice(
   if (Flags & D3D10_CREATE_DEVICE_DEBUGGABLE)
     d3d11_flags |= D3D11_CREATE_DEVICE_DEBUGGABLE;
 
-  hr = D3D11CoreCreateDevice(pFactory, pAdapter, d3d11_flags | 0x80000000 /* MULLION_D3D10_DEVICE */, &FeatureLevel, 1, &d3d11_device);
+  hr = D3D11CoreCreateDevice(pFactory, pAdapter, d3d11_flags | router::d3d10_layer, &FeatureLevel, 1, &d3d11_device);
 
   if (FAILED(hr))
     return hr;

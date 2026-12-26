@@ -3,12 +3,12 @@ diff --git a/src/d3d11/d3d11_context_imm.cpp b/src/d3d11/d3d11_context_imm.cpp
 index 9dbfa90..6c66403 100644
 --- a/src/d3d11/d3d11_context_imm.cpp
 +++ b/src/d3d11/d3d11_context_imm.cpp
-@@ -188,7 +188,7 @@ public:
+@@ -227,7 +227,7 @@
+         auto _ = texture->rename(forward_rc(allocation));
        });
 
-       pMappedResource->pData = dynamic->mappedMemory();
--      pMappedResource->RowPitch = row_pitch;
-+      pMappedResource->RowPitch = 0;
-       pMappedResource->DepthPitch = depth_pitch;
+-      *pMappedResource = {dynamic->mappedMemory(), row_pitch, depth_pitch};
++      *pMappedResource = {dynamic->mappedMemory(), 0, depth_pitch};
        return S_OK;
      }
+     if (UINT buffer_length = 0; auto buffer = GetResourceCommon(pResource)->defaultMappableBuffer(buffer_length)) {

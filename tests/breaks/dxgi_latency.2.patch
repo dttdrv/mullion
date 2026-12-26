@@ -1,12 +1,10 @@
 # a completed frame releases two readiness credits
---- a/src/d3d12/d3d12_command_queue.cpp
-+++ b/src/d3d12/d3d12_command_queue.cpp
-@@ -462,7 +462,7 @@
-       if (inflight.completed)
-         inflight.completed();
-       if (inflight.semaphore)
--        ReleaseSemaphore(inflight.semaphore, 1, nullptr);
-+        ReleaseSemaphore(inflight.semaphore, 2, nullptr);
- 
-       inflight = {};
-       retired_.Reach(internal_seq);
+--- a/src/dxgi/dxgi_frame_latency.hpp
++++ b/src/dxgi/dxgi_frame_latency.hpp
+@@ -79,5 +79,5 @@
+       if (diag::profile)
+         diag::LatencyReleased(h);
+-      ReleaseSemaphore(h, 1, nullptr);
++      ReleaseSemaphore(h, 2, nullptr);
+       return;
+     }

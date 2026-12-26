@@ -2,14 +2,12 @@
 # family native
 --- a/src/d3d11/d3d11_texture_device.cpp
 +++ b/src/d3d11/d3d11_texture_device.cpp
-@@ -662,8 +662,8 @@
-     Rc<TextureAllocation> reused = recyclable ? pool->take(texture->info()) : nullptr;
-     Rc<TextureAllocation> allocation;
-     if (reused) {
--      std::vector<TextureViewRef> retired;
--      texture->rename(std::move(reused), retired);
-+      reused->descriptor = texture.ptr();
-+      texture->rename(std::move(reused));
-       allocation = texture->current();
+@@ -670,7 +670,7 @@
+       pool->age();
+     Rc<TextureAllocation> allocation = recyclable ? pool->take(texture->info()) : nullptr;
+     if (allocation) {
+-      allocation->rebind(*texture);
++      allocation->descriptor = texture.ptr();
      } else {
        allocation = texture->allocate(flags);
+       const uint64_t size = recyclable && allocation->texture() ? allocation->texture().allocatedSize() : 0;

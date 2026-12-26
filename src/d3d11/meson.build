@@ -9,7 +9,6 @@ d3d11_src = [
   'd3d11_shader.cpp',
   'd3d11_state_object.cpp',
   'd3d11_swapchain.cpp',
-  'd3d11_texture.cpp',
   'd3d11_buffer.cpp',
   'd3d11.cpp',
   'd3d11_resource_helper.cpp',
@@ -65,11 +64,11 @@ d3d11_dep = declare_dependency(
 )
 
 if wine_builtin_dll
-custom_target('postprocess_libd3d11',
+d3d11_builtin = custom_target('postprocess_libd3d11',
   input : d3d11_dll,
   output: 'd3d11.dll.postproc',
   command : [ winebuild, '--builtin', '@INPUT@' ],
-  depends : d3d11_dll,
+  depends : dxgi_builtin,
   build_by_default : true
 )
 endif

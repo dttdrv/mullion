@@ -19,6 +19,7 @@ typedef float half;
 #define asm(name)
 using std::atomic_fetch_add_explicit;
 using std::atomic_int;
+using std::clamp;
 using std::max;
 using std::memory_order_relaxed;
 using std::min;

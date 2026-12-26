@@ -1,7 +1,7 @@
 # pixel shaders never learn that the pipeline's targets use the center pattern
 --- a/src/d3d12/d3d12_pipeline_graphics.cpp
 +++ b/src/d3d12/d3d12_pipeline_graphics.cpp
-@@ -1560,7 +1560,7 @@ public:
+@@ -1882,7 +1882,7 @@
        data_ps.cull_depth = culls && !pDesc->RasterizerState.DepthClipEnable;
        std::copy(std::begin(blend), std::end(blend), data_ps.blend);
        data_ps.centered_samples =
@@ -9,4 +9,4 @@
 +          data_ps.single_raster_sample;
        data_ps.paired_samples = paired_samples;
        data_ps.depth_bounds = depth_bounds_emulated;
-       data_ps.late_tests = false;
+       // Metal drops the texture and typed buffer stores of a shader with early tests at more than one sample. they

@@ -1,6 +1,7 @@
 #include "mullion_device.hpp"
 #include "config/config.hpp"
 #include "mullion_command_queue.hpp"
+#include "mullion_heartbeat.hpp"
 #include "Metal.hpp"
 #include "mullion_info.hpp"
 #include <mutex>
@@ -53,6 +54,8 @@ private:
 
 std::unique_ptr<Device>
 CreateMullionDevice(const DEVICE_DESC &desc) {
+  // before the queue makes its own buffers
+  heartbeat::KeepAllocations(desc.device);
   return std::make_unique<DeviceImpl>(desc);
 };
 

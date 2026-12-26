@@ -1,0 +1,13 @@
+# a managed texture's levels are not uploaded onto the device a Reset makes: the texture is there, the pixels the
+# game authored before the reset are not
+--- a/src/d3d9/d3d9_texture.cpp
++++ b/src/d3d9/d3d9_texture.cpp
+@@ -303,7 +303,7 @@
+   data.reserve(levels_.size());
+   for (auto &level : levels_)
+     data.push_back({level_bits(level), level.pitch, 0});
+-  if (HRESULT hr = device->CreateTexture2D(&desc_, generates_levels_ ? nullptr : data.data(), &texture_); FAILED(hr))
++  if (HRESULT hr = device->CreateTexture2D(&desc_, nullptr, &texture_); FAILED(hr))
+     return hr;
+   if (generates_levels_) {
+     for (UINT level = 0; level < levels_.size(); level++)

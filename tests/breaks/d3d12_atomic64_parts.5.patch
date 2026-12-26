@@ -9,4 +9,4 @@
 +      bool parts = false;
        uint32_t ray_flags = 0;
        if (rays) {
-         // the resolver runs first, in the pass of the dispatches; without a pipeline it has no commands
+         RayPipeline pipeline;

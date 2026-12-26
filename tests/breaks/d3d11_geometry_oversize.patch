@@ -1,9 +1,9 @@
 # the CPU collects and clears the warning before its command buffer executes
 --- a/src/mullion/mullion_command_queue.cpp
 +++ b/src/mullion/mullion_command_queue.cpp
-@@ -249,4 +249,15 @@
-   }
-   FLIGHT_HEAVY(Gpu, "context queue %p: chunk %llu of frame %llu commits as %#llx", this, seq, chunk.frame_, cmdbuf.handle);
+@@ -244,5 +244,16 @@
+     if (auto set = heartbeat::Settle(false))
+       cmdbuf.useResidencySet(set);
 +  uint64_t omitted = 0;
 +  for (auto word : chunk.readback.omitted)
 +    omitted = std::max(omitted, *word);
@@ -15,9 +15,10 @@
 +  }
 +  for (auto word : chunk.readback.omitted)
 +    *const_cast<uint64_t *>(word) = 0;
+   committing_event_.store(chunk.chunk_event_id, std::memory_order_relaxed);
    cmdbuf.commit();
    heartbeat::Submitted();
-@@ -341,13 +352,4 @@
+@@ -337,13 +348,4 @@
      }
  
 -    uint64_t omitted = 0;

@@ -110,8 +110,7 @@ def run_scene(wine, exe, scene, frames, warmup, env, timeout, salt):
     return r
 
 
-def cmd_run(args):
-    builds, wine, env = tests.environment(args)
+def cmd_run(args, builds, wine, env):
     exe = Path(args.exe).resolve() if args.exe else builds[0] / "tests" / "perf" / "d3d12_perf_probe.exe"
     if not exe.exists():
         sys.exit(f"{exe}: no probe (a build set up with -Denable_tests=true and -Denable_d3d12=true makes one)")
@@ -193,7 +192,11 @@ def main():
     cmp.add_argument("before")
     cmp.add_argument("after")
     args = parser.parse_args()
-    cmd_run(args) if args.cmd == "run" else cmd_compare(args)
+    if args.cmd == "run":
+        with tests.session(args) as runtime:
+            cmd_run(args, *runtime)
+    else:
+        cmd_compare(args)
 
 
 if __name__ == "__main__":

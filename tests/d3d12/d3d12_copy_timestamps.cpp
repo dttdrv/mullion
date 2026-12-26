@@ -3,7 +3,7 @@
 // before and after a copy of 64 MiB: the second moves 1024 times the bytes of the first, so its interval is at least
 // 8 times the first's, whatever the GPU's memory bandwidth and fixed costs. each copy has a list of its own: a stamp
 // between two copies of one pass is the pass's end (D3D12CommandList::EndQuery). a Metal 4 compute encoder's
-// timestamp does not wait for the copies before it (winemetal's metal4_stamp_after_blits): all read the same tick
+// timestamp does not wait for the copies before it (winemetal's metal4_stamp_compute_end): all read the same tick
 #include "d3d12_test.hpp"
 
 int

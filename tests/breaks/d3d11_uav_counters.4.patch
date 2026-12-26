@@ -1,12 +1,12 @@
 # omits the read declaration for a counter-only UAV buffer pointer.
 --- a/src/mullion/mullion_context.cpp
 +++ b/src/mullion/mullion_context.cpp
-@@ -444,7 +444,7 @@
-       auto &uav = UAVBindingSet[arg.SM50BindingSlot];
-       bool read = (arg.Flags >> 10) & 1, write = (arg.Flags >> 10) & 2;
-       // a counter-only UAV still has a read-only buffer pointer in the argument table.
--      read |= !write;
-+      read |= false;
-       int access_flags =  ((arg.Flags >> 10) & 3) | ResourceAccess::UAV;
-       if (arg.Flags & MTL_SM50_SHADER_ARGUMENT_UAV_COUNTER)
-         access_flags |= ResourceAccess::ReadWrite;
+@@ -405,7 +405,7 @@
+   bool read = arg.Flags & MTL_SM50_SHADER_ARGUMENT_READ_ACCESS;
+   bool write = output && (arg.Flags & MTL_SM50_SHADER_ARGUMENT_WRITE_ACCESS);
+   // a counter-only UAV still has a read-only buffer pointer in the argument table.
+-  read |= !write;
++  read |= !output;
+   int flags = output ? ResourceAccess::UAV : 0;
+   if (read)
+     flags |= ResourceAccess::Read;

@@ -31,7 +31,9 @@ public:
       return {};
     auto Pointer = GetArgument(Builder, ConstantBufferTableIndex, Iter->second.arg_index);
     auto Metadata = GetArgument(Builder, ConstantBufferTableIndex, Iter->second.arg_metadata_index);
-    return ConstantBufferDescriptor{Pointer, Metadata};
+    auto ResidentRow =
+        Builder.Has(SM50_SHADER_FLAG_RESIDENT_FIRST_ROW) ? Builder.builder.getInt32(Iter->second.first_row) : nullptr;
+    return ConstantBufferDescriptor{Pointer, Metadata, false, ResidentRow};
   }
 
   virtual std::optional<SamplerDescriptor>

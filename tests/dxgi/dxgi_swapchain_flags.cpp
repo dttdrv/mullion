@@ -130,7 +130,7 @@ main() {
                 expect(
                     chain->ResizeBuffers(
                         0, side, side, DXGI_FORMAT_UNKNOWN, flags ^ DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING
-                    ) == DXGI_ERROR_INVALID_CALL,
+                    ) == E_INVALIDARG,
                     "resize changed lifetime tearing flag"
                 );
                 CHECK(chain->GetDesc1(&got));

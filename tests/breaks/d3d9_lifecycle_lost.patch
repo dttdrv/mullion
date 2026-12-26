@@ -1,0 +1,12 @@
+# the lost device's cooperative level is D3DERR_DEVICELOST again, which does not say it can be reset
+--- a/src/d3d9/d3d9_device.cpp
++++ b/src/d3d9/d3d9_device.cpp
+@@ -999,7 +999,7 @@
+ MTLD3D9Device::TestCooperativeLevel() {
+   if (removed()) {
+     cooperative_ = Cooperative::NotReset;
+-    return D3DERR_DEVICENOTRESET;
++    return D3DERR_DEVICELOST;
+   }
+   // D3D9Ex never reports DEVICELOST from focus loss (Wine d3d9ex.c test_lost_device).
+   if (extended_) {

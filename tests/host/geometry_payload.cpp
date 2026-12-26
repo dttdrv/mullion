@@ -1,6 +1,6 @@
 // contract: a geometry pipeline's object and mesh functions declare the payload the object threadgroup fills, and
-// no more: four words, then the output registers of each vertex the group reads (16 bytes each, at most 32 vertices
-// as a SIMD group's threads, fewer where the registers would not fit 16256 bytes), then nine words, rounded up to 16
+// no more: four words, then the output registers of each vertex the group reads (16 bytes each, those of at most 32
+// primitives, fewer where the registers would not fit 16256 bytes), then nine words, rounded up to 16
 // bytes as Metal Shader Converter pads its payload. a payload is "space in memory
 // where the object shader can pass along data to the mesh shader" whose size "can't exceed the limit of 16
 // kilobytes" (WWDC22 10162, 8:50); what is declared beyond what the group stores is memory each group reserves for
@@ -232,14 +232,11 @@ convert(
 int
 main() {
   unsigned wrong = 0;
-  // the payload's words for each count of registers: 1 and 4 leave room for 32 vertices, 32 for (4064 - 13) / 128 = 31
+  // the vertices each count of registers leaves room for, of 32 points and of 32 triangles: 1 and 4 all of them, 32
+  // (4064 - 13) / 128 = 31, ten whole triangles
   const struct {
-    uint32_t registers, bytes;
-  } cases[] = {
-      {1, ((4 + 32 * 4 * 1 + 9) * 4 + 15) / 16 * 16},
-      {4, ((4 + 32 * 4 * 4 + 9) * 4 + 15) / 16 * 16},
-      {32, ((4 + 31 * 4 * 32 + 9) * 4 + 15) / 16 * 16},
-  };
+    uint32_t registers, points, triangles;
+  } cases[] = {{1, 32, 96}, {4, 32, 96}, {32, 31, 30}};
   for (auto &c : cases)
     for (bool geometry : {true, false}) {
       sm50_shader_t vs = nullptr, gs = nullptr;
@@ -249,6 +246,9 @@ main() {
         wrong++;
         continue;
       }
+      uint32_t bytes = ((4 + (geometry ? c.points : c.triangles) * 4 * c.registers + 9) * 4 + 15) / 16 * 16;
+      uint32_t pipeline_size =
+          SM50GeometryPayloadSize(geometry ? D3D10_SB_PRIMITIVE_POINT : D3D10_SB_PRIMITIVE_TRIANGLE, false, c.registers);
       SM50_SHADER_PSO_GEOMETRY_SHADER_DATA pso{};
       pso.type = SM50_SHADER_PSO_GEOMETRY_SHADER;
       pso.input_primitive = geometry ? 0 : D3D10_SB_PRIMITIVE_TRIANGLE;
@@ -263,11 +263,11 @@ main() {
           printf("wrong: %u registers, %s: %s\n", c.registers, geometry ? "a geometry shader" : "passed through",
                  message.c_str());
           wrong++;
-        } else if (object_size != c.bytes || mesh_size != c.bytes || SM50GeometryPayloadSize(c.registers) != c.bytes) {
+        } else if (object_size != bytes || mesh_size != bytes || pipeline_size != bytes) {
           printf("wrong: %u registers, %s: the object function's payload is %lld bytes, the mesh function's %lld, "
                  "the pipeline's %u, not %u\n",
                  c.registers, geometry ? "a geometry shader" : "passed through", object_size, mesh_size,
-                 SM50GeometryPayloadSize(c.registers), c.bytes);
+                 pipeline_size, bytes);
           wrong++;
         }
       } else {

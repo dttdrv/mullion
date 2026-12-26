@@ -1,12 +1,16 @@
 # overlapping requests do not wait for the first conversion
 --- a/src/d3d12/d3d12_pipeline_graphics.cpp
 +++ b/src/d3d12/d3d12_pipeline_graphics.cpp
-@@ -402,7 +402,7 @@
-   if (enabled) {
-     {
-       std::unique_lock lock(pending_mutex);
--      completed.wait(lock, [&] { return !pending.contains(key); });
-+      completed.wait(lock, [] { return true; });
-       pending.insert(key);
-       conversion.emplace(key);
-     }
+@@ -606,7 +606,11 @@ CompileFunction(
+   // requests for the same key share the load and conversion. with the cache disabled each has its own.
+   auto reader = cache.getReader();
+   auto shared = reader ? device->functions.Keep(key) : std::make_shared<SharedFunction>();
+-  std::unique_lock converting(shared->conversion);
++  std::unique_lock converting(shared->conversion, std::try_to_lock);
++  if (!converting) {
++    shared = std::make_shared<SharedFunction>();
++    converting = std::unique_lock(shared->conversion);
++  }
+   auto keep = [&] {
+     converting.unlock();
+     std::lock_guard lock(pipeline->shader_mutex);

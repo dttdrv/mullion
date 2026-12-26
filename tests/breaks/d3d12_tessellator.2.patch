@@ -1,12 +1,12 @@
-# a group's threads number a triangle by the inner steps before its slot, not the outer ones
+# a triangle of a ring's side is numbered by the inner steps alone
 --- a/src/airconv/shaders/air_tessellation.metal
 +++ b/src/airconv/shaders/air_tessellation.metal
-@@ -900,7 +900,7 @@
-       if (step_inner || step_outer) {
-         short3 triangle = step_inner ? short3(base_inner + i, base_outer + taken_o, base_inner + i + 1)
-                                      : short3(base_outer + o, base_outer + o + 1, base_inner + taken_i);
--        put_triangle(mesh, behind, primitives + taken_i + taken_o, triangle, ccw_xor);
-+        put_triangle(mesh, behind, primitives + taken_i, triangle, ccw_xor);
-       }
-       inner_steps += popcount(kinds.x);
-       outer_steps += popcount(kinds.y);
+@@ -414,7 +414,7 @@
+ ring_step(device const uint *templates, int inner, int outer, int t) {
+   uint word = templates[template_steps + (inner * 65 + outer) * template_step_words + (t >> 4)], bit = 1u << (t & 15);
+   int i = (word >> 16) + popcount(word & (bit - 1));
+-  return {i, t - i, (word & bit) != 0};
++  return {i, i, (word & bit) != 0};
+ }
+ 
+ // what the object stage leaves the mesh stage of a patch whose mesh threadgroups each make a part of it: its factors,

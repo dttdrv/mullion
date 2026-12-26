@@ -54,9 +54,9 @@ def main():
     if len(sys.argv) != 3:
         raise SystemExit(__doc__)
     base, new = contents(sys.argv[1]), contents(sys.argv[2])
-    # main also shipped separate Intel libraries before the switch to ARM64X
+    # ARM64X replaced the separate x86_64 libraries only
     removed = base.keys() - new.keys()
-    retired = sorted(f for f in removed if f.startswith(("i386-windows/", "x86_64-windows/", "x86_64-unix/")))
+    retired = sorted(f for f in removed if f.startswith(("x86_64-windows/", "x86_64-unix/")))
     gone = sorted(removed.difference(retired))
     lost = {f: sorted(base[f] - (new[f] or set())) for f in sorted(base.keys() & new.keys()) if base[f]}
     gained = {f: sorted((new[f] or set()) - (base[f] or set())) for f in sorted(base.keys() & new.keys()) if new[f]}

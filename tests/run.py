@@ -109,9 +109,9 @@ def libraries(builds):
     """the libraries a Wine takes from the builds, the first build that has one giving it: unix ones, then PE ones"""
     unix, pe = {}, {}
     for build in builds:
-        for path in sorted(build.glob("src/*/unix/*.so")):
+        for path in sorted(build.glob("src/*/unix/[!.]*.so")):
             unix.setdefault(path.name, path)
-        for path in sorted(build.glob("src/*/*.dll")):
+        for path in sorted(build.glob("src/*/[!.]*.dll")):
             pe.setdefault(path.name, path)
     return unix, pe
 
@@ -168,10 +168,17 @@ def install(wine, prefix, unix, dlls):
         if path.stem + ".so" in unix:
             # a WoW64 Wine runs a 32-bit library's unix side as the host's, from the one unix directory it has
             own = lib / f"{kind}-unix"
+            if not own.is_dir() and kind == "i386":
+                hosts = [p for p in lib.glob("*-unix") if p.is_dir()]
+                if len(hosts) == 1:
+                    own = hosts[0]
+            if not own.is_dir():
+                sys.exit(f"cannot locate a unique Unix runtime for {path.name} ({kind}) in {lib}")
             library = unix[path.stem + ".so"]
-            copies[(own if own.is_dir() else next(lib.glob("*-unix"))) / library.name] = library
+            copies[own / library.name] = library
             for runtime in runtimes:
-                for theirs in runtime.glob(f"*-unix/{path.stem}.so"):
+                theirs = runtime / own.name / library.name
+                if theirs.is_file():
                     copies[theirs] = library
     install_files(copies)
 
@@ -206,7 +213,8 @@ def clone(wine, to):
 # (src/d3d12/d3d12_command_queue.cpp, src/mullion/mullion_command_queue.cpp), a rule of Metal's validation broken
 # (Metal's debug layer), a shader's access that Metal's shader validation refused, which it reports and fills with zeros
 # while the command buffer still completes (VALIDATION), a message to an Objective-C object that was freed (ZOMBIES)
-FAULTS = ("Device error", "failed assertion", "Invalid Metal usage", "message sent to deallocated instance")
+FAULTS = ("Device error", "failed assertion", "Invalid Metal usage", "message sent to deallocated instance",
+          "MTLResourceUsage flags mismatch or missing")
 # Metal's API and shader validation, with the shader's reports on stderr, in the test's log (metalvalidation(1))
 VALIDATION = {"MTL_DEBUG_LAYER": "1", "MTL_SHADER_VALIDATION": "1", "MTL_SHADER_VALIDATION_REPORT_TO_STDERR": "1"}
 # --validate-shaders: shader validation alone, a fraction of the API validation's cost, for the tests of one shader
@@ -408,7 +416,7 @@ def admitted(peak):
 
 
 def finish(command, env, seconds, log, cwd=None):
-    """runs the command with its output in the log: its exit status, or None when it outlived its time. a GPU test on
+    """return exit status (None on timeout) and seconds from launch, excluding admission and diagnostics. a GPU test on
     a machine short of memory can take the machine down with it, and so can tests that grow together after they
     started: a test starts only where the free memory holds the most it took when it last ran here (PEAKS) beside
     what the tests running may still grow by, and one never measured runs alone. nothing starts at a pressure level
@@ -430,7 +438,7 @@ def finish(command, env, seconds, log, cwd=None):
                     out = open(log, "wb")
                     # Wine can trace between two writes of a single printf, even inside the test's verdict.
                     trace = tempfile.TemporaryFile(dir=log.parent)
-                    end = time.monotonic() + seconds
+                    started = time.monotonic()
                     # the test runs on this lock: one that runs tests itself must not wait for it
                     process = subprocess.Popen(
                         command, env={k: v for k, v in env.items() if k != "MULLION_TEST_LOCK"}, cwd=cwd, stdin=subprocess.DEVNULL,
@@ -446,12 +454,12 @@ def finish(command, env, seconds, log, cwd=None):
                     try:
                         # a test whose GPU work failed, or that called a result wrong, has failed: once it is also
                         # quiet, nothing waits for it
-                        while time.monotonic() < end:
+                        while time.monotonic() - started < seconds:
                             # a runner told to end stops its test with it: one left running would hold the GPU
                             if ENDING.is_set():
                                 sys.exit("ended")
                             try:
-                                return process.wait(1)
+                                return process.wait(1), time.monotonic() - started
                             except subprocess.TimeoutExpired:
                                 taken = max(taken, footprint(process.pid))
                                 level = pressure()
@@ -462,15 +470,16 @@ def finish(command, env, seconds, log, cwd=None):
                                             with open(log, "a") as note:
                                                 note.write(f"failed: ended at the kernel's memory pressure level {level}, "
                                                            "holding the most memory of the tests running\n")
-                                            return process.wait()
+                                            return process.wait(), time.monotonic() - started
                                 info = os.fstat(trace.fileno())
                                 if time.time() - max(log.stat().st_mtime, info.st_mtime) > QUIET:
                                     lines = log.read_text(errors="replace").splitlines()
                                     lines += os.pread(trace.fileno(), info.st_size, 0).decode(errors="replace").splitlines()
                                     if faults(lines) or any(line.startswith("wrong: ") for line in lines):
                                         break
+                        elapsed = time.monotonic() - started
                         where(command, env, process, log)
-                        return None
+                        return None, elapsed
                     finally:
                         RUNNING.discard(process.pid)
                         if process.poll() is None:
@@ -576,11 +585,10 @@ def faults(lines):
 def run(command, env, seconds, log, cwd=None, host=False):
     """the command's verdict, and what it said last. a test of the host's own is meson's, which judges it by its exit
     status: where it says no result, that is its verdict"""
-    started = time.monotonic()
-    status = finish(command, env, seconds, log, cwd)
+    status, elapsed = finish(command, env, seconds, log, cwd)
     lines = [line for line in log.read_text(errors="replace").splitlines() if line.strip()]
     if status is None:
-        return "failed", f"still running after {time.monotonic() - started:.0f} s: {lines[-1] if lines else 'nothing'}", time.monotonic() - started
+        return "failed", f"still running after {elapsed:.0f} s: {lines[-1] if lines else 'nothing'}", elapsed
     # a test's result is the last line that starts with one
     said = next((line for line in reversed(lines) if line.split(":")[0] in (*RESULTS, "failed")), "")
     word = said.split(":")[0]
@@ -589,11 +597,11 @@ def run(command, env, seconds, log, cwd=None, host=False):
         said = lines[-1] if lines else word
     # a result read while the GPU's work had failed is no result: the readback may hold what an earlier pass left
     if word == "passed" and faults(lines):
-        return "failed", f"said '{said}' after: {faults(lines)[0]}", time.monotonic() - started
+        return "failed", f"said '{said}' after: {faults(lines)[0]}", elapsed
     if RESULTS.get(word) == status:
-        return word, said, time.monotonic() - started
+        return word, said, elapsed
     last = lines[-1] if lines else "nothing"
-    return "failed", said if word == "failed" else f"exit status {status} after: {last}", time.monotonic() - started
+    return "failed", said if word == "failed" else f"exit status {status} after: {last}", elapsed
 
 
 def arguments(parser):
@@ -843,16 +851,26 @@ def cloned(args):
 @contextlib.contextmanager
 def session(args):
     """keep a Wine's installed libraries unchanged until its tests finish, even between GPU turns"""
-    cloned(args)
-    wine = args.wine.resolve().stat()
-    directory = Path("/tmp") / f"mullion-tests-{os.getuid()}"
-    directory.mkdir(mode=0o700, exist_ok=True)
-    if directory.stat().st_uid != os.getuid():
-        raise PermissionError(f"test lock directory is not owned by this user: {directory}")
-    path = directory / f"wine-{wine.st_dev}-{wine.st_ino}.lock"
-    with open(path, "a") as lock:
+    # aliases of the installation share its inode even with different temporary directories.
+    with contextlib.ExitStack() as lifetime:
+        lock = os.open(cloned(args), os.O_RDONLY | os.O_DIRECTORY)
+        lifetime.callback(os.close, lock)
         fcntl.flock(lock, fcntl.LOCK_EX)
-        yield environment(args)
+        builds, binary, base = environment(args)
+        if not getattr(args, "benchmark", False):
+            if binary and (wine_root(binary) / "lib/wine/aarch64-windows").is_dir():
+                # after a GPU queue wait Wine can restart wineboot under zombies, which faults after fork on macOS.
+                # keep one plain client until the runner closes its stdin, even if the runner itself dies.
+                client = lifetime.enter_context(subprocess.Popen(
+                    [binary, "cmd.exe", "/d"], env=base, stdin=subprocess.PIPE, stdout=subprocess.PIPE
+                ))
+                if not select.select([client.stdout], [], [], QUIET)[0]:
+                    client.terminate()
+                    raise subprocess.TimeoutExpired(client.args, QUIET)
+                if not client.stdout.read(1):
+                    raise Unusable(f"{binary}: cmd ended before its prompt")
+            base.update(ZOMBIES)
+        yield builds, binary, base
 
 
 def as_family(base, family):
@@ -872,10 +890,7 @@ def environment(args):
     base = dict(os.environ, WINEPREFIX=str(prefix), WINEDEBUG=os.environ.get("WINEDEBUG", "-all"), MULLION_SHADER_CACHE="0")
     # the tests are of the complete implementation: the work mullion.conf leaves out by default is done
     base.setdefault("MULLION_CONFIG", COMPLETE)
-    if getattr(args, "benchmark", False):
-        base.pop("NSZombieEnabled", None)
-    else:
-        base.update(ZOMBIES)
+    base.pop("NSZombieEnabled", None)
     base.pop("MULLION_D3D12_METAL4", None)
     # the build's libraries in place of the Wine's own, Microsoft's shader compiler the prefix has (a test whose
     # compiler the prefix lacks is not run: own), and no installer or debugger that asks in a dialog
