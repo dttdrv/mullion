@@ -10,14 +10,7 @@
 
 namespace mullion {
 
-template <typename E> struct redundant_binding_trait {
-  static bool is_redundant(const E &left, const E &right);
-};
-
-/**
-Element is required to be move-assignable
- */
-template <typename Element, size_t NumElements> class BindingSet {
+template <typename Element, size_t NumElements, auto Binding> class BindingSet {
   struct WordBits {
     static constexpr size_t kQwords = (NumElements + 63) / 64;
     std::array<uint64_t, kQwords> words{};
@@ -161,47 +154,28 @@ public:
     dirty.set(slot, true);
   };
 
-  /**
-  try to bind element at specific slot, and return a reference to the
-  corresponding element storage it also tells if a replacement does happen
-  this is useful because we don't have to fully initialize the element
-  (so no initialization overhead if no replacement)
-  */
-  inline Element &
-  bind(size_t slot, Element &&element, bool &replacement, bool hazard = true) {
-    if (bound.get(slot)) {
-      if (redundant_binding_trait<Element>::is_redundant(storage[slot], element)) {
-        return storage[slot];
-      }
-    } else {
-      bound.set(slot, true);
-    }
-    this->hazard.set(slot, hazard);
-    // new (storage.data() + slot) Element(std::forward<Element>(element));
-    // std::construct_at(storage.data() + slot, std::forward<Element>(element));
-    // idk why placement construction kills performance
-    storage[slot] = std::forward<Element>(element);
+  // compare the object held by the slot before taking a reference. offsets and strides can change independently.
+  bool
+  bind(size_t slot, auto *object, bool track_hazard = true) {
+    auto &current = storage[slot].*Binding;
+    if (bound.get(slot) && current == object)
+      return false;
+    current = object;
+    bound.set(slot, true);
+    hazard.set(slot, track_hazard);
     dirty.set(slot, true);
-    replacement = true;
-    return storage[slot];
-  };
+    return true;
+  }
 
-  inline bool
+  bool
   unbind(size_t slot) {
-    if (bound.get(slot)) {
-      // storage[slot].~Element();
-      // yeah that's weird but since we don't use placement construction
-      // (because it's slow-as-f for some weird reason)
-      // and Com<T> (typically inside Element) doesn't reset pointer at
-      // destruction then a redundant Release occur when trying to move Element
-      // at bind()
-      storage[slot] = {};
-      bound.set(slot, false);
-      hazard.set(slot, false);
-      dirty.set(slot, true);
-      return true;
-    }
-    return false;
+    if (!bound.get(slot))
+      return false;
+    bound.set(slot, false);
+    hazard.set(slot, false);
+    dirty.set(slot, true);
+    storage[slot] = {};
+    return true;
   }
 
   using Slots = std::array<uint64_t, WordBits::kQwords>;

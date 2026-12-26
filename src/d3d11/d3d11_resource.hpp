@@ -163,11 +163,6 @@ struct D3D11ResourceCommon : ID3D11Resource {
       so_filled_ = new Counter();
     return so_filled_;
   }
-  bool
-  hazardsFree() const {
-    return (bind_flags_ & (D3D11_BIND_STREAM_OUTPUT | D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_RENDER_TARGET |
-                           D3D11_BIND_DEPTH_STENCIL)) == 0;
-  }
   const Rc<KeyedMutex> &keyedMutex() const {
     return keyed_mutex_;
   }

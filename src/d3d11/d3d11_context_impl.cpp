@@ -2021,7 +2021,7 @@ public:
     if (pBuffer && state_.InputAssembler.IndexBuffer.ptr() == pBuffer &&
         state_.InputAssembler.IndexBufferFormat == Format && state_.InputAssembler.IndexBufferOffset == Offset)
       return;
-    if (pBuffer && (pBuffer->bindFlags() & D3D11_BIND_INDEX_BUFFER) && ValidateIAHazard(pBuffer)) {
+    if (pBuffer && (pBuffer->bindFlags() & D3D11_BIND_INDEX_BUFFER) && CanBindInput<false>(pBuffer)) {
       state_.InputAssembler.IndexBuffer = pBuffer;
       EmitST([buffer = state_.InputAssembler.IndexBuffer->buffer()](ArgumentEncodingContext &enc) mutable {
         enc.bindIndexBuffer(forward_rc(buffer));
@@ -2147,13 +2147,6 @@ public:
     return true;
   }
 
-  template <typename TView>
-  void
-  SOResolveSRVHazard(TView *pOutputView) {
-    // well, they do the same thing
-    OMResolveSRVHazard<TView>(pOutputView);
-  }
-
   void
   STDMETHODCALLTYPE
   SOSetTargets(UINT NumBuffers, ID3D11Buffer *const *ppSOTargets, const UINT *pOffsets) override {
@@ -2167,21 +2160,11 @@ public:
     for (unsigned slot = 0; slot < D3D11_SO_BUFFER_SLOT_COUNT; slot++) {
       auto pBuffer = slot < NumBuffers ? GetResourceCommon(ppSOTargets[slot]) : nullptr;
       if (pBuffer && (pBuffer->bindFlags() & D3D11_BIND_STREAM_OUTPUT)) {
-        bool replaced = false;
-        auto &entry = state_.StreamOutput.Targets.bind(slot, {pBuffer}, replaced);
-        entry.Buffer = pBuffer;
+        bool replaced = state_.StreamOutput.Targets.bind(slot, pBuffer);
+        auto &entry = state_.StreamOutput.Targets[slot];
         entry.Offset = pOffsets ? pOffsets[slot] : 0;
-        if (replaced) {
-          SOResolveSRVHazard(pBuffer);
-          ResolveIAHazard(pBuffer);
-          /**
-           * We should also unbind output of hazard, but
-           * - `ValidateMultiSOTargets` checks all SO hazard-free
-           * - UAV resource cannot be SO at the same time
-           * - DSV can't even be a buffer
-           * - RTV is questionable: we don't support buffer-backed RTV at the moment
-           */
-        }
+        if (replaced)
+          ResolveGraphicsInputs(pBuffer);
         // an offset starts the buffer there; -1 appends after what earlier draws filled
         EmitST([=, offset = entry.Offset, buffer = pBuffer->buffer(),
                 filled = pBuffer->streamOutputFilled()](ArgumentEncodingContext &enc) mutable {
@@ -2284,14 +2267,11 @@ public:
         BindUAV<Stage>(slot, nullptr);
       return false;
     }
-    bool replaced = false;
-    auto &entry = uavs.bind(slot, {uav}, replaced);
+    bool replaced = uavs.bind(slot, uav);
     if (initial_count != ~0u)
       UpdateUAVCounter(uav, initial_count);
-    if (replaced) {
-      entry.View = uav;
+    if (replaced)
       BindUAV<Stage>(slot, uav);
-    }
     return replaced;
   }
 
@@ -2516,8 +2496,8 @@ public:
 
   template <typename TView>
   void
-  OMResolveSRVHazard(TView *pOutputView) {
-    // FIXME: should compute stage be resolved?
+  ResolveGraphicsInputs(TView *pOutputView) {
+    ResolveIAHazard(pOutputView);
     ResolveSRVHazard<PipelineStage::Vertex>(pOutputView);
     ResolveSRVHazard<PipelineStage::Domain>(pOutputView);
     ResolveSRVHazard<PipelineStage::Hull>(pOutputView);
@@ -2560,7 +2540,7 @@ public:
         BoundRTVs[i] = rtv;
         should_invalidate_pass = true;
         if (rtv)
-          OMResolveSRVHazard(rtv);
+          ResolveGraphicsInputs(rtv);
       }
       state_.OutputMerger.NumRTVs = NumRTVs;
       auto dsv = static_cast<D3D11DepthStencilView *>(pDepthStencilView);
@@ -2568,7 +2548,7 @@ public:
         state_.OutputMerger.DSV = dsv;
         should_invalidate_pass = true;
         if (dsv)
-          OMResolveSRVHazard(dsv);
+          ResolveGraphicsInputs(dsv);
       }
     }
 
@@ -2596,10 +2576,8 @@ public:
         if (pUAV && NumRTVs == D3D11_KEEP_RENDER_TARGETS_AND_DEPTH_STENCIL)
           should_invalidate_pass |= OMResolveRTVHazard(pUAV);
         // no stream output check: a resource is not bound for both (D3D11_BIND_STREAM_OUTPUT with UNORDERED_ACCESS)
-        if (BindUAVSlot<PipelineStage::Pixel>(UAVs, Slot, pUAV, InitialCount)) {
-          OMResolveSRVHazard(pUAV);
-          ResolveIAHazard(pUAV);
-        }
+        if (BindUAVSlot<PipelineStage::Pixel>(UAVs, Slot, pUAV, InitialCount))
+          ResolveGraphicsInputs(pUAV);
       }
     }
 
@@ -3693,8 +3671,8 @@ public:
       // Windows reports the full default range; encoding clips it to the buffer (D3D11.3 5.3.4.3.2)
       UINT first = pFirstConstant ? pFirstConstant[i] : 0;
       UINT count = pFirstConstant ? pNumConstants[i] : D3D11_REQ_CONSTANT_BUFFER_ELEMENT_COUNT;
-      bool replaced = false;
-      auto &entry = ShaderStage.ConstantBuffers.bind(slot, {pConstantBuffer}, replaced);
+      bool replaced = ShaderStage.ConstantBuffers.bind(slot, GetResourceCommon(pConstantBuffer));
+      auto &entry = ShaderStage.ConstantBuffers[slot];
       if (!replaced && first == entry.FirstConstant && count == entry.NumConstants)
         continue;
       entry.FirstConstant = first;
@@ -3706,7 +3684,6 @@ public:
         });
         continue;
       }
-      entry.Buffer = GetResourceCommon(pConstantBuffer);
       EmitST([=, buffer = entry.Buffer->buffer(), offset = first << 4,
               length = count << 4](ArgumentEncodingContext &enc) mutable {
         enc.bindConstantBuffer<Stage>(slot, offset, length, forward_rc(buffer));
@@ -3733,53 +3710,36 @@ public:
     }
   }
 
-  template <PipelineStage Stage>
+  static constexpr UINT OutputBindings =
+      D3D11_BIND_STREAM_OUTPUT | D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_RENDER_TARGET | D3D11_BIND_DEPTH_STENCIL;
+
+  // graphics and compute keep independent outputs (D3D11.3 4.1.6). the UAV range extends beyond the RTV slots.
+  template <bool Compute>
   bool
-  ValidateSRVHazard(D3D11ShaderResourceView *pView) {
-    if (pView->hazardsFree())
+  CanBindInput(auto *input) const {
+    auto flags = input->bindFlags() & OutputBindings;
+    if (!flags)
       return true;
-
-    /**
-    At the moment, Graphics and Compute handles hazard tracking separately
-    This might be not enough per D3D11 spec
-    */
-
-    if constexpr (Stage == PipelineStage::Compute) {
-      for (const auto &[Slot, Bound] : state_.ComputeStageUAV.UAVs) {
-        if (CheckOverlap(Bound.View.ptr(), pView))
+    if (flags & D3D11_BIND_UNORDERED_ACCESS) {
+      auto &outputs = Compute ? state_.ComputeStageUAV.UAVs : state_.OutputMerger.UAVs;
+      for (const auto &[slot, bound] : outputs)
+        if (CheckOverlap(bound.View.ptr(), input))
           return false;
-      }
-      return true;
-    } else {
-      // RTV
-      for (unsigned Slot = 0; Slot < state_.OutputMerger.NumRTVs; Slot++) {
-        if (state_.OutputMerger.RTVs[Slot] && CheckOverlap(state_.OutputMerger.RTVs[Slot].ptr(), pView))
-          return false;
-      }
-
-      // DSV
-      if (state_.OutputMerger.DSV && CheckOverlap(state_.OutputMerger.DSV.ptr(), pView))
-        return false;
-
-      if (pView->bindFlags() & D3D11_BIND_UNORDERED_ACCESS) {
-        // UAV
-        for (unsigned Slot = state_.OutputMerger.NumRTVs; Slot < D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT; Slot++) {
-          if (state_.OutputMerger.UAVs.test_bound(Slot) &&
-              CheckOverlap(state_.OutputMerger.UAVs[Slot].View.ptr(), pView)) {
-            return false;
-          }
-        }
-      } else if (pView->bindFlags() & D3D11_BIND_STREAM_OUTPUT) {
-        // SO
-        for (unsigned Slot = 0; Slot < 4; Slot++) {
-          if (state_.StreamOutput.Targets.test_bound(Slot) &&
-              CheckOverlap(state_.StreamOutput.Targets[Slot].Buffer.ptr(), pView))
-            return false;
-        }
-      }
-
-      return true;
     }
+    if constexpr (!Compute) {
+      auto &om = state_.OutputMerger;
+      if (flags & D3D11_BIND_RENDER_TARGET)
+        for (UINT slot = 0; slot < om.NumRTVs; ++slot)
+          if (CheckOverlap(om.RTVs[slot].ptr(), input))
+            return false;
+      if ((flags & D3D11_BIND_DEPTH_STENCIL) && CheckOverlap(om.DSV.ptr(), input))
+        return false;
+      if (flags & D3D11_BIND_STREAM_OUTPUT)
+        for (const auto &[slot, bound] : state_.StreamOutput.Targets)
+          if (CheckOverlap(bound.Buffer.ptr(), input))
+            return false;
+    }
+    return true;
   }
 
   template <PipelineStage Stage>
@@ -3795,13 +3755,10 @@ public:
     auto &ShaderStage = state_.ShaderStages[Stage];
     for (unsigned slot = StartSlot; slot < StartSlot + NumViews; slot++) {
       auto pView = static_cast<D3D11ShaderResourceView *>(ppShaderResourceViews[slot - StartSlot]);
-      if (pView && ValidateSRVHazard<Stage>(pView)) {
-        bool replaced = false;
-        auto &entry = ShaderStage.SRVs.bind(slot, {pView}, replaced, !pView->hazardsFree());
-        if (!replaced)
+      if (pView && CanBindInput<Stage == PipelineStage::Compute>(pView)) {
+        if (!ShaderStage.SRVs.bind(slot, pView, pView->bindFlags() & OutputBindings))
           continue;
-        entry.SRV = pView;
-        if (auto buffer = entry.SRV->buffer()) {
+        if (auto buffer = pView->buffer()) {
           EmitST([=, buffer = std::move(buffer), viewId = pView->viewId(),
                 slice = pView->bufferSlice()](ArgumentEncodingContext &enc) mutable {
             enc.bindBuffer<Stage>(slot, forward_rc(buffer), viewId, slice);
@@ -3856,11 +3813,8 @@ public:
     for (unsigned Slot = StartSlot; Slot < StartSlot + NumSamplers; Slot++) {
       auto pSampler = static_cast<D3D11SamplerState *>(ppSamplers[Slot - StartSlot]);
       if (pSampler) {
-        bool replaced = false;
-        auto &entry = ShaderStage.Samplers.bind(Slot, {pSampler}, replaced);
-        if (!replaced)
+        if (!ShaderStage.Samplers.bind(Slot, pSampler))
           continue;
-        entry.Sampler = pSampler;
         EmitST([=, sampler = pSampler->sampler()](ArgumentEncodingContext &enc) mutable {
           enc.bindSampler<Stage>(Slot, forward_rc(sampler));
         });
@@ -3913,38 +3867,6 @@ public:
 
 #pragma region InputAssembler
 
-  bool
-  ValidateIAHazard(D3D11ResourceCommon *pBuffer) {
-    if (pBuffer->hazardsFree())
-      return true;
-
-    /**
-    At the moment, Graphics and Compute handles hazard tracking separately
-    This might be not enough per D3D11 spec
-
-    RTV and DSV unchecked because they can't be buffer
-    */
-
-    if (pBuffer->bindFlags() & D3D11_BIND_UNORDERED_ACCESS) {
-      // UAV
-      for (unsigned Slot = state_.OutputMerger.MinUAVBinding; Slot < state_.OutputMerger.MaxUAVBinding; Slot++) {
-        if (state_.OutputMerger.UAVs.test_bound(Slot) &&
-            CheckOverlap(state_.OutputMerger.UAVs[Slot].View.ptr(), pBuffer)) {
-          return false;
-        }
-      }
-    } else if (pBuffer->bindFlags() & D3D11_BIND_STREAM_OUTPUT) {
-      // SO
-      for (unsigned Slot = 0; Slot < 4; Slot++) {
-        if (state_.StreamOutput.Targets.test_bound(Slot) &&
-            CheckOverlap(state_.StreamOutput.Targets[Slot].Buffer.ptr(), pBuffer))
-          return false;
-      }
-    }
-
-    return true;
-  }
-
   void
   SetVertexBuffers(
       UINT StartSlot, UINT NumBuffers, ID3D11Buffer *const *ppVertexBuffers, const UINT *pStrides, const UINT *pOffsets
@@ -3961,9 +3883,10 @@ public:
       // a null array binds 0, whether the slot's buffer is new or the one bound already
       const UINT Stride = pStrides ? pStrides[slot - StartSlot] : 0;
       const UINT Offset = pOffsets ? pOffsets[slot - StartSlot] : 0;
-      if (pVertexBuffer && (pVertexBuffer->bindFlags() & D3D11_BIND_VERTEX_BUFFER) && ValidateIAHazard(pVertexBuffer)) {
-        bool replaced = false;
-        auto &entry = VertexBuffers.bind(slot, {pVertexBuffer}, replaced, !pVertexBuffer->hazardsFree());
+      if (pVertexBuffer && (pVertexBuffer->bindFlags() & D3D11_BIND_VERTEX_BUFFER) &&
+          CanBindInput<false>(pVertexBuffer)) {
+        bool replaced = VertexBuffers.bind(slot, pVertexBuffer, pVertexBuffer->bindFlags() & OutputBindings);
+        auto &entry = VertexBuffers[slot];
         if (!replaced) {
           // the buffer at the offset and stride it has is bound already
           if (Stride == entry.Stride && Offset == entry.Offset)
@@ -3979,10 +3902,8 @@ public:
         }
         entry.Stride = Stride;
         entry.Offset = Offset;
-        entry.Buffer = pVertexBuffer;
-          EmitST([=, buffer = entry.Buffer->buffer(), offset = entry.Offset,
-                stride = entry.Stride](ArgumentEncodingContext &enc) mutable {
-            enc.bindVertexBuffer(slot, offset, stride, forward_rc(buffer));
+        EmitST([=, buffer = pVertexBuffer->buffer()](ArgumentEncodingContext &enc) mutable {
+          enc.bindVertexBuffer(slot, Offset, Stride, forward_rc(buffer));
         });
       } else {
         if (VertexBuffers.unbind(slot)) {

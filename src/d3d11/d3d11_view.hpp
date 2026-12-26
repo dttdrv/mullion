@@ -85,13 +85,7 @@ template <typename Interface> struct D3D11BufferableView : D3D11View<Interface> 
   }
 };
 
-struct D3D11ShaderResourceView : D3D11BufferableView<ID3D11ShaderResourceView1> {
-  bool
-  hazardsFree() const {
-    return (bind_flags_ & (D3D11_BIND_STREAM_OUTPUT | D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_RENDER_TARGET |
-                           D3D11_BIND_DEPTH_STENCIL)) == 0;
-  }
-};
+struct D3D11ShaderResourceView : D3D11BufferableView<ID3D11ShaderResourceView1> {};
 
 struct D3D11UnorderedAccessView : D3D11BufferableView<ID3D11UnorderedAccessView1> {
   uint64_t w_range_{};
