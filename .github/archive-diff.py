@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Sets a release archive against main's: fails when a retained file from main is missing, or when a name a Windows library
-of main's exports is not exported any more, and lists what is new. The exports are the names in a library's PE
+of main's exports is not exported any more, but for winemetal.dll's, and lists what is new. The exports are the names in a library's PE
 export table (an ARM64X library's native one). Prints Markdown.
 
   archive-diff.py <main's archive> <this archive>
@@ -70,7 +70,8 @@ def main():
     for title, table in (("Exports lost", lost), ("New exports", gained)):
         if table:
             print(f"{title}:\n\n```\n" + "\n".join(f"{f}: {' '.join(n)}" for f, n in table.items()) + "\n```\n")
-    if gone or lost:
+    # only the archive's own libraries import winemetal.dll, and they were linked against this one
+    if gone or any(not f.endswith("/winemetal.dll") for f in lost):
         sys.exit(1)
 
 
