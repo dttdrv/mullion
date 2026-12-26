@@ -366,11 +366,11 @@ public:
         fog_coord_reg_ = kSlotFog;
       }
       if (fog_->source == FogSource::Specular) {
-        if (!register_input(fog_->specular_slot, "COLOR", 1)) {
+        if (!register_input(kSlotColour + 1, "COLOR", 1)) {
           reason_ = "fog needs the specular interpolator and that register is already taken";
           return false;
         }
-        fog_coord_reg_ = fog_->specular_slot;
+        fog_coord_reg_ = kSlotColour + 1;
       }
     }
     if (!declare())
@@ -1218,9 +1218,10 @@ private:
           );
         }
       }
-      // the six clip distances, three to a register, after every output the pixel shader reads
+      // the six clip distances, three to a register, after every other output, the ones added above included
       if (clip_planes_) {
-        clip_slot_ = written_outputs_.empty() ? 1 : written_outputs_.rbegin()->first + 1;
+        for (const auto &output : outputs_)
+          clip_slot_ = std::max(clip_slot_, output.reg + 1);
         for (UINT half = 0; half < 2; half++) {
           dxbc::SignatureElement element;
           element.semantic = "SV_ClipDistance";
