@@ -1507,24 +1507,14 @@ SplitAtInsertPoint(llvm::IRBuilderBase &ir, llvm::BasicBlock *Head) {
   return Tail;
 }
 
-// Metal takes a writable sparse texture's residency coordinates in tiles of a 16 KB page
-llvm::Value *
-Converter::WritableResidency(
-    const TextureResourceHandle &Tex, llvm::Value *Address, llvm::Value *ArrayIndex, llvm::Value *Level,
-    llvm::Value *Residency
-) {
-  auto Place = ir.CreateLoad(ir.getInt64Ty(), ir.CreateConstGEP1_32(ir.getInt64Ty(), Tex.Range, 1));
+// A writable sparse texture's status reads coordinates in 16 KB tiles on some devices, in texels
+// on others. The latter leave the log2 dimensions zero (ResidencyTile in d3d12_descriptor_heap.cpp).
+static llvm::Value *
+ResidencyAddress(llvm::IRBuilderBase &ir, llvm::Value *Address, llvm::Value *Place) {
   auto Bits = [&](unsigned Shift, unsigned Mask) {
     return ir.CreateAnd(ir.CreateTrunc(ir.CreateLShr(Place, Shift), ir.getInt32Ty()), ir.getInt32(Mask));
   };
   auto Width = Bits(SM50_TEXTURE_VIEW_METADATA_RESIDENCY_WIDTH, 7);
-  auto From = ir.GetInsertBlock();
-  auto Done = SplitAtInsertPoint(ir, From);
-  auto Tiles = llvm::BasicBlock::Create(ctx.llvm, "residency_tiles", From->getParent(), Done);
-  ir.SetInsertPoint(From);
-  auto Writable = ir.CreateICmpNE(ir.CreateAnd(Place, SM50_TEXTURE_VIEW_METADATA_SPARSE_WRITE), ir.getInt64(0));
-  ir.CreateCondBr(ir.CreateAnd(Writable, ir.CreateICmpNE(Width, ir.getInt32(0))), Tiles, Done);
-  ir.SetInsertPoint(Tiles);
   auto Scaled = Address;
   auto Count = llvm::cast<llvm::FixedVectorType>(Address->getType())->getNumElements();
   Scaled = ir.CreateInsertElement(Scaled, ir.CreateLShr(ir.CreateExtractElement(Scaled, uint64_t(0)), Width), uint64_t(0));
@@ -1541,6 +1531,24 @@ Converter::WritableResidency(
     );
     Scaled = ir.CreateInsertElement(Scaled, ir.CreateLShr(ir.CreateExtractElement(Scaled, 2), Depth), 2);
   }
+  return Scaled;
+}
+
+llvm::Value *
+Converter::WritableResidency(
+    const TextureResourceHandle &Tex, llvm::Value *Address, llvm::Value *ArrayIndex, llvm::Value *Level,
+    llvm::Value *Residency
+) {
+  auto Place = ir.CreateLoad(ir.getInt64Ty(), ir.CreateConstGEP1_32(ir.getInt64Ty(), Tex.Range, 1));
+  auto From = ir.GetInsertBlock();
+  auto Done = SplitAtInsertPoint(ir, From);
+  auto Tiles = llvm::BasicBlock::Create(ctx.llvm, "residency_tiles", From->getParent(), Done);
+  ir.SetInsertPoint(From);
+  auto Writable = ir.CreateICmpNE(ir.CreateAnd(Place, SM50_TEXTURE_VIEW_METADATA_SPARSE_WRITE), ir.getInt64(0));
+  auto Width = ir.CreateAnd(ir.CreateLShr(Place, SM50_TEXTURE_VIEW_METADATA_RESIDENCY_WIDTH), 7);
+  ir.CreateCondBr(ir.CreateAnd(Writable, ir.CreateIsNotNull(Width)), Tiles, Done);
+  ir.SetInsertPoint(Tiles);
+  auto Scaled = ResidencyAddress(ir, Address, Place);
   auto InTiles = air.CreateRead(Tex.Texture, Tex.Handle, Scaled, ArrayIndex, nullptr, Level, Tex.GlobalCoherent).second;
   ir.CreateBr(Done);
   auto Last = ir.GetInsertBlock();
@@ -2594,15 +2602,13 @@ Converter::operator()(const InstCalcLOD &lod) {
   );
 }
 
-std::pair<llvm::Value *, llvm::Value *>
-Converter::CalculateLOD(
-    const TextureResourceHandle &Tex, llvm::Value *Sampler, llvm::Value *SamplerMetadata, llvm::Value *Coord,
-    llvm::Value *Level, bool Conservative
+// The sampler selects the minification or magnification filter before the view runs out of mips.
+static llvm::Value *
+SamplerLOD(
+    llvm::IRBuilderBase &ir, llvm::air::AIRBuilder &air, llvm::Value *SamplerMetadata, llvm::Value *Unclamped,
+    bool Conservative
 ) {
   using namespace llvm::air;
-  if (!Level)
-    Level = air.CreateCalculateLOD(Tex.Texture, Tex.Handle, Sampler, Coord).second;
-  auto Unclamped = ir.CreateFAdd(Level, DecodeSamplerBias(SamplerMetadata));
   // SM50_SAMPLER_METADATA: MaxLOD is stored as its distance from the largest field value
   auto FieldMax = ir.getInt32((1 << SM50_SAMPLER_METADATA_LOD_BITS) - 1);
   auto Field = [&](unsigned Shift) {
@@ -2618,23 +2624,28 @@ Converter::CalculateLOD(
                                                             std::ldexp(1.0, -SM50_SAMPLER_METADATA_LOD_FRACTION_BITS)))
                : Value;
   };
+  return air.CreateFPBinOp(
+      AIRBuilder::fmax, LOD(Field(SM50_SAMPLER_METADATA_MIN_LOD)),
+      air.CreateFPBinOp(AIRBuilder::fmin, Unclamped, LOD(ir.CreateSub(FieldMax, Field(SM50_SAMPLER_METADATA_MAX_LOD))))
+  );
+}
+
+std::pair<llvm::Value *, llvm::Value *>
+Converter::CalculateLOD(
+    const TextureResourceHandle &Tex, llvm::Value *Sampler, llvm::Value *SamplerMetadata, llvm::Value *Coord,
+    llvm::Value *Level, bool Conservative
+) {
+  using namespace llvm::air;
+  if (!Level)
+    Level = air.CreateCalculateLOD(Tex.Texture, Tex.Handle, Sampler, Coord).second;
+  auto Unclamped = ir.CreateFAdd(Level, DecodeSamplerBias(SamplerMetadata));
   auto Mips = air.CreateTextureQuery(Tex.Texture, Tex.Handle, Texture::num_mip_levels, ir.getInt32(0));
   auto Last = air.CreateConvertToFloat(ir.CreateSub(Mips, ir.getInt32(1)), Signedness::Unsigned);
   // the sampler's clamp first, MinLOD over MaxLOD where they cross (D3D11.3 7.18.11), within the mips there are; then
-  // the view's min-LOD clamp (5.8.6.1); a view clamp past the view's last mip leaves no mips, and 0 (5.8.5)
-  auto Clamped = ClampMinLOD(
-      Tex.Metadata,
-      air.CreateFPBinOp(
-          AIRBuilder::fmin,
-          air.CreateFPBinOp(
-              AIRBuilder::fmax, LOD(Field(SM50_SAMPLER_METADATA_MIN_LOD)),
-              air.CreateFPBinOp(
-                  AIRBuilder::fmin, Unclamped, LOD(ir.CreateSub(FieldMax, Field(SM50_SAMPLER_METADATA_MAX_LOD)))
-              )
-          ),
-          Last
-      )
-  );
+  // the view's min-LOD clamp (5.8.6.1); a view clamp past the view's last mip leaves no mips, and 0 (5.8.5). a
+  // filter's footprint uses SamplerLOD directly before restricting its reads to the available mips.
+  auto Sampled = SamplerLOD(ir, air, SamplerMetadata, Unclamped, Conservative);
+  auto Clamped = ClampMinLOD(Tex.Metadata, air.CreateFPBinOp(AIRBuilder::fmin, Sampled, Last));
   auto Empty = ir.CreateFCmpOGT(DecodeTextureMinLODClamp(Tex.Metadata), Last);
   return {ir.CreateSelect(Empty, llvm::ConstantFP::get(air.getFloatTy(), 0.0), Clamped), Unclamped};
 }
@@ -2775,6 +2786,108 @@ Converter::SampleImplicit(
   return Choose(Isotropic, Footprint, true);
 }
 
+// A min/max reduction and a residency check both ignore zero-weight texels (D3D11.3 5.9.4.5).
+// Resolve the same fixed-point footprint and the same addressing modes for both.
+struct FilterTap {
+  llvm::Value *Index, *Kept, *Outside;
+};
+
+static llvm::Value *
+FilterFixed(llvm::IRBuilderBase &ir, llvm::air::AIRBuilder &air, llvm::Value *V) {
+  // 8 fractional bits, rounded to nearest even (D3D11.3 7.18.7, 7.18.8, 7.18.10, 3.2.4.1).
+  return ir.CreateFMul(air.CreateFPUnOp(llvm::air::AIRBuilder::rint, ir.CreateFMul(V, air.getFloat(256))),
+                       air.getFloat(1.0 / 256));
+}
+
+struct FilterFootprint {
+  llvm::Value *Linear, *AxisModes[3];
+  std::pair<llvm::Value *, llvm::Value *> Levels[2]; // mip, contributes
+};
+
+static FilterFootprint
+FilterMips(llvm::IRBuilderBase &ir, llvm::air::AIRBuilder &air, llvm::Value *Metadata, llvm::Value *LOD,
+           llvm::Value *Last) {
+  using namespace llvm;
+  using namespace llvm::air;
+  auto Field = [&](unsigned Shift, unsigned Bits) {
+    return ir.CreateAnd(ir.CreateTrunc(ir.CreateLShr(Metadata, Shift), ir.getInt32Ty()), (1u << Bits) - 1);
+  };
+  auto Bit = [&](unsigned Shift) { return ir.CreateICmpNE(Field(Shift, 1), ir.getInt32(0)); };
+  // The spatial filter depends on the requested LOD, even when a single mip serves both filters.
+  // A point mip filter takes the nearest mip, a linear one the two around the LOD (7.18.10, 7.18.11).
+  auto Linear = ir.CreateSelect(ir.CreateFCmpOLE(LOD, air.getFloat(0)), Bit(SM50_SAMPLER_METADATA_MAG_LINEAR),
+                               Bit(SM50_SAMPLER_METADATA_MIN_LINEAR));
+  auto MipLinear = Bit(SM50_SAMPLER_METADATA_MIP_LINEAR);
+  auto First = air.CreateConvertToUnsigned(air.CreateFPUnOp(
+      AIRBuilder::floor, ir.CreateSelect(MipLinear, LOD, ir.CreateFAdd(LOD, air.getFloat(0.5)))));
+  First = air.CreateIntBinOp(AIRBuilder::min, First, Last, false);
+  auto Second = air.CreateIntBinOp(AIRBuilder::min, air.CreateConvertToUnsigned(air.CreateFPUnOp(AIRBuilder::ceil, LOD)),
+                                   Last, false);
+  auto Modes = Field(SM50_SAMPLER_METADATA_ADDRESS, 5);
+  return {Linear,
+          {ir.CreateURem(Modes, ir.getInt32(SM50_SAMPLER_ADDRESS_COUNT)),
+           ir.CreateUDiv(Modes, ir.getInt32(SM50_SAMPLER_ADDRESS_COUNT)),
+           Field(SM50_SAMPLER_METADATA_ADDRESS_W, SM50_SAMPLER_METADATA_ADDRESS_W_BITS)},
+          {{First, ir.getTrue()}, {Second, ir.CreateAnd(MipLinear, ir.CreateICmpNE(First, Second))}}};
+}
+
+// D3D11_COMMONSHADER_TEXEL_OFFSET_MAX_NEGATIVE/POSITIVE, also the signed four bits of SM 6.7 offsets.
+constexpr int64_t ImmediateOffsetMin = -8, ImmediateOffsetMax = 7;
+
+static std::array<FilterTap, 2>
+FilterAxis(llvm::IRBuilderBase &ir, llvm::air::AIRBuilder &air, llvm::Value *U, llvm::Value *Offset, llvm::Value *N,
+           llvm::Value *Mode, llvm::Value *Linear) {
+  using namespace llvm;
+  using namespace llvm::air;
+  auto Is = [&](SM50_SAMPLER_ADDRESS M) { return ir.CreateICmpEQ(Mode, ir.getInt32(M)); };
+  auto Floor = [&](Value *V) { return air.CreateFPUnOp(AIRBuilder::floor, V); };
+  auto Half = ir.CreateFMul(U, air.getFloat(0.5));
+  // reduce before scaling to retain the fraction. for non-repeating modes, even a one-texel
+  // image is out of reach beyond its extent, the largest offset and half the linear footprint.
+  constexpr float Limit = 1.5f - ImmediateOffsetMin;
+  auto Ranged = ir.CreateSelect(
+      Is(SM50_SAMPLER_ADDRESS_REPEAT), ir.CreateFSub(U, Floor(U)),
+      ir.CreateSelect(
+          Is(SM50_SAMPLER_ADDRESS_MIRROR),
+          ir.CreateFMul(ir.CreateFSub(Half, air.CreateFPUnOp(AIRBuilder::trunc, Half)), air.getFloat(2)),
+          air.CreateFPBinOp(AIRBuilder::fmin, air.CreateFPBinOp(AIRBuilder::fmax, U, air.getFloat(-Limit)),
+                            air.getFloat(Limit))
+      )
+  );
+  auto Scaled = FilterFixed(ir, air, ir.CreateFSub(
+      ir.CreateFAdd(ir.CreateFMul(Ranged, air.CreateConvertToFloat(N, Signedness::Unsigned)), Offset),
+      ir.CreateSelect(Linear, air.getFloat(0.5), air.getFloat(0))));
+  auto Below = Floor(Scaled);
+  auto Weighted = ir.CreateAnd(Linear, ir.CreateFCmpOGT(Scaled, Below));
+  auto Left = air.CreateConvertToSigned(Below);
+  auto End = ir.CreateSub(N, ir.getInt32(1));
+  auto Inside = [&](Value *V) {
+    return air.CreateIntBinOp(AIRBuilder::min, air.CreateIntBinOp(AIRBuilder::max, V, ir.getInt32(0), true), End, true);
+  };
+  auto Wrapped = [&](Value *V, Value *Period) {
+    auto R = ir.CreateSRem(V, Period);
+    return ir.CreateSelect(ir.CreateICmpSLT(R, ir.getInt32(0)), ir.CreateAdd(R, Period), R);
+  };
+  std::array<FilterTap, 2> Result;
+  for (unsigned k = 0; k < 2; k++) {
+    auto I = ir.CreateAdd(Left, ir.getInt32(k));
+    auto Twice = Wrapped(I, ir.CreateShl(N, 1));
+    Value *ByMode[SM50_SAMPLER_ADDRESS_COUNT] = {
+        Inside(I),
+        Inside(ir.CreateSelect(ir.CreateICmpSLT(I, ir.getInt32(0)), ir.CreateNot(I), I)),
+        Wrapped(I, N),
+        ir.CreateSelect(ir.CreateICmpSLT(Twice, N), Twice, ir.CreateSub(ir.CreateAdd(N, End), Twice)),
+        Inside(I),
+    };
+    Value *Index = ByMode[0];
+    for (unsigned m = 1; m < SM50_SAMPLER_ADDRESS_COUNT; m++)
+      Index = ir.CreateSelect(Is(SM50_SAMPLER_ADDRESS(m)), ByMode[m], Index);
+    Result[k] = {Index, k ? Weighted : ir.getTrue(),
+                 ir.CreateAnd(Is(SM50_SAMPLER_ADDRESS_BORDER), ir.CreateICmpNE(Inside(I), I))};
+  }
+  return Result;
+}
+
 std::pair<llvm::Value *, llvm::Value *>
 Converter::MinMaxFilter(
     const TextureResourceHandle &Tex, llvm::Value *Sampler, llvm::Value *Border, llvm::Value *SamplerMetadata,
@@ -2828,13 +2941,7 @@ Converter::MinMaxFilter(
   auto Real = [&](double V) { return ConstantFP::get(air.getFloatTy(), V); };
   auto FMin = [&](Value *A, Value *B) { return air.CreateFPBinOp(AIRBuilder::fmin, A, B); };
   auto FMax = [&](Value *A, Value *B) { return air.CreateFPBinOp(AIRBuilder::fmax, A, B); };
-  auto Floor = [&](Value *V) { return air.CreateFPUnOp(AIRBuilder::floor, V); };
   auto Component = [&](Value *V, unsigned i) { return V->getType()->isVectorTy() ? ir.CreateExtractElement(V, i) : V; };
-  // texel addresses and LODs are fixed point with 8 fractional bits, rounded to nearest even (D3D11.3 7.18.7,
-  // 7.18.8, 7.18.10, 3.2.4.1)
-  auto Fixed = [&](Value *V) {
-    return ir.CreateFMul(air.CreateFPUnOp(AIRBuilder::rint, ir.CreateFMul(V, Real(256))), Real(1.0 / 256));
-  };
   unsigned Dimension = SizeDimension(Tex.Logical);
   const Texture::Query Sizes[] = {Texture::width, Texture::height, Texture::depth};
   auto Size = [&](const TextureResourceHandle &T, unsigned Axis, Value *Level) {
@@ -2849,8 +2956,7 @@ Converter::MinMaxFilter(
   };
 
   // the LOD (7.18.11): the explicit one, or the gradients' isotropic one, "log2(max(lengthX,lengthY))" in texels of
-  // the first mip, or the quad's, which Metal measures; then the sampler's bias and clamps (CalculateLOD)
-  auto SamplerBias = DecodeSamplerBias(SamplerMetadata);
+  // the first mip, or the quad's, which Metal measures
   Value *Level = Footprint.Level;
   if (!Level) {
     if (Footprint.DDX) {
@@ -2877,13 +2983,12 @@ Converter::MinMaxFilter(
     } else {
       Level = Real(0);
     }
-    if (Footprint.Bias)
-      Level = ir.CreateFAdd(Level, ir.CreateFSub(Footprint.Bias, SamplerBias));
   }
-  Value *LOD = CalculateLOD(Tex, Sampler, SamplerMetadata, Coord, Level).first;
-  if (Footprint.MinLOD)
-    LOD = FMin(FMax(LOD, Footprint.MinLOD), air.CreateConvertToFloat(LastMip(Tex), Signedness::Unsigned));
-  LOD = Fixed(LOD);
+  // bias includes the sampler's, and a shader clamp already includes the view's.
+  auto Bias = Footprint.Bias ? Footprint.Bias : DecodeSamplerBias(SamplerMetadata);
+  auto MinLOD = Footprint.MinLOD ? Footprint.MinLOD : DecodeTextureMinLODClamp(Tex.Metadata);
+  auto Sampled = SamplerLOD(ir, air, SamplerMetadata, ir.CreateFAdd(Level, Bias), false);
+  auto LOD = FilterFixed(ir, air, FMax(Sampled, MinLOD));
 
   // the texels and their reduction are one function per kind of texture, border and offset, which every sample of
   // that kind calls: a sample's own code is its LOD and the call
@@ -2965,28 +3070,8 @@ Converter::MinMaxFilter(
       );
     }
 
-    // the magnification filter where the clamped LOD is 0 or less, else the minification filter (7.18.11); a point
-    // mip filter takes the nearest mip, a linear one the two around the LOD weighted by its fraction (7.18.10)
-    auto Bit = [&](unsigned Shift) { return ir.CreateICmpNE(Field(Shift, 1), ir.getInt32(0)); };
-    auto Linear = ir.CreateSelect(
-        ir.CreateFCmpOLE(LOD, Real(0)), Bit(SM50_SAMPLER_METADATA_MAG_LINEAR), Bit(SM50_SAMPLER_METADATA_MIN_LINEAR)
-    );
-    auto MipLinear = Bit(SM50_SAMPLER_METADATA_MIP_LINEAR);
-    auto First = air.CreateConvertToUnsigned(Floor(ir.CreateSelect(MipLinear, LOD, ir.CreateFAdd(LOD, Real(0.5)))));
-    First = air.CreateIntBinOp(AIRBuilder::min, First, Last, false);
-    std::pair<Value *, Value *> Levels[2] = {
-        {First, ir.getTrue()},
-        {air.CreateIntBinOp(AIRBuilder::min, ir.CreateAdd(First, ir.getInt32(1)), Last, false),
-         ir.CreateAnd(MipLinear, ir.CreateFCmpOGT(ir.CreateFSub(LOD, Floor(LOD)), Real(0)))},
-    };
-
-    // the address mode of each axis (SM50_SAMPLER_ADDRESS); a cube's faces have none (7.18.12), and keep their texels
-    auto Modes = Field(SM50_SAMPLER_METADATA_ADDRESS, 5);
-    Value *AxisModes[3] = {
-        ir.CreateURem(Modes, ir.getInt32(SM50_SAMPLER_ADDRESS_COUNT)),
-        ir.CreateUDiv(Modes, ir.getInt32(SM50_SAMPLER_ADDRESS_COUNT)),
-        Field(SM50_SAMPLER_METADATA_ADDRESS_W, SM50_SAMPLER_METADATA_ADDRESS_W_BITS),
-    };
+    auto [Linear, AxisModes, Levels] = FilterMips(ir, air, Metadata, LOD, Last);
+    // A cube's faces have no address mode (7.18.12), and keep their texels.
     if (Info.is_cube)
       AxisModes[0] = AxisModes[1] = ir.getInt32(SM50_SAMPLER_ADDRESS_CLAMP);
 
@@ -3039,65 +3124,14 @@ Converter::MinMaxFilter(
     for (auto &[Mip, MipKept] : Levels) {
       // per axis, the two texels around the sample (or the one it is in), each with whether the filter weights it
       // above 0 and whether its address is the border's (7.18.6, 7.18.7, 7.18.8, 7.18.9)
-      struct Texel {
-        Value *Index, *Kept, *Outside;
-      } Texels[3][2];
+      std::array<FilterTap, 2> Texels[3];
       for (unsigned Axis = 0; Axis < Dimension; Axis++) {
-        auto N = Size(Own, Axis, Mip);
-        auto Mode = AxisModes[Axis];
-        auto Is = [&](SM50_SAMPLER_ADDRESS M) { return ir.CreateICmpEQ(Mode, ir.getInt32(M)); };
-        auto U = ir.CreateExtractElement(Coord, Axis);
-        auto Half = ir.CreateFMul(U, Real(0.5));
-        // the range is reduced before the coordinate is scaled, so one far out keeps its fraction
-        auto Ranged = ir.CreateSelect(
-            Is(SM50_SAMPLER_ADDRESS_REPEAT), ir.CreateFSub(U, Floor(U)),
-            ir.CreateSelect(
-                Is(SM50_SAMPLER_ADDRESS_MIRROR),
-                ir.CreateFMul(ir.CreateFSub(Half, air.CreateFPUnOp(AIRBuilder::trunc, Half)), Real(2)),
-                FMin(FMax(U, Real(-10)), Real(10))
-            )
-        );
-        auto Scaled = ir.CreateFSub(
-            ir.CreateFAdd(
-                ir.CreateFMul(Ranged, air.CreateConvertToFloat(N, Signedness::Unsigned)),
-                Info.is_cube ? Real(0)
-                : Offsets    ? air.CreateConvertToFloat(ir.CreateExtractElement(Reducer->getArg(8), Axis), Signedness::Signed)
-                             : Real(Offset[Axis])
-            ),
-            ir.CreateSelect(Linear, Real(0.5), Real(0))
-        );
-        Scaled = Fixed(Scaled);
-        auto Below = Floor(Scaled);
-        auto Weighted = ir.CreateAnd(Linear, ir.CreateFCmpOGT(ir.CreateFSub(Scaled, Below), Real(0)));
-        auto Left = air.CreateConvertToSigned(Below);
-        auto End = ir.CreateSub(N, ir.getInt32(1));
-        auto Inside = [&](Value *V) {
-          return air.CreateIntBinOp(
-              AIRBuilder::min, air.CreateIntBinOp(AIRBuilder::max, V, ir.getInt32(0), true), End, true
-          );
-        };
-        auto Wrapped = [&](Value *V, Value *Period) {
-          auto R = ir.CreateSRem(V, Period);
-          return ir.CreateSelect(ir.CreateICmpSLT(R, ir.getInt32(0)), ir.CreateAdd(R, Period), R);
-        };
-        for (unsigned k = 0; k < 2; k++) {
-          auto I = ir.CreateAdd(Left, ir.getInt32(k));
-          auto Twice = Wrapped(I, ir.CreateShl(N, 1));
-          Value *ByMode[SM50_SAMPLER_ADDRESS_COUNT] = {
-              Inside(I),
-              Inside(ir.CreateSelect(ir.CreateICmpSLT(I, ir.getInt32(0)), ir.CreateNot(I), I)),
-              Wrapped(I, N),
-              ir.CreateSelect(ir.CreateICmpSLT(Twice, N), Twice, ir.CreateSub(ir.CreateAdd(N, End), Twice)),
-              Inside(I),
-          };
-          Value *Index = ByMode[0];
-          for (unsigned m = 1; m < SM50_SAMPLER_ADDRESS_COUNT; m++)
-            Index = ir.CreateSelect(Is(SM50_SAMPLER_ADDRESS(m)), ByMode[m], Index);
-          Texels[Axis][k] = {
-              Index, k ? Weighted : ir.getTrue(),
-              ir.CreateAnd(Is(SM50_SAMPLER_ADDRESS_BORDER), ir.CreateICmpNE(Inside(I), I))
-          };
-        }
+        Value *Shift = Real(0);
+        if (!Info.is_cube)
+          Shift = Offsets ? air.CreateConvertToFloat(ir.CreateExtractElement(Reducer->getArg(8), Axis), Signedness::Signed)
+                          : Real(Offset[Axis]);
+        Texels[Axis] = FilterAxis(ir, air, ir.CreateExtractElement(Coord, Axis), Shift, Size(Own, Axis, Mip),
+                                  AxisModes[Axis], Linear);
       }
       for (unsigned Corner = 0; Corner < (1u << Dimension); Corner++) {
         Value *Position = Constant::getNullValue(PositionTy);
@@ -3119,7 +3153,7 @@ Converter::MinMaxFilter(
   }
   SmallVector<Value *, 9> Args = {
       Tex.Handle, Sampler, SamplerMetadata, Border && Custom ? Border : ir.getInt64(0),
-      Custom ? Tex.Range : (Value *)ir.getInt64(0), Coord, ArrayIndex ? ArrayIndex : ir.getInt32(0), LOD
+      Custom ? Tex.Range : (Value *)ir.getInt64(0), air.getNaNToZero(Coord), ArrayIndex ? ArrayIndex : ir.getInt32(0), LOD
   };
   if (Offsets)
     Args.push_back(Offsets);
@@ -3137,6 +3171,61 @@ Converter::MinMaxFilter(
   return {Merged, Filtered.second};
 }
 
+// Metal can miss an unmapped neighbor of a mapped texel, or report an unmapped mip past the last
+// one. Check the texels with nonzero weight, independently of the sampled color. Share this code
+// across the shader's feedback samples and leave the usual non-sparse path small.
+static llvm::Function *
+FilteredResidency2D(llvm::IRBuilderBase &ir, llvm::air::AIRBuilder &air, llvm::air::Texture Texture) {
+  using namespace llvm;
+  using namespace llvm::air;
+  auto Module = air.getModule();
+  auto Name = std::format("mullion.sample_residency.{}.{}", unsigned(Texture.kind), unsigned(Texture.sample_type));
+  if (auto Existing = Module->getFunction(Name))
+    return Existing;
+  auto I32 = ir.getInt32Ty(), I64 = ir.getInt64Ty();
+  auto Ty = FunctionType::get(ir.getInt8Ty(), {air.getTextureHandleType(Texture), I64, I64, air.getFloatTy(2), I32,
+                                              air.getIntTy(2), air.getFloatTy(), I32}, false);
+  auto Check = mullion::air::typed::CreateFunction(Ty, GlobalValue::InternalLinkage, Name, Module);
+  Check->addFnAttr(Attribute::NoInline);
+  Check->addFnAttr(Attribute::NoUnwind);
+  Check->addFnAttr(Attribute::WillReturn);
+  Check->setOnlyReadsMemory();
+  IRBuilderBase::InsertPointGuard Guard(ir);
+  ir.SetInsertPoint(llvm::BasicBlock::Create(ir.getContext(), "entry", Check));
+  Texture.Unbound = Texture.SingleSample = Texture.Paired = nullptr;
+  Value *Handle = Check->getArg(0), *Place = Check->getArg(1), *Metadata = Check->getArg(2), *Coord = Check->getArg(3);
+  Value *Array = Check->getArg(4), *Offsets = Check->getArg(5), *LOD = Check->getArg(6), *Last = Check->getArg(7);
+  auto [Linear, Modes, Levels] = FilterMips(ir, air, Metadata, LOD, Last);
+  auto MipStatus = [&](Value *Mip) {
+    std::array<FilterTap, 2> Taps[2];
+    for (unsigned Axis = 0; Axis < 2; Axis++) {
+      auto N = air.CreateTextureQuery(Texture, Handle, Axis ? Texture::height : Texture::width, Mip);
+      auto Shift = air.CreateConvertToFloat(ir.CreateExtractElement(Offsets, Axis));
+      Taps[Axis] = FilterAxis(ir, air, ir.CreateExtractElement(Coord, Axis), Shift,
+                              air.CreateIntBinOp(AIRBuilder::max, N, ir.getInt32(1), false), Modes[Axis], Linear);
+    }
+    Value *Status = ir.getInt8(0);
+    for (auto &X : Taps[0])
+      for (auto &Y : Taps[1]) {
+        auto Position = ir.CreateInsertElement(ir.CreateInsertElement(air.getInt2(0, 0), X.Index, uint64_t(0)), Y.Index, 1);
+        auto Address = ResidencyAddress(ir, Position, Place);
+        auto Bit = air.CreateRead(Texture, Handle, Address, Array, nullptr, Mip).second;
+        auto Keep = ir.CreateAnd(ir.CreateAnd(X.Kept, Y.Kept), ir.CreateNot(ir.CreateOr(X.Outside, Y.Outside)));
+        Status = ir.CreateOr(Status, ir.CreateSelect(Keep, Bit, ir.getInt8(0)));
+      }
+    return Status;
+  };
+  auto First = MipStatus(Levels[0].first);
+  auto Second = llvm::BasicBlock::Create(ir.getContext(), "second_mip", Check);
+  auto Done = llvm::BasicBlock::Create(ir.getContext(), "done", Check);
+  ir.CreateCondBr(Levels[1].second, Second, Done);
+  ir.SetInsertPoint(Second);
+  ir.CreateRet(ir.CreateOr(First, MipStatus(Levels[1].first)));
+  ir.SetInsertPoint(Done);
+  ir.CreateRet(First);
+  return Check;
+}
+
 std::pair<llvm::Value *, llvm::Value *>
 Converter::SamplingResidency(
     const TextureResourceHandle &Tex, llvm::Value *Sampler, llvm::Value *SamplerMetadata, llvm::Value *Coord,
@@ -3150,10 +3239,17 @@ Converter::SamplingResidency(
   if (!Tex.Range || !Residency)
     return Sample;
   bool Explicit = Level != nullptr, Implicit = !Explicit && !DDX;
+  bool Planar = Tex.Logical == Texture::texture2d || Tex.Logical == Texture::texture2d_array;
   if (Implicit) {
     // derivatives must precede the lane-dependent residency branch (D3D11.3 16.8).
-    DDX = air.CreateDerivative(Coord, false);
-    DDY = air.CreateDerivative(Coord, true);
+    if (Planar) {
+      Level = ctx.shader_type == microsoft::D3D10_SB_PIXEL_SHADER
+                  ? air.CreateCalculateLOD(Tex.Texture, Tex.Handle, Sampler, Coord).second
+                  : air.getFloat(0);
+    } else {
+      DDX = air.CreateDerivative(Coord, false);
+      DDY = air.CreateDerivative(Coord, true);
+    }
   }
   auto Head = ir.GetInsertBlock();
   auto Tail = SplitAtInsertPoint(ir, Head);
@@ -3161,20 +3257,60 @@ Converter::SamplingResidency(
   ir.SetInsertPoint(Head);
   auto Metadata = ir.CreateLoad(ir.getInt64Ty(), ir.CreateConstGEP1_32(ir.getInt64Ty(), Tex.Range, 1));
   auto Writable = ir.CreateICmpNE(ir.CreateAnd(Metadata, SM50_TEXTURE_VIEW_METADATA_SPARSE_WRITE), ir.getInt64(0));
-  ir.CreateCondBr(
-      ir.CreateAnd(Writable, ir.CreateICmpNE(ir.CreateAnd(Residency, 1), ConstantInt::get(Residency->getType(), 0))),
-      Check, Tail);
+  if (Planar && !Explicit) {
+    // An anisotropic footprint may extend well outside the bilinear footprint at this LOD.
+    auto Anisotropy = ir.CreateAnd(ir.CreateLShr(SamplerMetadata, SM50_SAMPLER_METADATA_ANISOTROPY),
+                                   (1 << SM50_SAMPLER_METADATA_ANISOTROPY_BITS) - 1);
+    Writable = ir.CreateAnd(Writable, ir.CreateICmpULE(Anisotropy, ir.getInt64(1)));
+  }
+  if (!Planar)
+    Writable = ir.CreateAnd(Writable, ir.CreateIsNotNull(ir.CreateAnd(Residency, 1)));
+  ir.CreateCondBr(Writable, Check, Tail, MDBuilder(ctx.llvm).createBranchWeights(1, 1 << 20));
 
   ir.SetInsertPoint(Check);
   // what such a texture reports wrongly it also filters wrongly, when its status is asked for: with one mip, a
   // minified read gets the magnification filter (tests/d3d12/d3d12_sample_residency). a read that asks for no
   // status has the right texels; one that takes its derivatives itself has none in this branch
   auto Again = Implicit ? Sample.first : Read(Sampler).first;
-  auto Last = air.CreateConvertToFloat(
-      ir.CreateSub(air.CreateTextureQuery(Tex.Texture, Tex.Handle, Texture::num_mip_levels, ir.getInt32(0)),
-                   ir.getInt32(1)),
-      Signedness::Unsigned);
+  auto Mips = air.CreateTextureQuery(Tex.Texture, Tex.Handle, Texture::num_mip_levels, ir.getInt32(0));
+  auto LastMip = ir.CreateSub(air.CreateIntBinOp(AIRBuilder::max, Mips, ir.getInt32(1), false), ir.getInt32(1));
+  auto Last = air.CreateConvertToFloat(LastMip, Signedness::Unsigned);
   Value *Safe = ir.CreateFCmpOLE(DecodeTextureMinLODClamp(Tex.Metadata), Last);
+  if (Planar) {
+    if (DDX) {
+      // SampleGrad's gradients already include the sampler bias. The larger squared length in
+      // first-level texels gives twice the isotropic LOD in log space (7.18.11).
+      auto Size = air.CreateConvertToFloat(ir.CreateShuffleVector(TextureDimensions(Tex, ir.getInt32(0)), {0, 1}),
+                                           Signedness::Unsigned);
+      auto Length2 = [&](Value *G) {
+        auto Texels = ir.CreateFMul(air.getNaNToZero(G), Size);
+        auto Square = ir.CreateFMul(Texels, Texels);
+        return ir.CreateFAdd(ir.CreateExtractElement(Square, uint64_t(0)), ir.CreateExtractElement(Square, 1));
+      };
+      auto Major = air.CreateFPBinOp(AIRBuilder::fmax, Length2(DDX), Length2(DDY));
+      Level = ir.CreateFMul(air.CreateFPUnOp(AIRBuilder::log2, Major), air.getFloat(0.5));
+    } else if (Implicit && Bias) {
+      Level = ir.CreateFAdd(Level, Bias);
+    }
+    auto LOD = SamplerLOD(ir, air, SamplerMetadata, Level, false);
+    LOD = air.CreateFPBinOp(AIRBuilder::fmax, LOD, MinLOD ? MinLOD : DecodeTextureMinLODClamp(Tex.Metadata));
+    LOD = FilterFixed(ir, air, LOD);
+    auto Shift = air.TexelOffsets ? ir.CreateShuffleVector(air.TexelOffsets, {0, 1}) : air.getInt2(Offset[0], Offset[1]);
+    auto Probe = FilteredResidency2D(ir, air, Tex.Texture);
+    auto Fixed = ir.CreateCall(Probe, {Tex.Handle, Metadata, SamplerMetadata, air.getNaNToZero(Coord),
+                                       ArrayIndex ? ArrayIndex : ir.getInt32(0), Shift, LOD, LastMip});
+    auto Status = ir.CreateSelect(Safe, Fixed, Residency);
+    auto From = ir.GetInsertBlock();
+    ir.CreateBr(Tail);
+    ir.SetInsertPoint(Tail, Tail->begin());
+    auto Color = ir.CreatePHI(Sample.first->getType(), 2);
+    auto Result = ir.CreatePHI(Residency->getType(), 2);
+    Color->addIncoming(Sample.first, Head);
+    Color->addIncoming(Again, From);
+    Result->addIncoming(Residency, Head);
+    Result->addIncoming(Status, From);
+    return {Color, Result};
+  }
   if (!Explicit) {
     // a component bounds the isotropic footprint from below (D3D11.3 7.18.11). its binary exponent avoids log
     // approximation; one exponent lower also bounds upward rounding when gradients are scaled to texels.
@@ -3246,9 +3382,7 @@ Converter::Gather(
     llvm::Value *ArrayIndex, llvm::Value *Offset, llvm::Value *Component, llvm::Value *Reference, llvm::Value *Border
 ) {
   using namespace llvm;
-  // immediate texel offsets span [-8, 7] (D3D11_COMMONSHADER_TEXEL_OFFSET_MAX_NEGATIVE/POSITIVE), as Metal's native
-  // offset does; gather4_po honors the low 6 bits of each offset, signed (D3D11.3 22.4.4)
-  constexpr int64_t ImmediateOffsetMin = -8, ImmediateOffsetMax = 7;
+  // gather4_po honors the low 6 bits of each offset, signed (D3D11.3 22.4.4)
   constexpr unsigned ProgrammableOffsetBits = 6;
   auto OffsetTy = cast<FixedVectorType>(Offset->getType());
   auto Native = [](Constant *C) {
