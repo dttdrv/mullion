@@ -623,10 +623,10 @@ public:
   IndirectComputeCommandData *EncodeComputeResolver(MTLD3D12CommandSignature *pCmdSig, size_t MaxCount);
   IndirectComputeCommandData *EncodeIndirectComputeCommand(MTLD3D12CommandSignature *pCmdSig, MTLD3D12ComputePipelineState *pPSO, size_t MaxCount);
 
-  // `Pipeline` is the variant of pPSO that the commands draw with
+  // indirect draws inherit the render encoder's pipeline, resolved by Close
   IndirectRenderCommandData *EncodeIndirectRenderCommand(
-      MTLD3D12CommandSignature *pCmdSig, MTLD3D12GraphicsPipelineState *pPSO, WMT::RenderPipelineState Pipeline,
-      size_t MaxCount, bool tessellation, bool statistics_cuts, bool runs_max_count, FragmentBindings fragment
+      MTLD3D12CommandSignature *pCmdSig, MTLD3D12GraphicsPipelineState *pPSO, size_t MaxCount, bool tessellation,
+      bool statistics_cuts, bool runs_max_count, FragmentBindings fragment
   );
 };
 

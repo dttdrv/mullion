@@ -1401,8 +1401,7 @@ public:
   }
 
   bool
-  PreDraw(DeferredPipeline::Use use = DeferredPipeline::Use::Recording,
-          bool SkipResourceBinding = false, bool IndirectRootArguments = false) {
+  PreDraw(bool SkipResourceBinding = false, bool IndirectRootArguments = false) {
     TakeSpecialized(IndirectRootArguments);
     if (!pso_graphics_ || !TakeFuller(pso_graphics_, DirtyState::GraphicsPipelineState) || pso_graphics_->failed)
       return false;
@@ -1416,7 +1415,7 @@ public:
                          DirtyState::BlendFactor, DirtyState::StencilRef, DirtyState::DepthBounds) ||
         dsv_readonly != pass_dsv_readonly_ || vertex_order_ || !active_queries_.empty() ||
         pso_graphics_->depth_bounds_emulated || coarse) {
-      if (!PrepareRenderState(use, dsv_readonly, coarse))
+      if (!PrepareRenderState(dsv_readonly, coarse))
         return false;
     }
 
@@ -1488,7 +1487,7 @@ public:
   }
 
   bool
-  PrepareRenderState(DeferredPipeline::Use use, uint32_t dsv_readonly, bool coarse) {
+  PrepareRenderState(uint32_t dsv_readonly, bool coarse) {
     bool bounds_tested = pso_graphics_->depth_bounds_emulated && pso_graphics_->dsv_mask && (bound_planes_ & 1);
     bool bounds_found = false;
     if (bounds_tested && depth_bounds_[0] > depth_bounds_[1])
@@ -1545,7 +1544,7 @@ public:
     if (!active_queries_.empty())
       CountVisibility();
 
-    if (!BindRenderPipeline(use, dsv_readonly))
+    if (!BindRenderPipeline(dsv_readonly))
       return false;
     BindViewportsAndScissors();
     if (dirty_state_.test(DirtyState::BlendFactor)) {
@@ -1678,7 +1677,7 @@ public:
   }
 
   bool
-  BindRenderPipeline(DeferredPipeline::Use use, uint32_t dsv_readonly) {
+  BindRenderPipeline(uint32_t dsv_readonly) {
     // the conservative rasterizer's viewports and state, bound again when they or the pipeline change
     bool conservative_dirty = dirty_state_.test(DirtyState::GraphicsPipelineState) || dirty_state_.test(DirtyState::Viewport);
     auto bind_dsso = [&] {
@@ -1700,7 +1699,8 @@ public:
         stores_.clear();
       bool named = device_->NamesPasses();
       // ignoring a failed pipeline means omitting the draw while it is still possible.
-      auto pipeline = SelectPipeline(named || device_->ignore_failed_pipelines ? DeferredPipeline::Use::Immediate : use);
+      auto pipeline = SelectPipeline(named || device_->ignore_failed_pipelines ? DeferredPipeline::Use::Immediate
+                                                                              : DeferredPipeline::Use::Recording);
       if ((pipeline && !*pipeline) || (pso_graphics_->stream_output && !SinglePass() && !Pipeline(true))) {
         if (!device_->ignore_failed_pipelines && SUCCEEDED(recording_error_))
           recording_error_ = E_FAIL;
@@ -5034,7 +5034,7 @@ public:
                     MaxCommandCount <= kIndirectDrawsInPlace && !(ArgBufferOffset % sizeof(UINT));
     bool encode_binding =
         tessellation || sig->BindsBuffers() || (!in_place && pso_graphics_ && pso_graphics_->bind_vertex_base);
-    if (!PreDraw(DeferredPipeline::Use::Immediate, encode_binding, sig->UpdateRootArguments))
+    if (!PreDraw(encode_binding, sig->UpdateRootArguments))
       return;
 
     // a few commands that only draw, with no count for the GPU to read and nothing a resolver counts, are Metal's own
@@ -5083,8 +5083,8 @@ public:
     // a count buffer and predication change the count on the GPU, and an indexed signature's extras add to it
     bool runs_max_count =
         !CountBufferAddress && !predication_region_ && sig->CommandType != D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED;
-    auto cmd = allocator_->EncodeIndirectRenderCommand(sig, pso_graphics_.ptr(), Pipeline(), MaxCommandCount,
-                                                       tessellation, statistics_cuts, runs_max_count, fragment_bindings_);
+    auto cmd = allocator_->EncodeIndirectRenderCommand(sig, pso_graphics_.ptr(), MaxCommandCount, tessellation,
+                                                       statistics_cuts, runs_max_count, fragment_bindings_);
     if (!cmd) {
       recording_error_ = E_OUTOFMEMORY;
       return;
