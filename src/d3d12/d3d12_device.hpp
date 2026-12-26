@@ -791,21 +791,16 @@ public:
 class MTLD3D12GraphicsPipelineState : public MTLD3D12PipelineState {
 public:
   WMT::Reference<WMT::RenderPipelineState> pso;
-  // `pso` while a compile thread makes it (DeferredPipeline): a draw reads it after WaitPipeline
+  // a recorded draw can leave the wait on this job to Close unless it needs a variant
   std::shared_ptr<DeferredPipeline> deferred;
-
-  [[nodiscard]] WMT::RenderPipelineState
-  WaitPipeline() {
-    if (deferred && FAILED(deferred->Wait()))
-      return {};
-    return pso;
-  }
 
   // stream output may need a second pipeline to count what the first writes.
   bool
   WaitForPrebuiltPipelines() {
-    return WaitPipeline() && (!stream_output || so_single ||
-                              (threads_per_patch ? bool(tessellation_counting) : bool(GeometryPipeline(false, true))));
+    if (deferred && FAILED(deferred->Wait()))
+      return false;
+    return pso && (!stream_output || so_single ||
+                   (threads_per_patch ? bool(tessellation_counting) : bool(GeometryPipeline(false, true))));
   }
   // the threads each patch takes in a tessellation pipeline's object stage; zero for ordinary pipelines
   uint32_t threads_per_patch = 0;
@@ -942,7 +937,8 @@ public:
   // planes `DSVPlanar` of a depth stencil view of `DSVFormat`
   virtual Binding RenderTargets(
       Binding Pipeline, uint32_t Mask, uint32_t DSVPlanar, bool Statistics, bool Occluded, bool Coarse,
-      WMTPixelFormat DSVFormat, const WMTPixelFormat (&Colors)[D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT]
+      WMTPixelFormat DSVFormat, const WMTPixelFormat (&Colors)[D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT],
+      HRESULT &recording_error
   ) = 0;
   virtual WMT::DepthStencilState GetDepthStencilState(UINT DSVPlanar, UINT DSVReadonlyFlags) = 0;
 };

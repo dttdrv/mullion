@@ -2270,7 +2270,8 @@ public:
   Binding
   RenderTargets(
       Binding Pipeline, uint32_t Mask, uint32_t DSVPlanar, bool Statistics, bool Occluded, bool Coarse,
-      WMTPixelFormat DSVFormat, const WMTPixelFormat (&Colors)[D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT]
+      WMTPixelFormat DSVFormat, const WMTPixelFormat (&Colors)[D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT],
+      HRESULT &recording_error
   ) override {
     // a pass may have targets this pipeline does not write, as one a pipeline of more targets began (the list's
     // SetPipelineState): its variant names them in the pass's formats, as Metal has a pipeline name every target of
@@ -2300,8 +2301,15 @@ public:
     if (!Statistics && !late && !Coarse && Mask == rtv_mask && !other_encoding && !other_dsv &&
         !unwritten && !unwritten_planes && (dsv_any_format ? !DSVPlanar : DSVPlanar == dsv_mask))
       return Pipeline;
-    if (!Pipeline)
-      Pipeline = WaitPipeline();
+    if (!Pipeline) {
+      // this variant consumes the deferred binding here, so Close cannot recover a failed wait.
+      if (HRESULT hr = deferred->Wait(); FAILED(hr)) {
+        if (SUCCEEDED(recording_error))
+          recording_error = hr;
+        return WMT::RenderPipelineState{};
+      }
+      Pipeline = pso;
+    }
     if (!*Pipeline)
       return Pipeline;
     std::lock_guard<mullion::mutex> lock(render_targets_mutex_);
