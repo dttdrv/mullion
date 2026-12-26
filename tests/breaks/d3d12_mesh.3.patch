@@ -2,13 +2,11 @@
 # family 7
 --- a/src/d3d12/d3d12_pipeline_graphics.cpp
 +++ b/src/d3d12/d3d12_pipeline_graphics.cpp
-@@ -1141,8 +1141,7 @@ public:
-     }
-     // Metal refuses a mesh pipeline that asks for indirect command buffers on GPUs before Apple9, where mesh draws
-     // never go in them (d3d12_command_allocator.cpp)
--    info.support_indirect_command_buffers = std::is_same_v<RenderPipelineInfo, WMTRenderPipelineInfo> ||
--                                            device_->GetMTLDevice().supportsFamily(WMTGPUFamilyApple9);
+@@ -1240,6 +1240,6 @@
+     info.immutable_mesh_buffers = info.immutable_object_buffers | (1u << SM50_BINDING_INDEX_VIEWPORTS) |
+                                  (1u << SM50_BINDING_INDEX_RASTER_SCALE);
+     // Metal refuses a mesh pipeline that asks for indirect command buffers before Apple9.
+-    info.support_indirect_command_buffers = device_->GetMTLDevice().supportsFamily(WMTGPUFamilyApple9);
 +    info.support_indirect_command_buffers = true;
- 
-     // Metal takes no alpha-to-coverage with an integer target 0, and takes it from the color the fragment function
-     // returns, which a target 0 the pixel shader blends itself (ShaderBlend) has blended: the pixel shader makes the
+     return info;
+   }

@@ -1,12 +1,12 @@
 # mesh pixel shader bytes are left out of the key
 --- a/src/d3d12/d3d12_pipeline_graphics.cpp
 +++ b/src/d3d12/d3d12_pipeline_graphics.cpp
-@@ -1683,7 +1683,7 @@ public:
+@@ -2011,7 +2011,7 @@
        // the amplification shader asks for a conservative mesh shader's slices
        SM50_SHADER_MESH_SHADER_DATA amplified = link;
        amplified.pixel_shader_bytecode = nullptr;
--      WMT::Reference<WMT::Function> as_func, ms_func = compile(shader_ms, MS, &link, "ms_main", pDesc->PS);
-+      WMT::Reference<WMT::Function> as_func, ms_func = compile(shader_ms, MS, &link, "ms_main");
-       if (!ms_func ||
-           (AS.pShaderBytecode && !(as_func = compile(shader_as, AS, conservative ? (void *)&amplified : &common, "as_main")))) {
+-      WMT::Reference<WMT::Function> as_func, ms_func = CompileStage(root, shader_ms, MS, &link, "ms_main", pDesc->PS);
++      WMT::Reference<WMT::Function> as_func, ms_func = CompileStage(root, shader_ms, MS, &link, "ms_main");
+       void *as_data = conservative ? static_cast<void *>(&amplified) : &common;
+       if (!ms_func || (AS.pShaderBytecode && !(as_func = CompileStage(root, shader_as, AS, as_data, "as_main")))) {
          DumpShaders({AS, MS});
