@@ -380,6 +380,9 @@ public:
         rotate_backbuffers(cmd_queue.CurrentChunk());
       device_context_->Commit();
       lock.unlock();
+      // no frame's end will: its application waits for the object before the next
+      if (latency_)
+        latency_->release();
       if (SyncInterval && !no_wait)
         WaitOccluded(SyncInterval);
       return hr;
