@@ -32,8 +32,8 @@ struct AccelerationStructureInputs : std::enable_shared_from_this<AccelerationSt
   uint32_t instance_count = 0;
   // the geometries' transforms, indices, vertices and boxes, or a top-level structure's instances: the addresses of
   // their structures, then the instances themselves (D3D12_RAYTRACING_INSTANCE_DESC)
-  WMT::Reference<WMT::Buffer> data;
-  uint64_t data_address = 0, size = 0;
+  MTLD3D12Device::InputBuffer data;
+  uint64_t size = 0;
 
   AccelerationStructureInputs(
       MTLD3D12Device *device, D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE type,
@@ -155,7 +155,7 @@ AccelerationStructureGeometryLengths(MTLD3D12Device *device, const D3D12_RAYTRAC
   auto &triangles = geometry.Triangles;
   MTL_DXGI_FORMAT_DESC index{};
   MTLQueryDXGIFormat(device->GetMTLDevice(), triangles.IndexFormat, index);
-  return {sizeof(FLOAT[3][4]), triangles.IndexCount * index.BytesPerTexel, spread};
+  return {sizeof(FLOAT[3][4]), uint64_t(triangles.IndexCount) * index.BytesPerTexel, spread};
 }
 
 // the build that gives back the structure serialized at `Address`: `bytes` is its memory up to the end of what

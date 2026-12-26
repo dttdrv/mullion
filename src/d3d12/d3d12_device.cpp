@@ -17,6 +17,7 @@
  */
 
 #include "d3d12_acceleration_structure.hpp"
+#include "d3d12_heap_retry.hpp"
 #include "mullion_heartbeat.hpp"
 #include "mullion_memory.hpp"
 #include "mullion_diag.hpp"
@@ -46,6 +47,17 @@
 #include "d3d11_4.h"
 
 namespace mullion {
+
+static WMT::Reference<WMT::Buffer>
+NewStructureBuffer(MTLD3D12Device *device, WMTBufferInfo &info) {
+  if (info.length > device->max_buffer_length)
+    return {};
+  auto metal = device->GetMTLDevice();
+  return AllocateHeap(
+      [&] { return memory::Admit(metal, [&] { return info.length; }); }, [&] { return metal.newBuffer(info); },
+      [&] { device->DrainPools(); }
+  );
+}
 
 // Copyright (c) Microsoft Corporation. Licensed under the MIT License.
 // declarations missing from the toolchain, from DirectX-Headers/include/directx/d3d12.idl
@@ -504,6 +516,7 @@ public:
   ~MTLD3D12DeviceImpl() {
     heartbeat::Forget(heartbeat_);
     AgeTexturePool(0);
+    AgeInputBuffers(0);
     if (archive_opener_)
       archive_opener_->Cancel();
     if (archive_writer_.joinable()) {
@@ -545,8 +558,8 @@ public:
     }
     max_buffer_length = GetMTLDevice().maxBufferLength();
     heartbeat_ = heartbeat::Watch([this](bool resident) {
-      // an idle GPU: the pooled textures no target is made from go back
-      AgeTexturePool();
+      // an idle GPU: the pooled memory nothing is made from goes back
+      AgePools();
       std::unique_lock<mullion::mutex> lock(residency_lock_);
       ApplyResidencyChanges();
       if (std::exchange(residency_dirty_, false))
@@ -659,7 +672,7 @@ public:
     GetMTLDevice().accelerationStructureSizes(none);
     null_scene_ = std::make_unique<AccelerationStructure>(this, none.size, 0);
     WMTBufferInfo scratch_info{none.build_scratch_size, WMTResourceStorageModePrivate};
-    auto scratch = GetMTLDevice().newBuffer(scratch_info);
+    auto scratch = NewStructureBuffer(this, scratch_info);
     if (!null_scene_->structure || !scratch) {
       ERR("Failed to create the acceleration structure of nothing");
       return E_OUTOFMEMORY;
@@ -1977,7 +1990,7 @@ public:
       if (info.SizeInBytes == UINT64_MAX)
         return FAIL(E_INVALIDARG);
       auto fits = [&] { return memory::AdmitBytes(GetMTLDevice(), info.SizeInBytes); };
-      if (!fits() && (DrainTexturePool(), !fits()))
+      if (!fits() && (DrainPools(), !fits()))
         return FAIL(E_OUTOFMEMORY);
     }
     switch (pDesc->Dimension) {
@@ -2984,8 +2997,9 @@ public:
 
   // a retry needs the removals committed without bringing any queued additions into memory
   void
-  DrainTexturePool() final {
+  DrainPools() final {
     AgeTexturePool(0);
+    AgeInputBuffers(0);
     std::unique_lock<mullion::mutex> lock(residency_lock_);
     if (std::exchange(residency_dirty_, false))
       residency_set_.commit();
@@ -3654,22 +3668,97 @@ AccelerationStructure::AccelerationStructure(MTLD3D12Device *device, uint64_t si
     device(device),
     size(size),
     instance_count(instance_count) {
-  structure = device->GetMTLDevice().newAccelerationStructure(size, header.structure);
+  auto metal = device->GetMTLDevice();
+  structure = AllocateHeap(
+      [&] { return memory::Admit(metal, [&] { return size; }); },
+      [&] { return metal.newAccelerationStructure(size, header.structure); }, [&] { device->DrainPools(); }
+  );
   if (!structure)
     return;
   device->RegisterResidency(structure);
   if (!instance_count)
     return;
   WMTBufferInfo info{instance_count * kAccelerationStructureInstanceSize, WMTResourceStorageModePrivate};
-  if (!(instances = device->GetMTLDevice().newBuffer(info)))
+  if (!(instances = NewStructureBuffer(device, info)))
     return;
   header.instances = info.gpu_address;
   device->RegisterResidency(instances);
 }
 
 AccelerationStructureInputs::~AccelerationStructureInputs() {
-  if (data)
-    device->UnregisterResidency(data);
+  if (data.buffer)
+    device->GiveInputBuffer(std::move(data));
+}
+
+MTLD3D12Device::InputBuffer
+MTLD3D12Device::TakeInputBuffer(uint64_t size) {
+  {
+    std::lock_guard<mullion::mutex> lock(input_buffers_lock_);
+    // one more than twice as long would keep memory from the inputs it fits
+    auto pooled = input_buffers_.lower_bound(size);
+    if (pooled != input_buffers_.end() && pooled->first <= 2 * size) {
+      auto taken = std::move(pooled->second);
+      input_buffers_.erase(pooled);
+      if (input_buffers_.empty())
+        input_buffers_oldest_.store(0, std::memory_order_relaxed);
+      input_buffers_bytes_ -= taken.length;
+      PooledMemory(-int64_t(taken.length));
+      return taken;
+    }
+  }
+  WMTBufferInfo info{size, WMTResourceStorageModePrivate};
+  InputBuffer made{NewStructureBuffer(this, info), info.gpu_address, size};
+  if (made.buffer)
+    RegisterResidency(made.buffer);
+  return made;
+}
+
+void
+MTLD3D12Device::GiveInputBuffer(InputBuffer &&given) {
+  if (!memory::Governing()) {
+    std::lock_guard<mullion::mutex> lock(input_buffers_lock_);
+    if (!input_buffers_limit_)
+      input_buffers_limit_ = memory::TexturePoolLimit(GetMTLDevice());
+    if (input_buffers_bytes_ + given.length <= input_buffers_limit_) {
+      const auto length = given.length, now = std::max<uint64_t>(GetTickCount64(), 1);
+      given.at = now;
+      try {
+        input_buffers_.emplace_hint(input_buffers_.lower_bound(length), length, std::move(given));
+        input_buffers_bytes_ += length;
+        PooledMemory(int64_t(length));
+        if (!input_buffers_oldest_.load(std::memory_order_relaxed))
+          input_buffers_oldest_.store(now, std::memory_order_relaxed);
+        return;
+      } catch (const std::bad_alloc &) {
+      }
+    }
+  }
+  UnregisterResidency(given.buffer);
+}
+
+void
+MTLD3D12Device::AgeInputBuffers(uint64_t age) {
+  decltype(input_buffers_) freed;
+  {
+    std::lock_guard<mullion::mutex> lock(input_buffers_lock_);
+    const auto now = GetTickCount64();
+    uint64_t oldest = 0;
+    for (auto entry = input_buffers_.begin(); entry != input_buffers_.end();) {
+      auto next = std::next(entry);
+      const auto at = entry->second.at;
+      if (!age || now - at > age) {
+        input_buffers_bytes_ -= entry->first;
+        PooledMemory(-int64_t(entry->first));
+        freed.insert(input_buffers_.extract(entry));
+      } else {
+        oldest = oldest ? std::min(oldest, at) : at;
+      }
+      entry = next;
+    }
+    input_buffers_oldest_.store(oldest, std::memory_order_relaxed);
+  }
+  for (auto &[length, entry] : freed)
+    UnregisterResidency(entry.buffer);
 }
 
 AccelerationStructure::~AccelerationStructure() {

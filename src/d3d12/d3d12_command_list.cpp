@@ -5587,12 +5587,16 @@ public:
   }
 
   // bytes at a GPU address, copied from the upload heap in order with the list's other work
-  void
+  bool
   WriteImmediate(D3D12_GPU_VIRTUAL_ADDRESS VA, const void *Data, size_t Length) {
     uint64_t offset;
     auto allocation = LookupBuffer(VA, &offset);
-    if (!allocation || !PreBlit())
-      return;
+    if (!allocation || Length > allocation->info().length - offset) {
+      if (SUCCEEDED(recording_error_))
+        recording_error_ = E_INVALIDARG;
+      return false;
+    }
+    PreBlit();
     auto [Mapped, Offset] = allocator_->AllocateGPUHeap(Length, sizeof(uint64_t));
     if (allocator_->records_)
       allocator_->RecordGPUHeap(Mapped, Length, "immediate data");
@@ -5604,6 +5608,7 @@ public:
     cmd.dst = allocation->buffer();
     cmd.dst_offset = offset;
     cmd.copy_length = Length;
+    return true;
   }
 
   // protected sessions are never created (the device reports none), so the only session is none
@@ -5786,13 +5791,16 @@ public:
     ComputeEncoderData *compute = nullptr;
     bool converted = false;
     const WMTAccelerationStructureInfo *mesh = nullptr;
+    uint64_t serial = 0;
+    AccelerationStructureInputs *kept = nullptr;
+    const AccelerationStructure *built = nullptr;
   } structure_run_;
 
   bool
   JoinsStructures() const {
     auto open = allocator_->encoder_current;
     return open && open == structure_run_.pass && open->id == structure_run_.id && structure_run_.blit &&
-           !structure_run_.converted;
+           !structure_run_.converted && structure_run_.serial == order_serial_;
   }
 
   // what a command that joined the run does before its pass goes to the run's blit pass
@@ -5839,13 +5847,20 @@ public:
       structure_run_.pass = allocator_->encoder_current;
       structure_run_.id = structure_run_.pass->id;
       structure_run_.converted = Conversion;
+      structure_run_.serial = order_serial_;
       return;
     }
     // with nothing done before it, it goes on in the open pass, as it was recorded
     PreAccelerationStructure();
-    structure_run_ = {allocator_->encoder_current, allocator_->encoder_current->id,
-                      Blit && Blit->type == EncoderType::Blit ? static_cast<BlitEncoderData *>(Blit) : nullptr,
-                      Conversion, bool(Conversion)};
+    structure_run_ = {
+        allocator_->encoder_current,
+        allocator_->encoder_current->id,
+        Blit && Blit->type == EncoderType::Blit ? static_cast<BlitEncoderData *>(Blit) : nullptr,
+        Conversion,
+        bool(Conversion),
+        nullptr,
+        order_serial_
+    };
   }
 
   // the open pass of acceleration structure commands, or a new one
@@ -5873,18 +5888,22 @@ public:
   std::shared_ptr<AccelerationStructure>
   AccelerationStructureAt(D3D12_GPU_VIRTUAL_ADDRESS VA, uint64_t Size, uint32_t InstanceCount) {
     auto structure = device_->LookupAccelerationStructure(VA);
-    if (!structure || structure->size < Size || structure->instance_count < InstanceCount ||
-        !structure->instances != !InstanceCount) {
+    bool create = !structure || structure->size < Size || structure->instance_count < InstanceCount ||
+                  !structure->instances != !InstanceCount;
+    if (create) {
       structure = std::make_shared<AccelerationStructure>(device_, Size, InstanceCount);
       // Metal made no memory for it: the list fails (Close)
       if (!structure->structure || (InstanceCount && !structure->instances)) {
         recording_error_ = E_OUTOFMEMORY;
         return nullptr;
       }
-      device_->SetAccelerationStructure(VA, structure);
     }
+    // only a buffer covering the header can retire the structure at UnregisterVA
+    if (!WriteImmediate(VA, &structure->header, sizeof(structure->header)))
+      return nullptr;
+    if (create)
+      device_->SetAccelerationStructure(VA, structure);
     allocator_->acceleration_structures_.push_back(structure);
-    WriteImmediate(VA, &structure->header, sizeof(structure->header));
     return structure;
   }
 
@@ -6069,8 +6088,9 @@ public:
     }
     // consecutive builds of the same mesh need one trip to Metal for all three sizes
     auto mesh = joined ? structure_run_.mesh : nullptr;
-    if (mesh && mesh->usage == info.usage && mesh->geometry_count == info.geometry_count &&
-        !memcmp(mesh->geometries.ptr, geometries, info.geometry_count * sizeof(*geometries)))
+    bool same = mesh && mesh->usage == info.usage && mesh->geometry_count == info.geometry_count &&
+                !memcmp(mesh->geometries.ptr, geometries, info.geometry_count * sizeof(*geometries));
+    if (same)
       info = *mesh;
     else
       device_->GetMTLDevice().accelerationStructureSizes(info);
@@ -6080,7 +6100,7 @@ public:
       return;
     // Metal wants a buffer of instances also when the count it reads is zero
     info.instance_buffer = structure->instances ? structure->instances.handle : count;
-    auto kept = KeepInputs(inputs);
+    auto kept = KeepInputs(inputs, same ? structure_run_.kept : nullptr);
     // the pass its header went to, which the instances' conversion follows
     auto header_pass = allocator_->encoder_current;
     ComputeEncoderData *conversion_pass = nullptr;
@@ -6095,8 +6115,10 @@ public:
       struct {
         uint64_t instances, kept;
         uint32_t pointers, count;
-      } conversion{inputs.InstanceDescs, kept ? kept->data_address : 0,
-                   inputs.DescsLayout == D3D12_ELEMENTS_LAYOUT_ARRAY_OF_POINTERS, inputs.NumDescs};
+      } conversion{
+          inputs.InstanceDescs, kept ? kept->data.address : 0,
+          inputs.DescsLayout == D3D12_ELEMENTS_LAYOUT_ARRAY_OF_POINTERS, inputs.NumDescs
+      };
       auto &bytes = allocator_->EncodeComputeCommand<wmtcmd_compute_setbytes>();
       bytes.type = WMTComputeCommandSetBytes;
       bytes.bytes.set(memcpy(allocator_->AllocateCPUHeap(sizeof(conversion), 16), &conversion, sizeof(conversion)));
@@ -6117,32 +6139,44 @@ public:
       allocator_->RecordGPUHeap(
           ptr_add(allocator_->gpu_heap_, count_offset), sizeof(inputs.NumDescs), "instance count"
       );
-    Fills(structure.get(), kept.get(), nullptr);
+    auto bytes = source ? info.refit_scratch_size : info.build_scratch_size;
+    obj_handle_t scratch = 0;
+    uint64_t offset = 0;
+    // a refit can need no scratch. a deserialized build brings none of its own.
+    if ((!source || bytes) && pDesc->ScratchAccelerationStructureData && bytes <= kAccelerationStructureScratch) {
+      auto allocation = LookupBuffer(pDesc->ScratchAccelerationStructureData, &offset);
+      if (!allocation) {
+        recording_error_ = E_INVALIDARG;
+        return;
+      }
+      scratch = allocation->buffer().handle;
+    }
+    Fills(structure.get(), kept, nullptr);
+    // equal snapshots in one preparation pass read the same bytes. a fresh mesh can copy the first result,
+    // never a refit (which preserves topology). Metal requires the destination to hold the whole source.
+    bool fresh = !top && !source && !NumPostbuildInfoDescs && kept;
+    auto first = structure_run_.built;
+    if (fresh && first && kept == structure_run_.kept && first != structure.get() && first->size <= structure->size) {
+      EncodeStructureCopy(*structure, *first, WMTAccelerationStructureCommandCopy);
+      return;
+    }
     auto &build = allocator_->EncodeAccelerationStructureCommand<wmtcmd_accelerationstructure_build>();
     build.type = WMTAccelerationStructureCommandBuild;
     build.dst = structure->structure;
     build.src = source ? source->structure.handle : 0;
     build.info = info;
     structure_run_.mesh = top ? nullptr : &build.info;
-    auto bytes = source ? info.refit_scratch_size : info.build_scratch_size;
-    build.scratch = build.scratch_offset = 0;
-    // a refit can need no scratch. a deserialized build brings none of its own.
-    if (!source || bytes) {
-      if (pDesc->ScratchAccelerationStructureData && bytes <= kAccelerationStructureScratch) {
-        auto scratch = LookupBuffer(pDesc->ScratchAccelerationStructureData, &build.scratch_offset);
-        if (!scratch) {
-          recording_error_ = E_INVALIDARG;
-          return;
-        }
-        build.scratch = scratch->buffer().handle;
-      } else {
-        pending_builds_.push_back(&build);
-        build_scratch_size_ = std::max({build_scratch_size_, bytes, kAccelerationStructureScratch});
-      }
+    structure_run_.kept = kept;
+    structure_run_.built = fresh ? structure.get() : nullptr;
+    build.scratch = scratch;
+    build.scratch_offset = offset;
+    if ((!source || bytes) && !scratch) {
+      pending_builds_.push_back(&build);
+      build_scratch_size_ = std::max({build_scratch_size_, bytes, kAccelerationStructureScratch});
     }
 
     for (auto &desc : std::span(pPostbuildInfoDescs, NumPostbuildInfoDescs))
-      EmitPostbuildInfo(desc, {&structure, 1}, kept.get());
+      EmitPostbuildInfo(desc, {&structure, 1}, kept);
   }
 
   void STDMETHODCALLTYPE
@@ -6182,6 +6216,8 @@ public:
     allocator_->InvalidateCurrentPass();
     auto later = allocator_->AllocatePass<LaterEncoderData>();
     later->type = EncoderType::Later;
+    later->serial = order_serial_;
+    later->barrier = barrier_serial_;
     later->command = Command;
     allocator_->InvalidateCurrentPass();
     return later;
@@ -6198,14 +6234,39 @@ public:
 
   // a build's inputs, copied as they are when the build runs. a top-level structure's are written by the kernel that
   // converts its instances
-  std::shared_ptr<AccelerationStructureInputs>
-  KeepInputs(const D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS &Inputs) {
+  AccelerationStructureInputs *
+  KeepInputs(
+      const D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS &Inputs, AccelerationStructureInputs *same_mesh
+  ) {
     if (!device_->keep_structure_inputs)
       return nullptr;
     // an update is how a build was done, not what was built
-    auto kept = std::make_shared<AccelerationStructureInputs>(
-        device_, Inputs.Type, Inputs.Flags & ~D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE
-    );
+    auto flags = Inputs.Flags & ~D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE;
+    auto geometry = [&](UINT i) -> const D3D12_RAYTRACING_GEOMETRY_DESC & {
+      return Inputs.DescsLayout == D3D12_ELEMENTS_LAYOUT_ARRAY ? Inputs.pGeometryDescs[i] : *Inputs.ppGeometryDescs[i];
+    };
+    // one preparation pass takes one snapshot of identical inputs. Metal matched the buffers and offsets,
+    // but loses some Direct3D metadata such as an indexed mesh's vertex count. check it before sharing.
+    if (same_mesh && same_mesh->flags == flags && same_mesh->count() == Inputs.NumDescs) {
+      bool match = true;
+      for (UINT i = 0; match && i < Inputs.NumDescs; ++i) {
+        auto requested = geometry(i);
+        auto &stored = same_mesh->geometries[i];
+        if (requested.Type != stored.Type) {
+          match = false;
+          break;
+        }
+        auto addresses = AccelerationStructureGeometryAddresses(requested);
+        auto offsets = AccelerationStructureGeometryAddresses(stored);
+        for (size_t j = 0; j < addresses.size() && addresses[j]; ++j)
+          if (*addresses[j] && *offsets[j])
+            *addresses[j] = *offsets[j];
+        match = !memcmp(&requested, &stored, sizeof(requested));
+      }
+      if (match)
+        return same_mesh;
+    }
+    auto kept = std::make_shared<AccelerationStructureInputs>(device_, Inputs.Type, flags);
     struct Part {
       D3D12_GPU_VIRTUAL_ADDRESS from;
       uint64_t to, length;
@@ -6213,19 +6274,24 @@ public:
     std::vector<Part> parts;
     if (kept->top()) {
       kept->instance_count = Inputs.NumDescs;
-      kept->size = Inputs.NumDescs * (sizeof(D3D12_GPU_VIRTUAL_ADDRESS) + sizeof(D3D12_RAYTRACING_INSTANCE_DESC));
+      kept->size =
+          uint64_t(Inputs.NumDescs) * (sizeof(D3D12_GPU_VIRTUAL_ADDRESS) + sizeof(D3D12_RAYTRACING_INSTANCE_DESC));
     } else {
       // offsets start past 0, which stays what an address that was not given is
       kept->size = kAccelerationStructureInputAlignment;
       for (UINT i = 0; i < Inputs.NumDescs; i++) {
-        auto &geometry = kept->geometries.emplace_back(
-            Inputs.DescsLayout == D3D12_ELEMENTS_LAYOUT_ARRAY ? Inputs.pGeometryDescs[i] : *Inputs.ppGeometryDescs[i]
-        );
-        auto lengths = AccelerationStructureGeometryLengths(device_, geometry);
-        auto addresses = AccelerationStructureGeometryAddresses(geometry);
+        auto &saved = kept->geometries.emplace_back(geometry(i));
+        auto lengths = AccelerationStructureGeometryLengths(device_, saved);
+        auto addresses = AccelerationStructureGeometryAddresses(saved);
         for (size_t part = 0; part < addresses.size() && addresses[part]; part++) {
-          if (!*addresses[part] || !lengths[part])
+          if (!*addresses[part] || !lengths[part]) {
+            *addresses[part] = 0;
             continue;
+          }
+          if (kept->size > device_->max_buffer_length || lengths[part] > device_->max_buffer_length - kept->size) {
+            recording_error_ = E_OUTOFMEMORY;
+            return nullptr;
+          }
           parts.push_back({*addresses[part], kept->size, lengths[part]});
           *addresses[part] = kept->size;
           kept->size = align(kept->size + lengths[part], kAccelerationStructureInputAlignment);
@@ -6234,18 +6300,21 @@ public:
     }
     allocator_->acceleration_structure_inputs_.push_back(kept);
     if (!kept->size)
-      return kept;
-    WMTBufferInfo info{kept->size, WMTResourceStorageModePrivate};
-    kept->data = device_->GetMTLDevice().newBuffer(info);
-    if (!kept->data) {
+      return kept.get();
+    kept->data = device_->TakeInputBuffer(kept->size);
+    if (!kept->data.buffer) {
       recording_error_ = E_OUTOFMEMORY;
       return nullptr;
     }
-    kept->data_address = info.gpu_address;
-    device_->RegisterResidency(kept->data);
-    for (auto &part : parts)
-      CopyBytes(At(part.from), {kept->data, part.to}, part.length);
-    return kept;
+    for (auto &part : parts) {
+      auto source = At(part.from);
+      if (!source.first) {
+        recording_error_ = E_INVALIDARG;
+        return nullptr;
+      }
+      CopyBytes(source, {kept->data.buffer, part.to}, part.length);
+    }
+    return kept.get();
   }
 
   // a structure's inputs at an address, serialized or decoded for tools (DXR,
@@ -6280,19 +6349,40 @@ public:
       // the pointers a serialized structure has after its header, then the instances
       uint64_t pointers = count * sizeof(D3D12_GPU_VIRTUAL_ADDRESS);
       if (Serialized)
-        CopyBytes({kept->data, 0}, At(Destination + SerializedInputsOffset(0)), pointers);
-      CopyBytes({kept->data, pointers}, At(Destination + described), kept->size - pointers);
+        CopyBytes({kept->data.buffer, 0}, At(Destination + SerializedInputsOffset(0)), pointers);
+      CopyBytes({kept->data.buffer, pointers}, At(Destination + described), kept->size - pointers);
       return;
     }
-    // a serialized geometry's data is found from where the data starts; a decoded one's by its address
+    // a pooled buffer's alignment gaps can contain bytes from earlier inputs. write padding only on export,
+    // copying the occupied spans and keeping the serialized offsets or rebasing them for tools.
     auto geometries = kept->geometries;
-    if (!Serialized)
-      for (auto &geometry : geometries)
-        for (auto address : AccelerationStructureGeometryAddresses(geometry))
-          if (address && *address)
-            *address += Destination + data;
-    WriteImmediate(Destination + described, geometries.data(), geometries.size() * sizeof(geometries[0]));
-    CopyBytes({kept->data, 0}, At(Destination + data), kept->size);
+    auto padding = [&](uint64_t first, uint64_t end) {
+      if (first < end) {
+        constexpr std::array<std::byte, kAccelerationStructureInputAlignment> zero{};
+        assert(end - first <= zero.size());
+        WriteImmediate(Destination + first, zero.data(), end - first);
+      }
+    };
+    uint64_t cursor = 0;
+    for (auto &geometry : geometries) {
+      auto lengths = AccelerationStructureGeometryLengths(device_, geometry);
+      auto addresses = AccelerationStructureGeometryAddresses(geometry);
+      for (size_t part = 0; part < addresses.size() && addresses[part]; part++) {
+        auto &offset = *addresses[part];
+        if (!offset)
+          continue;
+        padding(data + cursor, data + offset);
+        CopyBytes({kept->data.buffer, offset}, At(Destination + data + offset), lengths[part]);
+        cursor = offset + lengths[part];
+        if (!Serialized)
+          offset += Destination + data;
+      }
+    }
+    padding(data + cursor, data + kept->size);
+    auto bytes = geometries.size() * sizeof(geometries[0]);
+    if (bytes)
+      WriteImmediate(Destination + described, geometries.data(), bytes);
+    padding(described + bytes, data);
   }
 
   void STDMETHODCALLTYPE
@@ -6340,11 +6430,23 @@ public:
       instances.copy_length = source->instance_count * kAccelerationStructureInstanceSize;
     }
     PreAccelerationStructure(joined, allocator_->encoder_current, nullptr);
+    structure_run_.built = nullptr;
     Fills(structure.get(), nullptr, source.get());
+    EncodeStructureCopy(
+        *structure, *source,
+        compact ? WMTAccelerationStructureCommandCopyAndCompact : WMTAccelerationStructureCommandCopy
+    );
+  }
+
+  void
+  EncodeStructureCopy(
+      const AccelerationStructure &destination, const AccelerationStructure &source,
+      WMTAccelerationStructureCommandType type
+  ) {
     auto &copy = allocator_->EncodeAccelerationStructureCommand<wmtcmd_accelerationstructure_copy>();
-    copy.type = compact ? WMTAccelerationStructureCommandCopyAndCompact : WMTAccelerationStructureCommandCopy;
-    copy.src = source->structure;
-    copy.dst = structure->structure;
+    copy.type = type;
+    copy.src = source.structure;
+    copy.dst = destination.structure;
   }
 
   // SetPipelineState1 and DispatchRays "can be called from graphics or compute command lists and bundles" (DXR spec,
