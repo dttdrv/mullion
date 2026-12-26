@@ -726,6 +726,13 @@ inline uint64_t format_row_pitch(D3DFORMAT format, uint64_t width) {
   }
 }
 
+// D3D9 makes a DXT resource of whole blocks alone; ATI1 and ATI2, which its runtime does not know, are made of any size
+// (Wine device.c test_surface_blocks's create_size_checked, visual.c test_updatetexture's 2x2 ATI2)
+inline bool splits_blocks(D3DFORMAT format, UINT width, UINT height) {
+  return block_size(format) && DWORD(format) != kATI1Format && DWORD(format) != kATI2Format &&
+         ((width & 3) || (height & 3));
+}
+
 inline UINT format_height_blocks(D3DFORMAT format, UINT height) {
   return block_size(format) ? (height + 3) / 4 : height;
 }

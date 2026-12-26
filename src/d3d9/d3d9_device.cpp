@@ -1143,7 +1143,7 @@ MTLD3D9Device::CreateOffscreenPlainSurface(UINT width, UINT height, D3DFORMAT fo
     return D3DERR_INVALIDCALL;
   if (pool != D3DPOOL_SYSTEMMEM && pool != D3DPOOL_DEFAULT && pool != D3DPOOL_SCRATCH)
     return D3DERR_INVALIDCALL;
-  if (!width || !height || (block_size(format) && ((width & 3) || (height & 3))))
+  if (!width || !height || splits_blocks(format, width, height))
     return D3DERR_INVALIDCALL;
   if (pool != D3DPOOL_DEFAULT) {
     // the application supplies tightly packed storage. owned rows are DWORD-aligned.
