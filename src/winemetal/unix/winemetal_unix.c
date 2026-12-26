@@ -5715,7 +5715,7 @@ API_AVAILABLE(macos(26.0)) @interface MullionMetal4Buffer : NSObject {
   // not outlast the buffer: a drawable its layer takes back, or scratch its command allocator can give up
   NSMutableSet *carried;
   NSMutableSet *transient;
-  id recent[512];
+  id<MTLAllocation> recent[512];
   id<MTLResidencySet> tiles;
   MullionMetal4Encoder *pass;
   MTL4RenderPassDescriptor *render_desc;
@@ -5797,6 +5797,9 @@ API_AVAILABLE(macos(26.0)) @interface MullionMetal4Parts : NSObject {
   NSMutableSet *transient;
   // what `residency` holds, kept alive until a buffer takes the set (MullionMetal4Buffer's `carried`)
   NSMutableSet *carried;
+  NSMutableSet *spare;
+  // borrowed from carried. keep a single page across submissions, never a large spill
+  id<MTLBuffer> bytes;
   MullionMetal4Encoder *pass;
   MTL4RenderPassDescriptor *render_desc;
   id<MTL4ArgumentTable> tables[Metal4BindingStageCount];
@@ -5814,6 +5817,7 @@ API_AVAILABLE(macos(26.0)) @interface MullionMetal4Parts : NSObject {
   [residency release];
   [transient release];
   [carried release];
+  [spare release];
   [pass release];
   [render_desc release];
   [super dealloc];
@@ -5851,6 +5855,22 @@ API_AVAILABLE(macos(26.0)) metal4_release_parts(MullionMetal4Parts *part) {
   [super dealloc];
 }
 @end
+
+// after encoding, reuse the lookup cache for removals. the caller keeps the set alive through commit.
+static bool
+API_AVAILABLE(macos(26.0)) metal4_remove_allocations(MullionMetal4Buffer *state, NSSet *resources) {
+  NSUInteger remaining = resources.count, count = 0;
+  if (!remaining)
+    return false;
+  for (id resource in resources) {
+    state->recent[count++] = resource;
+    if (!--remaining || count == sizeof(state->recent) / sizeof(*state->recent)) {
+      [state->residency removeAllocations:state->recent count:count];
+      count = 0;
+    }
+  }
+  return true;
+}
 
 @implementation MullionMetal4Buffer
 // a debug group is the command buffer's, so none of its encoders is open
@@ -5907,15 +5927,16 @@ API_AVAILABLE(macos(26.0)) metal4_release_parts(MullionMetal4Parts *part) {
       idle->tables[stage] = tables[stage];
       tables[stage] = nil;
     }
-    if (transient.count) {
-      for (id resource in transient)
-        [residency removeAllocation:resource];
+    if (metal4_remove_allocations(self, transient)) {
       [residency commit];
       [allocations minusSet:transient];
       [transient removeAllObjects];
     }
     idle->carried = allocations;
     allocations = nil;
+    idle->spare = carried;
+    carried = nil;
+    idle->bytes = bytes_used && [bytes length] == vm_page_size ? bytes : nil;
     [allocator reset];
     idle->allocator = allocator;
     allocator = nil;
@@ -6000,39 +6021,12 @@ API_AVAILABLE(macos(26.0)) metal4_release_parts(MullionMetal4Parts *part) {
 }
 @end
 
-// what the set carried from the buffer before and this one didn't use leaves it at the commit, which lets go
-// of it after (metal4_release_carried): the set may have it until then
-static void
-API_AVAILABLE(macos(26.0)) metal4_drop_carried(MullionMetal4Buffer *state) {
-  NSUInteger count = state->carried.count;
-  if (count) {
-    id<MTLAllocation> *stale = malloc(count * sizeof(*stale));
-    if (stale) {
-      NSUInteger n = 0;
-      for (id resource in state->carried)
-        stale[n++] = resource;
-      [state->residency removeAllocations:stale count:n];
-      free(stale);
-    } else {
-      for (id resource in state->carried)
-        [state->residency removeAllocation:resource];
-    }
-    state->residency_dirty = true;
-  }
-}
-
-static void
-API_AVAILABLE(macos(26.0)) metal4_release_carried(MullionMetal4Buffer *state) {
-  [state->carried release];
-  state->carried = nil;
-}
-
 static void
 API_AVAILABLE(macos(26.0)) metal4_resident(MullionMetal4Buffer *state, id<MTLAllocation> resource) {
   if (!resource)
     return;
   uintptr_t h = (uintptr_t)resource;
-  id *recent = &state->recent[((h >> 4) ^ (h >> 13)) & 511];
+  id<MTLAllocation> *recent = &state->recent[((h >> 4) ^ (h >> 13)) % (sizeof(state->recent) / sizeof(*state->recent))];
   if (*recent == resource)
     return;
   *recent = resource;
@@ -6196,6 +6190,9 @@ CREATES(_MTL4CommandBuffer_new)(void *obj) {
       parts->residency = nil;
       state->carried = parts->carried;
       parts->carried = nil;
+      state->allocations = parts->spare;
+      parts->spare = nil;
+      state->bytes = parts->bytes;
       state->render_desc = parts->render_desc;
       parts->render_desc = nil;
       if (!memcmp(&parts->bindings, &state->bindings, sizeof(state->bindings))) {
@@ -6556,10 +6553,9 @@ _MTL4CommandBuffer_commit(void *obj) {
       state->feedback.status = WMTCommandBufferStatusCommitted;
     }
     [state closeCompute];
-    metal4_drop_carried(state);
-    if (state->residency_dirty)
+    if (metal4_remove_allocations(state, state->carried) || state->residency_dirty)
       [state->residency commit];
-    metal4_release_carried(state);
+    [state->carried removeAllObjects];
     if (p->arg) {
       id<MTLResidencySet> tiles = (id<MTLResidencySet>)p->arg;
       state->external_heaps = true;
