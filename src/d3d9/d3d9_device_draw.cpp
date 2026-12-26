@@ -1218,10 +1218,12 @@ MTLD3D9Device::DrawIndexedPrimitive(
   if (!primitive_count_fits(primitive_count))
     return D3DERR_INVALIDCALL;
   const DWORD ff_fvf = fixed_function_fvf();
-  // Windows accepts DrawIndexedPrimitive with a null stream 0 after DrawPrimitiveUP cleared it (Wine device.c
-  // test_draw_primitive); the index buffer and a vertex format are still required.
-  if (!index_buffer_ || !vertex_count)
+  // Windows accepts DrawIndexedPrimitive with a null stream 0 after DrawPrimitiveUP cleared it, and draws nothing
+  // without an index buffer (Wine device.c test_draw_primitive); a vertex format is still required.
+  if (!vertex_count || (!declaration_inputs_ && !fvf_))
     return D3DERR_INVALIDCALL;
+  if (!index_buffer_)
+    return S_OK;
   // a declaration split over streams (or laid out at its own offsets) is gathered into the format it names
   bool gathered = false;
   if (!vertex_shader_ && (!pixel_shader_ || tween_fvf())) {
@@ -1321,6 +1323,12 @@ MTLD3D9Device::DrawPrimitiveUP(
     return D3DERR_INVALIDCALL;
   if (!vertices || !stride)
     return D3DERR_INVALIDCALL;
+  // the call takes stream 0 away even where it is refused for having no vertex format (Wine device.c
+  // test_draw_primitive)
+  if (!declaration_inputs_ && !fvf_) {
+    release_stream(0);
+    return D3DERR_INVALIDCALL;
+  }
   const DWORD ff_fvf = fixed_function_fvf();
   const bool pair = !vertex_shader_ && FixedFunctionPipeline::pair_format(ff_fvf);
   UINT pair_uv0 = 0, pair_uv1 = 0;
@@ -1427,6 +1435,11 @@ MTLD3D9Device::DrawIndexedPrimitiveUP(
     return D3DERR_INVALIDCALL;
   if (index_format != D3DFMT_INDEX16 && index_format != D3DFMT_INDEX32)
     return D3DERR_INVALIDCALL;
+  if (!declaration_inputs_ && !fvf_) {
+    release_stream(0);
+    release_indices();
+    return D3DERR_INVALIDCALL;
+  }
   const DWORD ff_fvf = fixed_function_fvf();
   // multi-set coordinates are gathered only by the DrawPrimitiveUP path; an indexed UP draw has no gather of them
   if (!vertex_shader_ && FixedFunctionPipeline::pair_format(ff_fvf))

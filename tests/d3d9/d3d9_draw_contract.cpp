@@ -436,8 +436,8 @@ main() {
   CHECK(device->SetStreamSource(0, nullptr, 0, 0));
   CHECK(device->SetIndices(nullptr));
   expect(device->DrawPrimitive(D3DPT_TRIANGLELIST, 0, 1) == D3DERR_INVALIDCALL, "a draw with no stream source drew");
-  expect(device->DrawIndexedPrimitive(D3DPT_TRIANGLELIST, 0, 0, 3, 0, 1) == D3DERR_INVALIDCALL,
-         "an indexed draw with no stream source drew");
+  expect(device->DrawIndexedPrimitive(D3DPT_TRIANGLELIST, 0, 0, 3, 0, 1) == S_OK,
+         "an indexed draw with no index buffer was refused (Wine device.c test_draw_primitive)");
 
   device.Reset();
   d3d9.Reset();
