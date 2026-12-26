@@ -678,7 +678,6 @@ struct SM50_SHADER_PSO_PIXEL_SHADER_DATA {
   uint32_t sample_mask;
   bool dual_source_blending;
   bool disable_depth_output;
-  uint32_t reserved; // preserve the pixel format offset in the shader argument ABI
   /** MTLPixelFormat in the low 8 bits; with SM50_PIXEL_FORMAT_CHANNELS, SM50_PIXEL_FORMAT_CHANNEL names the output
       component each stored channel takes */
   uint32_t pixel_formats[8];

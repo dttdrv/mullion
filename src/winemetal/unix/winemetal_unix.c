@@ -2807,7 +2807,6 @@ struct SM50_SHADER_PSO_PIXEL_SHADER_DATA32 {
   uint32_t sample_mask;
   bool dual_source_blending;
   bool disable_depth_output;
-  uint32_t reserved;
   /** MTLPixelFormat */
   uint32_t pixel_formats[8];
   bool pipeline_statistics;

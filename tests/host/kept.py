@@ -76,7 +76,7 @@ def main():
         alias.symlink_to(wine, target_is_directory=True)
         fd = os.open(alias, os.O_RDONLY)
         try:
-            with patch.object(run, 'environment', return_value=None), run.session(SimpleNamespace(wine=wine)):
+            with patch.object(run, 'environment', return_value=([], None, {})), run.session(SimpleNamespace(wine=wine)):
                 try:
                     fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
                     failures.append("Wine installation is unlocked during a test session")
