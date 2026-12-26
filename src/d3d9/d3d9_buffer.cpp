@@ -6,9 +6,10 @@ namespace mullion::d3d9 {
 const IID IID_IMTLD3D9Buffer = {0x2f6a5d4c, 0x8b1e, 0x4c07, {0x9a, 0x63, 0x1d, 0x7e, 0x52, 0xb0, 0x8c, 0x45}};
 
 Buffer9Storage::Buffer9Storage(
-    ComPtr<ID3D11Buffer> buffer, const ComPtr<ID3D11DeviceContext> &context, UINT size, DWORD usage, D3DPOOL pool,
-    D3DFORMAT format
+    const std::atomic<UINT> &draws, ComPtr<ID3D11Buffer> buffer, const ComPtr<ID3D11DeviceContext> &context, UINT size,
+    DWORD usage, D3DPOOL pool, D3DFORMAT format
 ) :
+    draws_(draws),
     buffer_(std::move(buffer)),
     size_(size),
     usage_(usage),
@@ -78,7 +79,7 @@ Buffer9Storage::lock(UINT offset, UINT bytes, void **data, DWORD flags) {
       if (!next)
         return D3DERR_INVALIDCALL;
       stream->bytes = next;
-      taken_at_ = draws;
+      taken_at_ = draws_;
     }
     *data = stream->bytes + offset;
   } else {
@@ -127,7 +128,7 @@ Buffer9Storage::upload() {
   memcpy(static_cast<char *>(mapped.pData) + offset, shadow.bytes.data() + offset, in_place ? shadow.count : size_);
   shadow.context->Unmap(buffer_.Get(), 0);
   if (!in_place)
-    taken_at_ = draws;
+    taken_at_ = draws_;
   return S_OK;
 }
 
@@ -146,14 +147,14 @@ memory_of(IDirect3DDevice9 *device, D3DPOOL pool) {
 }
 
 MTLD3D9VertexBuffer::MTLD3D9VertexBuffer(
-    IDirect3DDevice9 *device, ComPtr<ID3D11Buffer> buffer, const ComPtr<ID3D11DeviceContext> &context, UINT size,
-    DWORD usage, D3DPOOL pool, DWORD fvf
+    IDirect3DDevice9 *device, const std::atomic<UINT> &draws, ComPtr<ID3D11Buffer> buffer,
+    const ComPtr<ID3D11DeviceContext> &context, UINT size, DWORD usage, D3DPOOL pool, DWORD fvf
 ) :
     device_(device),
     device_ref_(device, true),
     fvf_(fvf),
     pool_(pool),
-    storage_(std::move(buffer), context, size, usage, memory_of(device, pool), D3DFMT_VERTEXDATA) {}
+    storage_(draws, std::move(buffer), context, size, usage, memory_of(device, pool), D3DFMT_VERTEXDATA) {}
 
 HRESULT STDMETHODCALLTYPE
 MTLD3D9VertexBuffer::QueryInterface(REFIID riid, void **object) {
@@ -230,13 +231,13 @@ MTLD3D9VertexBuffer::GetDesc(D3DVERTEXBUFFER_DESC *desc) {
 }
 
 MTLD3D9IndexBuffer::MTLD3D9IndexBuffer(
-    IDirect3DDevice9 *device, ComPtr<ID3D11Buffer> buffer, const ComPtr<ID3D11DeviceContext> &context, UINT size,
-    DWORD usage, D3DPOOL pool, D3DFORMAT format
+    IDirect3DDevice9 *device, const std::atomic<UINT> &draws, ComPtr<ID3D11Buffer> buffer,
+    const ComPtr<ID3D11DeviceContext> &context, UINT size, DWORD usage, D3DPOOL pool, D3DFORMAT format
 ) :
     device_(device),
     device_ref_(device, true),
     pool_(pool),
-    storage_(std::move(buffer), context, size, usage, memory_of(device, pool), format) {}
+    storage_(draws, std::move(buffer), context, size, usage, memory_of(device, pool), format) {}
 
 HRESULT STDMETHODCALLTYPE
 MTLD3D9IndexBuffer::QueryInterface(REFIID riid, void **object) {

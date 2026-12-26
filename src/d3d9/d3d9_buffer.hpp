@@ -34,15 +34,13 @@ public:
     return {length, D3D11_USAGE_DYNAMIC, bind, D3D11_CPU_ACCESS_WRITE, 0, 0};
   }
   Buffer9Storage(
-      ComPtr<ID3D11Buffer> buffer, const ComPtr<ID3D11DeviceContext> &context, UINT size, DWORD usage, D3DPOOL pool,
-      D3DFORMAT format
+      const std::atomic<UINT> &draws, ComPtr<ID3D11Buffer> buffer, const ComPtr<ID3D11DeviceContext> &context, UINT size,
+      DWORD usage, D3DPOOL pool, D3DFORMAT format
   );
   ~Buffer9Storage();
 
   // the shadows locked for writing. a draw looks at its buffers only while there is one
   static inline std::atomic<UINT> open_shadows = 0;
-  // the draws made so far: a buffer's allocation is free to write until the first one after it was taken
-  static inline std::atomic<UINT> draws = 0;
 
   void discard_device();
   HRESULT reset_device(ID3D11Device *device, ID3D11DeviceContext *context);
@@ -69,6 +67,8 @@ public:
   }
 
 private:
+  // the draws its device made so far: an allocation is free to write until the first one after it was taken
+  const std::atomic<UINT> &draws_;
   ComPtr<ID3D11Buffer> buffer_;
   UINT size_;
   DWORD usage_ = 0;
@@ -87,11 +87,11 @@ private:
   std::variant<Shadow, Stream> storage_;
   enum class Lock { Unlocked, Appendable, Reading, Writing };
   Lock lock_ = Lock::Unlocked;
-  // `draws` when the current allocation was taken. a new buffer has not been given its bytes yet
-  UINT taken_at_ = draws - 1;
+  // `draws_` when the current allocation was taken. a new buffer has not been given its bytes yet
+  UINT taken_at_ = draws_ - 1;
 
   bool unread() const {
-    return taken_at_ == draws;
+    return taken_at_ == draws_;
   }
   bool shadow_open() const {
     return lock_ == Lock::Writing && std::holds_alternative<Shadow>(storage_);
@@ -102,8 +102,8 @@ private:
 class MTLD3D9VertexBuffer final : private Object9, public IDirect3DVertexBuffer9, public IMTLD3D9Buffer {
 public:
   MTLD3D9VertexBuffer(
-      IDirect3DDevice9 *device, ComPtr<ID3D11Buffer> buffer, const ComPtr<ID3D11DeviceContext> &context, UINT size,
-      DWORD usage, D3DPOOL pool, DWORD fvf
+      IDirect3DDevice9 *device, const std::atomic<UINT> &draws, ComPtr<ID3D11Buffer> buffer,
+      const ComPtr<ID3D11DeviceContext> &context, UINT size, DWORD usage, D3DPOOL pool, DWORD fvf
   );
 
   HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void **object) override;
@@ -171,8 +171,8 @@ private:
 class MTLD3D9IndexBuffer final : private Object9, public IDirect3DIndexBuffer9, public IMTLD3D9Buffer {
 public:
   MTLD3D9IndexBuffer(
-      IDirect3DDevice9 *device, ComPtr<ID3D11Buffer> buffer, const ComPtr<ID3D11DeviceContext> &context, UINT size,
-      DWORD usage, D3DPOOL pool, D3DFORMAT format
+      IDirect3DDevice9 *device, const std::atomic<UINT> &draws, ComPtr<ID3D11Buffer> buffer,
+      const ComPtr<ID3D11DeviceContext> &context, UINT size, DWORD usage, D3DPOOL pool, D3DFORMAT format
   );
 
   HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void **object) override;

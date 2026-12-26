@@ -811,6 +811,8 @@ private:
   };
   StreamSlot streams_[kMaxStreams];
   UINT dirty_streams_ = 0;
+  // read by the buffers' locks (Buffer9Storage)
+  std::atomic<UINT> draws_ = 0;
   HRESULT upload_open_buffers();
   void bind_streams();
   // stream zero of one draw: what vertex_ring_ was last given

@@ -307,7 +307,8 @@ MTLD3D9Device::prepare_draw() {
     generate_levels();
   if (FAILED(hr = upload_open_buffers()))
     return hr;
-  Buffer9Storage::draws++;
+  // one thread draws at a time, so the count needs no locked add
+  draws_.store(draws_.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
   return prepare_shader_draw();
 }
 
@@ -366,7 +367,7 @@ MTLD3D9Device::CreateVertexBuffer(
 
   ComPtr<MTLD3D9VertexBuffer> result;
   result.Attach(new MTLD3D9VertexBuffer(
-      static_cast<IDirect3DDevice9 *>(this), buffer, context_, length, usage, pool, fvf
+      static_cast<IDirect3DDevice9 *>(this), draws_, buffer, context_, length, usage, pool, fvf
   ));
   *vertex_buffer = result.Detach();
   return S_OK;
@@ -406,7 +407,7 @@ MTLD3D9Device::CreateIndexBuffer(
 
   ComPtr<MTLD3D9IndexBuffer> result;
   result.Attach(new MTLD3D9IndexBuffer(
-      static_cast<IDirect3DDevice9 *>(this), buffer, context_, length, usage, pool, format
+      static_cast<IDirect3DDevice9 *>(this), draws_, buffer, context_, length, usage, pool, format
   ));
   *index_buffer = result.Detach();
   return S_OK;
