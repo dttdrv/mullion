@@ -41,6 +41,8 @@ public:
 
   // the shadows locked for writing. a draw looks at its buffers only while there is one
   static inline std::atomic<UINT> open_shadows = 0;
+  // the draws made so far: a buffer's allocation is free to write until the first one after it was taken
+  static inline std::atomic<UINT> draws = 0;
 
   void discard_device();
   HRESULT reset_device(ID3D11Device *device, ID3D11DeviceContext *context);
@@ -74,6 +76,9 @@ private:
   struct Shadow {
     ComPtr<ID3D11DeviceContext> context;
     std::vector<char> bytes;
+    // the open lock's range, and whether no draw reads it (D3DLOCK_NOOVERWRITE)
+    UINT offset = 0, count = 0;
+    bool appends = false;
   };
   struct Stream {
     ComPtr<IMTLD3D11ContextExt2> context;
@@ -82,7 +87,12 @@ private:
   std::variant<Shadow, Stream> storage_;
   enum class Lock { Unlocked, Appendable, Reading, Writing };
   Lock lock_ = Lock::Unlocked;
+  // `draws` when the current allocation was taken. a new buffer has not been given its bytes yet
+  UINT taken_at_ = draws - 1;
 
+  bool unread() const {
+    return taken_at_ == draws;
+  }
   bool shadow_open() const {
     return lock_ == Lock::Writing && std::holds_alternative<Shadow>(storage_);
   }

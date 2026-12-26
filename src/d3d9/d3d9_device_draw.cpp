@@ -305,6 +305,9 @@ MTLD3D9Device::prepare_draw() {
   }
   if (generated_textures_)
     generate_levels();
+  if (FAILED(hr = upload_open_buffers()))
+    return hr;
+  Buffer9Storage::draws++;
   return prepare_shader_draw();
 }
 
@@ -581,8 +584,6 @@ MTLD3D9Device::DrawPrimitive(D3DPRIMITIVETYPE type, UINT start_vertex, UINT prim
   HRESULT hr = prepare_draw();
   if (FAILED(hr))
     return hr;
-  if (FAILED(hr = upload_open_buffers()))
-    return hr;
   bind_streams();
   return draw_vertices(type, primitive_count, count, start_vertex);
 }
@@ -637,8 +638,6 @@ MTLD3D9Device::DrawIndexedPrimitive(
 
   HRESULT hr = prepare_draw();
   if (FAILED(hr))
-    return hr;
-  if (FAILED(hr = upload_open_buffers()))
     return hr;
   bind_streams();
   if (state_.render().point_fill())
