@@ -1747,6 +1747,7 @@ public:
     RenderTargetDesc.RenderTargetArrayLength = 0;
     RenderTargetDesc.Flags = ViewDesc.Flags;
     RenderTargetDesc.DepthFormat = ViewDesc.Format;
+    RenderTargetDesc.Format = view_descriptor.format;
 
     switch (ViewDesc.ViewDimension) {
     case D3D12_DSV_DIMENSION_TEXTURE1D: {

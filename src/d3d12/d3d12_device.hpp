@@ -876,6 +876,7 @@ public:
   D3D12_INDEX_BUFFER_STRIP_CUT_VALUE strip_cut = D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_DISABLED;
   uint32_t slot_mask = 0;
   uint32_t rtv_mask = 0, dsv_mask = 0;
+  bool dual_source_blending = false;
   // a pipeline whose DSVFormat is unknown but that tests depth or stencil tests the view bound, whatever its format
   // (dsv_mask has both planes): its variants take the format (RenderTargets)
   bool dsv_any_format = false;
@@ -933,12 +934,12 @@ public:
 
   // an empty binding awaits the base pipeline. a null Metal handle means compilation failed.
   using Binding = std::optional<WMT::RenderPipelineState>;
+  using ColorFormats = std::array<WMTPixelFormat, D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT>;
   // `Pipeline` for the pass's attachments: the render targets of `Mask`, whose views' formats are `Colors`, and the
   // planes `DSVPlanar` of a depth stencil view of `DSVFormat`
   virtual Binding RenderTargets(
       Binding Pipeline, uint32_t Mask, uint32_t DSVPlanar, bool Statistics, bool Occluded, bool Coarse,
-      WMTPixelFormat DSVFormat, const WMTPixelFormat (&Colors)[D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT],
-      HRESULT &recording_error
+      WMTPixelFormat DSVFormat, const ColorFormats &Colors, HRESULT &recording_error
   ) = 0;
   virtual WMT::DepthStencilState GetDepthStencilState(UINT DSVPlanar, UINT DSVReadonlyFlags) = 0;
 };

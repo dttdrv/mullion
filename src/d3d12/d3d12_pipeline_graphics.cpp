@@ -1239,8 +1239,7 @@ public:
 
   HRESULT
   InitializePSO(
-      const D3D12_GRAPHICS_PIPELINE_STATE_DESC *pDesc, WMTRenderPipelineInfo &info, bool &dual_source_blending,
-      SM50_SHADER_BLEND (&blend)[8]
+      const D3D12_GRAPHICS_PIPELINE_STATE_DESC *pDesc, WMTRenderPipelineInfo &info, SM50_SHADER_BLEND (&blend)[8]
   ) {
     auto is_dual_source = [this](const D3D12_RENDER_TARGET_BLEND_DESC &rt) {
       return rt.BlendEnable &&
@@ -1819,9 +1818,8 @@ public:
     WMT::Reference<WMT::Function> ps_func;
     WMTRenderPipelineInfo info;
     WMT::InitializeRenderPipelineInfo(info);
-    bool dual_source_blending = false;
     SM50_SHADER_BLEND blend[8] = {};
-    if (FAILED(hr = InitializePSO(pDesc, info, dual_source_blending, blend)))
+    if (FAILED(hr = InitializePSO(pDesc, info, blend)))
       return hr;
 
     // the sample mask selects output samples, which rendering with UAVs alone has none of (D3D11.3 3.5.6.4)
@@ -2270,8 +2268,7 @@ public:
   Binding
   RenderTargets(
       Binding Pipeline, uint32_t Mask, uint32_t DSVPlanar, bool Statistics, bool Occluded, bool Coarse,
-      WMTPixelFormat DSVFormat, const WMTPixelFormat (&Colors)[D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT],
-      HRESULT &recording_error
+      WMTPixelFormat DSVFormat, const ColorFormats &Colors, HRESULT &recording_error
   ) override {
     // a pass may have targets this pipeline does not write, as one a pipeline of more targets began (the list's
     // SetPipelineState): its variant names them in the pass's formats, as Metal has a pipeline name every target of

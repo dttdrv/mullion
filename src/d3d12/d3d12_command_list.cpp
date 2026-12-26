@@ -171,6 +171,9 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
   UINT num_rtvs;
   MTL_RENDER_TARGET_DESC rtvs[D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT];
   MTL_RENDER_TARGET_DESC dsv;
+  uint32_t bound_rtvs_, bound_planes_;
+  uint32_t pass_rtvs_;
+  MTLD3D12GraphicsPipelineState::ColorFormats pass_colors_;
 
   D3D12_PRIMITIVE_TOPOLOGY topology_;
 
@@ -901,6 +904,7 @@ public:
     }
 
     num_rtvs = {};
+    bound_rtvs_ = bound_planes_ = 0;
     std::fill(std::begin(rtvs), std::end(rtvs), MTL_RENDER_TARGET_DESC{});
     dsv = {};
 
@@ -1477,8 +1481,7 @@ public:
 
   bool
   PrepareRenderState(DeferredPipeline::Use use, uint32_t dsv_readonly, bool coarse) {
-    bool bounds_tested = pso_graphics_->depth_bounds_emulated && pso_graphics_->dsv_mask && dsv.Texture &&
-                         (DepthStencilPlanarFlags(dsv.Texture->pixelFormat(dsv.View)) & 1);
+    bool bounds_tested = pso_graphics_->depth_bounds_emulated && pso_graphics_->dsv_mask && (bound_planes_ & 1);
     bool bounds_found = false;
     if (bounds_tested && depth_bounds_[0] > depth_bounds_[1])
       return false;
@@ -1611,10 +1614,13 @@ public:
       render->render_target_height = std::min(render->render_target_height, target.Height);
       render->render_target_array_length = std::max<UINT>(render->render_target_array_length, target.RenderTargetArrayLength);
     };
+    pass_rtvs_ = bound_rtvs_ & pso_graphics_->rtv_mask;
+    pass_colors_.fill(WMTPixelFormatInvalid);
     for (unsigned i = 0; i < num_rtvs; i++) {
       auto &target = rtvs[i];
-      if (!(pso_graphics_->rtv_mask & (1u << i)) || !target.Texture)
+      if (!(pass_rtvs_ & (1u << i)))
         continue;
+      pass_colors_[i] = WMTPixelFormat(ORIGINAL_FORMAT(target.Format));
       include(target);
       targets_[i] = target.Texture;
       attach(render->colors[i], target.Texture->view(target.View), target.DepthPlane);
@@ -1622,7 +1628,7 @@ public:
     if (dsv.Texture && pso_graphics_->dsv_mask) {
       include(dsv);
       targets_.back() = dsv.Texture;
-      auto planes = DepthStencilPlanarFlags(dsv.Texture->pixelFormat(dsv.View)) & pso_graphics_->dsv_mask;
+      auto planes = bound_planes_ & pso_graphics_->dsv_mask;
       if (planes) {
         auto &view = dsv.Texture->view(dsv.View);
         if (planes & 1)
@@ -2186,17 +2192,9 @@ public:
   MTLD3D12GraphicsPipelineState::Binding
   RenderTargets(MTLD3D12GraphicsPipelineState::Binding Pipeline) {
     auto pass = static_cast<RenderEncoderData *>(allocator_->encoder_current);
-    uint32_t mask = 0;
-    WMTPixelFormat colors[D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT] = {};
-    for (unsigned i = 0; i < std::size(pass->colors); i++)
-      if (pass->colors[i].attachment) {
-        mask |= 1u << i;
-        if (rtvs[i].Texture)
-          colors[i] = rtvs[i].Texture->pixelFormat(rtvs[i].View);
-      }
     return pso_graphics_->RenderTargets(
-        Pipeline, mask, pass->dsv_planar_flags, !active_statistics_.empty(), !active_queries_.empty(), CoarseShading(),
-        dsv.Texture ? dsv.Texture->pixelFormat(dsv.View) : WMTPixelFormatInvalid, colors, recording_error_
+        Pipeline, pass_rtvs_, pass->dsv_planar_flags, !active_statistics_.empty(), !active_queries_.empty(),
+        CoarseShading(), dsv.Format, pass_colors_, recording_error_
     );
   }
 
@@ -3580,14 +3578,16 @@ public:
     // the vertex buffer table has an entry for each slot the pipeline reads, and is bound to the stages above
     if (!pso_graphics_ || pso_graphics_->slot_mask != graphics_pso->slot_mask)
       dirty_state_.set(DirtyState::VertexBuffer);
-    // a pass has the targets its first pipeline writes (PreDraw). a pipeline that writes no other target draws in it
-    // and leaves the rest of them alone (RenderTargets); one that writes a target the pass lacks starts the next
     bool restart = !pso_graphics_ || pso_graphics_->forced_sample_count != graphics_pso->forced_sample_count;
     if (auto pass = CurrentRenderPass(); !restart && pass) {
-      for (unsigned i = 0; i < num_rtvs; i++)
-        restart |= (graphics_pso->rtv_mask & (1u << i)) && rtvs[i].Texture && !pass->colors[i].attachment;
-      restart |= dsv.Texture && (graphics_pso->dsv_mask & DepthStencilPlanarFlags(dsv.Texture->pixelFormat(dsv.View)) &
-                                 ~pass->dsv_planar_flags);
+      auto colors = graphics_pso->rtv_mask & bound_rtvs_;
+      auto planes = graphics_pso->dsv_mask & bound_planes_;
+      // only a fully bound pipeline can add a wider pass variant. otherwise each subset of missing targets
+      // multiplies the extra formats. a targetless pipeline may have no descriptor to vary (CreatePipeline).
+      if (colors != pass_rtvs_ || planes != pass->dsv_planar_flags)
+        restart = (colors & ~pass_rtvs_) || (planes & ~pass->dsv_planar_flags) || !(colors | planes) ||
+                  colors != graphics_pso->rtv_mask || planes != graphics_pso->dsv_mask ||
+                  (graphics_pso->dual_source_blending && colors != pass_rtvs_);
     }
     if (restart)
       allocator_->InvalidateCurrentPass();
@@ -4037,13 +4037,19 @@ public:
     };
     num_rtvs = NumRTV;
     auto step = device_->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
-    for (unsigned i = 0; i < NumRTV; i++)
+    bound_rtvs_ = 0;
+    for (unsigned i = 0; i < NumRTV; i++) {
       bind(rtvs[i], SingleDescriptor ? D3D12_CPU_DESCRIPTOR_HANDLE{RTVs[0].ptr + i * step} : RTVs[i]);
+      if (rtvs[i].Texture)
+        bound_rtvs_ |= 1u << i;
+    }
     // the depth/stencil state applies the write masks per draw
     bind(dsv, DSV ? *DSV : D3D12_CPU_DESCRIPTOR_HANDLE{},
          D3D12_DSV_FLAG_READ_ONLY_DEPTH | D3D12_DSV_FLAG_READ_ONLY_STENCIL);
-    if (changed)
+    if (changed) {
+      bound_planes_ = DepthStencilPlanarFlags(dsv.Format);
       allocator_->InvalidateCurrentPass();
+    }
   };
 
   void STDMETHODCALLTYPE
@@ -4058,7 +4064,7 @@ public:
     auto AttachmentDesc = Heap->GetRenderTarget(Index);
     if (!AttachmentDesc.Texture)
       return;
-    auto CheckedFlags = Flags & DepthStencilPlanarFlags(AttachmentDesc.Texture->pixelFormat(AttachmentDesc.View));
+    auto CheckedFlags = Flags & DepthStencilPlanarFlags(AttachmentDesc.Format);
     if (!CheckedFlags)
       return;
     if (CheckedFlags & D3D12_CLEAR_FLAG_DEPTH)
@@ -4088,25 +4094,17 @@ public:
         allocator_->encoder_current->type == EncoderType::Render) {
       auto render = static_cast<RenderEncoderData *>(allocator_->encoder_current);
       auto &dsv_view = AttachmentDesc.Texture->view(AttachmentDesc.View);
-      bool has_other_attachment = bool(render->depth.attachment);
-      for (unsigned i = 0; !has_other_attachment && i < 8; i++)
-        has_other_attachment = bool(render->colors[i].attachment);
+      bool has_other_attachment = render->depth.attachment || pass_rtvs_;
       if (has_other_attachment && !render->rasterless && !render->use_visibility_result &&
           !(dsv.Flags & D3D12_DSV_FLAG_READ_ONLY_STENCIL) &&
           render->stencil.attachment.ptr() == &dsv_view && render->cmd_head.next.ptr != nullptr &&
           render->render_target_width == AttachmentDesc.Width && render->render_target_height == AttachmentDesc.Height &&
           render->render_target_array_length <= 1 && AttachmentDesc.Texture->arrayLength(AttachmentDesc.View) <= 1 &&
           render->viewports + 1 <= WMT::kPassRectangles && render->scissors + 1 <= WMT::kPassRectangles) {
-        std::array<WMTPixelFormat, 8> color_formats{};
-        color_formats.fill(WMTPixelFormatInvalid);
-        for (unsigned i = 0; i < 8; i++) {
-          if (render->colors[i].attachment && i < num_rtvs && rtvs[i].Texture)
-            color_formats[i] = rtvs[i].Texture->pixelFormat(rtvs[i].View);
-        }
-        auto dsv_fmt = AttachmentDesc.Texture->pixelFormat(AttachmentDesc.View);
+        auto dsv_fmt = AttachmentDesc.Format;
         auto depth_fmt = render->depth.attachment ? dsv_fmt : WMTPixelFormatInvalid;
         auto pso = device_->GetLib().InPassStencilClearPipeline(
-            color_formats, depth_fmt, dsv_fmt, AttachmentDesc.Texture->sampleCount()
+            pass_colors_, depth_fmt, dsv_fmt, AttachmentDesc.Texture->sampleCount()
         );
         if (pso) {
           auto &cmd_pso = allocator_->EncodeRenderCommand<wmtcmd_render_setpso>();
@@ -4242,7 +4240,7 @@ public:
     rt.load_action = WMTLoadActionClear;
     rt.store_action = WMTStoreActionStore;
     rt.clear_color = {Color[0], Color[1], Color[2], Color[3]};
-    SanitizeRTVClearColor(AttachmentDesc.Texture->pixelFormat(AttachmentDesc.View), rt.clear_color);
+    SanitizeRTVClearColor(WMTPixelFormat(ORIGINAL_FORMAT(AttachmentDesc.Format)), rt.clear_color);
   };
 
   RenderEncoderData *
