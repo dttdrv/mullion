@@ -146,7 +146,6 @@
   G(WMTGetPrimaryDisplayId, uint32_t, obj_ret, (), (), CGMainDisplayID())                                              \
   X(WMTGetSecondaryDisplayId)                                                                                          \
   X(WMTGetDisplayDescription)                                                                                          \
-  X(MetalLayer_getEDRValue)                                                                                            \
   X(MTLLibrary_newFunctionWithConstants)                                                                               \
   X(WMTQueryDisplaySetting)                                                                                            \
   X(WMTUpdateDisplaySetting)                                                                                           \

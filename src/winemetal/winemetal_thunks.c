@@ -840,14 +840,6 @@ WMTGetScreenTiming(obj_handle_t view, struct WMTScreenTiming *timing) {
   UNIX_CALL(WMTUnix_WMTGetScreenTiming, &params);
 }
 
-WINEMETAL_API void
-MetalLayer_getEDRValue(obj_handle_t layer, struct WMTEDRValue *value) {
-  struct unixcall_generic_obj_constptr_noret params;
-  params.handle = layer;
-  WMT_MEMPTR_SET(params.arg, value);
-  UNIX_CALL(WMTUnix_MetalLayer_getEDRValue, &params);
-}
-
 WINEMETAL_API obj_handle_t
 MTLLibrary_newFunctionWithConstants(
     obj_handle_t library, const char *name, const struct WMTFunctionConstant *constants, uint32_t num_constants,

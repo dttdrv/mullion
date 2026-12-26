@@ -24,13 +24,12 @@
 
 namespace mullion {
 
-inline WMTColorSpace ConvertColorSpace(DXGI_COLOR_SPACE_TYPE color_space,
-                                       bool hdr) {
+inline WMTColorSpace ConvertColorSpace(DXGI_COLOR_SPACE_TYPE color_space) {
   switch (color_space) {
   case DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709:
     return WMTColorSpaceSRGB;
   case DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709:
-    return hdr ? WMTColorSpaceHDR_scRGB : WMTColorSpaceSRGBLinear;
+    return WMTColorSpaceHDR_scRGB;
   case DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020:
     return WMTColorSpaceHDR_PQ;
   case DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P2020:
@@ -793,7 +792,7 @@ public:
     if (!pColorSpaceSupport)
       return FAIL(E_INVALIDARG);
     *pColorSpaceSupport = CGColorSpace_checkColorSpaceSupported(
-                              ConvertColorSpace(ColorSpace, false))
+                              ConvertColorSpace(ColorSpace))
                               ? DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT
                               : 0;
     return S_OK;
@@ -805,8 +804,7 @@ public:
     CheckColorSpaceSupport(ColorSpace, &support);
     if (!(support & DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT))
       return FAIL(E_INVALIDARG);
-    auto target_color_space = ConvertColorSpace(ColorSpace, LayerSupportEDR());
-    if (presenter->changeLayerColorSpace(target_color_space))
+    if (presenter->changeLayerColorSpace(ConvertColorSpace(ColorSpace)))
       LayerChanged();
     colorspace_ = ColorSpace;
     return S_OK;
@@ -833,11 +831,11 @@ public:
   // the layer's properties changed under the frames already queued
   virtual void LayerChanged() = 0;
 
-  bool LayerSupportEDR() {
-    WMTEDRValue edr_value;
-    MetalLayer_getEDRValue(layer_weak_, &edr_value);
-    return edr_value.maximum_potential_edr_color_component_value > 1.0f;
-  };
+  WMTColorSpace LayerColorSpace() const {
+    return desc_.Format == DXGI_FORMAT_R16G16B16A16_FLOAT
+               ? WMTColorSpaceHDR_scRGB
+               : ConvertColorSpace(colorspace_);
+  }
 
 protected:
   Com<Device> device_;

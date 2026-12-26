@@ -154,6 +154,7 @@ private:
   DXGI_FORMAT source_format_ = DXGI_FORMAT_UNKNOWN;
   uint64_t display_setting_version_ = 0;
   WMTColorSpace display_colorspace_ = WMTColorSpaceSRGB;
+  WMTColorSpace presented_colorspace_ = WMTColorSpaceSRGB;
   WMTHDRMetadata display_hdr_metadata_;
   WMTEDRValue display_edr_value_{0.0, 1.0};
   MullionPresentation presentation_;

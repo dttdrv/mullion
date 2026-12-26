@@ -127,12 +127,18 @@ Presenter::synchronizeLayerProperties(uint64_t present_id) {
       layer_.handle, &display_setting_version, &display_colorspace_, &display_hdr_metadata_, &display_edr_value_
   );
 
-  if (display_setting_version != display_setting_version_) {
+  auto final_colorspace = display_setting_version > 0 ? display_colorspace_ : colorspace_;
+  // Microsoft Learn, Use DirectX with Advanced Color: scRGB's 1.0 is 80 nits on an HDR display, and an SDR display's
+  // own white. the window may have moved to the other kind since the last frame
+  if (final_colorspace == WMTColorSpaceHDR_scRGB && display_edr_value_.maximum_potential_edr_color_component_value <= 1)
+    final_colorspace = WMTColorSpaceSRGBLinear;
+
+  if (display_setting_version != display_setting_version_ || final_colorspace != presented_colorspace_) {
     display_setting_version_ = display_setting_version;
+    presented_colorspace_ = final_colorspace;
     pso_valid.clear();
   }
 
-  auto final_colorspace = display_setting_version_ > 0 ? display_colorspace_ : colorspace_;
   auto is_hdr = WMT_COLORSPACE_IS_HDR(final_colorspace);
   auto hdr_metadata = display_setting_version_ > 0 ? &display_hdr_metadata_
                       : has_hdr_metadata_          ? &hdr_metadata_

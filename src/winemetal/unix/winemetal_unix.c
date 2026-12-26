@@ -3622,37 +3622,6 @@ struct DisplaySetting {
 struct DisplaySetting g_display_settings[2] = {{0, 0, {}}, {0, 0, {}}};
 
 static NTSTATUS
-_MetalLayer_getEDRValue(void *obj) {
-  struct unixcall_generic_obj_ptr_noret *params = obj;
-  CAMetalLayer *layer = (CAMetalLayer *)params->handle;
-  struct WMTEDRValue *value = params->arg.ptr;
-  value->maximum_edr_color_component_value = 1.0;
-  value->maximum_potential_edr_color_component_value = 1.0;
-
-  // an application thread asks, and it has no autorelease pool
-  @autoreleasepool {
-    if (![layer.delegate isKindOfClass:NSView.class])
-      return STATUS_SUCCESS;
-
-    NSView *view = (NSView *)layer.delegate;
-    if (!view.window)
-      return STATUS_SUCCESS;
-
-    if (!view.window.screen)
-      return STATUS_SUCCESS;
-
-    NSScreen *screen = view.window.screen;
-
-    value->maximum_edr_color_component_value =
-        layer.wantsExtendedDynamicRangeContent ? screen.maximumExtendedDynamicRangeColorComponentValue : 1.0;
-    value->maximum_potential_edr_color_component_value =
-        screen.maximumPotentialExtendedDynamicRangeColorComponentValue;
-  }
-
-  return STATUS_SUCCESS;
-}
-
-static NTSTATUS
 CREATES(_MTLLibrary_newFunctionWithConstants)(void *obj) {
   struct unixcall_mtllibrary_newfunction_with_constants *params = obj;
   id<MTLLibrary> library = (id<MTLLibrary>)params->library;
