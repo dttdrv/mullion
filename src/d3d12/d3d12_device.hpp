@@ -1217,7 +1217,7 @@ public:
   void GiveInputBuffer(InputBuffer &&given);
   void AgeInputBuffers(uint64_t age);
 
-  // empties both pools
+  // release idle allocations before retrying
   virtual void DrainPools() = 0;
   // a cheap check, made with each submission
   void
@@ -1392,6 +1392,7 @@ HRESULT
 CreateCommandQueue(MTLD3D12Device *pDevice, const D3D12_COMMAND_QUEUE_DESC *pDesc, REFIID riid, void **ppCommandQueue);
 // reads the feedback of the device's command buffers whose work has finished: an error in one removes the device
 void SettleCommandQueueFeedback(MTLD3D12Device *pDevice);
+void AgeCommandQueuePools(MTLD3D12Device *device, bool drain);
 // `kept` lives until the work the device's queues were given before now has completed
 void OutlastCommandQueues(MTLD3D12Device *pDevice, const std::shared_ptr<void> &kept);
 

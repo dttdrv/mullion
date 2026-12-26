@@ -2742,6 +2742,7 @@ MTL4CommandEncoder_encodeCommands(obj_handle_t encoder, enum WMTMetal4Stream kin
 WINEMETAL_API void MTL4CommandEncoder_endEncoding(obj_handle_t encoder, bool segment);
 WINEMETAL_API void MTL4CommandBuffer_commit(obj_handle_t buffer, obj_handle_t tiles);
 WINEMETAL_API struct WMTMetal4Feedback MTL4CommandBuffer_feedback(obj_handle_t buffer);
+WINEMETAL_API void MTL4CommandQueue_agePools(obj_handle_t queue, bool drain);
 WINEMETAL_API struct WMTMetal4QueueFeedback MTL4CommandQueue_feedback(obj_handle_t queue);
 WINEMETAL_API void MTL4CommandBuffer_waitUntilCompleted(obj_handle_t buffer);
 // the GPU is done with the buffer's work, or the buffer failed: what it wrote is there. its feedback (status(), the

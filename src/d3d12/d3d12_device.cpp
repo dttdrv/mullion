@@ -560,6 +560,8 @@ public:
     heartbeat_ = heartbeat::Watch([this](bool resident) {
       // an idle GPU: the pooled memory nothing is made from goes back
       AgePools();
+      if (UsesMetal4())
+        AgeCommandQueuePools(this, !resident);
       std::unique_lock<mullion::mutex> lock(residency_lock_);
       ApplyResidencyChanges();
       if (std::exchange(residency_dirty_, false))
@@ -3000,6 +3002,8 @@ public:
   DrainPools() final {
     AgeTexturePool(0);
     AgeInputBuffers(0);
+    if (UsesMetal4())
+      AgeCommandQueuePools(this, true);
     std::unique_lock<mullion::mutex> lock(residency_lock_);
     if (std::exchange(residency_dirty_, false))
       residency_set_.commit();

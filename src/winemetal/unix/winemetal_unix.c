@@ -312,6 +312,8 @@ wake_cpu_waiters(void *address) {
 
 void cache_index_archive(const struct unixcall_generic_index_archive *params);
 
+static void metal4_age_pools(id queue, bool drain);
+
 #define WMT_UNPACK_GET(name, type, block, parameters, inputs, unix)                                                    \
   static NTSTATUS _##name(void *obj) {                                                                                 \
     struct unixcall_generic_##block *params = obj;                                                                     \
@@ -5848,6 +5850,12 @@ API_AVAILABLE(macos(26.0)) metal4_release_parts(MullionMetal4Parts *part) {
 }
 
 @implementation MullionMetal4QueueState
+- (MullionMetal4Parts *)advance {
+  MullionMetal4Parts *expired = reserve;
+  reserve = active;
+  active = nil;
+  return expired;
+}
 - (void)dealloc {
   metal4_release_parts(active);
   metal4_release_parts(reserve);
@@ -5967,11 +5975,8 @@ API_AVAILABLE(macos(26.0)) metal4_release_parts(MullionMetal4Parts *part) {
     idle->bindings = bindings;
     MullionMetal4Parts *expired = nil;
     @synchronized(queue) {
-      if (drawable) {
-        expired = queue_state->reserve;
-        queue_state->reserve = queue_state->active;
-        queue_state->active = nil;
-      }
+      if (drawable)
+        expired = [queue_state advance];
       idle->next = queue_state->active;
       queue_state->active = idle;
     }
@@ -6632,6 +6637,24 @@ _MTL4CommandBuffer_feedback(void *obj) {
       }
   }
   return STATUS_SUCCESS;
+}
+
+// copy and compute queues may never present. only completed buffers have put parts in these lists.
+static void
+metal4_age_pools(id queue, bool drain) {
+  if (@available(macOS 26.0, *)) {
+    MullionMetal4Parts *expired, *rest = nil;
+    @synchronized(queue) {
+      MullionMetal4QueueState *owner = objc_getAssociatedObject(queue, &metal4_queue_key);
+      expired = [owner advance];
+      if (drain)
+        rest = [owner advance];
+    }
+    @autoreleasepool {
+      metal4_release_parts(expired);
+      metal4_release_parts(rest);
+    }
+  }
 }
 
 static NTSTATUS

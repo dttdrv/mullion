@@ -751,6 +751,8 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
   }
 
 public:
+  friend void AgeCommandQueuePools(MTLD3D12Device *, bool);
+
   static void
   SettleAll(MTLD3D12Device *device) {
     std::lock_guard<mullion::mutex> lock(queues_mutex_);
@@ -1456,10 +1458,7 @@ public:
   MTLD3D12CommandQueueImpl(MTLD3D12Device *pDevice) :
       MTLD3D12Pageable<MTLD3D12CommandQueue, IMTLSwapChainFactory>(pDevice),
       inflight_cmdbuf_wait_thread_([this]() { this->CommandBufferWaitingThread(); }),
-      watch_thread_([this] { Watch(); }) {
-    std::lock_guard<mullion::mutex> lock(queues_mutex_);
-    queues_.push_back(this);
-  }
+      watch_thread_([this] { Watch(); }) {}
 
   ~MTLD3D12CommandQueueImpl() {
     {
@@ -1548,6 +1547,8 @@ public:
       diag::Write(diag::Line("clock", diag::Nanoseconds(cpu), Rescale(gpu, kGPUTimestampFrequency, timestamp_frequency_)));
     }
 
+    std::lock_guard<mullion::mutex> lock(queues_mutex_);
+    queues_.push_back(this);
     return S_OK;
   }
 
@@ -3315,6 +3316,15 @@ public:
     return S_OK;
   }
 };
+
+void
+AgeCommandQueuePools(MTLD3D12Device *device, bool drain) {
+  using Queue = MTLD3D12CommandQueueImpl<true>;
+  std::lock_guard lock(Queue::queues_mutex_);
+  for (auto queue : Queue::queues_)
+    if (queue->device_ == device)
+      MTL4CommandQueue_agePools(queue->queue_, drain);
+}
 
 void
 SettleCommandQueueFeedback(MTLD3D12Device *pDevice) {
