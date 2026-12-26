@@ -475,11 +475,51 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
   // what the last barrier that named a resource left it in, and when, for
   // copies that need not end the render pass (PreCopy). a split barrier's beginning leaves no state
   struct Named {
+    ID3D12Resource *resource;
     UINT subresource;
     D3D12_RESOURCE_STATES state;
     uint64_t serial;
+    uint64_t epoch;
   };
-  std::unordered_map<ID3D12Resource *, Named> named_;
+  // a list names hundreds of resources: the slots stay from list to list, and those of another epoch are free
+  class NamedResources {
+    std::vector<Named> slots_ = std::vector<Named>(64);
+    size_t count_ = 0;
+    uint64_t epoch_ = 1;
+
+    // where `resource` is, or the free slot it would take
+    size_t
+    At(ID3D12Resource *resource) const {
+      size_t at = uint64_t(uintptr_t(resource)) * 0x9e3779b97f4a7c15 >> 32;
+      while (slots_[at &= slots_.size() - 1].epoch == epoch_ && slots_[at].resource != resource)
+        at++;
+      return at;
+    }
+
+  public:
+    void
+    clear() {
+      epoch_++;
+      count_ = 0;
+    }
+
+    const Named *
+    Find(ID3D12Resource *resource) const {
+      auto &slot = slots_[At(resource)];
+      return slot.epoch == epoch_ ? &slot : nullptr;
+    }
+
+    void
+    Set(ID3D12Resource *resource, UINT subresource, D3D12_RESOURCE_STATES state, uint64_t serial) {
+      if (!Find(resource) && ++count_ * 2 > slots_.size()) {
+        auto old = std::exchange(slots_, std::vector<Named>(slots_.size() * 2));
+        for (auto &named : old)
+          if (named.epoch == epoch_)
+            slots_[At(named.resource)] = named;
+      }
+      slots_[At(resource)] = {resource, subresource, state, serial, epoch_};
+    }
+  } named_;
   // the textures the list resolved into: a pass after that may sample one (Resolve)
   std::vector<const Texture *> resolved_;
   // ResourceBarrier calls so far, how many there had been when the last render pass began, and at the last barrier that
@@ -495,7 +535,7 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
       named_.clear();
       unnamed_serial_ = barrier_serial_;
     } else {
-      named_[resource] = {subresource, state, barrier_serial_};
+      named_.Set(resource, subresource, state, barrier_serial_);
     }
   }
 
@@ -503,8 +543,8 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
   // it has left
   bool
   NamedInPass(ID3D12Resource *resource) const {
-    auto named = named_.find(resource);
-    return unnamed_serial_ > render_serial_ || (named != named_.end() && named->second.serial > render_serial_);
+    auto named = named_.Find(resource);
+    return unnamed_serial_ > render_serial_ || (named && named->serial > render_serial_);
   }
 
   // a texture used where no barrier says so: no clear of it before may fold into a later pass. a clear that stays
@@ -2790,9 +2830,9 @@ public:
   // `state`: no draw of the pass can have touched it but to read it
   bool
   LeftBefore(ID3D12Resource *resource, UINT subresource, D3D12_RESOURCE_STATES state) {
-    auto named = named_.find(resource);
-    return named != named_.end() && (named->second.state & state) && named->second.serial <= render_serial_ &&
-           (named->second.subresource == D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES || named->second.subresource == subresource);
+    auto named = named_.Find(resource);
+    return named && (named->state & state) && named->serial <= render_serial_ &&
+           (named->subresource == D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES || named->subresource == subresource);
   }
 
   // the pass a copy goes in: a blit pass before the open render pass, when no draw in it can have read what the copy
