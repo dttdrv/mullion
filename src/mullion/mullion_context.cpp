@@ -397,26 +397,103 @@ TextureMetadata(uint32_t array_length, float min_lod) {
   return ((uint64_t)array_length << 32) | (uint64_t)std::bit_cast<uint32_t>(min_lod);
 }
 
+template <PipelineStage stage, PipelineKind kind, typename View>
+void
+ArgumentEncodingContext::encodeResourceView(const MTL_SM50_SHADER_ARGUMENT &arg, const View &binding, uint64_t *entry) {
+  constexpr bool output = std::is_same_v<View, UnorderedAccessViewBinding>;
+  static_assert(output || std::is_same_v<View, ResourceViewBinding>);
+  bool read = arg.Flags & MTL_SM50_SHADER_ARGUMENT_READ_ACCESS;
+  bool write = output && (arg.Flags & MTL_SM50_SHADER_ARGUMENT_WRITE_ACCESS);
+  // a counter-only UAV still has a read-only buffer pointer in the argument table.
+  read |= !write;
+  int flags = output ? ResourceAccess::UAV : 0;
+  if (read)
+    flags |= ResourceAccess::Read;
+  if (write)
+    flags |= ResourceAccess::Write;
+  if (output && (arg.Flags & MTL_SM50_SHADER_ARGUMENT_UAV_COUNTER))
+    flags |= ResourceAccess::ReadWrite;
+
+  if (arg.Flags & MTL_SM50_SHADER_ARGUMENT_BUFFER) {
+    if (binding.buffer) {
+      auto [allocation, offset] = access<stage>(binding.buffer, binding.slice.byteOffset, binding.slice.byteLength, flags);
+      entry[0] = allocation->gpuAddress() + offset + binding.slice.byteOffset;
+      entry[1] = binding.slice.byteLength;
+      makeResident<stage, kind>(binding.buffer.ptr(), read, write);
+    } else {
+      // a length of zero drops every store and atomic and returns zero for loads.
+      entry[0] = dummy_cbuffer_info_.gpu_address;
+      entry[1] = 0;
+      makeResident<stage, kind>(dummy_cbuffer_, GetResidencyMask<kind>(stage, true, false));
+    }
+    return;
+  }
+  if (!(arg.Flags & MTL_SM50_SHADER_ARGUMENT_TEXTURE))
+    return;
+  if (binding.buffer) {
+    assert(arg.Flags & MTL_SM50_SHADER_ARGUMENT_TBUFFER_OFFSET);
+    auto [view, first] = accessView<stage>(binding.buffer, binding.viewId, flags, binding.slice.firstElement);
+    entry[0] = view.gpu_resource_id;
+    entry[1] = (uint64_t(binding.slice.elementCount) << 32) | first;
+    makeResident<stage, kind>(view, read, write);
+    return;
+  }
+
+  auto unbound = [&] {
+    auto stand_in = lib.UnboundTexture(
+        WMTTextureType((arg.Flags >> MTL_SM50_SHADER_ARGUMENT_TEXTURE_TYPE_SHIFT) & 0xf),
+        SM50_SAMPLE_TYPE((arg.Flags >> MTL_SM50_SHADER_ARGUMENT_SAMPLE_TYPE_SHIFT) & 0x3), output
+    );
+    auto mask = GetResidencyMask<kind>(stage, true, output);
+    makeResident<stage, kind>(stand_in.texture, mask);
+    if (stand_in.backing)
+      makeResident<stage, kind>(stand_in.backing, mask);
+    entry[0] = stand_in.id;
+    entry[1] = SM50_TEXTURE_METADATA_UNBOUND;
+  };
+  if (!binding.texture)
+    return unbound();
+
+  assert(arg.Flags & MTL_SM50_SHADER_ARGUMENT_TEXTURE_MINLOD_CLAMP);
+  TextureViewKey key(binding.viewId);
+  float clamp = 0;
+  if constexpr (!output) {
+    // a clamp past the view's last mip makes a fetch from it unbound (D3D11.3 5.8.5).
+    clamp = binding.texture->minLOD - key.mip_start;
+    if (clamp > key.mip_end - key.mip_start - 1)
+      return unbound();
+  }
+  auto &view = binding.texture->shaderView(key, arg.Flags & MTL_SM50_SHADER_ARGUMENT_TEXTURE_ARRAY);
+  auto id = currentEncoderId();
+  auto requested = GetResidencyMask<kind>(stage, read, write);
+  auto first = CheckResourceResidency(view.residency, id, requested);
+  if (first)
+    makeResident<stage, kind>(view.texture, requested);
+  // only a shader-readonly view keeps its earlier read valid throughout this stage of the encoder.
+  if (first || view.residency.last_encoder_id != id ||
+      !view.allocation->flags().test(TextureAllocationFlag::ShaderReadonly))
+    trackTexture<stage>(view, flags);
+  entry[0] = view.gpuResourceID;
+  auto length = binding.texture->arrayLength(view.key);
+  if constexpr (output) {
+    entry[1] = binding.w_range ? binding.w_range : TextureMetadata(length, 0);
+  } else if (arg.Flags & MTL_SM50_SHADER_ARGUMENT_TEXTURE_MULTISAMPLE) {
+    entry[1] = TextureMetadata(length, 0) |
+               (binding.texture->sampleCount() == 1 ? SM50_TEXTURE_MULTISAMPLE_METADATA_SINGLE : 0) |
+               (binding.texture->centered ? SM50_TEXTURE_MULTISAMPLE_METADATA_CENTERED : 0) |
+               (binding.texture->paired ? SM50_TEXTURE_MULTISAMPLE_METADATA_PAIRED : 0);
+  } else {
+    entry[1] = TextureMetadata(length, std::max(0.0f, clamp));
+  }
+}
+
 template <PipelineStage stage, PipelineKind kind>
 void
 ArgumentEncodingContext::encodeShaderResources(
     const MTL_SHADER_REFLECTION *reflection, const MTL_SM50_SHADER_ARGUMENT *arguments, uint64_t offset
 ) {
-
   auto BindingCount = reflection->NumArguments;
   uint64_t *encoded_buffer = getMappedArgumentBuffer<uint64_t, stage == PipelineStage::Compute>(offset);
-  // an unbound texture's stand-in, of the type the argument names (InternalCommandLibrary::UnboundTexture)
-  auto unbound = [&](const MTL_SM50_SHADER_ARGUMENT &arg, bool write) {
-    auto stand_in = lib.UnboundTexture(
-        WMTTextureType((arg.Flags >> MTL_SM50_SHADER_ARGUMENT_TEXTURE_TYPE_SHIFT) & 0xf),
-        SM50_SAMPLE_TYPE((arg.Flags >> MTL_SM50_SHADER_ARGUMENT_SAMPLE_TYPE_SHIFT) & 0x3), write
-    );
-    makeResident<stage, kind>(stand_in.texture, GetResidencyMask<kind>(stage, true, write));
-    if (stand_in.backing)
-      makeResident<stage, kind>(stand_in.backing, GetResidencyMask<kind>(stage, true, write));
-    encoded_buffer[arg.StructurePtrOffset] = stand_in.id;
-    encoded_buffer[arg.StructurePtrOffset + 1] = SM50_TEXTURE_METADATA_UNBOUND;
-  };
   auto &UAVBindingSet = stage == PipelineStage::Compute ? cs_uav_ : om_uav_;
 
   for (unsigned i = 0; i < BindingCount; i++) {
@@ -440,110 +517,24 @@ ArgumentEncodingContext::encodeShaderResources(
       break;
     }
     case SM50BindingType::SRV: {
-      auto slot = 128 * unsigned(stage) + arg.SM50BindingSlot;
-      auto &srv = resview_[slot];
-
-      if (arg.Flags & MTL_SM50_SHADER_ARGUMENT_BUFFER) {
-        if (srv.buffer.ptr()) {
-          auto [srv_alloc, offset] = access<stage>(srv.buffer, srv.slice.byteOffset, srv.slice.byteLength, ResourceAccess::Read);
-          encoded_buffer[arg.StructurePtrOffset] = srv_alloc->gpuAddress() + offset + srv.slice.byteOffset;
-          encoded_buffer[arg.StructurePtrOffset + 1] = srv.slice.byteLength;
-          makeResident<stage, kind>(srv.buffer.ptr());
-        } else {
-          // a load from a slot without a buffer reads the zeros of a slot without a constant buffer, and drops them
-          encoded_buffer[arg.StructurePtrOffset] = dummy_cbuffer_info_.gpu_address;
-          encoded_buffer[arg.StructurePtrOffset + 1] = 0;
-          makeResident<stage, kind>(dummy_cbuffer_, GetResidencyMask<kind>(stage, true, false));
-        }
-      } else if (arg.Flags & MTL_SM50_SHADER_ARGUMENT_TEXTURE) {
-        if (srv.buffer.ptr()) {
-          assert(arg.Flags & MTL_SM50_SHADER_ARGUMENT_TBUFFER_OFFSET);
-          auto [view, first] = accessView<stage>(srv.buffer, srv.viewId, ResourceAccess::Read, srv.slice.firstElement);
-          encoded_buffer[arg.StructurePtrOffset] = view.gpu_resource_id;
-          encoded_buffer[arg.StructurePtrOffset + 1] = ((uint64_t)srv.slice.elementCount << 32) | first;
-          makeResident<stage, kind>(view);
-        } else if (srv.texture.ptr()) {
-          assert(arg.Flags & MTL_SM50_SHADER_ARGUMENT_TEXTURE_MINLOD_CLAMP);
-          // the resource's clamp, counted from the view's first level. a clamp past the view's last level leaves it
-          // none, and a fetch gives what no texture gives (D3D11.3 5.8.5)
-          TextureViewKey key(srv.viewId);
-          float clamp = srv.texture->minLOD - key.mip_start;
-          if (clamp > key.mip_end - key.mip_start - 1) {
-            unbound(arg, false);
-          } else {
-            auto &view = srv.texture->shaderView(key, arg.Flags & MTL_SM50_SHADER_ARGUMENT_TEXTURE_ARRAY);
-            useShaderTexture<stage, kind>(view, ResourceAccess::Read);
-            encoded_buffer[arg.StructurePtrOffset] = view.gpuResourceID;
-            encoded_buffer[arg.StructurePtrOffset + 1] =
-                TextureMetadata(srv.texture->arrayLength(view.key), std::max(0.0f, clamp));
-            if (arg.Flags & MTL_SM50_SHADER_ARGUMENT_TEXTURE_MULTISAMPLE)
-              encoded_buffer[arg.StructurePtrOffset + 1] =
-                  TextureMetadata(srv.texture->arrayLength(view.key), 0) |
-                  (srv.texture->sampleCount() == 1 ? SM50_TEXTURE_MULTISAMPLE_METADATA_SINGLE : 0) |
-                  (srv.texture->centered ? SM50_TEXTURE_MULTISAMPLE_METADATA_CENTERED : 0) |
-                  (srv.texture->paired ? SM50_TEXTURE_MULTISAMPLE_METADATA_PAIRED : 0);
-          }
-        } else {
-          unbound(arg, false);
-        }
-      }
-      if (arg.Flags & MTL_SM50_SHADER_ARGUMENT_UAV_COUNTER) {
-        assert(0 && "srv can not have counter associated");
-      }
+      assert(!(arg.Flags & MTL_SM50_SHADER_ARGUMENT_UAV_COUNTER));
+      auto slot = kSRVBindings * unsigned(stage) + arg.SM50BindingSlot;
+      encodeResourceView<stage, kind>(arg, resview_[slot], encoded_buffer + arg.StructurePtrOffset);
       break;
     }
     case SM50BindingType::UAV: {
       auto &uav = UAVBindingSet[arg.SM50BindingSlot];
-      bool read = (arg.Flags >> 10) & 1, write = (arg.Flags >> 10) & 2;
-      // a counter-only UAV still has a read-only buffer pointer in the argument table.
-      read |= !write;
-      int access_flags =  ((arg.Flags >> 10) & 3) | ResourceAccess::UAV;
-      if (arg.Flags & MTL_SM50_SHADER_ARGUMENT_UAV_COUNTER)
-        access_flags |= ResourceAccess::ReadWrite;
-
-      if (arg.Flags & MTL_SM50_SHADER_ARGUMENT_BUFFER) {
-        if (uav.buffer.ptr()) {
-          auto [uav_alloc, offset] = access<stage>(uav.buffer, uav.slice.byteOffset, uav.slice.byteLength, access_flags);
-          encoded_buffer[arg.StructurePtrOffset] = uav_alloc->gpuAddress() + offset + uav.slice.byteOffset;
-          encoded_buffer[arg.StructurePtrOffset + 1] = uav.slice.byteLength;
-          makeResident<stage, kind>(uav.buffer.ptr(), read, write);
-        } else {
-          // its size of 0 drops every store and atomic, so the zeros stay
-          encoded_buffer[arg.StructurePtrOffset] = dummy_cbuffer_info_.gpu_address;
-          encoded_buffer[arg.StructurePtrOffset + 1] = 0;
-          makeResident<stage, kind>(dummy_cbuffer_, GetResidencyMask<kind>(stage, true, false));
-        }
-      } else if (arg.Flags & MTL_SM50_SHADER_ARGUMENT_TEXTURE) {
-        if (uav.buffer.ptr()) {
-          assert(arg.Flags & MTL_SM50_SHADER_ARGUMENT_TBUFFER_OFFSET);
-          auto [view, first] = accessView<stage>(uav.buffer, uav.viewId, access_flags, uav.slice.firstElement);
-          encoded_buffer[arg.StructurePtrOffset] = view.gpu_resource_id;
-          encoded_buffer[arg.StructurePtrOffset + 1] = ((uint64_t)uav.slice.elementCount << 32) | first;
-          makeResident<stage, kind>(view, read, write);
-        } else if (uav.texture.ptr()) {
-          assert(arg.Flags & MTL_SM50_SHADER_ARGUMENT_TEXTURE_MINLOD_CLAMP);
-          auto &view = uav.texture->shaderView(uav.viewId, arg.Flags & MTL_SM50_SHADER_ARGUMENT_TEXTURE_ARRAY);
-          useShaderTexture<stage, kind>(view, access_flags);
-          encoded_buffer[arg.StructurePtrOffset] = view.gpuResourceID;
-          encoded_buffer[arg.StructurePtrOffset + 1] =
-              uav.w_range ? uav.w_range : TextureMetadata(uav.texture->arrayLength(view.key), 0);
-        } else {
-          unbound(arg, true);
-        }
+      encodeResourceView<stage, kind>(arg, uav, encoded_buffer + arg.StructurePtrOffset);
+      if (!(arg.Flags & MTL_SM50_SHADER_ARGUMENT_UAV_COUNTER))
+        break;
+      if (!uav.counter) {
+        // a stand-in counter could return an index outside the bound buffer.
+        encoded_buffer[arg.StructurePtrOffset + 2] = 0;
+        break;
       }
-      if (arg.Flags & MTL_SM50_SHADER_ARGUMENT_UAV_COUNTER) {
-        if (uav.counter) {
-          auto [counter_alloc, offset] = access<stage>(uav.counter);
-          encoded_buffer[arg.StructurePtrOffset + 2] = counter_alloc->gpuAddress() + offset;
-          makeResident<stage, kind>(uav.counter.ptr());
-        } else {
-          /*
-           * potentially cause gpu pagefault, even providing a dummy buffer doesn't improve since the returned
-           * counter value is likely to be used as an index to another read/write operation.
-           */
-          encoded_buffer[arg.StructurePtrOffset + 2] = 0;
-        }
-      }
+      auto [counter, counter_offset] = access<stage>(uav.counter);
+      encoded_buffer[arg.StructurePtrOffset + 2] = counter->gpuAddress() + counter_offset;
+      makeResident<stage, kind>(uav.counter.ptr());
       break;
     }
     }

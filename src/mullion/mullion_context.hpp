@@ -95,13 +95,9 @@ struct ResourceViewBinding {
   BufferSlice slice;
 };
 
-struct UnorderedAccessViewBinding {
-  uint64_t viewId;
-  uint64_t w_range;
-  Rc<Buffer> buffer;
-  Rc<Texture> texture;
+struct UnorderedAccessViewBinding : ResourceViewBinding {
   Rc<Counter> counter;
-  BufferSlice slice;
+  uint64_t w_range;
 };
 
 // a stream output target and its filled size, which the next draw appends at
@@ -627,10 +623,20 @@ public:
   }
 
   template <PipelineStage stage>
-  void bindOutputBuffer(unsigned slot, Rc<Buffer> &&buffer, uint64_t viewId, Rc<Counter> &&counter, BufferSlice slice);
+  void
+  bindOutputBuffer(unsigned slot, Rc<Buffer> &&buffer, uint64_t viewId, Rc<Counter> &&counter, BufferSlice slice) {
+    static_assert(stage == PipelineStage::Compute || stage == PipelineStage::Pixel);
+    auto &outputs = stage == PipelineStage::Compute ? cs_uav_ : om_uav_;
+    outputs[slot] = {{viewId, std::move(buffer), {}, slice}, std::move(counter), 0};
+  }
 
   template <PipelineStage stage>
-  void bindOutputTexture(unsigned slot, Rc<Texture> &&texture, uint64_t viewId, uint64_t w_range);
+  void
+  bindOutputTexture(unsigned slot, Rc<Texture> &&texture, uint64_t viewId, uint64_t w_range) {
+    static_assert(stage == PipelineStage::Compute || stage == PipelineStage::Pixel);
+    auto &outputs = stage == PipelineStage::Compute ? cs_uav_ : om_uav_;
+    outputs[slot] = {{viewId, {}, std::move(texture), {}}, {}, w_range};
+  }
 
   void bindStreamOutputBuffer(unsigned slot, Rc<Buffer> &&buffer, Rc<Counter> &&filled) {
     so_[slot] = {std::move(buffer), std::move(filled)};
@@ -794,21 +800,8 @@ public:
     if (CheckResourceResidency(view.residency, currentEncoder()->id, requested))
       makeResident<stage, kind>(view.texture, requested);
   }
-  template <PipelineStage stage, PipelineKind kind>
-  void
-  useShaderTexture(TextureView &view, int flags) {
-    auto id = currentEncoderId();
-    bool write = flags & ResourceAccess::Write;
-    auto requested = GetResidencyMask<kind>(stage, !write || (flags & ResourceAccess::Read), write);
-    if (CheckResourceResidency(view.residency, id, requested)) {
-      makeResident<stage, kind>(view.texture, requested);
-    } else if (view.residency.last_encoder_id == id &&
-               view.allocation->flags().test(TextureAllocationFlag::ShaderReadonly)) {
-      // this stage already retained and read this view. a writer needs a different encoder.
-      return;
-    }
-    trackTexture<stage>(view, flags);
-  }
+  template <PipelineStage stage, PipelineKind kind, typename View>
+  void encodeResourceView(const MTL_SM50_SHADER_ARGUMENT &arg, const View &binding, uint64_t *entry);
 
   template <typename cmd_struct>
   cmd_struct &
@@ -1179,54 +1172,6 @@ private:
 
   uint64_t intrapass_barrier_control_bits_ = 0;
 };
-
-template <>
-inline void
-ArgumentEncodingContext::bindOutputBuffer<PipelineStage::Compute>(
-    unsigned slot, Rc<Buffer> &&buffer, uint64_t viewId, Rc<Counter> &&counter, BufferSlice slice
-) {
-  auto &entry = cs_uav_[slot];
-  entry.texture = {};
-  entry.buffer = std::move(buffer);
-  entry.viewId = viewId;
-  entry.counter = std::move(counter);
-  entry.slice = slice;
-}
-template <>
-inline void
-ArgumentEncodingContext::bindOutputBuffer<PipelineStage::Pixel>(
-    unsigned slot, Rc<Buffer> &&buffer, uint64_t viewId, Rc<Counter> &&counter, BufferSlice slice
-) {
-  auto &entry = om_uav_[slot];
-  entry.texture = {};
-  entry.buffer = std::move(buffer);
-  entry.viewId = viewId;
-  entry.counter = std::move(counter);
-  entry.slice = slice;
-}
-
-template <>
-inline void
-ArgumentEncodingContext::bindOutputTexture<PipelineStage::Compute>(
-    unsigned slot, Rc<Texture> &&texture, uint64_t viewId, uint64_t w_range
-) {
-  auto &entry = cs_uav_[slot];
-  entry.buffer = {};
-  entry.texture = std::move(texture);
-  entry.viewId = viewId;
-  entry.w_range = w_range;
-}
-template <>
-inline void
-ArgumentEncodingContext::bindOutputTexture<PipelineStage::Pixel>(
-    unsigned slot, Rc<Texture> &&texture, uint64_t viewId, uint64_t w_range
-) {
-  auto &entry = om_uav_[slot];
-  entry.buffer = {};
-  entry.texture = std::move(texture);
-  entry.viewId = viewId;
-  entry.w_range = w_range;
-}
 
 template <PipelineStage stage>
 inline void
