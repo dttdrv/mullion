@@ -293,6 +293,11 @@ public:
     return shared_.empty() ? exclusive_ : shared_.only();
   }
 
+  bool
+  readSinceWrite() const {
+    return !shared_.empty();
+  }
+
 private:
   /**
    * Previous shared access

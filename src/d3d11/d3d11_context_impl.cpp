@@ -5267,9 +5267,11 @@ public:
     EmitOP([texture = pDepthStencilView->texture(), view = pDepthStencilView->viewId(),
           renamable = pDepthStencilView->renamable(), array_length = props.RenderTargetArrayLength,
           ClearFlags = ClearFlags & 0b11, Depth, Stencil](ArgumentEncodingContext &enc) mutable {
-      if (renamable.ptr() && ClearFlags == DepthStencilPlanarFlags(texture->pixelFormat())) {
+      // another allocation lets passes that read this one move past the clear. with none, clearing it in place spares
+      // the pass before its store (dropOverwrittenStores)
+      if (renamable.ptr() && ClearFlags == DepthStencilPlanarFlags(texture->pixelFormat()) &&
+          texture->current()->fenceTrackers[0].readSinceWrite())
         texture->rename(renamable->getNext(enc.currentSeqId()));
-      }
       enc.clearDepthStencil(forward_rc(texture), view, array_length, ClearFlags, Depth, Stencil);
     });
   }
