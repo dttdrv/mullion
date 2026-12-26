@@ -18,7 +18,6 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
-#include <format>
 #include <optional>
 #include <utility>
 
@@ -2111,59 +2110,26 @@ convert_dxbc_geometry_shader(
     corner->addIncoming(following, builder.GetInsertBlock());
     builder.CreateCondBr(builder.CreateICmpULT(following, builder.getInt32(vertex_per_primitive)), next_corner, assembled);
     builder.SetInsertPoint(assembled);
-    // an adjacency strip's triangles come assembled, as a list's
-  } else if (restarts && pShaderInternal->gs_input_primitive != D3D10_SB_PRIMITIVE_TRIANGLE_ADJ) {
-    auto leading_vertex_index = primitive_id_in_warp;
-    switch (pShaderInternal->gs_input_primitive) {
-    case microsoft::D3D10_SB_PRIMITIVE_TRIANGLE: {
-      /*
-      primitive 0: {0, 1, 2}
-      primitive 1: {1, 3, 2}
-      ...
-      primitive n: {n, n + 1 + (n & 1), n + 2 - (n & 1)}
+  } else if (restarts && pShaderInternal->gs_input_primitive == D3D10_SB_PRIMITIVE_TRIANGLE) {
+    /*
+    primitive 0: {0, 1, 2}
+    primitive 1: {1, 3, 2}
+    ...
+    primitive n: {n, n + 1 + (n & 1), n + 2 - (n & 1)}
 
-      counted from the strip's start, so a cut restarts the winding
-      */
-      auto odd_bit = strip_odd;
-      load_vertex(leading_vertex_index, 0);
-      load_vertex(builder.CreateAdd(builder.CreateAdd(leading_vertex_index, builder.getInt32(1)), odd_bit), 1);
-      load_vertex(builder.CreateSub(builder.CreateAdd(leading_vertex_index, builder.getInt32(2)), odd_bit), 2);
-      break;
-    }
-    case microsoft::D3D10_SB_PRIMITIVE_LINE: {
-      /*
-      primitive 0: {0, 1}
-      primitive 1: {1, 2}
-      ...
-      primitive n: {n, n+1}
-      */
-      load_vertex(leading_vertex_index, 0);
-      load_vertex(builder.CreateAdd(leading_vertex_index, builder.getInt32(1)), 1);
-      break;
-    }
-    case microsoft::D3D10_SB_PRIMITIVE_LINE_ADJ: {
-      /*
-      primitive 0: {0, 1, 2, 3}
-      primitive 1: {1, 2, 3, 4}
-      ...
-      primitive n: {n, n+1, n+2, n+3}
-      */
-      load_vertex(leading_vertex_index, 0);
-      load_vertex(builder.CreateAdd(leading_vertex_index, builder.getInt32(1)), 1);
-      load_vertex(builder.CreateAdd(leading_vertex_index, builder.getInt32(2)), 2);
-      load_vertex(builder.CreateAdd(leading_vertex_index, builder.getInt32(3)), 3);
-      break;
-    }
-    default:
-      return llvm::make_error<UnsupportedFeature>(std::format(
-          "unhandled geometry shader input primitive strip: {}", (uint32_t)pShaderInternal->gs_input_primitive
-      ));
-    }
+    counted from the strip's start, so a cut restarts the winding
+    */
+    load_vertex(primitive_id_in_warp, 0);
+    load_vertex(builder.CreateAdd(builder.CreateAdd(primitive_id_in_warp, builder.getInt32(1)), strip_odd), 1);
+    load_vertex(builder.CreateSub(builder.CreateAdd(primitive_id_in_warp, builder.getInt32(2)), strip_odd), 2);
   } else {
-    auto leading_vertex_index = builder.CreateMul(builder.getInt32(vertex_per_primitive), primitive_id_in_warp);
-    for (uint32_t vid = 0; vid < vertex_per_primitive; vid++) {
-      load_vertex(builder.CreateAdd(leading_vertex_index, builder.getInt32(vid)), vid);
-    }
+    // the others' vertices follow each other: the shader reads those it uses from the payload. a strip's primitives
+    // start a vertex apart, but for an adjacency strip's triangles, which come assembled as a list's
+    bool shared = restarts && pShaderInternal->gs_input_primitive != D3D10_SB_PRIMITIVE_TRIANGLE_ADJ;
+    auto leading = shared ? primitive_id_in_warp
+                          : builder.CreateMul(builder.getInt32(vertex_per_primitive), primitive_id_in_warp);
+    resource_map.input.ptr_int4 = resource_map.input.ptr_float4 =
+        builder.CreateGEP(resource_map.input.type_int4->getElementType(), vertices_ptr, {leading});
   }
 
   struct context ctx{
