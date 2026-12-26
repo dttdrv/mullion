@@ -515,6 +515,12 @@ convert_dxbc_vertex_hull_shader(
   llvm::IRBuilder<> builder(entry_bb_global);
   llvm::raw_null_ostream nulldbg{};
   llvm::air::AIRBuilder air(shader_flags, builder, nulldbg);
+  if (shader_flags & SM50_SHADER_FLAG_TOUCH_INDIRECT_BUFFERS) {
+    binding_map->TouchIndirectBuffers(function, builder);
+    // both stages share one root signature in D3D12 and have separate tables in D3D11
+    if (!rootsig_vs || !rootsig)
+      binding_map_hs->TouchIndirectBuffers(function, builder);
+  }
   LoadViewInstance(air, function, view_idx, false);
   // the counting pass of a stream output draw runs the vertex and hull shaders again
   air.DiscardWrites = so && so->counting;
@@ -1288,6 +1294,8 @@ convert_dxbc_tesselator_domain_shader(
   LoadViewInstance(air, function, view_idx, true);
 
   setup_metal_version(module, metal_version);
+  if (shader_flags & SM50_SHADER_FLAG_TOUCH_INDIRECT_BUFFERS)
+    binding_map->TouchIndirectBuffers(function, builder);
   setup_temp_register(shader_info, resource_map, types, module, builder);
   setup_immediate_constant_buffer(shader_info, resource_map, air);
 

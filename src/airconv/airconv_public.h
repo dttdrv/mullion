@@ -6,7 +6,7 @@
 #ifndef __AIRCONV_H
 #define __AIRCONV_H
 
-#define AIRCONV_VERSION 211
+#define AIRCONV_VERSION 212
 
 #ifdef __cplusplus
 #include <string>
@@ -620,8 +620,7 @@ enum SM50_SHADER_FLAG {
      buffers, even for direct draws and dispatches */
   SM50_SHADER_FLAG_GUARD_CBUFFER_LOADS = 1 << 13,
   /* the backend compiler of an object or mesh shader with a payload crashes when an indirect buffer argument's offset
-     0 is never loaded (AGXMetalG14G, XPC_ERROR_CONNECTION_INTERRUPTED; before Apple9): geometry and mesh stages load
-     it once */
+     0 is never loaded (AGXMetalG14G, XPC_ERROR_CONNECTION_INTERRUPTED; before Apple9): load it once */
   SM50_SHADER_FLAG_TOUCH_INDIRECT_BUFFERS = 1 << 14,
   /* no anisotropic sampler carries a non-zero MipLODBias: plain Sample without shader bias leaves out gradient
      emulation */
