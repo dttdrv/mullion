@@ -220,16 +220,19 @@ public:
         // even it's in a while loop
         // only the first flush will have effect
         // and the following calls are essentially no-op
-        // what the resource waits for is submitted either way, so an application that asks again finds it done
-        Flush();
-        if (MapFlags & D3D11_MAP_FLAG_DO_NOT_WAIT) {
+        // what the resource waits for is submitted either way, so an application that asks again finds it done. a map
+        // that waits submits the rest too, for the GPU to work on
+        const auto awaited = coherent_seq_id + uint64_t(result);
+        const bool waits = !(MapFlags & D3D11_MAP_FLAG_DO_NOT_WAIT);
+        if (waits || awaited == cmd_queue.CurrentSeqId())
+          Flush();
+        if (!waits)
           return DXGI_ERROR_WAS_STILL_DRAWING;
-        }
         TRACE("staging map block");
 #ifdef MULLION_DEBUG
         auto t0 = clock::now();
 #endif
-        cmd_queue.WaitCPUFence(coherent_seq_id + uint64_t(result));
+        cmd_queue.WaitCPUFence(awaited);
 #ifdef MULLION_DEBUG
         cmd_queue.recording.sync_count++;
         cmd_queue.recording.sync_interval += clock::now() - t0;
