@@ -286,14 +286,13 @@ CommandQueue::WaitForFinishThread() {
     auto &chunk = chunks[internal_seq % kCommandChunkCount];
     // the chunk's work is done once its event says so, some 10 us before Metal calls the buffer completed, which only
     // the GPU times and the counter samples need
-    auto cmdbuf = chunk.attached_cmdbuf;
+    auto cmdbuf = std::move(chunk.attached_cmdbuf);
     if (profile_ || chunk.readback.timestamp)
       cmdbuf.waitUntilCompleted();
     else
       cmdbuf.waitUntilSignaled(event, chunk.chunk_event_id);
     auto completed = profile_ ? diag::Now() : 0;
-    auto settle = [&, frame = chunk.frame_] {
-      auto status = cmdbuf.status();
+    auto settle = [&, frame = chunk.frame_](WMTCommandBufferStatus status) {
       FLIGHT_HEAVY(Gpu, "context queue %p: chunk %llu completes, status %llu", this, internal_seq, uint64_t(status));
       if (status == WMTCommandBufferStatusError) {
         ERR("Device error at frame ", frame, ": ", cmdbuf.error().description().getUTF8String());
@@ -308,9 +307,9 @@ CommandQueue::WaitForFinishThread() {
         }
       }
     };
-    const bool settled = cmdbuf.status() > WMTCommandBufferStatusScheduled;
-    if (settled)
-      settle();
+    const auto status = cmdbuf.status();
+    if (status > WMTCommandBufferStatusScheduled)
+      settle(status);
 
     if (profile_) {
       auto &buffer = profile_->buffers[internal_seq % kCommandChunkCount];
@@ -323,7 +322,7 @@ CommandQueue::WaitForFinishThread() {
           samples.buffer.resolveCounterRange(0, samples.used, clock.data(), clock.size() * sizeof(uint64_t));
       }
       auto lines = diag::Line("cmdbuf", profile_->id, internal_seq, buffer.committed, completed,
-                              chunk.attached_cmdbuf.gpuStartTime(), chunk.attached_cmdbuf.gpuEndTime(),
+                              cmdbuf.gpuStartTime(), cmdbuf.gpuEndTime(),
                               buffer.submitted, buffer.passes.size(), buffer.presents, buffer.timestamps);
       lines += diag::Line("calibration", profile_->id, internal_seq, buffer.cpu_begin, buffer.gpu_begin, cpu_end, gpu_end);
       for (auto &pass : buffer.passes) {
@@ -364,9 +363,9 @@ CommandQueue::WaitForFinishThread() {
     copy_temp_allocator.free_blocks(internal_seq);
     argbuf_allocator.free_blocks(internal_seq);
 
-    if (!settled) {
+    if (status <= WMTCommandBufferStatusScheduled) {
       cmdbuf.waitUntilCompleted();
-      settle();
+      settle(cmdbuf.status());
     }
 
     internal_seq++;
