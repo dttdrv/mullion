@@ -1197,13 +1197,10 @@ enum WMTRenderCommandType : uint16_t {
   WMTRenderCommandNop,
   WMTRenderCommandUseResource,
   WMTRenderCommandSetVertexBuffer,
-  WMTRenderCommandSetVertexBufferOffset,
   WMTRenderCommandSetFragmentBuffer,
-  WMTRenderCommandSetFragmentBufferOffset,
   WMTRenderCommandSetMeshBuffer,
-  WMTRenderCommandSetMeshBufferOffset,
   WMTRenderCommandSetObjectBuffer,
-  WMTRenderCommandSetObjectBufferOffset,
+  WMTRenderCommandSetBufferOffsets,
   WMTRenderCommandSetFragmentTexture,
   WMTRenderCommandSetFragmentBytes,
   WMTRenderCommandSetRasterizerState,
@@ -1305,12 +1302,16 @@ struct wmtcmd_render_settexture {
   uint8_t index;
 };
 
-struct wmtcmd_render_setbufferoffset {
+// two ordered moves fit the former single move record, including its link
+struct wmtcmd_render_setbufferoffsets {
   enum WMTRenderCommandType type;
-  uint16_t reserved[3];
+  uint16_t count;
+  struct {
+    enum WMTRenderStages stage;
+    uint8_t index;
+  } slots[2];
   struct WMTMemoryPointer next;
-  uint64_t offset;
-  uint8_t index;
+  uint64_t offsets[2];
 };
 
 enum WMTTriangleFillMode : uint8_t {

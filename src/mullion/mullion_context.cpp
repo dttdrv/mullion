@@ -111,26 +111,14 @@ ArgumentEncodingContext::encodeBufferOffset(uint64_t offset, unsigned index, uns
     cmd.index = index;
   } else {
     constexpr bool tessellation = kind == PipelineKind::Tessellation;
-    auto &cmd = encodeRenderCommand<wmtcmd_render_setbufferoffset>();
-    cmd.offset = getFinalArgumentBufferOffset(offset);
-    cmd.index = index;
-    if constexpr (stage == PipelineStage::Vertex) {
-      cmd.type = kind == PipelineKind::Geometry || tessellation ? WMTRenderCommandSetObjectBufferOffset
-                                                                : WMTRenderCommandSetVertexBufferOffset;
-      if constexpr (tessellation)
-        cmd.index = index2;
-    } else if constexpr (stage == PipelineStage::Pixel) {
-      cmd.type = WMTRenderCommandSetFragmentBufferOffset;
-    } else if constexpr (stage == PipelineStage::Hull) {
-      cmd.type = WMTRenderCommandSetObjectBufferOffset;
-    } else if constexpr (stage == PipelineStage::Domain) {
-      cmd.type = WMTRenderCommandSetMeshBufferOffset;
-    } else {
-      static_assert(stage == PipelineStage::Geometry);
-      cmd.type = WMTRenderCommandSetMeshBufferOffset;
-      if constexpr (tessellation)
-        cmd.index = index2;
-    }
+    constexpr bool vertex = stage == PipelineStage::Vertex;
+    constexpr bool geometry = stage == PipelineStage::Geometry;
+    constexpr auto target = stage == PipelineStage::Pixel ? WMTRenderStageFragment
+                            : vertex && kind == PipelineKind::Ordinary ? WMTRenderStageVertex
+                            : vertex || stage == PipelineStage::Hull  ? WMTRenderStageObject
+                                                                      : WMTRenderStageMesh;
+    AppendBufferOffset(*this, encoder_current, target, tessellation && (vertex || geometry) ? index2 : index,
+                       getFinalArgumentBufferOffset(offset));
   }
 }
 

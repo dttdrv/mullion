@@ -502,6 +502,24 @@ AppendCommand(wmtcmd_base *&tail, auto &heap) {
   return *cmd;
 }
 
+inline void
+AppendBufferOffset(auto &heap, EncoderData *current, WMTRenderStages stage, uint8_t index, uint64_t offset) {
+  assert(current->type == EncoderType::Render);
+  auto pass = static_cast<RenderEncoderData *>(current);
+  auto tail = pass->cmd_tail;
+  auto moves = tail->type == WMTRenderCommandSetBufferOffsets
+                   ? reinterpret_cast<wmtcmd_render_setbufferoffsets *>(tail)
+                   : nullptr;
+  if (!moves || moves->count == std::size(moves->slots)) {
+    moves = &AppendCommand<wmtcmd_render_setbufferoffsets>(pass->cmd_tail, heap);
+    moves->type = WMTRenderCommandSetBufferOffsets;
+    moves->count = 0;
+    ++pass->commands;
+  }
+  moves->slots[moves->count] = {stage, index};
+  moves->offsets[moves->count++] = offset;
+}
+
 class ArgumentEncodingContext {
   friend struct SimpleCommandContext<ArgumentEncodingContext>;
 private:

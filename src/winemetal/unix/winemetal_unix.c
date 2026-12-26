@@ -1120,20 +1120,10 @@ _MTLRenderCommandEncoder_encodeCommands(void *obj) {
       [encoder setVertexBuffer:(id<MTLBuffer>)body->buffer offset:body->offset atIndex:body->index];
       break;
     }
-    case WMTRenderCommandSetVertexBufferOffset: {
-      struct wmtcmd_render_setbufferoffset *body = (struct wmtcmd_render_setbufferoffset *)next;
-      [encoder setVertexBufferOffset:body->offset atIndex:body->index];
-      break;
-    }
     case WMTRenderCommandSetFragmentScratch:
     case WMTRenderCommandSetFragmentBuffer: {
       struct wmtcmd_render_setbuffer *body = (struct wmtcmd_render_setbuffer *)next;
       [encoder setFragmentBuffer:(id<MTLBuffer>)body->buffer offset:body->offset atIndex:body->index];
-      break;
-    }
-    case WMTRenderCommandSetFragmentBufferOffset: {
-      struct wmtcmd_render_setbufferoffset *body = (struct wmtcmd_render_setbufferoffset *)next;
-      [encoder setFragmentBufferOffset:body->offset atIndex:body->index];
       break;
     }
     case WMTRenderCommandSetMeshBuffer: {
@@ -1141,19 +1131,32 @@ _MTLRenderCommandEncoder_encodeCommands(void *obj) {
       [encoder setMeshBuffer:(id<MTLBuffer>)body->buffer offset:body->offset atIndex:body->index];
       break;
     }
-    case WMTRenderCommandSetMeshBufferOffset: {
-      struct wmtcmd_render_setbufferoffset *body = (struct wmtcmd_render_setbufferoffset *)next;
-      [encoder setMeshBufferOffset:body->offset atIndex:body->index];
-      break;
-    }
     case WMTRenderCommandSetObjectBuffer: {
       struct wmtcmd_render_setbuffer *body = (struct wmtcmd_render_setbuffer *)next;
       [encoder setObjectBuffer:(id<MTLBuffer>)body->buffer offset:body->offset atIndex:body->index];
       break;
     }
-    case WMTRenderCommandSetObjectBufferOffset: {
-      struct wmtcmd_render_setbufferoffset *body = (struct wmtcmd_render_setbufferoffset *)next;
-      [encoder setObjectBufferOffset:body->offset atIndex:body->index];
+    case WMTRenderCommandSetBufferOffsets: {
+      const struct wmtcmd_render_setbufferoffsets *moves = (const struct wmtcmd_render_setbufferoffsets *)next;
+      for (unsigned i = 0; i < moves->count; i++) {
+        uint8_t index = moves->slots[i].index;
+        switch (moves->slots[i].stage) {
+        case WMTRenderStageVertex:
+          [encoder setVertexBufferOffset:moves->offsets[i] atIndex:index];
+          break;
+        case WMTRenderStageFragment:
+          [encoder setFragmentBufferOffset:moves->offsets[i] atIndex:index];
+          break;
+        case WMTRenderStageMesh:
+          [encoder setMeshBufferOffset:moves->offsets[i] atIndex:index];
+          break;
+        case WMTRenderStageObject:
+          [encoder setObjectBufferOffset:moves->offsets[i] atIndex:index];
+          break;
+        default:
+          assert(false && "invalid buffer stage");
+        }
+      }
       break;
     }
     case WMTRenderCommandSetFragmentBytes: {
@@ -7034,20 +7037,9 @@ API_AVAILABLE(macos(26.0)) metal4_render(MullionMetal4Encoder *state, const stru
       metal4_buffer(state, Metal4RasterBinding, body->buffer, body->offset, body->index);
       break;
     }
-    case WMTRenderCommandSetVertexBufferOffset:
-    case WMTRenderCommandSetFragmentBufferOffset: {
-      struct wmtcmd_render_setbufferoffset *body = (struct wmtcmd_render_setbufferoffset *)next;
-      metal4_offset(state, Metal4RasterBinding, body->offset, body->index);
-      break;
-    }
     case WMTRenderCommandSetMeshBuffer: {
       struct wmtcmd_render_setbuffer *body = (struct wmtcmd_render_setbuffer *)next;
       metal4_buffer(state, Metal4MeshBinding, body->buffer, body->offset, body->index);
-      break;
-    }
-    case WMTRenderCommandSetMeshBufferOffset: {
-      struct wmtcmd_render_setbufferoffset *body = (struct wmtcmd_render_setbufferoffset *)next;
-      metal4_offset(state, Metal4MeshBinding, body->offset, body->index);
       break;
     }
     case WMTRenderCommandSetObjectBuffer: {
@@ -7055,9 +7047,15 @@ API_AVAILABLE(macos(26.0)) metal4_render(MullionMetal4Encoder *state, const stru
       metal4_buffer(state, Metal4ObjectBinding, body->buffer, body->offset, body->index);
       break;
     }
-    case WMTRenderCommandSetObjectBufferOffset: {
-      struct wmtcmd_render_setbufferoffset *body = (struct wmtcmd_render_setbufferoffset *)next;
-      metal4_offset(state, Metal4ObjectBinding, body->offset, body->index);
+    case WMTRenderCommandSetBufferOffsets: {
+      const struct wmtcmd_render_setbufferoffsets *moves = (const struct wmtcmd_render_setbufferoffsets *)next;
+      for (unsigned i = 0; i < moves->count; i++) {
+        enum WMTRenderStages stage = moves->slots[i].stage;
+        unsigned table = stage == WMTRenderStageObject ? Metal4ObjectBinding
+                         : stage == WMTRenderStageMesh ? Metal4MeshBinding
+                                                       : Metal4RasterBinding;
+        metal4_offset(state, table, moves->offsets[i], moves->slots[i].index);
+      }
       break;
     }
     case WMTRenderCommandSetFragmentBytes: {

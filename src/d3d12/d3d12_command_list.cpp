@@ -1904,13 +1904,11 @@ public:
   void
   EncodeBuffer(WMTRenderCommandType Type, uint64_t Offset, uint8_t Index, obj_handle_t Earlier = 0) {
     obj_handle_t buffer = Earlier ? Earlier : obj_handle_t(allocator_->gpu_heap_buffer_);
-    // each Set*Buffer is followed by its Set*BufferOffset (WMTRenderCommandType)
-    unsigned stage = Type == WMTRenderCommandSetVertexBuffer     ? 0
-                     : Type == WMTRenderCommandSetFragmentBuffer ? 1
-                     : Type == WMTRenderCommandSetMeshBuffer     ? 2
-                     : Type == WMTRenderCommandSetObjectBuffer   ? 3
-                                                                 : 4;
-    if (stage < 4 && Index < std::size(bound_.buffer[0])) {
+    constexpr WMTRenderStages stages[] = {
+        WMTRenderStageVertex, WMTRenderStageFragment, WMTRenderStageMesh, WMTRenderStageObject
+    };
+    unsigned stage = Type - WMTRenderCommandSetVertexBuffer;
+    if (stage < std::size(stages) && Index < std::size(bound_.buffer[0])) {
       if (bound_.pass != allocator_->encoder_current) {
         bound_.pass = allocator_->encoder_current;
         bound_.vertex_base.reset();
@@ -1920,10 +1918,7 @@ public:
       if (buffer_bound == buffer && offset_bound == Offset)
         return;
       if (buffer_bound == buffer) {
-        auto &cmd = allocator_->EncodeRenderCommand<wmtcmd_render_setbufferoffset>();
-        cmd.type = WMTRenderCommandType(Type + 1);
-        cmd.offset = Offset;
-        cmd.index = Index;
+        AppendBufferOffset(*allocator_.ptr(), allocator_->encoder_current, stages[stage], Index, Offset);
         offset_bound = Offset;
         return;
       }
