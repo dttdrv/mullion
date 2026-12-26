@@ -1489,15 +1489,17 @@ public:
       render->render_target_width = render_target_width;
       render->render_target_height = render_target_height;
       render->render_target_array_length = render_target_array_length;
-      // SetSamplePositions' pattern is for targets of its sample count; with others what the draws sample is undefined.
-      // paired samples lie where the even ones of their pairs do
+      if (effective_rtvs == 0) {
+        samples = render->default_raster_sample_count = std::max(1u, pso_graphics_->forced_sample_count);
+        paired = pso_graphics_->paired_samples;
+      }
+      // SetSamplePositions' pattern is for its own sample count, the targets' or without targets the forced one; with
+      // others what the draws sample is undefined, but for a target-independent rasterizer's, whose shader takes the
+      // pattern (SM50_SAMPLE_PATTERN). paired samples lie where the even ones of their pairs do
       if (programmed_samples_ && programmed_samples_ == samples << paired) {
         render->programmed_samples = samples;
         for (unsigned i = 0; i < samples; i++)
           render->sample_positions[i] = sample_positions_[i << paired];
-      }
-      if (effective_rtvs == 0) {
-        render->default_raster_sample_count = std::max(1u, pso_graphics_->forced_sample_count);
       }
 
       FoldClears(render);
@@ -1692,17 +1694,25 @@ public:
     // is of no size and a scissor that is not set is empty (15.6, 15.7): nothing is drawn through either, which an
     // empty scissor says to Metal, whatever viewport it has there
     static_assert(SM50_VIEWPORTS == D3D12_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE);
-    // the depth ranges, then the blend factor of a pixel shader that blends itself (SM50_SHADER_BLEND)
+    // the depth ranges, then the blend factor of a pixel shader that blends itself (SM50_SHADER_BLEND), then the pattern
+    // of one that finds the forced samples covered
     if (dirty_state_.test(DirtyState::Viewport) ||
-        (dirty_state_.test(DirtyState::BlendFactor) && pso_graphics_->shader_blend)) {
-      auto [ranges, ranges_offset] =
-          allocator_->AllocateGPUHeap((2 * count + std::size(blend_factor_)) * sizeof(float), alignof(float));
+        (dirty_state_.test(DirtyState::BlendFactor) && (pso_graphics_->shader_blend || pso_graphics_->forced))) {
+      const UINT words = SM50_SAMPLE_PATTERN + (pso_graphics_->forced ? SM50_SAMPLE_PATTERN_WORDS : 0);
+      auto [ranges, ranges_offset] = allocator_->AllocateGPUHeap(words * sizeof(float), alignof(float));
       // with no viewport set, Metal's own has the range 0 to 1
       for (auto i = 0u; i < count; i++) {
         ((float *)ranges)[2 * i] = num_viewports ? viewports[i < num_viewports ? i : 0].MinDepth : 0;
         ((float *)ranges)[2 * i + 1] = num_viewports ? viewports[i < num_viewports ? i : 0].MaxDepth : 1;
       }
       std::copy_n(blend_factor_, std::size(blend_factor_), (float *)ranges + 2 * count);
+      if (pso_graphics_->forced) {
+        auto pattern = (uint32_t *)ranges + SM50_SAMPLE_PATTERN;
+        *pattern = programmed_samples_;
+        std::ranges::transform(sample_positions_, (uint8_t *)(pattern + 1), [](auto &p) {
+          return uint8_t(p.y << 4 | (p.x & 15));
+        });
+      }
       EncodeBuffer(WMTRenderCommandSetFragmentBuffer, ranges_offset, SM50_BINDING_INDEX_DEPTH_RANGES);
       depth_ranges_ = allocator_->gpu_heap_buffer_address_ + ranges_offset;
     }
@@ -3531,7 +3541,7 @@ public:
     }
     if (restart)
       allocator_->InvalidateCurrentPass();
-    if (graphics_pso->shader_blend)
+    if (graphics_pso->shader_blend || graphics_pso->forced)
       dirty_state_.set(DirtyState::BlendFactor);
     pso_graphics_ = pso_generic_ = graphics_pso;
     pso_compute_ = nullptr;

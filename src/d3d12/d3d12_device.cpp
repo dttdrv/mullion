@@ -1317,9 +1317,7 @@ public:
       out->DepthBoundsTestSupported = TRUE;
       // every Apple GPU family places samples where a render pass says (Metal feature set tables), one pattern for
       // all pixels
-      out->ProgrammableSamplePositionsTier = report_emulated_features
-                                                 ? D3D12_PROGRAMMABLE_SAMPLE_POSITIONS_TIER_1
-                                                 : D3D12_PROGRAMMABLE_SAMPLE_POSITIONS_TIER_NOT_SUPPORTED;
+      out->ProgrammableSamplePositionsTier = D3D12_PROGRAMMABLE_SAMPLE_POSITIONS_TIER_1;
       return S_OK;
     }
     case D3D12_FEATURE_D3D12_OPTIONS3: {

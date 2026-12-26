@@ -655,6 +655,7 @@ public:
   // frc and DXIL's Frc: the value less its floor (D3D11.3 22.10.7), NaN for an infinity or a NaN
   llvm::Value *Fraction(llvm::Value *Value);
   llvm::Value *SinCos(llvm::air::AIRBuilder::FPUnOp Op, llvm::Value *Value);
+  llvm::Value *MultiplyAdd(llvm::Value *A, llvm::Value *B, llvm::Value *C, bool Precise);
   llvm::Value *WritableResidency(
       const TextureResourceHandle &Tex, llvm::Value *Address, llvm::Value *ArrayIndex, llvm::Value *Level,
       llvm::Value *Residency
