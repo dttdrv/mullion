@@ -90,7 +90,7 @@ struct mullion_vertex_buffer {
 };
 
 struct mullion_draw_statistics {
-  ulong pixels, primitives, vertices;
+  ulong pixels, primitives, vertices, shaders[4];
 };
 
 struct mullion_fragment_inputs {
@@ -161,6 +161,8 @@ struct mullion_render_command_data {
 };
 
 )";
+// mullion_draw_statistics, whose last four counts the geometry shader's threads add to
+static_assert(sizeof(PipelineStatisticsResult) == (3 + 4) * sizeof(uint64_t));
 
 class MTLD3D12CommandSignatureImpl : public MTLD3D12Pageable<MTLD3D12CommandSignature> {
   WMT::Reference<WMT::Library> statistics_library_;

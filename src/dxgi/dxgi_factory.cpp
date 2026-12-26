@@ -285,7 +285,7 @@ public:
       const DXGI_SWAP_CHAIN_FULLSCREEN_DESC *pFullscreenDesc, IDXGISwapChain1 **ppSwapChain, const char *caller) {
     InitReturnPtr(ppSwapChain);
 
-    if (!ppSwapChain || !pDesc || !pDevice)
+    if (!ppSwapChain || !pDesc || !pDevice || (hWnd && !wsi::isWindow(hWnd)))
       return FAIL_AS(caller, DXGI_ERROR_INVALID_CALL);
 
     if ((pDesc->Flags & (DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING | DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT)) &&

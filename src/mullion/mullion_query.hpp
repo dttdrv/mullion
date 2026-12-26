@@ -116,7 +116,12 @@ class VisibilityResultQuery {
 public:
   bool pipeline_statistics = false;
   size_t active_index = SIZE_MAX;
-  std::vector<std::pair<Rc<Buffer>, uint32_t>> statistics;
+  struct DrawStatistics {
+    Rc<Buffer> page;
+    uint32_t offset;
+    bool clips;
+  };
+  std::vector<DrawStatistics> statistics;
   std::vector<std::pair<Rc<Buffer>, uint32_t>> dispatch_statistics;
   void
   incRef() {

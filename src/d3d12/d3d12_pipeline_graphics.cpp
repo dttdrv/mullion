@@ -1558,6 +1558,9 @@ public:
     if (AS.pShaderBytecode && !mesh_shader)
       return FAIL(E_INVALIDARG);
     pixel_shader = pDesc->PS.pShaderBytecode;
+    clips = (pixel_shader || pDesc->DepthStencilState.DepthEnable || pDesc->DepthStencilState.StencilEnable ||
+             depth_bounds || depth_bounds_emulated) &&
+            (!stream_output || pDesc->StreamOutput.RasterizedStream != D3D12_SO_NO_RASTERIZED_STREAM);
     strip_cut = pDesc->IBStripCutValue;
 
     bool tessellation = pDesc->HS.pShaderBytecode;

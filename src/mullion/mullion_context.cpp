@@ -977,7 +977,7 @@ void ArgumentEncodingContext::countPipelineStatistics(PipelineStatisticsDraw dra
   retainAllocation(allocation);
   draw.result = allocation->gpuAddress() + statistics_offset_;
   for (auto &query : pipeline_queries_)
-    query->statistics.emplace_back(statistics_page_, statistics_offset_);
+    query->statistics.push_back({statistics_page_, statistics_offset_, encoder->clips});
   if (!gpu_counts) {
     std::memset(static_cast<char *>(allocation->mappedMemory(0)) + statistics_offset_, 0, sizeof(PipelineStatisticsResult));
     EncodePipelineStatisticsBinding(

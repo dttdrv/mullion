@@ -1084,12 +1084,8 @@ struct IndirectInvocations {
 };
 
 struct PredicatedStatistics {
-  ulong vertices, primitives, threads;
+  ulong vertices, primitives, clipped, threads;
   device const uint *skips;
-};
-
-struct DrawStatisticsSlot {
-  device const PipelineStatisticsResult *count;
 };
 
 // the threads of a query's group (SumStatistics dispatches one group per query): each sums every
@@ -1100,18 +1096,20 @@ constant constexpr uint kStatisticsSumThreads = 256;
                                         constant IndirectInvocations *dispatches [[buffer(1)]],
                                         device ulong *results [[buffer(2)]],
                                         constant PredicatedStatistics *predicated [[buffer(3)]],
-                                        constant DrawStatisticsSlot *draws [[buffer(4)]],
+                                        constant ulong *draws [[buffer(4)]],
                                         uint i [[threadgroup_position_in_grid]],
                                         uint t [[thread_index_in_threadgroup]]) {
   constant PipelineStatisticsSum &sum = sums[i];
   enum { Pixels, Primitives, Clipped, GSInvocations, GSPrimitives, Vertices, Threads, Totals };
   ulong total[Totals] = {};
   for (uint k = sum.first_draw + t; k < sum.first_draw + sum.draw_count; k += kStatisticsSumThreads) {
-    device const PipelineStatisticsResult &count = *draws[k].count;
+    device const PipelineStatisticsResult &count =
+        *reinterpret_cast<device const PipelineStatisticsResult *>(draws[k] & ~1ul);
     total[Pixels] += count.pixels;
     total[Primitives] += count.primitives;
     // a geometry shader's primitives reach the rasterizer in place of its inputs
-    total[Clipped] += count.primitives + count.rasterized - count.gs_inputs;
+    if (!(draws[k] & 1))
+      total[Clipped] += count.primitives + count.rasterized - count.gs_inputs;
     total[GSInvocations] += count.gs_invocations;
     total[GSPrimitives] += count.gs_primitives;
     total[Vertices] += count.vertices;
@@ -1149,8 +1147,8 @@ constant constexpr uint kStatisticsSumThreads = 256;
     result[0] += count.vertices;
     result[1] += count.primitives;
     result[2] += count.vertices;
-    result[5] += count.primitives;
-    result[6] += count.primitives;
+    result[5] += count.clipped;
+    result[6] += count.clipped;
     result[10] += count.threads;
   }
 }

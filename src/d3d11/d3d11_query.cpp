@@ -26,13 +26,13 @@ private:
         return status;
       if (desc_.Query == D3D11_QUERY_PIPELINE_STATISTICS) {
         counts.PSInvocations = accumulated_value_;
-        for (auto &[result, offset] : query_->statistics) {
+        for (auto &[result, offset, clips] : query_->statistics) {
           auto values = reinterpret_cast<const PipelineStatisticsResult *>(
               static_cast<const char *>(result->current()->mappedMemory(0)) + offset);
           counts.PSInvocations += values->pixels;
           counts.IAPrimitives += values->primitives;
           // a geometry shader's primitives reach the rasterizer in place of its inputs
-          auto clipped = values->primitives + values->rasterized - values->gs_inputs;
+          auto clipped = clips ? values->primitives + values->rasterized - values->gs_inputs : 0;
           counts.CInvocations += clipped;
           counts.CPrimitives += clipped;
           counts.GSInvocations += values->gs_invocations;

@@ -169,7 +169,10 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
     return allocation;
   }
   D3D12_STREAM_OUTPUT_BUFFER_VIEW so_views_[4]{};
-  uint64_t so_statistics_[D3D12_SO_STREAM_COUNT]{};
+  // each stream's open statistics queries in the order they began, by the offset of their results in the heap: a draw
+  // counts in the last one alone, and EndQuery adds what that is short of (SumStreamQueries)
+  using StreamQuery = std::pair<MTLD3D12QueryHeap *, uint64_t>;
+  std::vector<StreamQuery> so_queries_[D3D12_SO_STREAM_COUNT];
 
   UINT num_rtvs;
   MTL_RENDER_TARGET_DESC rtvs[D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT];
@@ -629,7 +632,7 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
     uint32_t first_draw, draw_count;
   };
   struct PredicatedStatistics {
-    uint64_t vertices, primitives, threads, skips;
+    uint64_t vertices, primitives, clipped, threads, skips;
   };
   std::vector<std::pair<MTLD3D12QueryHeap *, StatisticsSum>> active_statistics_;
   std::vector<std::pair<obj_handle_t, StatisticsSum>> statistics_sums_;
@@ -639,6 +642,7 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
   };
   std::vector<IndirectInvocations> indirect_dispatches_;
   std::vector<PredicatedStatistics> predicated_statistics_;
+  // the address of each draw's counters, whose low bit says that the draw's primitives do not reach the clipper
   std::vector<uint64_t> draw_statistics_;
 
   // the primitives `vertices` vertices of the current topology make
@@ -698,7 +702,7 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
       // nothing to correct for strip cuts: its counters were zeroed with the pass's others (FinishStatistics), so the
       // draw only binds its own
       auto slot = allocator_->NextStatisticsSlot();
-      draw_statistics_.push_back(slot.address);
+      draw_statistics_.push_back(slot.address | !pso_graphics_->clips);
       // through EncodeBuffer, so a draw after the first moves the offset alone
       EncodePipelineStatisticsBinding(
           [&]<typename T>() -> T & { return allocator_->EncodeRenderCommand<T>(); },
@@ -714,7 +718,7 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
         allocator_->RecordGPUHeap(result, sizeof(PipelineStatisticsResult), "draw statistics", 0,
                                   sizeof(PipelineStatisticsResult));
       draw.result = allocator_->gpu_heap_buffer_address_ + result_offset;
-      draw_statistics_.push_back(draw.result);
+      draw_statistics_.push_back(draw.result | !pso_graphics_->clips);
       auto [mapped, offset] = allocator_->AllocateGPUHeap(sizeof(draw), alignof(PipelineStatisticsDraw));
       if (allocator_->records_)
         allocator_->RecordGPUHeap(mapped, sizeof(draw), "statistics draw");
@@ -727,20 +731,20 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
       // it binds a fragment buffer of its own
       ForgetBuffers();
     }
-    uint64_t primitives = draw.primitives * instances;
+    uint64_t primitives = draw.primitives * instances, clipped = pso_graphics_->clips ? primitives : 0;
     vertices *= instances;
     if (predication_region_) {
       auto skips = allocator_->gpu_heap_buffer_address_ +
                    (reinterpret_cast<char *>(&predication_region_->skips) - static_cast<char *>(allocator_->gpu_heap_));
-      predicated_statistics_.push_back({vertices, primitives, 0, skips});
+      predicated_statistics_.push_back({vertices, primitives, clipped, 0, skips});
       return;
     }
     for (auto &[_, sum] : active_statistics_) {
       sum.counts[0] += vertices;
       sum.counts[1] += primitives;
       sum.counts[2] += vertices;
-      sum.counts[5] += primitives;
-      sum.counts[6] += primitives;
+      sum.counts[5] += clipped;
+      sum.counts[6] += clipped;
     }
   }
 
@@ -878,6 +882,47 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
     auto word = uint32_t((reinterpret_cast<char *>(&data->max_count_buffer) - (char *)allocator_->gpu_heap_) / 4);
     for (unsigned half = 0; half < 2; half++)
       predicated_.push_back({word + half, uint32_t(data->max_count_buffer >> 32 * half), uint32_t(skipped >> 32 * half)});
+  }
+
+  // the counts of `result` become the sum of those of `counted`, open queries of its stream
+  void
+  SumStreamQueries(const StreamQuery &result, std::span<const StreamQuery> counted) {
+    constexpr uint32_t kWords = sizeof(D3D12_QUERY_DATA_SO_STATISTICS) / sizeof(uint64_t);
+    const uint32_t count = counted.size();
+    std::array<OcclusionSum, kWords> sums;
+    std::vector<uint64_t> words;
+    for (uint32_t word = 0; word < kWords; word++) {
+      sums[word] = {word, word * count, count, false};
+      for (auto [heap, offset] : counted)
+        words.push_back(heap->results_address + offset + word * sizeof(uint64_t));
+    }
+    StartComputePass();
+    auto bind = [&](uint8_t index, obj_handle_t buffer, uint64_t offset) {
+      auto &cmd = allocator_->EncodeComputeCommand<wmtcmd_compute_setbuffer>();
+      cmd.type = WMTComputeCommandSetBuffer;
+      cmd.buffer = buffer;
+      cmd.offset = offset;
+      cmd.index = index;
+    };
+    auto upload = [&](uint8_t index, const auto &values) {
+      const size_t length = values.size() * sizeof(values[0]);
+      auto [mapped, offset] = allocator_->AllocateGPUHeap(length, 16);
+      memcpy(mapped, values.data(), length);
+      if (allocator_->records_)
+        allocator_->RecordGPUHeap(mapped, length, "stream output statistics sums");
+      bind(index, allocator_->gpu_heap_buffer_, offset);
+    };
+    upload(0, sums);
+    upload(1, words);
+    bind(2, result.first->results, result.second);
+    auto &pipeline = allocator_->EncodeComputeCommand<wmtcmd_compute_setpso>();
+    pipeline.type = WMTComputeCommandSetPSO;
+    pipeline.pso = device_->occlusion_sum;
+    pipeline.threadgroup_size = {1, 1, 1};
+    auto &dispatch = allocator_->EncodeComputeCommand<wmtcmd_compute_dispatch>();
+    dispatch.type = WMTComputeCommandDispatch;
+    dispatch.size = {kWords, 1, 1};
+    allocator_->InvalidateCurrentPass();
   }
 
   void
@@ -1097,6 +1142,7 @@ public:
     if (pInitialPipelineState && type_ == D3D12_COMMAND_LIST_TYPE_BUNDLE)
       SetPipelineState(pInitialPipelineState);
     active_queries_.clear();
+    std::ranges::for_each(so_queries_, &std::vector<StreamQuery>::clear);
     visibility_slots_.clear();
     visibility_runs_.clear();
     occlusion_sums_.clear();
@@ -1180,7 +1226,7 @@ public:
     }
     if (SUCCEEDED(recording_error_) &&
         (!active_queries_.empty() || !active_statistics_.empty() ||
-         std::ranges::any_of(so_statistics_, std::identity{})))
+         !std::ranges::all_of(so_queries_, &std::vector<StreamQuery>::empty)))
       recording_error_ = E_INVALIDARG;
     WriteMarkers();
     SumQueries();
@@ -2483,7 +2529,8 @@ public:
       targets.address[b] = so_views_[b].BufferLocation;
       targets.size[b] = so_views_[b].SizeInBytes;
       targets.filled[b] = so_views_[b].BufferFilledSizeLocation;
-      targets.statistics[b] = so_statistics_[b];
+      if (!so_queries_[b].empty())
+        targets.statistics[b] = so_queries_[b].back().first->results_address + so_queries_[b].back().second;
     }
     return targets;
   }
@@ -2811,6 +2858,9 @@ public:
   Dispatch(UINT X, UINT Y, UINT Z) {
     if (RejectInRenderPass())
       return;
+    // no groups are no work: a pass for them would end the open one, and Metal 3 samples no timestamp at its end
+    if (!X || !Y || !Z)
+      return;
     if (Bundled() && Record([=](auto *l) { l->Dispatch(X, Y, Z); }))
       return;
     if (pso_compute_ && pso_compute_->groups_work_together) {
@@ -2832,7 +2882,7 @@ public:
     if (predication_region_ && !active_statistics_.empty()) {
       auto skips = allocator_->gpu_heap_buffer_address_ +
                    (reinterpret_cast<char *>(&predication_region_->skips) - static_cast<char *>(allocator_->gpu_heap_));
-      predicated_statistics_.push_back({0, 0, threads, skips});
+      predicated_statistics_.push_back({0, 0, 0, threads, skips});
     } else {
       for (auto &[_, sum] : active_statistics_)
         sum.counts[10] += threads;
@@ -4812,7 +4862,10 @@ public:
       fill.offset = uint64_t(Index) * heap->result_size;
       fill.length = heap->result_size;
       fill.value = 0;
-      so_statistics_[Type - D3D12_QUERY_TYPE_SO_STATISTICS_STREAM0] = heap->results_address + uint64_t(Index) * heap->result_size;
+      auto &open = so_queries_[Type - D3D12_QUERY_TYPE_SO_STATISTICS_STREAM0];
+      // begun again without an end, a query is still open once
+      std::erase(open, StreamQuery{heap, fill.offset});
+      open.push_back({heap, fill.offset});
       return;
     }
     active_queries_.push_back({heap, Index, (uint32_t)visibility_slots_.size()});
@@ -4829,10 +4882,18 @@ public:
       return;
     OrderingPoint();
     if (Type >= D3D12_QUERY_TYPE_SO_STATISTICS_STREAM0 && Type <= D3D12_QUERY_TYPE_SO_STATISTICS_STREAM3) {
-      auto &active = so_statistics_[Type - D3D12_QUERY_TYPE_SO_STATISTICS_STREAM0];
-      if (active != heap->results_address + uint64_t(Index) * heap->result_size)
+      auto &open = so_queries_[Type - D3D12_QUERY_TYPE_SO_STATISTICS_STREAM0];
+      auto query = std::ranges::find(open, StreamQuery{heap, uint64_t(Index) * heap->result_size});
+      if (query == open.end()) {
         recording_error_ = E_INVALIDARG;
-      active = 0;
+        return;
+      }
+      // the draws counted in it lie in the query begun before it too, and those counted in later ones lie in it
+      if (query != open.begin())
+        SumStreamQueries(query[-1], {query - 1, query + 1});
+      if (query + 1 != open.end())
+        SumStreamQueries(*query, {query, open.end()});
+      open.erase(query);
       return;
     }
     if (Type == D3D12_QUERY_TYPE_PIPELINE_STATISTICS || Type == D3D12_QUERY_TYPE_PIPELINE_STATISTICS1) {
@@ -4865,20 +4926,16 @@ public:
       if (!device_->timestamp_queries)
         return;
       // the clock "at the instant that the GPU is finished with all the preceding workload" (D3D11.3 20.4.3): the
-      // pass that work ends with samples it as it ends, a render pass or the pass of the query before. an open pass
-      // goes on, and its end is the clock, later than the query but not by more than its own work, as MoltenVK's
-      // timestamps in a pass are: ending it for the query costs a pass. other work gets a blit encoder: Metal
-      // samples only encoders that do something, and can sample a pass without draws before its clear. a clear before
-      // the query may still become a later pass's load action (FoldClears), whose time is then that pass's
-      if (auto open = allocator_->encoder_current;
-          open && (open->type == EncoderType::Render || open->type == EncoderType::Compute ||
-                   open->type == EncoderType::Blit)) {
-        open->stamps = new (allocator_->AllocateCommandData<Stamp>(1)) Stamp{heap, Index, open->stamps};
-        return;
-      }
+      // pass that work ends with samples it as it ends: the open one, which the query ends, a render pass or the pass
+      // of the query before. Metal has no clock inside a render encoder, and a pass that went on would give the queries
+      // around its later work one time. other work gets a blit encoder: Metal samples only encoders that do something,
+      // and can sample a pass without draws before its clear. a clear before the query may still become a later pass's
+      // load action (FoldClears), whose time is then that pass's
+      auto open = allocator_->encoder_current;
       allocator_->InvalidateCurrentPass();
       auto pass = allocator_->encoder_last;
-      if (!pass->stamps && pass->type != EncoderType::Render) {
+      bool ended = pass == open && (pass->type == EncoderType::Compute || pass->type == EncoderType::Blit);
+      if (!ended && !pass->stamps && pass->type != EncoderType::Render) {
         PreBlit();
         pass = allocator_->encoder_current;
         auto [_, offset] = allocator_->AllocateGPUHeap(sizeof(uint32_t), sizeof(uint32_t));
@@ -5275,7 +5332,7 @@ public:
       statistics = allocator_->gpu_heap_buffer_address_ + offset;
       pixel_statistics = statistics + uint64_t(MaxCommandCount) * sizeof(PipelineStatisticsResult);
       for (uint64_t i = 0; i <= MaxCommandCount; i++)
-        draw_statistics_.push_back(statistics + i * sizeof(PipelineStatisticsResult));
+        draw_statistics_.push_back((statistics + i * sizeof(PipelineStatisticsResult)) | !pso_graphics_->clips);
       EncodeBuffer(WMTRenderCommandSetFragmentBuffer, pixel_statistics - allocator_->gpu_heap_buffer_address_,
                    SM50_BINDING_INDEX_PIPELINE_STATISTICS);
     }

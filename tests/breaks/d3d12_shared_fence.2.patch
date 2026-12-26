@@ -1,12 +1,13 @@
 # a Direct3D 12 signal of a shared fence does not reach its event
 --- a/src/d3d12/d3d12_fence.cpp
 +++ b/src/d3d12/d3d12_fence.cpp
-@@ -177,8 +177,6 @@
+@@ -176,9 +176,6 @@
+
    void
    Signaled(uint64_t Value) override {
-     completion->Reach(Value);
+-    // first the event, which GetCompletedValue reads: a thread Reach wakes may ask at once
 -    if (shared_)
 -      shared_->event.signalValue(Value);
+     completion->Reach(Value);
    }
 
-   HRESULT

@@ -2,6 +2,6 @@
 +++ b/src/d3d11/d3d11_swapchain.cpp
 @@ -494,3 +494,3 @@
      for (const auto &buffer : backbuffers_)
--      if (buffer->GetPrivateRefCount() > 1 + device_context_->ReleasedRenderTargets(buffer.ptr(), false))
+-      if (buffer->GetPrivateRefCount() > 1 + device_context_->ReleasedViews(buffer.ptr(), false))
 +      if (false)
          return DXGI_ERROR_INVALID_CALL;

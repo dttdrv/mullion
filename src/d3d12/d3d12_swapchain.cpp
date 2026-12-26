@@ -165,7 +165,7 @@ public:
       return FAIL(DXGI_ERROR_INVALID_CALL);
     if ((flags ^ desc_.Flags) &
         (DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING | DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT))
-      return FAIL(DXGI_ERROR_INVALID_CALL);
+      return FAIL(E_INVALIDARG);
     desc.Flags = flags;
     auto backbuffer_desc = backbuffer_desc_;
     backbuffer_desc.Width = std::max(desc.Width, 1u);

@@ -856,6 +856,8 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
       if (status <= WMTCommandBufferStatusScheduled)
         return false;
       if (status == WMTCommandBufferStatusError) {
+        // the record of its completion had no error yet
+        FLIGHT_IN(Gpu, "queue %p: command buffer %llu failed, status %llu", this, seq, uint64_t(status));
         bool first = SUCCEEDED(device_->RemovedReason());
         auto line = str::format(first ? "Device error: " : "", "queue ", this, ", command buffer ", seq,
                                 first ? ": " : " fails too: ", cmdbuf.error().description().getUTF8String());
@@ -1230,8 +1232,6 @@ private:
       auto completed = profile_ ? diag::Now() : 0;
       Watched(0);
       Trace("command buffer ", internal_seq, " completed");
-      FLIGHT_HEAVY(Gpu, "queue %p: command buffer %llu completes, status %llu", this, internal_seq,
-             uint64_t(inflight.cmdbuf.status()));
       device_->CheckAtomicLocks();
       if (inflight.target_clears && inflight.target_clears.signaledValue() == UINT64_MAX)
         device_->LoseDevice();
@@ -1245,6 +1245,7 @@ private:
         if (status <= WMTCommandBufferStatusScheduled)
           unsettled_.emplace_back(inflight.cmdbuf, internal_seq);
       }
+      FLIGHT_HEAVY(Gpu, "queue %p: command buffer %llu completes, status %llu", this, internal_seq, uint64_t(status));
       if (status == WMTCommandBufferStatusError) {
         // the first says why; Metal fails what follows a fault of the process's too. MULLION_TRACE_GPU has them all:
         // one Metal calls an innocent victim of a GPU recovery leaves the one at fault to another command buffer
@@ -3058,33 +3059,35 @@ public:
         ends_between_signals_ = std::exchange(ends_since_signal_, 0);
       // the Signal takes its place among the fence's in the queue's order, and a GPU wait for it waits until its
       // buffer is committed: one for a buffer behind a closed gate could outlast Metal's patience
+      const auto seq = inflight_cmdbuf_seq_ - 1;
       if constexpr (Metal4) {
-        auto seq = inflight_cmdbuf_seq_ - 1;
-        {
-          std::lock_guard<mullion::mutex> lock(fence->following_mutex);
-          auto &followed = fence->following;
-          uint64_t reached = fence->completion->value.load();
-          std::erase_if(followed, [&](auto &signal) { return signal.value <= reached; });
-          auto at = std::find_if(followed.begin(), followed.end(), [&](auto &signal) { return signal.value > Value; });
-          followed.insert(
-              at, {Value, device_, completion_->event, seq, false, readback_seq_ > retired_->value.load(), retired_}
-          );
-          // a Wait for a value the oldest reached waits on the CPU: a later Signal is no GPU wait for it
-          while (followed.size() > MTLD3D12Fence::kFollowed) {
-            std::erase_if(fence->openers, [&](auto &opener) { return opener.value <= followed.front().value; });
-            followed.pop_front();
-          }
+        std::lock_guard<mullion::mutex> lock(fence->following_mutex);
+        auto &followed = fence->following;
+        auto at = std::find_if(followed.begin(), followed.end(), [&](auto &signal) { return signal.value > Value; });
+        followed.insert(
+            at, {Value, device_, completion_->event, seq, false, readback_seq_ > retired_->value.load(), retired_}
+        );
+        // a Wait for a value the oldest reached waits on the CPU: a later Signal is no GPU wait for it
+        while (followed.size() > MTLD3D12Fence::kFollowed) {
+          std::erase_if(fence->openers, [&](auto &opener) { return opener.value <= followed.front().value; });
+          followed.pop_front();
         }
       }
       // before a Wait for it opens, whose queue retires behind this
-      retired_->Expect(inflight_cmdbuf_seq_ - 1, [this, fence, Value] {
+      retired_->Expect(seq, [this, fence, Value, seq] {
         Trace("fence ", fence.ptr(), " reaches ", Value);
         FLIGHT_HEAVY(Sync, "fence %p reaches %llu", fence.ptr(), Value);
+        // a Wait after a later Signal has set the fence back waits for the next to its value, not for this one again
+        if constexpr (Metal4) {
+          std::lock_guard<mullion::mutex> lock(fence->following_mutex);
+          std::erase_if(fence->following, [&](auto &signal) {
+            return signal.seq == seq && signal.value == Value && signal.event.handle == completion_->event.handle;
+          });
+        }
         fence->Signaled(Value);
       });
       if constexpr (Metal4)
-        gate_->After([queue = this, device = device_, completion = completion_, fence, Value,
-                      seq = inflight_cmdbuf_seq_ - 1] {
+        gate_->After([queue = this, device = device_, completion = completion_, fence, Value, seq] {
           completion->Signal(seq);
           Follow(queue, device, completion->event, fence.ptr(), Value, seq);
         });

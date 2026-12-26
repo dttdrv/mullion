@@ -1978,6 +1978,9 @@ public:
   void
   STDMETHODCALLTYPE
   Dispatch(UINT ThreadGroupCountX, UINT ThreadGroupCountY, UINT ThreadGroupCountZ) override {
+    // "If any of the Dispatch arguments are 0 ... nothing happens" (D3D11.3 18.6.2)
+    if (!ThreadGroupCountX || !ThreadGroupCountY || !ThreadGroupCountZ)
+      return;
     std::lock_guard<mutex_t> lock(mutex);
     PredicatedOperation operation(this);
     if (operation.skipped || !PreDispatch())
@@ -1995,24 +1998,25 @@ public:
   void
   STDMETHODCALLTYPE
   DispatchIndirect(ID3D11Buffer *pBufferForArgs, UINT AlignedByteOffsetForArgs) override {
+    auto bindable = GetResourceCommon(pBufferForArgs);
+    if (!bindable)
+      return;
     std::lock_guard<mutex_t> lock(mutex);
     PredicatedOperation operation(this);
     if (operation.skipped || !PreDispatch())
       return;
 
-    if (auto bindable = GetResourceCommon(pBufferForArgs)) {
-      UseWrappedResource(bindable, {}, false);
-      pass_resources_.record(bindable, PassUse::Read);
-      EmitDispatch([AlignedByteOffsetForArgs, ArgBuffer = bindable->buffer()](ArgumentEncodingContext &enc) {
-        auto [buffer, buffer_offset] = enc.access(ArgBuffer, AlignedByteOffsetForArgs, 12, ResourceAccess::Read);
-        enc.resolveComputePassBarrier();
-        enc.countComputePipelineStatistics({}, buffer->buffer(), AlignedByteOffsetForArgs + buffer_offset);
-        auto &cmd = enc.encodeComputeCommand<wmtcmd_compute_dispatch_indirect>();
-        cmd.type = WMTComputeCommandDispatchIndirect;
-        cmd.indirect_args_buffer = buffer->buffer();
-        cmd.indirect_args_offset = AlignedByteOffsetForArgs + buffer_offset;
-      });
-    }
+    UseWrappedResource(bindable, {}, false);
+    pass_resources_.record(bindable, PassUse::Read);
+    EmitDispatch([AlignedByteOffsetForArgs, ArgBuffer = bindable->buffer()](ArgumentEncodingContext &enc) {
+      auto [buffer, buffer_offset] = enc.access(ArgBuffer, AlignedByteOffsetForArgs, 12, ResourceAccess::Read);
+      enc.resolveComputePassBarrier();
+      enc.countComputePipelineStatistics({}, buffer->buffer(), AlignedByteOffsetForArgs + buffer_offset);
+      auto &cmd = enc.encodeComputeCommand<wmtcmd_compute_dispatch_indirect>();
+      cmd.type = WMTComputeCommandDispatchIndirect;
+      cmd.indirect_args_buffer = buffer->buffer();
+      cmd.indirect_args_offset = AlignedByteOffsetForArgs + buffer_offset;
+    });
   }
 #pragma endregion
 
@@ -2822,25 +2826,29 @@ public:
     }
   }
 
-  // the views of `pResource` bound as render targets that the application no longer holds
+  // the views of `pResource` bound as render targets or shader resources that the application no longer holds
   UINT
-  ReleasedRenderTargets(ID3D11Resource *pResource, bool unbind) override {
+  ReleasedViews(ID3D11Resource *pResource, bool unbind) override {
     std::lock_guard<mutex_t> lock(mutex);
-    auto &rtvs = state_.OutputMerger.RTVs;
-    auto released = [&](const auto &rtv) {
-      return rtv && !rtv->HasPublicRef() && rtv->resource_.ptr() == pResource;
+    std::unordered_set<const void *> views;
+    auto released = [&](const auto &view) {
+      return view && !view->HasPublicRef() && view->resource_.ptr() == pResource && (views.insert(view.ptr()), true);
     };
-    UINT count = 0;
-    for (auto rtv = std::begin(rtvs); rtv != std::end(rtvs); rtv++)
-      count += released(*rtv) &&
-               std::none_of(std::begin(rtvs), rtv, [&](const auto &other) { return other.ptr() == rtv->ptr(); });
-    if (unbind && count) {
-      for (auto &rtv : rtvs)
-        if (released(rtv))
-          rtv = nullptr;
-      InvalidateCurrentPass();
+    bool drawn = false;
+    for (auto &rtv : state_.OutputMerger.RTVs)
+      if (released(rtv) && unbind) {
+        rtv = nullptr;
+        drawn = true;
+      }
+    for (unsigned stage = 0; stage < state_.ShaderStages.size(); stage++) {
+      auto &srvs = state_.ShaderStages[PipelineStage(stage)].SRVs;
+      for (const auto &[slot, bound] : srvs)
+        if (released(bound.SRV) && unbind)
+          srvs.unbind(slot);
     }
-    return count;
+    if (drawn)
+      InvalidateCurrentPass();
+    return views.size();
   }
 
   void
@@ -5106,6 +5114,8 @@ public:
   unsigned active_visibility_queries_ = 0;
   // of those, the occlusion ones: a pipeline statistics query reads no visibility count
   unsigned active_occlusion_queries_ = 0;
+  // whether the bound pipeline rasterizes: without that the clipper counts nothing (D3D11.3 16.9.1)
+  bool clips_ = true;
   // the pipeline statistics of every draw so far, but the pixel shader's, which queries count on the GPU
   D3D11_QUERY_DATA_PIPELINE_STATISTICS pipeline_counts_{};
   D3D11_QUERY_DATA_PIPELINE_STATISTICS &PipelineCounts();
@@ -5120,6 +5130,7 @@ public:
     counts.IAVertices += vertices;
     counts.IAPrimitives += primitives;
     counts.VSInvocations += vertices;
+    primitives = clips_ ? primitives : 0;
     counts.CInvocations += primitives;
     counts.CPrimitives += primitives;
   }
@@ -5766,6 +5777,7 @@ public:
     // FIXME: corner case: DSV is not bound or missing planar
     Desc.RasterizationEnabled =
         (PS || ds_enabled) && (!Desc.SOLayout || Desc.SOLayout->RasterizedStream() != D3D11_SO_NO_RASTERIZED_STREAM);
+    clips_ = Desc.RasterizationEnabled;
     if (!Desc.RasterizationEnabled)
       Desc.PixelShader = nullptr; // Even rasterization is disabled, Metal still checks if VS-PS signatures match.
     // the sample mask selects output samples, which rendering with UAVs alone has none of (D3D11.3 3.5.6.4)
@@ -6098,6 +6110,9 @@ public:
       return false;
     auto encoder = enc.currentRenderEncoder();
     encoder->visible_pixels = false;
+    // draws share counters only where all of them count for the clipper, or none do
+    if (std::exchange(encoder->clips, desc.RasterizationEnabled) != desc.RasterizationEnabled)
+      encoder->statistics_bound = false;
     if (!desc.PixelShader || desc.GeometryShader || desc.SampleCount != 1 || desc.ForcedSamples ||
         desc.BlendState->IsAlphaToCoverage() || !(desc.SampleMask & 1) ||
         encoder->visibility_result_count >= VisibilityResultOffsetBumpState::kPixelSegments - 1)
@@ -6160,6 +6175,7 @@ public:
       if (!SwitchToRenderEncoder())
         return DrawCallStatus::Invalid;
       auto draw = BoundOrdinaryDraw();
+      clips_ = draw.rasterizes;
       auto &recent = Recent(draw);
       for (const auto &known : recent) {
         if (!known || known->draw != draw || known->targets != pass_targets_)
@@ -6478,14 +6494,16 @@ public:
     if (cmdbuf_state == CommandBufferState::ComputePipelineReady)
       return true;
 
-    SwitchToComputeEncoder();
-
+    // before the pass: one without work ends the open one, and samples no timestamp at its end
     auto CS = GetManagedShader<PipelineStage::Compute>();
 
     if (!CS) {
       ERR("Shader not found?");
       return false;
     }
+
+    SwitchToComputeEncoder();
+
     MTLCompiledComputePipeline *pipeline;
     MTL_COMPUTE_PIPELINE_DESC desc{CS};
     device->CreateComputePipeline(&desc, &pipeline);
