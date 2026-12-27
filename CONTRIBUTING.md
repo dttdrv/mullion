@@ -4,35 +4,32 @@ Mullion takes bug reports, results from games and code. Its code follows [CODE.m
 [TESTING.md](docs/TESTING.md) describes how to build and run the tests. Both apply to every contributor, maintainers
 included.
 
-Mullion is a separate project from [DXMT](https://github.com/3Shain/dxmt), which it is built on. Problems with Mullion
-are reported here, not to DXMT. Mullion does not forward contributions to DXMT.
+Mullion is a fork of [DXMT](https://github.com/3Shain/dxmt). Report problems with Mullion here. Mullion does not
+forward contributions to DXMT.
 
 ## 1. Reporting a problem
 
-Each problem gets one [issue](https://github.com/dttdrv/mullion/issues), opened after checking that it has not been
-reported already. Two symptoms can share an issue until it is clear whether they have the same cause. A report gives:
+Search [existing issues](https://github.com/dttdrv/mullion/issues) first. Open one report per problem. Keep related
+symptoms together until you can tell them apart.
 
-- the game or application, its version and where it came from (Steam, another store, a demo)
-- the Mullion [release](https://github.com/dttdrv/mullion/releases) or commit
-- the Mac's model and chip, and the macOS version
-- the stock ARM64 Wine version, the emulator version for an x64 game and how Mullion was [installed](README.md)
-- the settings that apply: game settings, launch options,
-  [Mullion's options](https://github.com/dttdrv/mullion/wiki/Settings) and environment variables
-- what the reporter did, what they expected, what happened, and whether it happens every time
-- the logs, written with [`MULLION_LOG_PATH`](https://github.com/dttdrv/mullion/wiki/Settings), attached as files
-- a screenshot for a rendering problem, and the crash report for a crash
-- the last release that worked, if one did
+| What you saw | Where to report it | What helps reproduce it |
+|---|---|---|
+| A game crashes, hangs or draws the wrong image | [Game or application problem](https://github.com/dttdrv/mullion/issues/new?template=1-application.yml) | Steps from launch to the scene and how often it happens. Attach a crash report, screenshot or short clip as appropriate. For flicker, include the frames immediately before and after the missing image. |
+| Low frame rate or stutter | [Performance problem](https://github.com/dttdrv/mullion/issues/new?template=2-performance.yml) | Where and how you measured it. Include first and repeat runs, shader compilation, frame limits, upscaling and frame generation. Compare the same route on the same Mac with the same settings. |
+| A build, test or instruction fails | [Development problem](https://github.com/dttdrv/mullion/issues/new?template=4-development.yml) | The exact command or a link to the section, the revision and the output. |
+| A game works | [Game reports](https://github.com/dttdrv/mullion/discussions/categories/game-reports) | The API, settings and scene you measured. The completed form updates the [Games table](https://github.com/dttdrv/mullion/wiki/Games). |
 
-What the reporter could not find out is written as "unknown". A report keeps what was seen apart from what may have
-caused it, and marks a guess as a guess: a wrong cause stated as fact sends the investigation the wrong way. A report
-drafted with an AI tool is welcome once the reporter has checked each statement in it against what happened.
+For games, include the name, version and store, the [Mullion release](https://github.com/dttdrv/mullion/releases)
+or commit and the last one that worked. Give the Mac model, chip, memory and macOS version. Name the Wine or
+CrossOver build, the [installation method](README.md#install) and the emulator, if any. Include the game's
+architecture separately. A 32-bit game can run in a 64-bit prefix, and its launcher can be a different architecture.
 
-A performance report also gives the place in the game, the resolution and settings, whether shaders were still
-compiling, how frame rate or frame time was measured, and the comparison it makes, measured the same way on the same
-Mac.
+Include the Direct3D version, game settings, launch options, [Mullion settings](mullion.conf) and relevant environment
+variables. Attach the [logs](docs/DEBUGGING.md#2-collect-and-read-the-logs) from that run. Save them before the
+next launch and check them for personal information before posting.
 
-Reports of games that work are welcome as well, in
-[Game reports](https://github.com/dttdrv/mullion/discussions/categories/game-reports).
+Say what you expected, what you observed and which details are unknown. Mark any guess about the cause as a guess.
+If you drafted the report with an AI tool, check each statement against the run before submitting it.
 
 ## 2. Preparing a change
 
@@ -62,12 +59,14 @@ without the change or with the repaired behaviour deliberately broken, and then 
 ever seen passing has not shown that it detects the defect.
 
 **3.2 Run the suite on what is submitted.** The new test and the existing tests of every path the change reaches run
-on a build with assertions enabled (Meson's `debugoptimized` or `debug`
-[build type](https://mesonbuild.com/Builtin-options.html)), under Metal's API validation.
-By default, `tests/run.py --build <build> --wine <wine> --validate <tests>` runs the named tests on the Mac's GPU
-(`native`). Tests that load Direct3D 12 also run with Metal 4 disabled (`native-metal3`). Use `--family` to select
-one of the two. Both use the same physical GPU. [TESTING.md section 6](docs/TESTING.md#6-running-tests-and-reading-results)
-covers API and shader validation.
+on a build with [assertions enabled](docs/TESTING.md#2-building-the-tests) (`-Db_ndebug=false`), under Metal's API validation.
+Use a [dedicated Wine and prefix](docs/TESTING.md#3-a-clean-environment). The runner installs Mullion into the
+Wine it runs against. For example, `tests/run.py --build build --wine "$WINE_ROOT" --clone --validate d3d12_block_casts`
+uses a copy of Wine and enables both API and shader validation. [TESTING.md section 6](docs/TESTING.md#6-running-tests-and-reading-results)
+covers validation failures that can occur with indirect commands.
+
+The runner uses the Mac's GPU (`native`). Tests that load Direct3D 12 also run with Metal 4 disabled
+(`native-metal3`). Use `--family` to select one of the two. Both use the same physical GPU.
 
 Run new tests and tests of timing, threading or the order of work more than once. With `--repeat <n>`, a test passes
 only if it gives the same passing answer every time.
@@ -77,18 +76,17 @@ tests loading the libraries that build produced. After a rebase, a split or any 
 run again. `tests/run.py` keeps each pass and skip under a hash of what the test depends on (its program and
 arguments, the build's libraries it loads, directly or through Wine's, the shader compilers, the settings by name and
 value, `mullion.conf` where the tests run, the Wine apart from the build installed in it, the runner, the macOS
-version and the GPU) and does not run a test again while that hash is unchanged, so a rebuild runs again only the
-tests that load a library that changed; `--fresh` runs every test. The
-pull request gives the commit, the build options, the Mac and macOS version, the Wine distribution and
+version and the GPU). A rebuild runs only tests whose dependencies changed. Use `--fresh` to run every selected test.
+The pull request gives the commit, the build options, the Mac and macOS version, the Wine distribution and
 version, the commands and their results.
 
 **3.4 Report everything that did not pass.** Failures, skipped tests and checks that could not run are listed
 separately, and none of them counts as a pass. Failures from every attempt are included, also those that passed when
 run again: with `--jobs`, a test that failed while others ran beside it runs once more alone, and the run lists each
 test that passed only then. A failure counts as already known only when it matches an entry of the list of known
-failures it was run against, and the report names that list and the failure's cause: `tests/known.txt` has a line for
-each, with the GPU family, the test, what the test said and the cause, and an entry matches by what the test said,
-with its count and the digest of its wrong results. The run fails on a failure or skip the list does not have, and on
+failures it was run against. Name the list and the cause in the report. Validation runs have their own
+[default list](docs/TESTING.md#9-conformance-coverage-and-faults). An entry matches by GPU family, test and
+diagnostic, including the count and digest of any wrong results. The run fails on an unlisted failure or skip, and on
 a listed test that passes. A change that fixes a known failure removes its entry. The runner's exit status alone does
 not show that every test passed.
 
@@ -102,9 +100,10 @@ affects, opens the pull request as a draft and lists the checks that are missing
 once someone has run them. The bridge reports the GPU it runs on ([CODE.md 1.5](docs/CODE.md#1-design)) and masks no
 answer to another family's, so a change for one GPU's own behaviour still needs that GPU.
 
-**3.7 CI checks what a Mac without a GPU can.** CI builds the ARM64X DLLs and the native arm64 bridge with LLVM 23.
-It runs the host tests with assertions and again under AddressSanitizer and
-UndefinedBehaviorSanitizer, packages the release archive, and checks the workflows, scripts and fault patches. A warning
+**3.7 CI checks what a Mac without a GPU can.** [CI](.github/workflows/ci.yml) checks the workflows, scripts and
+fault patches. For code changes it builds the ARM64X and i386 DLLs and the native arm64 bridge with LLVM 23,
+packages the archive and runs the [affected host tests](.github/host-tests.py) with assertions. A second run
+checks a subset under AddressSanitizer and UndefinedBehaviorSanitizer. A warning
 that marks undefined behaviour, or a call into an API newer than macOS 15 without an availability check, fails the
 build. CI compares compiler warnings, packaged files and exported names against main. The archive comparison
 lists retired Intel libraries separately. The `ci` check has to pass before a change can merge. GitHub's Macs have

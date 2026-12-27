@@ -277,14 +277,41 @@ What Mullion reports is decided in four steps, which a change follows in order:
 3. **What the API reports.** Each API answers its own feature queries. Direct3D 11 selects its feature level in
    [`d3d11.cpp`](../src/d3d11/d3d11.cpp) and fills its option reports in
    [`d3d11_inspection.cpp`](../src/d3d11/d3d11_inspection.cpp). Direct3D 12 answers in
-   [`d3d12_device.cpp`](../src/d3d12/d3d12_device.cpp), and derives its maximum feature level from the options it
-   reports.
+   [`d3d12_device.cpp`](../src/d3d12/d3d12_device.cpp). Its feature level counts three
+   [emulated features](COMPATIBILITY.md#emulated-features) even when a game querying each one sees it as unsupported.
 4. **What creation accepts, and which path runs.** Resource and pipeline creation check the same capabilities, and
    choose between native and emulated paths.
 
 A GPU family, a Metal language version, a Direct3D feature level and a single feature's support are four separate
 things, and a change keeps them apart. [CODE.md 2.2](CODE.md#2-the-direct3d-contract) gives the rule they serve: a
 capability is reported only when everything it promises works.
+
+### Metal 3 and Metal 4
+
+The [native bridge's deployment target](../meson.build) sets the oldest macOS version it can load on. The
+[Wine build](../README.md#requirements) and the [features the game requests](COMPATIBILITY.md) have their own limits.
+
+On macOS 26 and later, [Apple's GPU table](https://developer.apple.com/metal/Metal-Feature-Set-Tables.pdf) lists
+Metal 4 on M1 (Apple7), M2 (Apple8) and later families. For Direct3D 12, [`UsesMetal4`](../src/d3d12/d3d12_device.hpp)
+also requires Apple9 or later, starting with M3. On M1 and M2 a Metal 4 acceleration structure build could
+[complete and still miss every ray](https://github.com/dttdrv/mullion/commit/436167f7a2d4a7d319aecacdd78f2bd210276b1e).
+Mullion selects the Metal 3 [command queue](../src/d3d12/d3d12_command_queue.cpp) on those chips even for games
+that never trace a ray.
+
+`MULLION_D3D12_METAL4=0` selects the Metal 3 queue for comparison. On a newer GPU this changes how commands are
+encoded. It leaves the hardware's supported sample counts, texture layouts and ray tracing capabilities intact.
+
+### MetalFX
+
+The [NGX implementation](../src/nvngx/nvngx_d3d12.cpp) translates game requests to MetalFX. The [command list](../src/d3d12/d3d12_command_list.cpp) records inputs, sizes and history resets. The [native bridge](../src/winemetal/unix/winemetal_unix.c) creates and encodes the MetalFX objects.
+
+| Game request | MetalFX operation | Conditions to check |
+|---|---|---|
+| Super Resolution | Temporal upscaling | Device support, input and output sizes, motion vectors and depth. |
+| Ray Reconstruction | Denoised temporal upscaling | The game supplies `nvngx_dlssd.dll`. The bridge queries denoised scaler support for the selected queue on macOS 26 or later. |
+| Frame Generation | Frame interpolation | The game supplies `nvngx_dlssg.dll`. Mullion currently uses macOS 27's [internally managed previous frame](https://developer.apple.com/documentation/metalfx/mtlfxframeinterpolatordescriptor/requiresprevcolortexture). |
+
+The [MetalFX test](../tests/d3d12/d3d12_metalfx.cpp) changes input sizes and checks frame history. For a history error, compare consecutive outputs across the resize or reset. A single correct screenshot can miss a stale frame.
 
 ## 9. Direct3D 9
 

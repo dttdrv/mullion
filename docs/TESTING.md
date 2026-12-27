@@ -187,10 +187,14 @@ on that GPU.
 
 ## 9. Conformance, coverage and faults
 
-**9.1 Known failures stay failures.** A known failure is listed with its test and case, its configuration, what it
-reported, its cause and the issue that tracks it: `tests/known.txt` has a line for each, `<family> <test> <what it said>
--- <cause>`, where a failure says how many results were wrong and gives a digest of them. `--known` names another list,
-and `--record` writes a run's own in that form. A run compares its results with that list. A changed report from a
+**9.1 Known failures stay failures.** The [runner](../tests/run.py) compares ordinary runs with
+[`tests/known.txt`](../tests/known.txt). With `--validate` or `--validate-shaders` it looks for
+`tests/known-validated.txt`. A missing default list counts as empty, so every failure or skip is new. Use
+`--known` to select another existing list.
+
+List each known failure with its test and case, configuration, diagnostic, cause and tracking issue. Each line
+has the form `<family> <test> <what it said> -- <cause>`. A failure gives the number of wrong results and a digest
+of them. `--record` writes a complete run's results in this form. A changed report from a
 listed test, a new failure, an unexpected pass and a missing result each show as a difference. A change that fixes a
 listed failure removes it. A crash, a timeout or a test that stopped early is never a known failure, since it hides the
 cases after it. The list compared against is an identified, reviewed baseline, and a change to it, or to an expected

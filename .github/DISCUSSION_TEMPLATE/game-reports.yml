@@ -4,7 +4,7 @@ body:
     id: game
     attributes:
       label: Game
-      description: Name, store and version
+      description: Name, store, version and game architecture (32-bit x86, x64 or ARM64) if known
     validations:
       required: true
   - type: input
@@ -18,14 +18,14 @@ body:
     id: mac
     attributes:
       label: Mac
-      description: Model and macOS version
+      description: Model, chip, memory and macOS version
     validations:
       required: true
   - type: input
     id: wine
     attributes:
       label: Wine
-      description: Stock ARM64 Wine version and, for x64 games, the emulator and its version
+      description: Wine or CrossOver version, ARM64 or Intel, and the emulator and its version if known
     validations:
       required: true
   - type: dropdown
@@ -35,21 +35,24 @@ body:
       options:
         - Direct3D 12
         - Direct3D 11
+        - Direct3D 10.1
         - Direct3D 10
+        - Direct3D 9Ex
+        - Direct3D 9
     validations:
       required: true
   - type: input
     id: settings
     attributes:
       label: Settings
-      description: Preset and resolution
+      description: Preset, resolution, upscaling and frame generation
     validations:
       required: true
   - type: input
     id: fps
     attributes:
       label: FPS
-      description: Average, and where it was measured
+      description: Average, where you measured it and whether the count includes generated frames
     validations:
       required: true
   - type: textarea
