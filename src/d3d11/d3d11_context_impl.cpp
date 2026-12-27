@@ -4779,6 +4779,61 @@ public:
     }
   }
 
+  // the recording owns this strip until the chunk retires. the immediate context can
+  // extend its right edge until another copy or the end of the blit pass.
+  struct UploadStrip {
+    Texture *texture;
+    UploadSlice source;
+    size_t pitch;
+    uint64_t first;
+    WMTOrigin origin;
+    WMTSize size;
+  };
+  UploadStrip *strip_ = nullptr;
+
+  void
+  UploadRectangle(Rc<Texture> dst, TextureUpdateCommand cmd, const void *data, UINT pitch) {
+    auto x = cmd.DstOrigin.x, y = cmd.DstOrigin.y;
+    auto width = cmd.DstSize.width, first = x;
+    size_t texel = cmd.DstFormat.BytesPerTexel;
+    if (strip_ && strip_->texture == dst.ptr() && strip_->size.height == cmd.DstSize.height) {
+      auto &last = *strip_;
+      auto end = last.origin.x + last.size.width;
+      if (x == end && y == last.origin.y) {
+        size_t used = last.size.width * texel;
+        if (cmd.EffectiveBytesPerRow <= last.pitch - used) {
+          CopyTextureRows(ptr_add(last.source.mapped, used), last.pitch, data, pitch, cmd.EffectiveBytesPerRow,
+                          cmd.EffectiveRows);
+          last.size.width += width;
+          return;
+        }
+        first = last.first;
+        width += x - first;
+      } else if (!x && end == cmd.Dst.Width && y == last.origin.y + last.size.height) {
+        width = std::max(width, end - last.first);
+      }
+    }
+
+    // reserve at most the preceding run's payload, within a normal staging block
+    size_t stride = std::min(width, cmd.Dst.Width - x) * texel;
+    if (stride > cmd.EffectiveBytesPerRow &&
+        (stride * cmd.EffectiveRows > kCommandChunkGPUHeapSize || memory::Governing()))
+      stride = cmd.EffectiveBytesPerRow;
+    auto source = AllocateStagingBuffer(stride * cmd.EffectiveRows, 16);
+    CopyTextureRows(source.mapped, stride, data, pitch, cmd.EffectiveBytesPerRow, cmd.EffectiveRows);
+    SwitchToBlitEncoder(CommandBufferState::UpdateBlitEncoderActive);
+    auto strip = AllocateCommandData<UploadStrip>();
+    strip_ = strip.data();
+    *strip_ = {dst.ptr(), source, stride, first, cmd.DstOrigin, cmd.DstSize};
+    cmd.pDst = nullptr;
+    EmitOP([dst = std::move(dst), strip = std::move(strip), cmd](ArgumentEncodingContext &enc) mutable {
+      auto &saved = strip[0];
+      cmd.DstSize = saved.size;
+      CopyRowsToTexture(enc, cmd, dst, saved.source.buffer, saved.source.offset, saved.pitch,
+                        saved.pitch * cmd.EffectiveRows, [] {});
+    });
+  }
+
   // a pass with uploads between draws of the same sampled texture. snapshot i has the contents
   // before upload i. the original gets all the writes and is current again after the last upload.
   struct TextureUploads {
@@ -5018,11 +5073,13 @@ public:
       return UpdateTexture(std::move(*chroma), uv, SrcRowPitch, SrcDepthPitch, CopyFlags);
     }
 
-    std::lock_guard<mutex_t> lock(mutex);
-
-    PrepareTextureUse({GetTexture(cmd.pDst, cmd.Plane)});
+    auto dst = GetTexture(cmd.pDst, cmd.Plane);
+    PrepareTextureUse(std::span(&dst, 1));
+    if (immediate && !pass_prelude_ && !CopyFlags && dst && dst->storage == Texture::Storage::PrivateSampled &&
+        cmd.DstSize.width < cmd.Dst.Width && GetResourceCommon(cmd.pDst)->hasUniqueStorage())
+      return UploadRectangle(std::move(dst), cmd, pSrcData, SrcRowPitch);
     auto staging_dst = GetStagingResource(cmd.pDst, cmd.DstSubresource);
-    if (auto dst = GetTexture(cmd.pDst, cmd.Plane); dst || staging_dst) {
+    if (dst || staging_dst) {
       auto hoisted = staging_dst || (cmd.DstFormat.Flag & MTL_DXGI_FORMAT_EMULATED_RGB32)
                          ? nullptr
                          : HoistedUpdate(GetResourceCommon(cmd.pDst));
@@ -5184,6 +5241,7 @@ public:
   */
   bool
   InvalidateCurrentPass(bool defer_commit = false) {
+    strip_ = nullptr;
     uploads_.reset();
     VisibilityQueryBoundary(false);
     switch (cmdbuf_state) {
@@ -5494,6 +5552,7 @@ public:
   void
   SwitchToBlitEncoder(CommandBufferState BlitKind) {
     if (cmdbuf_state == BlitKind) {
+      strip_ = nullptr;
       uploads_.reset();
       return;
     }

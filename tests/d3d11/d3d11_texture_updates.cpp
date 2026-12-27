@@ -33,6 +33,79 @@ main() {
                                          nullptr, &compatibility));
   ComPtr<ID3D10Device1> legacy;
   CHECK(device.As(&legacy));
+
+  // a sampled atlas is updated in runs. a copy in the middle must see just the writes up to it,
+  // and a short run or overlap must not overwrite any neighboring texel.
+  for (auto context : {immediate.Get(), deferred.Get()}) {
+    step("adjacent, sparse and overlapping R8 rectangles, %s", context == immediate.Get() ? "immediate" : "deferred");
+    constexpr UINT width = 37, height = 9;
+    std::array<uint8_t, width * height> image{}, source{};
+    D3D11_TEXTURE2D_DESC desc{width, height, 1, 1, DXGI_FORMAT_R8_UNORM, {1, 0}, D3D11_USAGE_DEFAULT,
+                              D3D11_BIND_SHADER_RESOURCE};
+    D3D11_SUBRESOURCE_DATA data{image.data(), width};
+    ComPtr<ID3D11Texture2D> texture, copies[2];
+    CHECK(device->CreateTexture2D(&desc, &data, &texture));
+    desc.Usage = D3D11_USAGE_STAGING;
+    desc.BindFlags = 0;
+    desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    for (auto &copy : copies)
+      CHECK(device->CreateTexture2D(&desc, nullptr, &copy));
+    uint8_t value = 0;
+    auto update = [&](UINT x, UINT y, UINT w, UINT h, UINT pitch) {
+      D3D11_BOX box{x, y, 0, x + w, y + h, 1};
+      source.fill(0xee);
+      for (UINT row = 0; row < (pitch ? h : 1); ++row)
+        for (UINT column = 0; column < w; ++column)
+          source[row * pitch + column] = ++value;
+      context->UpdateSubresource(texture.Get(), 0, &box, source.data(), pitch, 0);
+      for (UINT row = 0; row < h; ++row)
+        memcpy(image.data() + (y + row) * width + x, source.data() + row * pitch, w);
+      source.fill(0xdd);
+    };
+    auto submit = [&]() -> HRESULT {
+      if (context == deferred.Get()) {
+        ComPtr<ID3D11CommandList> list;
+        if (auto hr = context->FinishCommandList(FALSE, &list); FAILED(hr))
+          return hr;
+        immediate->ExecuteCommandList(list.Get(), FALSE);
+      } else {
+        immediate->Flush();
+      }
+      return S_OK;
+    };
+    for (UINT x = 0; x < width; x += 3)
+      update(x, 0, std::min(3u, width - x), 3, 5);
+    update(0, 3, 7, 3, 0);
+    update(7, 3, 2, 3, 2);
+    auto first = image;
+    context->CopyResource(copies[0].Get(), texture.Get());
+    update(9, 3, 5, 3, 9);
+    update(14, 3, 1, 3, 3);
+    // an intervening upload into the next tile would erase it if the two updates joined across this copy
+    D3D11_BOX untouched{15, 3, 0, 18, 6, 1};
+    context->CopySubresourceRegion(texture.Get(), 0, 15, 3, 0, copies[0].Get(), 0, &untouched);
+    update(15, 3, 3, 3, 0);
+    update(18, 3, 1, 2, 1);
+    update(17, 4, 5, 3, 7);
+    update(24, 6, 8, 3, 11);
+    update(32, 6, 1, 3, 2);
+    CHECK(submit());
+    update(33, 6, 4, 3, 5);
+    context->CopyResource(copies[1].Get(), texture.Get());
+    CHECK(submit());
+    for (UINT i = 0; i < 2; ++i) {
+      auto &wanted = i ? image : first;
+      D3D11_MAPPED_SUBRESOURCE mapped;
+      CHECK(immediate->Map(copies[i].Get(), 0, D3D11_MAP_READ, 0, &mapped));
+      for (UINT y = 0; y < height; ++y) {
+        auto row = static_cast<const uint8_t *>(mapped.pData) + y * mapped.RowPitch;
+        if (!expect(!memcmp(row, wanted.data() + y * width, width), "copy %u, row %u differs", i, y))
+          break;
+      }
+      immediate->Unmap(copies[i].Get(), 0);
+    }
+  }
+
   constexpr UINT word_bytes = sizeof(UINT), poison = UINT_MAX;
   const UINT page_words = MULLION_PAGE_SIZE / word_bytes;
   UINT serial = 0;
