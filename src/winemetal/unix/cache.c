@@ -149,11 +149,13 @@ remove_other_versions(NSString *stem, NSString *kept, NSMutableData *archives) {
   NSString *stem_name = [stem lastPathComponent], *kept_name = [kept lastPathComponent];
   uint64_t version = name_version(kept_name, stem_name);
   NSUInteger prefix = [kept_name lengthOfBytesUsingEncoding:NSUTF8StringEncoding];
+  int fd = archives ? open(directory.fileSystemRepresentation, O_SEARCH | O_CLOEXEC) : -1;
   for (NSString *name in [[NSFileManager defaultManager] contentsOfDirectoryAtPath:directory error:nil]) {
     if ([name hasPrefix:kept_name]) {
       if (!archives)
         continue;
-      const char *digits = name.UTF8String + prefix;
+      const char *filename = name.UTF8String;
+      const char *digits = filename + prefix;
       if (*digits < '0' || *digits > '9' || (*digits == '0' && digits[1] != '.'))
         continue;
       char *end;
@@ -162,7 +164,7 @@ remove_other_versions(NSString *stem, NSString *kept, NSMutableData *archives) {
       if (!errno && !strcmp(end, ".metallib")) {
         struct stat st;
         struct WMTArchiveFile entry = {file, 0};
-        if (!stat([directory stringByAppendingPathComponent:name].fileSystemRepresentation, &st) && st.st_size > 0)
+        if (fd >= 0 && !fstatat(fd, filename, &st, 0) && st.st_size > 0)
           entry.bytes = st.st_size;
         [archives appendBytes:&entry length:sizeof(entry)];
       }
@@ -170,6 +172,8 @@ remove_other_versions(NSString *stem, NSString *kept, NSMutableData *archives) {
       unlink([[directory stringByAppendingPathComponent:name] fileSystemRepresentation]);
     }
   }
+  if (fd >= 0)
+    close(fd);
 }
 
 // an open database and a new one at the same path would share their WAL. only a writer starting alone
