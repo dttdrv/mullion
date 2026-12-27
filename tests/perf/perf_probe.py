@@ -6,7 +6,7 @@
                                 [--label NAME] [--out FILE.json]
   tests/perf/perf_probe.py compare BEFORE.json AFTER.json [BEFORE2.json AFTER2.json ...] [--max-regression PERCENT]
 
-The default executable is the build's d3d12_perf_probe.exe. Pass d3d11_perf_probe.exe for Direct3D 11.
+The default executable is d3d12_perf_probe.exe. Pass d3d9_perf_probe.exe or d3d11_perf_probe.exe to select that API.
 For an emulated x86_64 probe missing dxcompiler.dll use --prepare-exe with a native D3D12 probe to
 populate its DXIL cache. The probes need Microsoft's d3dcompiler_47.dll to compile DXBC.
 
@@ -80,17 +80,21 @@ def list_scenes(wine, exe, env, timeout):
     result, text = launch([wine, exe, "list"], env, timeout)
     if "error" in result:
         sys.exit(f"listing scenes: {result['error']}")
-    # D3D11 prints "name: description", D3D12 pads the name and tags scenes needing DXIL.
+    # D3D9 and 11 print "name: description", D3D12 pads the name and tags scenes needing DXIL.
+    lines = text.partition("\n\n")[0].splitlines()
+    immediate = "D3D9" if "D3D9" in lines else "D3D11"
     menu = {}
-    for line in text.partition("\n\n")[0].splitlines():
+    for line in lines:
         m = re.fullmatch(r"([a-z0-9_]+)(:?) +(\[dxil\] )?(\[grid\] )?(.+)", line)
         if not m or m[1] in ("info", "trace", "debug", "warn", "fixme", "offscreen"):
             continue
         if m[1] in menu:
             sys.exit(f"duplicate scene {m[1]}")
-        menu[m[1]] = ("D3D11" if m[2] else "D3D12", bool(m[3]), bool(m[4]))
+        menu[m[1]] = (immediate if m[2] else "D3D12", bool(m[3]), bool(m[4]))
     if not menu:
         sys.exit("probe listed no scenes")
+    if len({api for api, _, _ in menu.values()}) != 1:
+        sys.exit("mixed APIs in probe scene list")
     return menu
 
 
@@ -102,10 +106,13 @@ def parse(text, api, scene, frames):
         return matches[0]
 
     values = {}
-    if api == "D3D11":
+    if api != "D3D12":
         if one(r"scene (\w+)", "scene") != scene:
             raise ValueError(f"expected scene {scene}")
         values["gpu_frames"] = int(one(r"gpu samples (\d+)", "GPU count"))
+        if api == "D3D9":
+            pixels = one(r"checked (\d+) pixels, (\d+) per frame", "pixel count")
+            values["checked_pixels"], values["frame_pixels"] = map(int, pixels)
         for kind in ("frame", "api", "gpu"):
             median, p95 = one(kind + r" median ([\d.]+) p95 ([\d.]+) ms", kind)
             values[kind + "_median"], values[kind + "_p95"] = float(median), float(p95)
@@ -127,9 +134,17 @@ def parse(text, api, scene, frames):
 
 
 def check_metrics(values, api, frames):
+    if api not in ("D3D9", "D3D11", "D3D12") or ("frame_pixels" in values and api != "D3D9"):
+        raise ValueError("invalid probe API")
     if api == "D3D12" and values.get("init_ms", -1) < 0:
         raise ValueError("missing or invalid initialization time")
-    kinds = ("frame", "api", "gpu") if api == "D3D11" else ("cpu", "api", "work", "gpu", "gputs")
+    if api == "D3D9":
+        pixels = values.get("frame_pixels")
+        if type(pixels) is not int or pixels <= 0 or values.get("checked_pixels") != frames * pixels:
+            raise ValueError("incomplete pixel checks")
+        if "completed_ms" not in values:
+            raise ValueError("missing completed work")
+    kinds = ("cpu", "api", "work", "gpu", "gputs") if api == "D3D12" else ("frame", "api", "gpu")
     for kind in kinds:
         if api == "D3D12" or kind == "gpu":
             # D3D12's serialized submit-to-fence pass is 60 frames after the timed run.
@@ -147,7 +162,8 @@ def check_metrics(values, api, frames):
         raise ValueError("invalid probe timing")
     if "completed_ms" in values:
         # elapsed time includes the last queue wait. intervals are reported to three decimal places.
-        minimum = values["frame_p95"] if api == "D3D11" else max(values["cpu_max"], (values["cpu_mean"] - 0.0005) * frames - 0.0005)
+        minimum = (max(values["cpu_max"], (values["cpu_mean"] - 0.0005) * frames - 0.0005)
+                   if api == "D3D12" else values["frame_p95"])
         if values["completed_ms"] < minimum:
             raise ValueError("completed work shorter than measured frames")
 
@@ -205,7 +221,7 @@ def cmd_run(args, builds, wine, env):
         sys.exit("Wine unavailable for this probe")
     for path in (exe, args.prepare_exe):
         if path and not path.is_file():
-            sys.exit(f"{path}: no probe (enable tests and D3D12 in the build)")
+            sys.exit(f"{path}: no probe (enable tests and the requested API in the build)")
     for kv in args.env or []:
         k, sep, v = kv.partition("=")
         if not sep or not k or k == "WINEPREFIX":
@@ -225,7 +241,8 @@ def cmd_run(args, builds, wine, env):
     for scene in scenes:
         if scene not in menu:
             sys.exit(f"no such scene {scene!r}")
-    data = {"label": args.label, "exe": str(exe), "exe_sha256": tests.digest(exe), "machine": machine, "wine": str(wine),
+    data = {"label": args.label, "api": menu[scenes[0]][0], "exe": str(exe), "exe_sha256": tests.digest(exe),
+            "machine": machine, "wine": str(wine),
             "builds": [str(b) for b in builds], "frames": args.frames, "warmup": args.warmup, "repeat": args.repeat,
             "keep": args.keep, "env": {k: env[k] for k in sorted(env) if k.startswith(RECORDED)},
             "time": time.strftime("%Y-%m-%d %H:%M:%S"), "scenes": {}}
@@ -233,7 +250,7 @@ def cmd_run(args, builds, wine, env):
     for scene in scenes:
         api = menu[scene][0]
         runs = [measure(wine, exe, scene, menu[scene], args, env) for _ in range(args.repeat)]
-        frame, device = ("frame", "gpu") if api == "D3D11" else ("cpu", "gputs")
+        frame, device = ("cpu", "gputs") if api == "D3D12" else ("frame", "gpu")
         result = summary(runs, frame, args.keep)
         data["scenes"][scene] = result
         if result["ok"]:
@@ -271,7 +288,8 @@ def series(report, scene):
         if not row.get("ok") or row.get("status") != 0:
             sys.exit(f"{scene}: failed launch")
         try:
-            check_metrics(row, "D3D11" if "frame_median" in row else "D3D12", report["frames"])
+            api = report.get("api", "D3D11" if "frame_median" in row else "D3D12")
+            check_metrics(row, api, report["frames"])
         except (ValueError, TypeError) as error:
             sys.exit(f"{scene}: {error}")
     return runs
@@ -316,7 +334,8 @@ def cmd_compare(args):
         if any(row.get("checked_pixels") != first.get("checked_pixels") for group in sides for row in group):
             sys.exit(f"{scene}: different number of checked pixels")
         for key, value in first.items():
-            if type(value) not in (int, float) or key in ("status", "wall_s", "checked_pixels") or key.endswith("_frames"):
+            if (type(value) not in (int, float) or key.endswith("_frames") or
+                    key in ("status", "wall_s", "checked_pixels", "frame_pixels")):
                 continue
             left, right = ([r[key] for r in group] for group in sides)
             x, y = statistics.median(left), statistics.median(right)

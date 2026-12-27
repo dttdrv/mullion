@@ -268,6 +268,16 @@ On Direct3D 12, `cpu` is the frame interval including presentation. `work` ends 
 excludes the initial wait for a free frame slot. Both include waits inside the scene. `gputs` measures the main
 list on the GPU. Work submitted separately, such as the worker lists in `mt_submit`, falls outside that interval.
 `gpu` is elapsed time from the final submission to fence completion in a separate pass of 60 serialized frames.
+On Direct3D 9, use `tests/perf/d3d9_perf_probe.exe`. The `dynamic` and `managed` scenes alternate 96 small mesh
+edits with draws from application memory. The matching `_grouped` scenes do the same work with the draws first.
+The `_in_use` scenes rewrite a marker slot between draws that read it. The `sprites` scene clips and textures
+4,096 sprites, alternating opaque and translucent draws. In `sprites_steady` every sprite is translucent.
+
+The Direct3D 9 probe waits for each frame's event, including warmup. The `api` interval ends with the event
+submission. The `frame` interval includes the wait and `gpu` comes from timestamp queries. The `completed_ms`
+interval covers the measured frames through the last event. Readback follows the last event. Each target adds
+16 KiB of pixel data and the probe checks all 4,096 pixels in every measured frame.
+
 On Direct3D 11, `frame` is the frame interval and `gpu` comes from timestamps.
 
 Scenes marked `[grid]` in the Direct3D 12 probe's `list` check a pixel in every distinct grid cell drawn in the last
