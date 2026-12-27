@@ -65,8 +65,8 @@ measure(Device *device, auto *context, D3D_FEATURE_LEVEL level, bool warp) {
     return hr;
   };
   ok(layout(1), "ordinary input");
-  constexpr UINT small = D3D10_IA_VERTEX_INPUT_STRUCTURE_ELEMENT_COUNT;
-  for (UINT count : {small, small + 1, elements, elements + 1})
+  constexpr UINT d10_elements = D3D10_IA_VERTEX_INPUT_STRUCTURE_ELEMENT_COUNT;
+  for (UINT count : {d10_elements, d10_elements + 1, elements, elements + 1})
     layout(count);
   constexpr UINT first = D3D10_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT;
   for (UINT i : {0u, 1u}) {
