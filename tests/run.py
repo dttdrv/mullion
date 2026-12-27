@@ -598,6 +598,9 @@ def run(command, env, seconds, log, cwd=None, host=False):
     if RESULTS.get(word) == status or (word == "failed" and status == 1):
         # a readback after a device fault may hold what an earlier pass left, even when it looks wrong
         if word != "skipped" and (errors := faults(lines)):
+            # a binding error can repeat per dispatch while all pixels and the process return success
+            if word == "passed" and errors[0].startswith("Invalid Metal usage: ") and len(set(errors)) == 1:
+                return "failed", f"exit status 0 after: Metal validation: {errors[0]}", elapsed
             return "failed", f"said '{said}' after: {errors[0]}", elapsed
         return word, said, elapsed
     last = said or (lines[-1] if lines else "nothing")

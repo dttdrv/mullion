@@ -674,6 +674,39 @@ void i() { if (use([](int x) { return x + 1; })) { restore(); } }
                              {"quiet": "passed", "says": "passed", "skip": "skipped", "crash": "failed",
                               "here": "passed", "wrong": "failed"}, out.getvalue())
 
+    def test_returned_metal_fault(self):
+        import faults
+        import run
+        message = ("Invalid Metal usage: Invalid Acceleration Structure type "
+                   "MTLInstanceAccelerationStructure bound to shader, expected Unknown")
+        passed = "passed: 85770 hits of 457600 rays\npassed: 0 wrong results\n"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            log = root / "log"
+            record = root / "record"
+
+            def answer(lines, status=0):
+                log.write_text(lines)
+                with patch.object(run, "finish", return_value=(status, 1.0)):
+                    verdict, said, _ = run.run([], {}, 1, log)
+                self.assertEqual(verdict, "failed")
+                record.write_text(f"native-metal3 d3d12_rayquery_dxil {run.signature(said, log)} -- repro\n")
+
+            reports = (message + "\n") * 134
+            answer(reports + passed)
+            self.assertEqual(len(faults.wrong_answers(root, record, [], message)), 1)
+            for other in (None, message + "x"):
+                with self.assertRaises(faults.NoAnswer):
+                    faults.wrong_answers(root, record, [], other)
+            for extra, tail, status in [("Device error\n", passed, 0),
+                                        ("wrong: preceding readback\n", passed, 0),
+                                        (message + "x\n", passed, 0),
+                                        ("", passed, 3),
+                                        ("", "failed: 1 wrong results\n", 1)]:
+                answer(reports + extra + tail, status)
+                with self.assertRaises(faults.NoAnswer):
+                    faults.wrong_answers(root, record, [], message)
+
     def test_faults(self):
         # a fault is caught only when its test answers differently than on the unfaulted build, whatever known.txt holds:
         # a test that already fails, and fails the same with the fault, has not caught it. the fault is built from the

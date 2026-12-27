@@ -3,7 +3,7 @@
 
 a fault is tests/breaks/<test>[.<n>].patch: a change to the source that the test must notice. its `# family <f>` lines
 name the families it runs as, the GPU's own when it has none; a `# validate` line runs it, faulted and not, under
-Metal's validation. a diagnostic after `# validate` names the exact Metal assertion the fault must provoke.
+Metal's validation. a diagnostic after `# validate` names the exact assertion or Metal usage error to provoke.
 the source is copied beside the first build, the patch applied, and built with that build's options. run.py runs
 every front end of the test on that build. a fault is caught when the test reports a new wrong result or the
 specified assertion. a skip, unexpected crash or incomplete run on either build gives no answer.
@@ -60,7 +60,11 @@ def wrong_answers(build, record, options, validation=None):
         answer = line.rsplit(" -- ", 1)[0]
         fields = re.fullmatch(r"(?:native\(.*?\)|native-metal3) \S+ (.+)", answer)
         said = fields[1] if fields else ""
-        caught = said == f"exit status 3 after: Metal validation: {validation}" if validation else run.wrong_result(said)
+        if validation:
+            status = 0 if validation.startswith("Invalid Metal usage: ") else 3
+            caught = said == f"exit status {status} after: Metal validation: {validation}"
+        else:
+            caught = run.wrong_result(said)
         if not caught:
             raise NoAnswer(f"no answer on {build.name}: {answer}")
         answers.add(answer)
