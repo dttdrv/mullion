@@ -171,7 +171,12 @@ CommandQueue::SplitMetal4(uint64_t seq) {
     buffer.earlier.push_back({diag::Now(), attached});
   }
   backend.SetDeviceResidency(argument_encoding_ctx.uses_residency_set ? heartbeat::Settle(false) : WMT::ResidencySet{});
-  attached.commit({});
+  // a rejected segment has no completion feedback, and only the last buffer reaches the finish thread
+  if (!MTL4CommandBuffer_commitSegment(attached)) {
+    if (device_failed)
+      device_failed();
+    ERR("Device error in chunk ", seq, ": ", attached.error().description().getUTF8String());
+  }
   attached = backend.Begin(chunks[seq].chunk_event_id);
   return attached;
 }

@@ -319,6 +319,7 @@ static void metal4_render_pass(const struct unixcall_generic_metal4_render_pass 
 
 static void metal4_age_pools(id queue, bool drain);
 static void metal4_commit_and_signal(obj_handle_t handle);
+static bool metal4_commit(obj_handle_t buffer, obj_handle_t heaps);
 
 #define WMT_UNPACK_GET(name, type, block, parameters, inputs, unix)                                                    \
   static NTSTATUS _##name(void *obj) {                                                                                 \
@@ -6647,11 +6648,10 @@ _MTL4CommandEncoder_endEncoding(void *obj) {
   return STATUS_SUCCESS;
 }
 
-static NTSTATUS
-_MTL4CommandBuffer_commit(void *obj) {
+static bool
+metal4_commit(obj_handle_t buffer, obj_handle_t heaps) {
   if (@available(macOS 26.0, *)) {
-    struct unixcall_generic_obj_obj_noret *p = obj;
-    MullionMetal4Buffer *state = (MullionMetal4Buffer *)p->handle;
+    MullionMetal4Buffer *state = (MullionMetal4Buffer *)buffer;
     // a buffer that failed to begin is never ended (MTL4CommandBuffer: begin before end), but any compute encoder
     // that was already opened on it before an error occurred must still be closed before release
     @synchronized(state) {
@@ -6659,7 +6659,7 @@ _MTL4CommandBuffer_commit(void *obj) {
         state->feedback.status = WMTCommandBufferStatusError;
         state->finished = true;
         [state closeCompute];
-        return STATUS_SUCCESS;
+        return false;
       }
       state->feedback.status = WMTCommandBufferStatusCommitted;
     }
@@ -6667,8 +6667,8 @@ _MTL4CommandBuffer_commit(void *obj) {
     if (metal4_remove_allocations(state, state->carried) || state->residency_dirty)
       [state->residency commit];
     [state->carried removeAllObjects];
-    if (p->arg) {
-      id<MTLResidencySet> tiles = (id<MTLResidencySet>)p->arg;
+    if (heaps) {
+      id<MTLResidencySet> tiles = (id<MTLResidencySet>)heaps;
       state->external_heaps = true;
       state->tiles = [tiles retain];
       [state->buffer useResidencySet:tiles];
@@ -6702,15 +6702,22 @@ _MTL4CommandBuffer_commit(void *obj) {
       state->after > 0 ? [state->drawable presentAfterMinimumDuration:state->after] : [state->drawable present];
     }
     [options release];
+    return true;
   }
+  return false;
+}
+
+static NTSTATUS
+_MTL4CommandBuffer_commit(void *obj) {
+  struct unixcall_generic_obj_obj_noret *p = obj;
+  metal4_commit(p->handle, p->arg);
   return STATUS_SUCCESS;
 }
 
 static void
 metal4_commit_and_signal(obj_handle_t handle) {
   if (@available(macOS 26.0, *)) {
-    struct unixcall_generic_obj_obj_noret commit = {.handle = handle};
-    _MTL4CommandBuffer_commit(&commit);
+    metal4_commit(handle, 0);
     MullionMetal4Buffer *state = (MullionMetal4Buffer *)handle;
     [state->queue signalEvent:state->event value:state->value];
   }
