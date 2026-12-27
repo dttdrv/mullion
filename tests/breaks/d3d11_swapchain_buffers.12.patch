@@ -1,7 +1,9 @@
 --- a/src/d3d11/d3d11_swapchain.cpp
 +++ b/src/d3d11/d3d11_swapchain.cpp
-@@ -494,3 +494,3 @@
-     for (const auto &buffer : backbuffers_)
--      if (buffer->GetPrivateRefCount() > 1 + device_context_->ReleasedViews(buffer.ptr(), false))
-+      if (false)
-         return DXGI_ERROR_INVALID_CALL;
+@@ -141,5 +141,5 @@
+         device_context_->UnbindBackBuffer(buffer.ptr(), BackBufferUse::Resize);
+       for (const auto &buffer : backbuffers_)
+-        if (buffer->GetPrivateRefCount() > 1)
++        if (false)
+           return DXGI_ERROR_INVALID_CALL;
+       // queued commands can release their textures; retained command lists cannot (IDXGISwapChain::ResizeBuffers)

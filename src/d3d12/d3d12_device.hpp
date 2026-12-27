@@ -1735,8 +1735,6 @@ GetSamplerDescriptor(MTLD3D12SamplerDescriptorHeap *pHeap, UINT Index) {
 template <typename VIEW_DESC>
 HRESULT ExtractEntireResourceViewDescription(const D3D12_RESOURCE_DESC &ResourceDesc, VIEW_DESC *pViewDescOut);
 
-constexpr auto kDefaultShader4Component = 0b1'011'010'001'000;
-
 HRESULT ValidateResourceStates(
     D3D12_RESOURCE_STATES State, const D3D12_HEAP_PROPERTIES *pHeapProps, const D3D12_RESOURCE_DESC *pDesc
 );

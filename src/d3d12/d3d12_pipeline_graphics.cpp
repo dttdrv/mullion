@@ -22,7 +22,7 @@
 #include "mullion_stream_output.hpp"
 #include "mullion_shader_cache.hpp"
 #include "tessellation_limits.hpp"
-#include "util_env.hpp"
+#include "mullion_input_layout.hpp"
 #include "com/com_object.hpp"
 #include "com/com_pointer.hpp"
 #include "sha1/sha1_util.hpp"
@@ -229,84 +229,6 @@ VertexShaderVaryings(const D3D12_SHADER_BYTECODE &VS) {
       break;
     }
   return 4 * std::popcount(registers);
-}
-
-HRESULT
-ExtractMTLInputLayoutElements(
-    MTLD3D12Device *device, const void *pShaderBytecodeWithInputSignature,
-    const D3D12_INPUT_ELEMENT_DESC *pInputElementDescs, uint32_t NumElements, SM50_IA_INPUT_ELEMENT *pInputLayout,
-    uint32_t *pNumElementsOut
-) {
-
-  using namespace microsoft;
-  uint16_t append_offset[32] = {0};
-  uint32_t register_mask = 0;
-
-  CSignatureParser parser;
-  HRESULT hr = DXBCGetInputSignature(pShaderBytecodeWithInputSignature, &parser);
-  if (FAILED(hr)) {
-    return hr;
-  }
-  const D3D11_SIGNATURE_PARAMETER *pParameters;
-  auto num_parameters = parser.GetParameters(&pParameters);
-
-  UINT attribute_count = 0;
-  for (UINT j = 0; j < NumElements; j++) {
-    auto &desc = pInputElementDescs[j];
-
-    MTL_DXGI_FORMAT_DESC metal_format;
-    if (FAILED(MTLQueryDXGIFormat(device->GetMTLDevice(), desc.Format, metal_format))) {
-      ERR("CreateInputLayout: Unsupported vertex format: ", desc.Format);
-      return E_FAIL;
-    }
-
-    if (!metal_format.AttributeFormat) {
-      ERR("CreateInputLayout: Unsupported vertex format: ", desc.Format);
-      return E_INVALIDARG;
-    }
-    if (!metal_format.BytesPerTexel) {
-      ERR("CreateInputLayout: not an ordinary or packed format: ", desc.Format);
-      return E_INVALIDARG;
-    }
-    auto aligned_byte_offset = desc.AlignedByteOffset == D3D11_APPEND_ALIGNED_ELEMENT
-                                   ? align(append_offset[desc.InputSlot], std::min(4u, metal_format.BytesPerTexel))
-                                   : desc.AlignedByteOffset;
-    append_offset[desc.InputSlot] = aligned_byte_offset + metal_format.BytesPerTexel;
-
-    auto pSig = std::find_if(pParameters, pParameters + num_parameters, [&](const D3D11_SIGNATURE_PARAMETER &inputSig) {
-      return desc.SemanticIndex == inputSig.SemanticIndex && strcasecmp(desc.SemanticName, inputSig.SemanticName) == 0;
-    });
-    if (pSig == pParameters + num_parameters)
-      continue; // shader has no such input register, so skip it
-    auto &inputSig = *pSig;
-    auto &attribute = pInputLayout[attribute_count++];
-
-    attribute.format = metal_format.AttributeFormat;
-
-    attribute.slot = desc.InputSlot;
-    attribute.reg = inputSig.Register;
-    attribute.aligned_byte_offset = aligned_byte_offset;
-    // the layout stride is provided in IASetVertexBuffer
-    attribute.step_function = desc.InputSlotClass;
-    attribute.step_rate =
-        desc.InputSlotClass == D3D12_INPUT_CLASSIFICATION_PER_INSTANCE_DATA ? desc.InstanceDataStepRate : 1;
-    register_mask |= (1 << inputSig.Register);
-  }
-  for (UINT i = 0; i < num_parameters; i++) {
-    auto &inputSig = pParameters[i];
-    if (inputSig.SystemValue != D3D10_SB_NAME_UNDEFINED)
-      continue; // ignore SIV & SGV
-    if (!(register_mask & (1 << inputSig.Register))) {
-      WARN(
-          "CreateInputLayout: Vertex shader expects ", inputSig.SemanticName, "_", inputSig.SemanticIndex,
-          " but it's not in input layout element descriptors"
-      );
-      return E_INVALIDARG;
-    }
-  }
-  *pNumElementsOut = attribute_count;
-
-  return S_OK;
 }
 
 void
@@ -1795,27 +1717,25 @@ public:
                (tessellation && (ref_hs.UAVSlotMask || ref_ds.UAVSlotMask)) ||
                (pDesc->GS.pShaderBytecode && ref_gs.UAVSlotMask) || (pDesc->PS.pShaderBytecode && ref_ps.UAVSlotMask);
 
-    SM50_SHADER_IA_INPUT_LAYOUT_DATA data_ia_layout;
-    data_ia_layout.type = SM50_SHADER_IA_INPUT_LAYOUT;
-    data_ia_layout.index_buffer_format = SM50_INDEX_BUFFER_FORMAT_NONE;
+    static_assert(D3D12_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT == D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT);
+    static_assert(D3D12_APPEND_ALIGNED_ELEMENT == D3D11_APPEND_ALIGNED_ELEMENT);
+    static_assert(unsigned(D3D12_INPUT_CLASSIFICATION_PER_INSTANCE_DATA) == D3D11_INPUT_PER_INSTANCE_DATA);
     std::vector<SM50_IA_INPUT_ELEMENT> elements;
-    // a mesh shader has no input assembler
-    data_ia_layout.num_elements = 0;
+    slot_mask = 0;
     if (!mesh_shader) {
-      elements.resize(pDesc->InputLayout.NumElements);
-      hr = ExtractMTLInputLayoutElements(
-          device_, pDesc->VS.pShaderBytecode, pDesc->InputLayout.pInputElementDescs, pDesc->InputLayout.NumElements,
-          elements.data(), &data_ia_layout.num_elements
+      const auto &input = pDesc->InputLayout;
+      hr = ExtractInputLayout(
+          device_->GetMTLDevice(), pDesc->VS.pShaderBytecode,
+          std::span(input.pInputElementDescs, input.NumElements), D3D12_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT,
+          elements, slot_mask
       );
       if (FAILED(hr))
         return hr;
-      elements.resize(data_ia_layout.num_elements);
     }
-    data_ia_layout.elements = elements.data();
-    slot_mask = 0;
-    for (auto &element : elements)
-      slot_mask |= 1u << element.slot;
-    data_ia_layout.slot_mask = slot_mask;
+    SM50_SHADER_IA_INPUT_LAYOUT_DATA data_ia_layout{
+        nullptr, SM50_SHADER_IA_INPUT_LAYOUT, SM50_INDEX_BUFFER_FORMAT_NONE,
+        slot_mask, UINT(elements.size()), elements.data()
+    };
 
     WMT::Reference<WMT::Function> ps_func;
     WMTRenderPipelineInfo info;

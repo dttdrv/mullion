@@ -23,6 +23,7 @@
 #include "mullion_deptrack.hpp"
 #include "mullion_format.hpp"
 #include "mullion_query.hpp"
+#include "mullion_render_pass.hpp"
 #include "mullion_presenter.hpp"
 #include <bit>
 #include <cstdint>
@@ -108,8 +109,7 @@ template <PipelineStage stage, PipelineKind kind>
 void
 ArgumentEncodingContext::encodeBufferOffset(uint64_t offset, unsigned index, unsigned index2) {
   if constexpr (stage == PipelineStage::Compute) {
-    auto &cmd = encodeComputeCommand<wmtcmd_compute_setbufferoffset>();
-    cmd.type = WMTComputeCommandSetBufferOffset;
+    auto &cmd = RecordCommand<wmtcmd_compute_setbufferoffset>(*this, WMTComputeCommandSetBufferOffset);
     cmd.offset = getFinalArgumentBufferOffset<true>(offset);
     cmd.index = index;
   } else {
@@ -173,14 +173,12 @@ ArgumentEncodingContext::encodeTessellationTemplates() {
   if (tessellation_templates_encoder_ == encoder->id)
     return;
   tessellation_templates_encoder_ = encoder->id;
-  auto &use = encodeRenderCommand<wmtcmd_render_useresource>();
-  use.type = WMTRenderCommandUseResource;
+  auto &use = RecordCommand<wmtcmd_render_useresource>(*this, WMTRenderCommandUseResource);
   use.resource = tessellation_templates_;
   use.usage = WMTResourceUsageRead;
   use.stages = WMTRenderStages(WMTRenderStageObject | WMTRenderStageMesh);
   for (auto type : {WMTRenderCommandSetObjectBuffer, WMTRenderCommandSetMeshBuffer}) {
-    auto &cmd = encodeRenderCommand<wmtcmd_render_setbuffer>();
-    cmd.type = type;
+    auto &cmd = RecordCommand<wmtcmd_render_setbuffer>(*this, type);
     cmd.buffer = tessellation_templates_;
     cmd.offset = 0;
     cmd.index = SM50_BINDING_INDEX_TESSELLATION_TEMPLATES;
@@ -570,8 +568,7 @@ ArgumentEncodingContext::copyBufferRenderTarget(const Rc<Texture> &texture, bool
                                 load ? ResourceAccess::Read : ResourceAccess::Write);
   auto image = access(texture, 0, 0, load ? ResourceAccess::Write : ResourceAccess::Read);
   if (load) {
-    auto &cmd = encodeBlitCommand<wmtcmd_blit_copy_from_buffer_to_texture>();
-    cmd.type = WMTBlitCommandCopyFromBufferToTexture;
+    auto &cmd = RecordCommand<wmtcmd_blit_copy_from_buffer_to_texture>(*this, WMTBlitCommandCopyFromBufferToTexture);
     cmd.options = WMTBlitOptionNone;
     cmd.src = buffer->buffer();
     cmd.src_offset = offset + texture->render_buffer_offset;
@@ -582,8 +579,7 @@ ArgumentEncodingContext::copyBufferRenderTarget(const Rc<Texture> &texture, bool
     cmd.slice = cmd.level = 0;
     cmd.origin = {};
   } else {
-    auto &cmd = encodeBlitCommand<wmtcmd_blit_copy_from_texture_to_buffer>();
-    cmd.type = WMTBlitCommandCopyFromTextureToBuffer;
+    auto &cmd = RecordCommand<wmtcmd_blit_copy_from_texture_to_buffer>(*this, WMTBlitCommandCopyFromTextureToBuffer);
     cmd.options = WMTBlitOptionNone;
     cmd.src = image;
     cmd.slice = cmd.level = 0;
@@ -985,10 +981,9 @@ void ArgumentEncodingContext::countPipelineStatistics(PipelineStatisticsDraw dra
   if (!gpu_counts) {
     std::memset(static_cast<char *>(allocation->mappedMemory(0)) + statistics_offset_, 0, sizeof(PipelineStatisticsResult));
     EncodePipelineStatisticsBinding(
-        [&]<typename T>() -> T & { return encodeRenderCommand<T>(); },
+        *this,
         [&](WMTRenderCommandType type, obj_handle_t buffer, uint64_t offset) {
-          auto &cmd = encodeRenderCommand<wmtcmd_render_setbuffer>();
-          cmd.type = type;
+          auto &cmd = RecordCommand<wmtcmd_render_setbuffer>(*this, type);
           cmd.buffer = buffer;
           cmd.offset = offset;
           cmd.index = SM50_BINDING_INDEX_PIPELINE_STATISTICS;
@@ -1011,7 +1006,7 @@ void ArgumentEncodingContext::countPipelineStatistics(PipelineStatisticsDraw dra
   memcpy(mapped, &draw, sizeof(draw));
   resolveRenderPassBarrier();
   EncodePipelineStatisticsDraw(
-      [&]<typename T>() -> T & { return encodeRenderCommand<T>(); }, lib.PipelineStatistics(),
+      *this, lib.PipelineStatistics(),
       currentRenderEncoder()->last_pso, buffer, offset, allocation->buffer(), statistics_offset_,
       draw.cut ? lib.PipelineStatistics(true) : WMT::RenderPipelineState{}, draw.threads
   );
@@ -1030,8 +1025,7 @@ ArgumentEncodingContext::bumpVisibilityResultOffset() {
   if (vro_state_.tryGetNextWriteOffset(counting, offset)) {
     if (pixels)
       pixel_segments_.push_back(offset);
-    auto &cmd = encodeRenderCommand<wmtcmd_render_setvisibilitymode>();
-    cmd.type = WMTRenderCommandSetVisibilityMode;
+    auto &cmd = RecordCommand<wmtcmd_render_setvisibilitymode>(*this, WMTRenderCommandSetVisibilityMode);
     if (~offset == 0) {
       cmd.mode = WMTVisibilityResultModeDisabled;
       cmd.offset = 0;
@@ -1070,8 +1064,7 @@ ArgumentEncodingContext::resolveComputePassBarrier() {
   assert(encoder_current->type == EncoderType::Compute);
   auto &barrier_state = encoder_current->barrier_state;
   if (barrier_state.barrierSet & ~intrapass_barrier_control_bits_) {
-    auto &cmd = encodeComputeCommand<wmtcmd_compute_memory_barrier>();
-    cmd.type = WMTComputeCommandMemoryBarrier;
+    auto &cmd = RecordCommand<wmtcmd_compute_memory_barrier>(*this, WMTComputeCommandMemoryBarrier);
     cmd.scope = WMTBarrierScopeBuffers | WMTBarrierScopeTextures;
     barrier_state.barrierSet = 0;
   }
@@ -1097,16 +1090,14 @@ ArgumentEncodingContext::resolveRenderPassBarrier() {
     barrier_state.barrierSet = 0;
   }
   if (barrier_state.barrierPreRasterSet & ~intrapass_barrier_control_bits_) {
-    auto &cmd = encodeRenderCommand<wmtcmd_render_memory_barrier>();
-    cmd.type = WMTRenderCommandMemoryBarrier;
+    auto &cmd = RecordCommand<wmtcmd_render_memory_barrier>(*this, WMTRenderCommandMemoryBarrier);
     cmd.scope = WMTBarrierScopeBuffers | WMTBarrierScopeTextures;
     cmd.stages_before = WMTRenderStagePreRaster;
     cmd.stages_after = WMTRenderStagePreRaster;
     barrier_state.barrierPreRasterSet = 0;
   }
   if (barrier_state.barrierFragmentAfterPreRasterSet & ~intrapass_barrier_control_bits_) {
-    auto &cmd = encodeRenderCommand<wmtcmd_render_memory_barrier>();
-    cmd.type = WMTRenderCommandMemoryBarrier;
+    auto &cmd = RecordCommand<wmtcmd_render_memory_barrier>(*this, WMTRenderCommandMemoryBarrier);
     cmd.scope = WMTBarrierScopeBuffers | WMTBarrierScopeTextures;
     cmd.stages_before = WMTRenderStageFragment;
     cmd.stages_after = WMTRenderStagePreRaster;
@@ -1253,54 +1244,8 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
     switch (current->type) {
     case EncoderType::Render: {
       auto data = static_cast<RenderEncoderData *>(current);
-      WMTRenderPassInfo render_pass_info;
-      WMT::InitializeRenderPassInfo(render_pass_info);
-      {
-        for (unsigned i = 0; i < std::size(render_pass_info.colors); i++) {
-          auto &color_data = data->colors[i];
-          if (!color_data.attachment)
-            continue;
-          auto &color_info = render_pass_info.colors[i];
-          color_info.texture = color_data.attachment.texture();
-          color_info.load_action = color_data.load_action;
-          color_info.store_action = color_data.store_action;
-          color_info.level = color_data.level;
-          color_info.slice = color_data.slice;
-          color_info.depth_plane = color_data.depth_plane;
-          color_info.clear_color = color_data.clear_color;
-          color_info.resolve_texture = color_data.resolve_attachment.texture();
-          color_info.resolve_level = color_data.resolve_level;
-          color_info.resolve_slice = color_data.resolve_slice;
-          color_info.resolve_depth_plane = color_data.resolve_depth_plane;
-        }
-        if (data->depth.attachment) {
-          auto &depth_info = render_pass_info.depth;
-          auto &depth_data = data->depth;
-          depth_info.texture = depth_data.attachment.texture();
-          depth_info.load_action = depth_data.load_action;
-          depth_info.store_action = depth_data.store_action;
-          depth_info.level = depth_data.level;
-          depth_info.slice = depth_data.slice;
-          depth_info.depth_plane = depth_data.depth_plane;
-          depth_info.clear_depth = depth_data.clear_depth;
-        }
-        if (data->stencil.attachment) {
-          auto &stencil_info = render_pass_info.stencil;
-          auto &stencil_data = data->stencil;
-          stencil_info.texture = stencil_data.attachment.texture();
-          stencil_info.load_action = stencil_data.load_action;
-          stencil_info.store_action = stencil_data.store_action;
-          stencil_info.level = stencil_data.level;
-          stencil_info.slice = stencil_data.slice;
-          stencil_info.depth_plane = stencil_data.depth_plane;
-          stencil_info.clear_stencil = stencil_data.clear_stencil;
-        }
-        render_pass_info.default_raster_sample_count = data->default_raster_sample_count;
-        render_pass_info.programmed_samples = data->center_samples;
-        render_pass_info.render_target_array_length = data->render_target_array_length;
-        render_pass_info.render_target_width = data->render_target_width;
-        render_pass_info.render_target_height = data->render_target_height;
-      }
+      auto render_pass_info = BuildRenderPassInfo(*data);
+      render_pass_info.programmed_samples = data->center_samples;
       if (data->use_visibility_result) {
         assert(readbacks.visibility);
         if (auto &window = readbacks.visibility->windows[data->visibility_result_window]; window.buffer) {
@@ -1622,13 +1567,7 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
     case EncoderType::Resolve: {
       auto data = static_cast<ResolveEncoderData *>(current);
       {
-        WMTRenderPassInfo info;
-        WMT::InitializeRenderPassInfo(info);
-        info.colors[0].texture = data->src.texture();
-        info.colors[0].load_action = WMTLoadActionLoad;
-        info.colors[0].store_action =
-            data->discards_src ? WMTStoreActionMultisampleResolve : WMTStoreActionStoreAndMultisampleResolve;
-        info.colors[0].resolve_texture = data->dst.texture();
+        auto info = BuildRenderPassInfo(*data);
 
         auto encoder = samples.sample_buffer ? cmdbuf.renderCommandEncoder(info, samples)
                                             : cmdbuf.renderCommandEncoder(info);
@@ -2184,241 +2123,36 @@ ArgumentEncodingContext::isResolveSignatureMatched(RenderEncoderData *render, Re
 
 template <>
 WMT::Reference<WMT::ComputePipelineState>
-SimpleCommandContext<ArgumentEncodingContext>::getComputePipeline(std::string name) {
+PassRecorder<ArgumentEncodingContext>::getComputePipeline(std::string name) {
   return ctx.lib.ComputePipeline(name);
 }
 
 template <>
 void
-SimpleCommandContext<ArgumentEncodingContext>::startComputePass() {
+PassRecorder<ArgumentEncodingContext>::startComputePass() {
   ctx.startComputePass(0);
 }
 
 template <>
 void
-SimpleCommandContext<ArgumentEncodingContext>::endPass() {
+PassRecorder<ArgumentEncodingContext>::endPass() {
   ctx.endPass();
 }
 
 template <>
 void
-SimpleCommandContext<ArgumentEncodingContext>::startBlitPass() {
+PassRecorder<ArgumentEncodingContext>::startBlitPass() {
   ctx.startBlitPass()->fence_wait.set(ctx.encoder_last->id);
 }
 
 template <>
 void
-SimpleCommandContext<ArgumentEncodingContext>::setComputeBuffer(
-    uint32_t index, WMT::Buffer buffer, uint64_t offset, WMTComputeCommandType type
-) {
-  ctx.encoder_current->fence_wait.set(ctx.encoder_last->id);
-  auto &cmd = ctx.encodeComputeCommand<wmtcmd_compute_setbuffer>();
-  cmd.type = type;
-  cmd.buffer = buffer;
-  cmd.offset = offset;
-  cmd.index = index;
-}
-
-template <>
-void
-SimpleCommandContext<ArgumentEncodingContext>::setComputePSO(WMT::ComputePipelineState pso, WMTSize tgsize) {
-  auto &setpso = ctx.encodeComputeCommand<wmtcmd_compute_setpso>();
-  setpso.type = WMTComputeCommandSetPSO;
-  setpso.pso = pso;
-  setpso.threadgroup_size = tgsize;
-}
-
-template <>
-void
-SimpleCommandContext<ArgumentEncodingContext>::dispatch(WMTSize size) {
-  auto &dispatch = ctx.encodeComputeCommand<wmtcmd_compute_dispatch>();
-  dispatch.type = WMTComputeCommandDispatchThreads;
-  dispatch.size = size;
-}
-
-template <>
-void
-SimpleCommandContext<ArgumentEncodingContext>::setComputeTexture(
-    uint32_t index, const Rc<Texture> &texture, uint64_t viewId, int flags
-) {
-  auto &dst_ = ctx.access(texture, viewId, flags);
-  auto &settex = ctx.encodeComputeCommand<wmtcmd_compute_settexture>();
-  settex.type = WMTComputeCommandSetTexture;
-  settex.texture = dst_.texture;
-  settex.index = index;
-}
-
-template <>
-void
-SimpleCommandContext<ArgumentEncodingContext>::setComputeTexelBuffer(
-    uint32_t index, const Rc<Buffer> &buffer, uint64_t viewId, int flags, uint64_t &first
-) {
-  auto [dst_, texel] = ctx.accessView(buffer, viewId, flags, first);
-  first = texel;
-  auto &settexbuf = ctx.encodeComputeCommand<wmtcmd_compute_settexture>();
-  settexbuf.type = WMTComputeCommandSetTexture;
-  settexbuf.texture = dst_.texture;
-  settexbuf.index = index;
-}
-
-template <>
-void
-SimpleCommandContext<ArgumentEncodingContext>::setComputeBuffer(
-    uint32_t index, const Rc<Buffer> &buffer, uint64_t offset, uint32_t length, int flags
-) {
-  auto [dst_, dst_sub_offset] = ctx.access(buffer, offset, length, flags);
-  auto &setbuf = ctx.encodeComputeCommand<wmtcmd_compute_setbuffer>();
-  setbuf.type = WMTComputeCommandSetBuffer;
-  setbuf.buffer = dst_->buffer();
-  setbuf.index = index;
-  setbuf.offset = 0; // the `offset` and `length` parameter of this function are just for (potential) hazard tracking,
-                     // which we don't need here
-}
-
-template <>
-void *
-SimpleCommandContext<ArgumentEncodingContext>::setComputeBytes(uint32_t index, uint32_t length) {
-  auto &setmeta = ctx.encodeComputeCommand<wmtcmd_compute_setbytes>();
-  setmeta.type = WMTComputeCommandSetBytes;
-  void *temp = ctx.AllocateCPUHeap(length, 16);
-  setmeta.bytes.set(temp);
-  setmeta.length = length;
-  setmeta.index = index;
-  return temp;
-}
-
-template <>
-void
-SimpleCommandContext<ArgumentEncodingContext>::startRenderPass() {
+PassRecorder<ArgumentEncodingContext>::startRenderPass() {
   auto render = ctx.startRenderPass(0, 0, 0, 0);
   render->render_target_width = 16384;
   render->render_target_height = 16384;
   render->render_target_array_length = 0;
   render->default_raster_sample_count = 1;
-}
-
-template <>
-void
-SimpleCommandContext<ArgumentEncodingContext>::setColorAttachment(
-    uint32_t index, const Rc<Texture> &texture, uint64_t viewId, uint32_t depth_plane
-) {
-  auto encoder = static_cast<RenderEncoderData *>(ctx.encoder_current);
-
-  encoder->colors[index].attachment =
-      ctx.access<PipelineStage::Pixel>(texture, viewId, ResourceAccess::Write | ResourceAccess::Attachment);
-  encoder->colors[index].depth_plane = depth_plane;
-  encoder->colors[index].load_action = WMTLoadActionLoad;
-  encoder->colors[index].store_action = WMTStoreActionStore;
-  encoder->render_target_count = std::max<uint32_t>(encoder->render_target_count, index + 1);
-  encoder->render_target_width = std::min<uint32_t>(encoder->render_target_width, texture->width(viewId));
-  encoder->render_target_height = std::min<uint32_t>(encoder->render_target_height, texture->height(viewId));
-  encoder->render_target_array_length = texture->textureType() == WMTTextureType3D
-                                            ? (texture->depth(viewId) - depth_plane)
-                                            : texture->arrayLength(viewId);
-  encoder->default_raster_sample_count = texture->sampleCount();
-}
-
-template <>
-void
-SimpleCommandContext<ArgumentEncodingContext>::setDepthStencilAttachment(
-    const Rc<Texture> &texture, uint64_t viewId, uint32_t dsv_flag
-) {
-  auto encoder = static_cast<RenderEncoderData *>(ctx.encoder_current);
-  if (dsv_flag & 1) {
-    encoder->depth.attachment =
-        ctx.access<PipelineStage::Pixel>(texture, viewId, ResourceAccess::Write | ResourceAccess::Attachment);
-    encoder->depth.load_action = WMTLoadActionLoad;
-    encoder->depth.store_action = WMTStoreActionStore;
-  }
-  if (dsv_flag & 2) {
-    encoder->stencil.attachment =
-        ctx.access<PipelineStage::Pixel>(texture, viewId, ResourceAccess::Write | ResourceAccess::Attachment);
-    encoder->stencil.load_action = WMTLoadActionLoad;
-    encoder->stencil.store_action = WMTStoreActionStore;
-  }
-  encoder->dsv_planar_flags = dsv_flag;
-  encoder->render_target_width = std::min<uint32_t>(encoder->render_target_width, texture->width(viewId));
-  encoder->render_target_height = std::min<uint32_t>(encoder->render_target_height, texture->height(viewId));
-  encoder->render_target_array_length = texture->arrayLength(viewId);
-  encoder->default_raster_sample_count = texture->sampleCount();
-}
-
-template <>
-void
-SimpleCommandContext<ArgumentEncodingContext>::setRenderPSO(WMT::RenderPipelineState pso) {
-  auto &cmd = ctx.encodeRenderCommand<wmtcmd_render_setpso>();
-  cmd.type = WMTRenderCommandSetPSO;
-  cmd.pso = pso;
-}
-
-template <>
-void
-SimpleCommandContext<ArgumentEncodingContext>::setViewport(WMTViewport viewport) {
-  auto &cmd = ctx.encodeRenderCommand<wmtcmd_render_setviewport>();
-  cmd.type = WMTRenderCommandSetViewport;
-  cmd.viewport = viewport;
-}
-
-template <>
-void
-SimpleCommandContext<ArgumentEncodingContext>::setDepthStencilState(WMT::DepthStencilState dsso) {
-  auto &cmd = ctx.encodeRenderCommand<wmtcmd_render_setdepthstencilstate>();
-  cmd.type = WMTRenderCommandSetDepthStencilState;
-  cmd.depth_stencil_state = dsso;
-}
-
-template <>
-void
-SimpleCommandContext<ArgumentEncodingContext>::setScissorRect(WMTScissorRect rect) {
-  auto &cmd = ctx.encodeRenderCommand<wmtcmd_render_setscissorrect>();
-  cmd.type = WMTRenderCommandSetScissorRect;
-  cmd.scissor_rect = rect;
-}
-
-template <>
-void
-SimpleCommandContext<ArgumentEncodingContext>::setStencilReference(uint8_t stencil_ref) {
-  auto &cmd = ctx.encodeRenderCommand<wmtcmd_render_setstencilref>();
-  cmd.type = WMTRenderCommandSetStencilRef;
-  cmd.stencil_ref = cmd.back_stencil_ref = stencil_ref;
-}
-
-template <>
-void
-SimpleCommandContext<ArgumentEncodingContext>::setFragmentTexture(
-    uint32_t index, const Rc<Texture> &texture, uint64_t viewId
-) {
-  auto &settex = ctx.encodeRenderCommand<wmtcmd_render_settexture>();
-  settex.type = WMTRenderCommandSetFragmentTexture;
-  settex.texture = ctx.access<PipelineStage::Pixel>(texture, viewId, ResourceAccess::Read).texture;
-  settex.index = index;
-}
-
-template <>
-void *
-SimpleCommandContext<ArgumentEncodingContext>::setFragmentBytes(uint32_t index, uint32_t length) {
-  auto &setmeta = ctx.encodeRenderCommand<wmtcmd_render_setbytes>();
-  setmeta.type = WMTRenderCommandSetFragmentBytes;
-  void *temp = ctx.AllocateCPUHeap(length, 16);
-  setmeta.bytes.set(temp);
-  setmeta.length = length;
-  setmeta.index = index;
-  return temp;
-}
-
-template <>
-void
-SimpleCommandContext<ArgumentEncodingContext>::draw(
-    WMTPrimitiveType primitive, uint32_t vertex_start, uint32_t vertex_count, int32_t base_instance,
-    uint32_t instance_count
-) {
-  auto &draw = ctx.encodeRenderCommand<wmtcmd_render_draw>();
-  draw.type = WMTRenderCommandDraw;
-  draw.primitive_type = primitive;
-  draw.vertex_start = vertex_start;
-  draw.vertex_count = vertex_count;
-  draw.base_instance = base_instance;
-  draw.instance_count = instance_count;
 }
 
 void
@@ -2447,7 +2181,7 @@ ArgumentEncodingContext::countComputePipelineStatistics(
   statistics_offset_ += sizeof(PipelineStatisticsDispatch);
   if (!arguments)
     return;
-  SimpleCommandContext<ArgumentEncodingContext> ctx{*this};
+  PassRecorder<ArgumentEncodingContext> ctx{*this};
   if (!dispatch_statistics_pso_)
     dispatch_statistics_pso_ = ctx.getComputePipeline("pipeline_statistics_dispatch");
   if (!dispatch_statistics_pso_)
@@ -2457,8 +2191,7 @@ ArgumentEncodingContext::countComputePipelineStatistics(
   ctx.setComputeBuffer(kCustomBufferArgumentIndex1, arguments, arguments_offset);
   ctx.dispatch({1, 1, 1});
   // the arguments may be overwritten by the application dispatch (D3D11.3 20.4.7).
-  auto &barrier = encodeComputeCommand<wmtcmd_compute_memory_barrier>();
-  barrier.type = WMTComputeCommandMemoryBarrier;
+  auto &barrier = RecordCommand<wmtcmd_compute_memory_barrier>(*this, WMTComputeCommandMemoryBarrier);
   barrier.scope = WMTBarrierScopeBuffers;
   ctx.setComputePSO(encoder->last_pso, size);
 }

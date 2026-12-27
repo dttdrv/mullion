@@ -405,8 +405,7 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
     bool enabled = min != 0 || max != 1;
     if (!enabled && !pass->depth_bounds)
       return;
-    auto &cmd = allocator_->EncodeRenderCommand<wmtcmd_render_setdepthtestbounds>();
-    cmd.type = WMTRenderCommandSetDepthTestBounds;
+    auto &cmd = RecordCommand<wmtcmd_render_setdepthtestbounds>(*allocator_.ptr(), WMTRenderCommandSetDepthTestBounds);
     cmd.min = min;
     cmd.max = max;
     pass->depth_bounds = enabled;
@@ -547,8 +546,6 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
       slots_[At(resource)] = {resource, subresource, state, serial, epoch_};
     }
   } named_;
-  // the textures the list resolved into: a pass after that may sample one (Resolve)
-  std::vector<const Texture *> resolved_;
   // ResourceBarrier calls so far, how many there had been when the last render pass began, and at the last barrier that
   // named no resource
   uint64_t barrier_serial_ = 0, render_serial_ = 0, unnamed_serial_ = 0;
@@ -702,7 +699,7 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
       draw_statistics_.push_back(slot.address | !pso_graphics_->clips);
       // through EncodeBuffer, so a draw after the first moves the offset alone
       EncodePipelineStatisticsBinding(
-          [&]<typename T>() -> T & { return allocator_->EncodeRenderCommand<T>(); },
+          *allocator_.ptr(),
           [&](WMTRenderCommandType type, obj_handle_t buffer, uint64_t offset) {
             EncodeBuffer(type, offset, SM50_BINDING_INDEX_PIPELINE_STATISTICS, buffer);
           },
@@ -720,7 +717,7 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
       if (allocator_->records_)
         allocator_->RecordGPUHeap(mapped, sizeof(draw), "statistics draw");
       memcpy(mapped, &draw, sizeof(draw));
-      EncodePipelineStatisticsDraw([&]<typename T>() -> T & { return allocator_->EncodeRenderCommand<T>(); },
+      EncodePipelineStatisticsDraw(*allocator_.ptr(),
                                    device_->GetLib().PipelineStatistics(), Pipeline(), allocator_->gpu_heap_buffer_,
                                    offset, allocator_->gpu_heap_buffer_, result_offset,
                                    draw.threads ? device_->GetLib().PipelineStatistics(true) : WMT::RenderPipelineState{},
@@ -758,10 +755,10 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
     auto render = CurrentRenderPass();
     if (!render || (active_queries_.empty() && !render->visibility_buffer))
       return;
-    auto &cmd = render->cmd_tail->type == WMTRenderCommandSetVisibilityMode
-                    ? *reinterpret_cast<wmtcmd_render_setvisibilitymode *>(render->cmd_tail)
-                    : allocator_->EncodeRenderCommand<wmtcmd_render_setvisibilitymode>();
-    cmd.type = WMTRenderCommandSetVisibilityMode;
+    auto &cmd =
+        render->cmd_tail->type == WMTRenderCommandSetVisibilityMode
+            ? *reinterpret_cast<wmtcmd_render_setvisibilitymode *>(render->cmd_tail)
+            : RecordCommand<wmtcmd_render_setvisibilitymode>(*allocator_.ptr(), WMTRenderCommandSetVisibilityMode);
     cmd.mode = WMTVisibilityResultModeDisabled;
     cmd.offset = 0;
     if (active_queries_.empty())
@@ -887,8 +884,7 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
       return;
     StartComputePass();
     auto bind = [&](uint8_t index, obj_handle_t buffer, uint64_t offset) {
-      auto &cmd = allocator_->EncodeComputeCommand<wmtcmd_compute_setbuffer>();
-      cmd.type = WMTComputeCommandSetBuffer;
+      auto &cmd = RecordCommand<wmtcmd_compute_setbuffer>(*allocator_.ptr(), WMTComputeCommandSetBuffer);
       cmd.buffer = buffer;
       cmd.offset = offset;
       cmd.index = index;
@@ -916,8 +912,7 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
           return a.first == b.first && a.second.query == b.second.query;
         }).base();
       }
-      auto &pipeline = allocator_->EncodeComputeCommand<wmtcmd_compute_setpso>();
-      pipeline.type = WMTComputeCommandSetPSO;
+      auto &pipeline = RecordCommand<wmtcmd_compute_setpso>(*allocator_.ptr(), WMTComputeCommandSetPSO);
       pipeline.pso = pso;
       pipeline.threadgroup_size = {threads, 1, 1};
       while (first != sums.end()) {
@@ -931,8 +926,7 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
           allocator_->RecordGPUHeap(mapped, length, kind);
         bind(0, allocator_->gpu_heap_buffer_, offset);
         bind(2, first->first, 0);
-        auto &cmd = allocator_->EncodeComputeCommand<wmtcmd_compute_dispatch>();
-        cmd.type = WMTComputeCommandDispatch;
+        auto &cmd = RecordCommand<wmtcmd_compute_dispatch>(*allocator_.ptr(), WMTComputeCommandDispatch);
         cmd.size = {uint32_t(last - first), 1, 1};
         first = last;
       }
@@ -941,8 +935,7 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
     if (!occlusion_sums_.empty()) {
       upload(1, visibility_slots_, "occlusion slots");
       for (auto &run : visibility_runs_) {
-        auto &cmd = allocator_->EncodeComputeCommand<wmtcmd_compute_useresource>();
-        cmd.type = WMTComputeCommandUseResource;
+        auto &cmd = RecordCommand<wmtcmd_compute_useresource>(*allocator_.ptr(), WMTComputeCommandUseResource);
         cmd.usage = WMTResourceUsageRead;
         cmd.resource = run.buffer;
       }
@@ -972,8 +965,7 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
       return;
     PreBlit();
     for (auto &run : visibility_runs_) {
-      auto &fill = allocator_->EncodeBlitCommand<wmtcmd_blit_fillbuffer>();
-      fill.type = WMTBlitCommandFillBuffer;
+      auto &fill = RecordCommand<wmtcmd_blit_fillbuffer>(*allocator_.ptr(), WMTBlitCommandFillBuffer);
       fill.buffer = run.buffer;
       fill.offset = run.begin;
       fill.length = run.end - run.begin;
@@ -1090,7 +1082,6 @@ public:
     order_serial_ = 0;
     overlap_targets_.clear();
     named_.clear();
-    resolved_.clear();
     hoisted_ = nullptr;
     hoisted_for_ = nullptr;
     structure_run_ = {};
@@ -1285,16 +1276,13 @@ public:
         allocator_->DepthBoundsSamples(uint64_t(dsv.Width) * dsv.Height);
     if (!depth_bounds_samples_)
       return false;
-    auto &pso = allocator_->EncodeComputeCommand<wmtcmd_compute_setpso>();
-    pso.type = WMTComputeCommandSetPSO;
+    auto &pso = RecordCommand<wmtcmd_compute_setpso>(*allocator_.ptr(), WMTComputeCommandSetPSO);
     pso.pso = device_->depth_bounds_samples[kind];
     pso.threadgroup_size = {8, 8, 1};
-    auto &texture = allocator_->EncodeComputeCommand<wmtcmd_compute_settexture>();
-    texture.type = WMTComputeCommandSetTexture;
+    auto &texture = RecordCommand<wmtcmd_compute_settexture>(*allocator_.ptr(), WMTComputeCommandSetTexture);
     texture.texture = depth.handle;
     texture.index = 0;
-    auto &samples = allocator_->EncodeComputeCommand<wmtcmd_compute_setbuffer>();
-    samples.type = WMTComputeCommandSetBuffer;
+    auto &samples = RecordCommand<wmtcmd_compute_setbuffer>(*allocator_.ptr(), WMTComputeCommandSetBuffer);
     samples.buffer = depth_bounds_samples_;
     samples.offset = 0;
     samples.index = 1;
@@ -1305,13 +1293,11 @@ public:
       uint32_t pad;
     } bounds{{std::clamp(depth_bounds_[0], 0.0f, 1.0f), std::clamp(depth_bounds_[1], 0.0f, 1.0f)}, dsv.Width, 0};
     static_assert(sizeof(bounds) == 16);
-    auto &bytes = allocator_->EncodeComputeCommand<wmtcmd_compute_setbytes>();
-    bytes.type = WMTComputeCommandSetBytes;
+    auto &bytes = RecordCommand<wmtcmd_compute_setbytes>(*allocator_.ptr(), WMTComputeCommandSetBytes);
     bytes.bytes.set(memcpy(allocator_->AllocateCPUHeap(sizeof(bounds), 16), &bounds, sizeof(bounds)));
     bytes.length = sizeof(bounds);
     bytes.index = 0;
-    auto &dispatch = allocator_->EncodeComputeCommand<wmtcmd_compute_dispatch>();
-    dispatch.type = WMTComputeCommandDispatchThreads;
+    auto &dispatch = RecordCommand<wmtcmd_compute_dispatch>(*allocator_.ptr(), WMTComputeCommandDispatchThreads);
     dispatch.size = {dsv.Width, dsv.Height, 1};
     return true;
   }
@@ -1337,8 +1323,9 @@ public:
     std::tie(shading_rate_bytes_, shading_rate_offset_) = allocator_->AllocateTempBuffer(bytes, 16, &shading_rate_address_);
     if (!shading_rate_bytes_)
       return false;
-    auto &copy = allocator_->EncodeBlitCommand<wmtcmd_blit_copy_from_texture_to_buffer>();
-    copy.type = WMTBlitCommandCopyFromTextureToScratch;
+    auto &copy = RecordCommand<wmtcmd_blit_copy_from_texture_to_buffer>(
+        *allocator_.ptr(), WMTBlitCommandCopyFromTextureToScratch
+    );
     copy.options = WMTBlitOptionNone;
     copy.src = shading_rate_image_->texture->current()->texture();
     copy.slice = 0;
@@ -1662,8 +1649,7 @@ public:
       return false;
     BindViewportsAndScissors();
     if (dirty_state_.test(DirtyState::BlendFactor)) {
-      auto &cmd = allocator_->EncodeRenderCommand<wmtcmd_render_setblendcolor>();
-      cmd.type = WMTRenderCommandSetBlendFactor;
+      auto &cmd = RecordCommand<wmtcmd_render_setblendcolor>(*allocator_.ptr(), WMTRenderCommandSetBlendFactor);
       cmd.red = blend_factor_[0];
       cmd.green = blend_factor_[1];
       cmd.blue = blend_factor_[2];
@@ -1672,8 +1658,7 @@ public:
     }
 
     if (dirty_state_.test(DirtyState::StencilRef)) {
-      auto &cmd = allocator_->EncodeRenderCommand<wmtcmd_render_setstencilref>();
-      cmd.type = WMTRenderCommandSetStencilRef;
+      auto &cmd = RecordCommand<wmtcmd_render_setstencilref>(*allocator_.ptr(), WMTRenderCommandSetStencilRef);
       cmd.stencil_ref = stencil_ref_;
       cmd.back_stencil_ref = back_stencil_ref_;
       dirty_state_.clr(DirtyState::StencilRef);
@@ -1806,8 +1791,8 @@ public:
           dsv_readonly
       );
       if (dsso.handle != pass_dsso_) {
-        auto &cmd_setdsso = allocator_->EncodeRenderCommand<wmtcmd_render_setdepthstencilstate>();
-        cmd_setdsso.type = WMTRenderCommandSetDepthStencilState;
+        auto &cmd_setdsso =
+            RecordCommand<wmtcmd_render_setdepthstencilstate>(*allocator_.ptr(), WMTRenderCommandSetDepthStencilState);
         cmd_setdsso.depth_stencil_state = dsso;
         pass_dsso_ = dsso.handle;
       }
@@ -1826,8 +1811,7 @@ public:
           recording_error_ = E_FAIL;
         return false;
       }
-      auto &cmd_setpso = allocator_->EncodeRenderCommand<wmtcmd_render_setpso>();
-      cmd_setpso.type = WMTRenderCommandSetPSO;
+      auto &cmd_setpso = RecordCommand<wmtcmd_render_setpso>(*allocator_.ptr(), WMTRenderCommandSetPSO);
       if (pipeline) {
         cmd_setpso.pso = *pipeline;
         if (named)
@@ -1851,8 +1835,8 @@ public:
           pso_graphics_->winding,
       };
       if (!pass_rasterizer_set_ || memcmp(&pass_rasterizer_, &rs, sizeof(rs)) != 0) {
-        auto &cmd_setrs = allocator_->EncodeRenderCommand<wmtcmd_render_setrasterizerstate>();
-        cmd_setrs.type = WMTRenderCommandSetRasterizerState;
+        auto &cmd_setrs =
+            RecordCommand<wmtcmd_render_setrasterizerstate>(*allocator_.ptr(), WMTRenderCommandSetRasterizerState);
         cmd_setrs.cull_mode = rs.cull_mode;
         cmd_setrs.depth_clip_mode = rs.depth_clip_mode;
         cmd_setrs.fill_mode = rs.fill_mode;
@@ -1945,8 +1929,7 @@ public:
                                double(viewport.MaxDepth) + metal_depth_bias_.offset};
         }
         vp_transform = EnlargeViewports({metal_viewport, count}, D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION);
-        auto &cmd = allocator_->EncodeRenderCommand<wmtcmd_render_setviewports>();
-        cmd.type = WMTRenderCommandSetViewports;
+        auto &cmd = RecordCommand<wmtcmd_render_setviewports>(*allocator_.ptr(), WMTRenderCommandSetViewports);
         cmd.viewports.set(metal_viewport);
         cmd.viewport_count = count;
         pass->viewports += count;
@@ -1985,8 +1968,7 @@ public:
           metal_scissors[i] = {};
         }
       }
-      auto &cmd = allocator_->EncodeRenderCommand<wmtcmd_render_setscissorrects>();
-      cmd.type = WMTRenderCommandSetScissorRects;
+      auto &cmd = RecordCommand<wmtcmd_render_setscissorrects>(*allocator_.ptr(), WMTRenderCommandSetScissorRects);
       cmd.scissor_rects.set(metal_scissors);
       // Metal takes as many scissors as it has viewports, or one, and it has one viewport until some are set
       cmd.rect_count = num_viewports ? count : 1;
@@ -2030,8 +2012,10 @@ public:
       fragment_bindings_.count = SM50_BINDING_INDEX_SHADING_RATE_IMAGE + 1;
       EncodeBuffer(WMTRenderCommandSetFragmentBuffer, offset + offsetof(FragmentInputs, rate),
                    SM50_BINDING_INDEX_SHADING_RATE);
-      auto &buffer = allocator_->EncodeRenderCommand<wmtcmd_render_setbuffer>();
-      buffer.type = shading_rate_image_ ? WMTRenderCommandSetFragmentScratch : WMTRenderCommandSetFragmentBuffer;
+      auto &buffer = RecordCommand<wmtcmd_render_setbuffer>(
+          *allocator_.ptr(),
+          shading_rate_image_ ? WMTRenderCommandSetFragmentScratch : WMTRenderCommandSetFragmentBuffer
+      );
       buffer.buffer = shading_rate_image_ ? shading_rate_bytes_.handle : device_->GetNullBufferHandle();
       buffer.offset = shading_rate_image_ ? shading_rate_offset_ : 0;
       buffer.index = SM50_BINDING_INDEX_SHADING_RATE_IMAGE;
@@ -2081,8 +2065,7 @@ public:
       buffer_bound = buffer;
       offset_bound = Offset;
     }
-    auto &cmd = allocator_->EncodeRenderCommand<wmtcmd_render_setbuffer>();
-    cmd.type = Type;
+    auto &cmd = RecordCommand<wmtcmd_render_setbuffer>(*allocator_.ptr(), Type);
     cmd.buffer = buffer;
     cmd.offset = Offset;
     cmd.index = Index;
@@ -2149,8 +2132,9 @@ public:
           SM50_BINDING_INDEX_PATCH_SIZE
       );
       EncodeBuffer(WMTRenderCommandSetObjectBuffer, Offset + sizeof(TessellationInputs), SM50_BINDING_INDEX_DRAW_ARGUMENTS);
-      auto &cmd = allocator_->EncodeRenderCommand<wmtcmd_render_mullion_tessellation_mesh_draw>();
-      cmd.type = WMTRenderCommandMullionTessellationMeshDraw;
+      auto &cmd = RecordCommand<wmtcmd_render_mullion_tessellation_mesh_draw>(
+          *allocator_.ptr(), WMTRenderCommandMullionTessellationMeshDraw
+      );
       cmd.draw_arguments_offset = Offset + sizeof(TessellationInputs);
       cmd.instance_count = Instances;
       cmd.threads_per_patch = pso_graphics_->threads_per_patch;
@@ -2204,8 +2188,8 @@ public:
       allocator_->RecordGPUHeap(Targets, sizeof(targets), "stream output targets");
     memcpy(Targets, &targets, sizeof(targets));
     StreamOut(TargetsOffset, ScratchOffset, draw, [&] {
-      auto &cmd = allocator_->EncodeRenderCommand<wmtcmd_render_draw>();
-      cmd = {WMTRenderCommandDraw};
+      auto &cmd = RecordCommand<wmtcmd_render_draw>(*allocator_.ptr(), WMTRenderCommandDraw);
+      cmd.vertex_start = cmd.base_instance = 0;
       cmd.primitive_type = WMTPrimitiveTypePoint;
       cmd.vertex_count = SM50StreamOutputTessellationZeroed(object_groups, pso_graphics_->so_workloads) / sizeof(uint32_t);
       cmd.instance_count = 1;
@@ -2429,8 +2413,9 @@ public:
     EncodeBuffer(stage, Offset, SM50_BINDING_INDEX_INDEX_BUFFER);
     EncodeBuffer(stage, Offset + sizeof(View), SM50_BINDING_INDEX_DRAW_ARGUMENTS);
     auto draw = [&] {
-      auto &cmd = allocator_->EncodeRenderCommand<wmtcmd_render_mullion_geometry_draw>();
-      cmd.type = mesh_only ? WMTRenderCommandMullionMeshDraw : WMTRenderCommandMullionGeometryDraw;
+      auto &cmd = RecordCommand<wmtcmd_render_mullion_geometry_draw>(
+          *allocator_.ptr(), mesh_only ? WMTRenderCommandMullionMeshDraw : WMTRenderCommandMullionGeometryDraw
+      );
       cmd.draw_arguments_offset = Offset + sizeof(View);
       cmd.warp_count = warps;
       cmd.instance_count = dispatch_instances;
@@ -2460,8 +2445,8 @@ public:
       allocator_->RecordGPUHeap(Targets, sizeof(targets), "stream output targets");
     memcpy(Targets, &targets, sizeof(targets));
     StreamOut(TargetsOffset, ScratchOffset, draw, [&] {
-      auto &cmd = allocator_->EncodeRenderCommand<wmtcmd_render_draw>();
-      cmd = {WMTRenderCommandDraw};
+      auto &cmd = RecordCommand<wmtcmd_render_draw>(*allocator_.ptr(), WMTRenderCommandDraw);
+      cmd.vertex_start = cmd.base_instance = 0;
       cmd.primitive_type = WMTPrimitiveTypePoint;
       cmd.vertex_count = SM50StreamOutputZeroed(groups) / sizeof(uint32_t);
       cmd.instance_count = 1;
@@ -2502,21 +2487,19 @@ public:
     EncodeBuffer(WMTRenderCommandSetMeshBuffer, TargetsOffset, SM50_BINDING_INDEX_STREAM_OUTPUT0);
     EncodeBuffer(WMTRenderCommandSetVertexBuffer, single ? TargetsOffset : ScratchOffset, kCustomBufferArgumentIndex0);
     auto set_pso = [&](WMT::RenderPipelineState pso) {
-      auto &cmd = allocator_->EncodeRenderCommand<wmtcmd_render_setpso>();
-      cmd.type = WMTRenderCommandSetPSO;
+      auto &cmd = RecordCommand<wmtcmd_render_setpso>(*allocator_.ptr(), WMTRenderCommandSetPSO);
       cmd.pso = pso;
     };
     auto barrier = [&](WMTRenderStages after, WMTRenderStages before) {
-      auto &cmd = allocator_->EncodeRenderCommand<wmtcmd_render_memory_barrier>();
-      cmd.type = WMTRenderCommandMemoryBarrier;
+      auto &cmd = RecordCommand<wmtcmd_render_memory_barrier>(*allocator_.ptr(), WMTRenderCommandMemoryBarrier);
       cmd.scope = WMTBarrierScopeBuffers;
       cmd.stages_after = after;
       cmd.stages_before = before;
     };
     if (single) {
       set_pso(device_->GetLib().StreamOutputSnapshot());
-      auto &cmd = allocator_->EncodeRenderCommand<wmtcmd_render_draw>();
-      cmd = {WMTRenderCommandDraw};
+      auto &cmd = RecordCommand<wmtcmd_render_draw>(*allocator_.ptr(), WMTRenderCommandDraw);
+      cmd.vertex_start = cmd.base_instance = 0;
       cmd.primitive_type = WMTPrimitiveTypePoint;
       cmd.vertex_count = std::size(so_views_);
       cmd.instance_count = 1;
@@ -2575,8 +2558,7 @@ public:
       auto offset = PredicateArguments(
           D3D12_DRAW_ARGUMENTS{VertexCountPerInstance, InstanceCount, StartVertexLocation, StartInstanceLocation}
       );
-      auto &cmd = allocator_->EncodeRenderCommand<wmtcmd_render_draw_indirect>();
-      cmd.type = WMTRenderCommandDrawIndirect;
+      auto &cmd = RecordCommand<wmtcmd_render_draw_indirect>(*allocator_.ptr(), WMTRenderCommandDrawIndirect);
       cmd.primitive_type = primitive_type;
       cmd.indirect_args_buffer = allocator_->gpu_heap_buffer_;
       cmd.indirect_args_offset = offset;
@@ -2638,8 +2620,8 @@ public:
         auto offset = PredicateArguments(
             D3D12_DRAW_INDEXED_ARGUMENTS{count, InstanceCount, start, BaseVertexLocation, StartInstanceLocation}
         );
-        auto &cmd = allocator_->EncodeRenderCommand<wmtcmd_render_draw_indexed_indirect>();
-        cmd.type = WMTRenderCommandDrawIndexedIndirect;
+        auto &cmd =
+            RecordCommand<wmtcmd_render_draw_indexed_indirect>(*allocator_.ptr(), WMTRenderCommandDrawIndexedIndirect);
         cmd.primitive_type = primitive_type;
         cmd.index_type = index_type;
         cmd.index_buffer = indices;
@@ -2649,8 +2631,7 @@ public:
         cmd.indirect_args_offset = offset;
         return;
       }
-      auto &cmd_draw = allocator_->EncodeRenderCommand<wmtcmd_render_draw_indexed>();
-      cmd_draw.type = WMTRenderCommandDrawIndexed;
+      auto &cmd_draw = RecordCommand<wmtcmd_render_draw_indexed>(*allocator_.ptr(), WMTRenderCommandDrawIndexed);
       cmd_draw.primitive_type = primitive_type;
       cmd_draw.index_type = index_type;
       cmd_draw.index_count = count;
@@ -2748,13 +2729,12 @@ public:
       if (icb)
         BindComputeRootArguments(SkipResourceBinding);
       auto binding = icb ? allocator_->EncodeIndirectComputeCommand(*icb, pso_compute_.ptr())
-                         : &allocator_->EncodeComputeCommand<wmtcmd_compute_setpso>();
+                         : &RecordCommand<wmtcmd_compute_setpso>(*allocator_.ptr(), WMTComputeCommandSetPSO);
       if (!binding) {
         if (SUCCEEDED(recording_error_))
           recording_error_ = E_OUTOFMEMORY;
         return false;
       }
-      binding->type = WMTComputeCommandSetPSO;
       if (!pending)
         binding->pso = pso_compute_->pso;
       else if (!RecordPendingPipeline({pso_compute_, &binding->pso}))
@@ -2779,13 +2759,12 @@ public:
         auto offset = EncodeRootArgument(rootsig_compute_.ptr(), rootarg_compute_staging_, compute_uploads_);
         auto buffer = obj_handle_t(allocator_->gpu_heap_buffer_);
         if (buffer == compute_root_buf_) {
-          auto &cmd_argbuf = allocator_->EncodeComputeCommand<wmtcmd_compute_setbufferoffset>();
-          cmd_argbuf.type = WMTComputeCommandSetBufferOffset;
+          auto &cmd_argbuf =
+              RecordCommand<wmtcmd_compute_setbufferoffset>(*allocator_.ptr(), WMTComputeCommandSetBufferOffset);
           cmd_argbuf.offset = offset;
           cmd_argbuf.index = SM50_BINDING_INDEX_ROOT_ARGUMENTS;
         } else {
-          auto &cmd_argbuf = allocator_->EncodeComputeCommand<wmtcmd_compute_setbuffer>();
-          cmd_argbuf.type = WMTComputeCommandSetBuffer;
+          auto &cmd_argbuf = RecordCommand<wmtcmd_compute_setbuffer>(*allocator_.ptr(), WMTComputeCommandSetBuffer);
           cmd_argbuf.buffer = buffer;
           cmd_argbuf.offset = offset;
           cmd_argbuf.index = SM50_BINDING_INDEX_ROOT_ARGUMENTS;
@@ -2798,8 +2777,7 @@ public:
     if (dirty_state_.test(DirtyState::ComputeRootSignature) && !SkipResourceBinding) {
       if (rootsig_compute_ && !rootsig_compute_->EncodedStaticSamplers.empty()) {
         auto Offset = EncodeStaticSamplers(rootsig_compute_.ptr(), compute_uploads_);
-        auto &cmd_argbuf = allocator_->EncodeComputeCommand<wmtcmd_compute_setbuffer>();
-        cmd_argbuf.type = WMTComputeCommandSetBuffer;
+        auto &cmd_argbuf = RecordCommand<wmtcmd_compute_setbuffer>(*allocator_.ptr(), WMTComputeCommandSetBuffer);
         cmd_argbuf.buffer = allocator_->gpu_heap_buffer_;
         cmd_argbuf.offset = Offset;
         cmd_argbuf.index = SM50_BINDING_INDEX_STATIC_SAMPLERS;
@@ -2841,14 +2819,12 @@ public:
 
     if (predication_region_) {
       auto offset = PredicateArguments(D3D12_DISPATCH_ARGUMENTS{X, Y, Z});
-      auto &cmd = allocator_->EncodeComputeCommand<wmtcmd_compute_dispatch_indirect>();
-      cmd.type = WMTComputeCommandDispatchIndirect;
+      auto &cmd = RecordCommand<wmtcmd_compute_dispatch_indirect>(*allocator_.ptr(), WMTComputeCommandDispatchIndirect);
       cmd.indirect_args_buffer = allocator_->gpu_heap_buffer_;
       cmd.indirect_args_offset = offset;
       return;
     }
-    auto &cmd_dispatch = allocator_->EncodeComputeCommand<wmtcmd_compute_dispatch>();
-    cmd_dispatch.type = WMTComputeCommandDispatch;
+    auto &cmd_dispatch = RecordCommand<wmtcmd_compute_dispatch>(*allocator_.ptr(), WMTComputeCommandDispatch);
     cmd_dispatch.size = {X, Y, Z};
     Isolate(X, Y, Z);
   };
@@ -3085,8 +3061,8 @@ public:
       last->copy_length += ByteCount;
       return;
     }
-    auto &cmd_cp = allocator_->EncodeBlitCommand<wmtcmd_blit_copy_from_buffer_to_buffer>();
-    cmd_cp.type = WMTBlitCommandCopyFromBufferToBuffer;
+    auto &cmd_cp =
+        RecordCommand<wmtcmd_blit_copy_from_buffer_to_buffer>(*allocator_.ptr(), WMTBlitCommandCopyFromBufferToBuffer);
     cmd_cp.src = src;
     cmd_cp.dst = dst;
     cmd_cp.src_offset = SrcOffset;
@@ -3109,8 +3085,9 @@ public:
                  !DepthStencilPlanarFlags(src->pixelFormat()) && !DepthStencilPlanarFlags(dst->pixelFormat()) &&
                  (Forget_sRGB(src->pixelFormat()) == Forget_sRGB(dst->pixelFormat()) ||
                   (src->usage() & WMTTextureUsagePixelFormatView)))) {
-      auto &cmd = allocator_->EncodeBlitCommand<wmtcmd_blit_copy_from_texture_to_texture>();
-      cmd.type = WMTBlitCommandCopyFromTextureToTexture;
+      auto &cmd = RecordCommand<wmtcmd_blit_copy_from_texture_to_texture>(
+          *allocator_.ptr(), WMTBlitCommandCopyFromTextureToTexture
+      );
       cmd.src = same ? src->current()->texture()
                      : src->view(src->checkViewUseFormat(src->fullView, dst->pixelFormat())).texture;
       cmd.src_level = src_level;
@@ -3131,8 +3108,9 @@ public:
                    bytes_per_image = bytes_per_row * high;
     auto [buffer, offset] = allocator_->AllocateTempBuffer(bytes_per_image * size.depth, 256);
 
-    auto &out = allocator_->EncodeBlitCommand<wmtcmd_blit_copy_from_texture_to_buffer>();
-    out.type = WMTBlitCommandCopyFromTextureToScratch;
+    auto &out = RecordCommand<wmtcmd_blit_copy_from_texture_to_buffer>(
+        *allocator_.ptr(), WMTBlitCommandCopyFromTextureToScratch
+    );
     out.options = WMTBlitOptionNone;
     out.src = src->current()->texture();
     out.level = src_level;
@@ -3144,8 +3122,9 @@ public:
     out.bytes_per_row = bytes_per_row;
     out.bytes_per_image = bytes_per_image;
 
-    auto &in = allocator_->EncodeBlitCommand<wmtcmd_blit_copy_from_buffer_to_texture>();
-    in.type = WMTBlitCommandCopyFromScratchToTexture;
+    auto &in = RecordCommand<wmtcmd_blit_copy_from_buffer_to_texture>(
+        *allocator_.ptr(), WMTBlitCommandCopyFromScratchToTexture
+    );
     in.options = WMTBlitOptionNone;
     in.src = buffer;
     in.src_offset = offset;
@@ -3302,8 +3281,10 @@ public:
                                    pSrc->PlacedFootprint.Footprint.RowPitch, upload, upload_offset, row_pitch, size))
             return;
         }
-        auto &cmd_cp = allocator_->EncodeBlitCommand<wmtcmd_blit_copy_from_buffer_to_texture>();
-        cmd_cp.type = upload == source ? WMTBlitCommandCopyFromBufferToTexture : WMTBlitCommandCopyFromScratchToTexture;
+        auto &cmd_cp = RecordCommand<wmtcmd_blit_copy_from_buffer_to_texture>(
+            *allocator_.ptr(),
+            upload == source ? WMTBlitCommandCopyFromBufferToTexture : WMTBlitCommandCopyFromScratchToTexture
+        );
         cmd_cp.src = upload;
         cmd_cp.src_offset = upload_offset;
         cmd_cp.bytes_per_row = row_pitch;
@@ -3352,8 +3333,9 @@ public:
 
           auto [temp_buffer, temp_buffer_offset] = allocator_->AllocateTempBuffer(bytes_per_image, 256);
 
-          auto &cmd_to_tmp = allocator_->EncodeBlitCommand<wmtcmd_blit_copy_from_texture_to_buffer>();
-          cmd_to_tmp.type = WMTBlitCommandCopyFromTextureToScratch;
+          auto &cmd_to_tmp = RecordCommand<wmtcmd_blit_copy_from_texture_to_buffer>(
+              *allocator_.ptr(), WMTBlitCommandCopyFromTextureToScratch
+          );
           cmd_to_tmp.src = src->current()->texture();
           cmd_to_tmp.level = src_level;
           cmd_to_tmp.slice = src_slice;
@@ -3367,8 +3349,9 @@ public:
                                                                     : WMTBlitOptionDepthFromDepthStencil)
                                                       : WMTBlitOptionNone;
 
-          auto &cmd_to_tex = allocator_->EncodeBlitCommand<wmtcmd_blit_copy_from_buffer_to_texture>();
-          cmd_to_tex.type = WMTBlitCommandCopyFromScratchToTexture;
+          auto &cmd_to_tex = RecordCommand<wmtcmd_blit_copy_from_buffer_to_texture>(
+              *allocator_.ptr(), WMTBlitCommandCopyFromScratchToTexture
+          );
           cmd_to_tex.src = temp_buffer;
           cmd_to_tex.src_offset = temp_buffer_offset;
           cmd_to_tex.bytes_per_image = 0; // DSV cannot be 3D
@@ -3432,8 +3415,9 @@ public:
           image_pitch = row_pitch * size.height;
           std::tie(download, download_offset) = allocator_->AllocateTempBuffer(image_pitch * size.depth, 256);
         }
-        auto &cmd_cp = allocator_->EncodeBlitCommand<wmtcmd_blit_copy_from_texture_to_buffer>();
-        cmd_cp.type = rgb32 ? WMTBlitCommandCopyFromTextureToScratch : WMTBlitCommandCopyFromTextureToBuffer;
+        auto &cmd_cp = RecordCommand<wmtcmd_blit_copy_from_texture_to_buffer>(
+            *allocator_.ptr(), rgb32 ? WMTBlitCommandCopyFromTextureToScratch : WMTBlitCommandCopyFromTextureToBuffer
+        );
         cmd_cp.src = src->current()->texture();
         cmd_cp.level = src_level;
         cmd_cp.slice = src_slice;
@@ -3488,8 +3472,9 @@ public:
       return;
 
     if (DstDesc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
-      auto &cmd_cp = allocator_->EncodeBlitCommand<wmtcmd_blit_copy_from_buffer_to_buffer>();
-      cmd_cp.type = WMTBlitCommandCopyFromBufferToBuffer;
+      auto &cmd_cp = RecordCommand<wmtcmd_blit_copy_from_buffer_to_buffer>(
+          *allocator_.ptr(), WMTBlitCommandCopyFromBufferToBuffer
+      );
       cmd_cp.copy_length = SrcDesc.Width;
       cmd_cp.src = pSrc->buffer->current()->buffer();
       cmd_cp.src_offset = 0;
@@ -3528,8 +3513,7 @@ public:
       return;
     }
 
-    auto &cmd_cp = allocator_->EncodeBlitCommand<wmtcmd_blit_copy_texture>();
-    cmd_cp.type = WMTBlitCommandCopyTexture;
+    auto &cmd_cp = RecordCommand<wmtcmd_blit_copy_texture>(*allocator_.ptr(), WMTBlitCommandCopyTexture);
     cmd_cp.src = pSrc->texture->current()->texture();
     cmd_cp.dst = pDst->texture->current()->texture();
   };
@@ -3561,10 +3545,11 @@ public:
       auto at = buffer_offset + n * tile;
       auto place = tiling.place(tiling.index(*tile_region_start_coordinate, *tile_region_size, n));
       if (!tiling.texture) {
-        auto &cmd = allocator_->EncodeBlitCommand<wmtcmd_blit_copy_from_buffer_to_buffer>();
+        auto &cmd = RecordCommand<wmtcmd_blit_copy_from_buffer_to_buffer>(
+            *allocator_.ptr(), WMTBlitCommandCopyFromBufferToBuffer
+        );
         auto tiled = res->buffer->current()->buffer();
         auto from = UINT64(place.origin.x) * tile;
-        cmd.type = WMTBlitCommandCopyFromBufferToBuffer;
         cmd.src = in ? linear : tiled;
         cmd.src_offset = in ? at : from;
         cmd.dst = in ? tiled : linear;
@@ -3584,8 +3569,9 @@ public:
       };
       uint32_t image = tile / shape.DepthInTexels, row = image / (shape.HeightInTexels / block);
       if (in) {
-        auto &cmd = allocator_->EncodeBlitCommand<wmtcmd_blit_copy_from_buffer_to_texture>();
-        cmd.type = WMTBlitCommandCopyFromBufferToTexture;
+        auto &cmd = RecordCommand<wmtcmd_blit_copy_from_buffer_to_texture>(
+            *allocator_.ptr(), WMTBlitCommandCopyFromBufferToTexture
+        );
         cmd.options = WMTBlitOptionNone;
         cmd.src = linear;
         cmd.src_offset = at;
@@ -3597,8 +3583,9 @@ public:
         cmd.level = place.level;
         cmd.origin = origin;
       } else {
-        auto &cmd = allocator_->EncodeBlitCommand<wmtcmd_blit_copy_from_texture_to_buffer>();
-        cmd.type = WMTBlitCommandCopyFromTextureToBuffer;
+        auto &cmd = RecordCommand<wmtcmd_blit_copy_from_texture_to_buffer>(
+            *allocator_.ptr(), WMTBlitCommandCopyFromTextureToBuffer
+        );
         cmd.options = WMTBlitOptionNone;
         cmd.src = texture->current()->texture();
         cmd.slice = place.slice;
@@ -4312,16 +4299,16 @@ public:
         );
         if (pso) {
           SetPassDepthBounds(render, 0, 1);
-          auto &cmd_pso = allocator_->EncodeRenderCommand<wmtcmd_render_setpso>();
-          cmd_pso.type = WMTRenderCommandSetPSO;
+          auto &cmd_pso = RecordCommand<wmtcmd_render_setpso>(*allocator_.ptr(), WMTRenderCommandSetPSO);
           cmd_pso.pso = pso;
 
-          auto &cmd_ds = allocator_->EncodeRenderCommand<wmtcmd_render_setdepthstencilstate>();
-          cmd_ds.type = WMTRenderCommandSetDepthStencilState;
+          auto &cmd_ds = RecordCommand<wmtcmd_render_setdepthstencilstate>(
+              *allocator_.ptr(), WMTRenderCommandSetDepthStencilState
+          );
           cmd_ds.depth_stencil_state = device_->GetLib().ClearDepthStencilState(D3D12_CLEAR_FLAG_STENCIL);
 
-          auto &cmd_rs = allocator_->EncodeRenderCommand<wmtcmd_render_setrasterizerstate>();
-          cmd_rs.type = WMTRenderCommandSetRasterizerState;
+          auto &cmd_rs =
+              RecordCommand<wmtcmd_render_setrasterizerstate>(*allocator_.ptr(), WMTRenderCommandSetRasterizerState);
           cmd_rs.cull_mode = WMTCullModeNone;
           cmd_rs.depth_clip_mode = WMTDepthClipModeClip;
           cmd_rs.fill_mode = WMTTriangleFillModeFill;
@@ -4330,29 +4317,26 @@ public:
           cmd_rs.scole_scale = 0.0f;
           cmd_rs.winding = WMTWindingClockwise;
 
-          auto &cmd_sref = allocator_->EncodeRenderCommand<wmtcmd_render_setstencilref>();
-          cmd_sref.type = WMTRenderCommandSetStencilRef;
+          auto &cmd_sref = RecordCommand<wmtcmd_render_setstencilref>(*allocator_.ptr(), WMTRenderCommandSetStencilRef);
           cmd_sref.stencil_ref = Stencil;
           cmd_sref.back_stencil_ref = Stencil;
 
           auto vp = allocator_->AllocateCommandData<WMTViewport>(1);
           vp[0] = {0.0, 0.0, double(render->render_target_width), double(render->render_target_height), 0.0, 1.0};
-          auto &cmd_vp = allocator_->EncodeRenderCommand<wmtcmd_render_setviewports>();
-          cmd_vp.type = WMTRenderCommandSetViewports;
+          auto &cmd_vp = RecordCommand<wmtcmd_render_setviewports>(*allocator_.ptr(), WMTRenderCommandSetViewports);
           cmd_vp.viewports.set(vp);
           cmd_vp.viewport_count = 1;
           render->viewports += 1;
 
           auto sc = allocator_->AllocateCommandData<WMTScissorRect>(1);
           sc[0] = {0, 0, render->render_target_width, render->render_target_height};
-          auto &cmd_sc = allocator_->EncodeRenderCommand<wmtcmd_render_setscissorrects>();
-          cmd_sc.type = WMTRenderCommandSetScissorRects;
+          auto &cmd_sc =
+              RecordCommand<wmtcmd_render_setscissorrects>(*allocator_.ptr(), WMTRenderCommandSetScissorRects);
           cmd_sc.scissor_rects.set(sc);
           cmd_sc.rect_count = 1;
           render->scissors += 1;
 
-          auto &cmd_draw = allocator_->EncodeRenderCommand<wmtcmd_render_draw>();
-          cmd_draw.type = WMTRenderCommandDraw;
+          auto &cmd_draw = RecordCommand<wmtcmd_render_draw>(*allocator_.ptr(), WMTRenderCommandDraw);
           cmd_draw.primitive_type = WMTPrimitiveTypeTriangle;
           cmd_draw.vertex_start = 0;
           cmd_draw.vertex_count = 3;
@@ -4520,8 +4504,7 @@ public:
       if (right <= left || rect.bottom <= std::max<LONG>(rect.top, 0) || rect.top >= 1)
         continue;
       PreBlit();
-      auto &fill = allocator_->EncodeBlitCommand<wmtcmd_blit_fillbuffer>();
-      fill.type = WMTBlitCommandFillBuffer;
+      auto &fill = RecordCommand<wmtcmd_blit_fillbuffer>(*allocator_.ptr(), WMTBlitCommandFillBuffer);
       fill.buffer = View.buffer->current()->buffer();
       fill.offset = (first + left * element_stride) * sizeof(uint32_t);
       fill.length = (right - left) * element_stride * sizeof(uint32_t);
@@ -4572,8 +4555,9 @@ public:
       PreBlit();
       for (uint32_t slice = first; slice < first + count; slice++)
         for (int64_t y = top; y < bottom; y += rows) {
-          auto &copy = allocator_->EncodeBlitCommand<wmtcmd_blit_copy_from_buffer_to_texture>();
-          copy.type = WMTBlitCommandCopyFromBufferToTexture;
+          auto &copy = RecordCommand<wmtcmd_blit_copy_from_buffer_to_texture>(
+              *allocator_.ptr(), WMTBlitCommandCopyFromBufferToTexture
+          );
           copy.options = WMTBlitOptionNone;
           copy.src = allocator_->gpu_heap_buffer_;
           copy.src_offset = offset;
@@ -4807,8 +4791,7 @@ public:
     // stream output statistics start at zero, and the stream's draws add to them
     if (Type >= D3D12_QUERY_TYPE_SO_STATISTICS_STREAM0 && Type <= D3D12_QUERY_TYPE_SO_STATISTICS_STREAM3) {
       PreBlit();
-      auto &fill = allocator_->EncodeBlitCommand<wmtcmd_blit_fillbuffer>();
-      fill.type = WMTBlitCommandFillBuffer;
+      auto &fill = RecordCommand<wmtcmd_blit_fillbuffer>(*allocator_.ptr(), WMTBlitCommandFillBuffer);
       fill.buffer = heap->results;
       fill.offset = uint64_t(Index) * heap->result_size;
       fill.length = heap->result_size;
@@ -4883,8 +4866,7 @@ public:
         PreBlit();
         pass = allocator_->encoder_current;
         auto [_, offset] = allocator_->AllocateGPUHeap(sizeof(uint32_t), sizeof(uint32_t));
-        auto &fill = allocator_->EncodeBlitCommand<wmtcmd_blit_fillbuffer>();
-        fill.type = WMTBlitCommandFillBuffer;
+        auto &fill = RecordCommand<wmtcmd_blit_fillbuffer>(*allocator_.ptr(), WMTBlitCommandFillBuffer);
         fill.buffer = allocator_->gpu_heap_buffer_;
         fill.offset = offset;
         fill.length = sizeof(uint32_t);
@@ -4966,8 +4948,7 @@ public:
     // of the bits are 0" (ID3D12GraphicsCommandList::ResolveQueryData), also of a query that counted its samples
     if (Type == D3D12_QUERY_TYPE_BINARY_OCCLUSION) {
       StartComputePass();
-      auto &cmd_setpso = allocator_->EncodeComputeCommand<wmtcmd_compute_setpso>();
-      cmd_setpso.type = WMTComputeCommandSetPSO;
+      auto &cmd_setpso = RecordCommand<wmtcmd_compute_setpso>(*allocator_.ptr(), WMTComputeCommandSetPSO);
       cmd_setpso.pso = device_->binary_occlusion_resolve;
       cmd_setpso.threadgroup_size = {1, 1, 1};
       const std::pair<obj_handle_t, uint64_t> buffers[] = {
@@ -4975,22 +4956,21 @@ public:
           {dst, AlignedDstBufferOffset},
       };
       for (uint8_t i = 0; i < std::size(buffers); i++) {
-        auto &cmd = allocator_->EncodeComputeCommand<wmtcmd_compute_setbuffer>();
-        cmd.type = WMTComputeCommandSetBuffer;
+        auto &cmd = RecordCommand<wmtcmd_compute_setbuffer>(*allocator_.ptr(), WMTComputeCommandSetBuffer);
         cmd.buffer = buffers[i].first;
         cmd.offset = buffers[i].second;
         cmd.index = i;
       }
-      auto &cmd_dispatch = allocator_->EncodeComputeCommand<wmtcmd_compute_dispatch>();
-      cmd_dispatch.type = WMTComputeCommandDispatch;
+      auto &cmd_dispatch = RecordCommand<wmtcmd_compute_dispatch>(*allocator_.ptr(), WMTComputeCommandDispatch);
       cmd_dispatch.size = {QueryCount, 1, 1};
       allocator_->InvalidateCurrentPass();
       return;
     }
     PreBlit();
     auto copy = [&](obj_handle_t buffer, uint64_t offset, uint64_t bytes) {
-      auto &cmd = allocator_->EncodeBlitCommand<wmtcmd_blit_copy_from_buffer_to_buffer>();
-      cmd.type = WMTBlitCommandCopyFromBufferToBuffer;
+      auto &cmd = RecordCommand<wmtcmd_blit_copy_from_buffer_to_buffer>(
+          *allocator_.ptr(), WMTBlitCommandCopyFromBufferToBuffer
+      );
       cmd.src = buffer;
       cmd.src_offset = offset;
       cmd.dst = dst;
@@ -5032,8 +5012,7 @@ public:
     }
     predication_region_ = new (mapped) PredicationRegion{};
     predication_region_->skip_if_zero = Op == D3D12_PREDICATION_OP_EQUAL_ZERO;
-    auto &cmd_setpso = allocator_->EncodeComputeCommand<wmtcmd_compute_setpso>();
-    cmd_setpso.type = WMTComputeCommandSetPSO;
+    auto &cmd_setpso = RecordCommand<wmtcmd_compute_setpso>(*allocator_.ptr(), WMTComputeCommandSetPSO);
     cmd_setpso.pso = device_->predicate;
     cmd_setpso.threadgroup_size = {1, 1, 1};
     const std::pair<obj_handle_t, uint64_t> buffers[] = {
@@ -5041,14 +5020,12 @@ public:
         {allocator_->gpu_heap_buffer_, offset},
     };
     for (uint8_t i = 0; i < std::size(buffers); i++) {
-      auto &cmd = allocator_->EncodeComputeCommand<wmtcmd_compute_setbuffer>();
-      cmd.type = WMTComputeCommandSetBuffer;
+      auto &cmd = RecordCommand<wmtcmd_compute_setbuffer>(*allocator_.ptr(), WMTComputeCommandSetBuffer);
       cmd.buffer = buffers[i].first;
       cmd.offset = buffers[i].second;
       cmd.index = i;
     }
-    auto &cmd_dispatch = allocator_->EncodeComputeCommand<wmtcmd_compute_dispatch>();
-    cmd_dispatch.type = WMTComputeCommandDispatch;
+    auto &cmd_dispatch = RecordCommand<wmtcmd_compute_dispatch>(*allocator_.ptr(), WMTComputeCommandDispatch);
     cmd_dispatch.size = {1, 1, 1};
     allocator_->InvalidateCurrentPass();
     if (before) {
@@ -5136,8 +5113,8 @@ public:
           return;
         if (in_place) {
           for (UINT i = 0; i < MaxCommandCount; i++) {
-            auto &dispatch = allocator_->EncodeComputeCommand<wmtcmd_compute_dispatch_indirect>();
-            dispatch.type = WMTComputeCommandDispatchIndirect;
+            auto &dispatch =
+                RecordCommand<wmtcmd_compute_dispatch_indirect>(*allocator_.ptr(), WMTComputeCommandDispatchIndirect);
             dispatch.indirect_args_buffer = arg_buffer->buffer->current()->buffer();
             dispatch.indirect_args_offset = ArgBufferOffset + uint64_t(i) * sig->ByteStride;
           }
@@ -5183,8 +5160,7 @@ public:
                 {root_arguments + i * rootsig_compute_->UploadQwords * sizeof(uint64_t), SM50_BINDING_INDEX_ROOT_ARGUMENTS},
                 {static_samplers, SM50_BINDING_INDEX_STATIC_SAMPLERS}};
             for (auto [offset, index] : bindings) {
-              auto &binding = allocator_->EncodeComputeCommand<wmtcmd_compute_setbuffer>();
-              binding.type = WMTComputeCommandSetBuffer;
+              auto &binding = RecordCommand<wmtcmd_compute_setbuffer>(*allocator_.ptr(), WMTComputeCommandSetBuffer);
               binding.buffer = allocator_->gpu_heap_buffer_;
               binding.offset = offset;
               binding.index = index;
@@ -5207,15 +5183,14 @@ public:
         cmd->tgsize_x = device_->GetSIMDWidth();
         for (UINT i = 0; i < MaxCommandCount; i++, at += sizeof(IndirectRays)) {
           if (sig->UpdateRootArguments) {
-            auto &arguments = allocator_->EncodeComputeCommand<wmtcmd_compute_setbuffer>();
-            arguments.type = WMTComputeCommandSetBuffer;
+            auto &arguments = RecordCommand<wmtcmd_compute_setbuffer>(*allocator_.ptr(), WMTComputeCommandSetBuffer);
             arguments.buffer = allocator_->gpu_heap_buffer_;
             arguments.offset = root_arguments + i * rootsig_compute_->UploadQwords * sizeof(uint64_t);
             arguments.index = SM50_BINDING_INDEX_ROOT_ARGUMENTS;
           }
           BindRays(at);
-          auto &threads = allocator_->EncodeComputeCommand<wmtcmd_compute_dispatch_indirect>();
-          threads.type = WMTComputeCommandDispatchIndirect;
+          auto &threads =
+              RecordCommand<wmtcmd_compute_dispatch_indirect>(*allocator_.ptr(), WMTComputeCommandDispatchIndirect);
           threads.indirect_args_buffer = allocator_->gpu_heap_buffer_;
           threads.indirect_args_offset = at + offsetof(IndirectRays, threadgroups);
         }
@@ -5258,8 +5233,7 @@ public:
           );
           bound_.vertex_base.reset();
         }
-        auto &draw = allocator_->EncodeRenderCommand<wmtcmd_render_draw_indirect>();
-        draw.type = WMTRenderCommandDrawIndirect;
+        auto &draw = RecordCommand<wmtcmd_render_draw_indirect>(*allocator_.ptr(), WMTRenderCommandDrawIndirect);
         draw.primitive_type = primitive_type;
         draw.indirect_args_buffer = args;
         draw.indirect_args_offset = offset;
@@ -5440,8 +5414,9 @@ public:
         EncodeBuffer(WMTRenderCommandSetMeshBuffer, counts.second + i * sizeof(PipelineStatisticsResult),
                      SM50_BINDING_INDEX_PIPELINE_STATISTICS, counts.first);
       auto draw = [&] {
-        auto &draw = allocator_->EncodeRenderCommand<wmtcmd_render_draw_meshthreadgroups_indirect>();
-        draw.type = WMTRenderCommandDrawMeshThreadgroupsIndirect;
+        auto &draw = RecordCommand<wmtcmd_render_draw_meshthreadgroups_indirect>(
+            *allocator_.ptr(), WMTRenderCommandDrawMeshThreadgroupsIndirect
+        );
         draw.indirect_args_buffer = draws.first;
         draw.indirect_args_offset = at + offsetof(IndirectMeshDraw, threadgroups);
         draw.object_threadgroup_size = object;
@@ -5452,8 +5427,7 @@ public:
         continue;
       }
       StreamOut(targets.second + i * sizeof(SM50_STREAM_OUTPUT_TARGETS), allocator_->so_scratch_offset_, draw, [&] {
-        auto &zero = allocator_->EncodeRenderCommand<wmtcmd_render_draw_indirect>();
-        zero.type = WMTRenderCommandDrawIndirect;
+        auto &zero = RecordCommand<wmtcmd_render_draw_indirect>(*allocator_.ptr(), WMTRenderCommandDrawIndirect);
         zero.primitive_type = WMTPrimitiveTypePoint;
         zero.indirect_args_buffer = draws.first;
         zero.indirect_args_offset = at + offsetof(IndirectMeshDraw, zero);
@@ -5708,15 +5682,10 @@ public:
         dst->texture->height(dst_view) == (UINT)whole.bottom) {
       allocator_->InvalidateCurrentPass();
       auto &source = src->texture->view(src_view), &destination = dst->texture->view(dst_view);
-      // the view the render pass just before drew to is resolved as that pass stores it, as D3D11's are
-      // (ArgumentEncodingContext::isResolveSignatureMatched): nothing came between to write it. a pass after an earlier
-      // resolve into the same texture may sample that one's result, so it does not store over it while it draws, unless
-      // no barrier since it began can have taken the texture out of RESOLVE_DEST
-      const bool again = std::ranges::find(resolved_, dst->texture.ptr()) != resolved_.end();
-      if (!again)
-        resolved_.push_back(dst->texture.ptr());
+      // a finished tile must not overwrite pixels another tile still reads, even on this list's first resolve.
+      // a clear alone reads nothing. otherwise the destination had to be in RESOLVE_DEST throughout the pass.
       if (auto last = allocator_->encoder_last;
-          last->type == EncoderType::Render && !(again && NamedInPass(pDstResource))) {
+          last->type == EncoderType::Render && (!last->commands || !NamedInPass(pDstResource))) {
         for (auto &color : static_cast<RenderEncoderData *>(last)->colors) {
           if (!color.attachment || color.store_action != WMTStoreActionStore || color.resolve_attachment ||
               color.attachment->allocation != source.allocation || !(color.attachment->key == source.key))
@@ -5828,8 +5797,7 @@ public:
   ) {
     if (!From.first || !To.first || !Length || !PreBlit())
       return;
-    auto &cmd = allocator_->EncodeBlitCommand<wmtcmd_blit_copy_from_buffer_to_buffer>();
-    cmd.type = Type;
+    auto &cmd = RecordCommand<wmtcmd_blit_copy_from_buffer_to_buffer>(*allocator_.ptr(), Type);
     cmd.src = From.first;
     cmd.src_offset = From.second;
     cmd.dst = To.first;
@@ -5852,8 +5820,8 @@ public:
     if (allocator_->records_)
       allocator_->RecordGPUHeap(Mapped, Length, "immediate data");
     memcpy(Mapped, Data, Length);
-    auto &cmd = allocator_->EncodeBlitCommand<wmtcmd_blit_copy_from_buffer_to_buffer>();
-    cmd.type = WMTBlitCommandCopyFromBufferToBuffer;
+    auto &cmd =
+        RecordCommand<wmtcmd_blit_copy_from_buffer_to_buffer>(*allocator_.ptr(), WMTBlitCommandCopyFromBufferToBuffer);
     cmd.src = allocator_->gpu_heap_buffer_;
     cmd.src_offset = Offset;
     cmd.dst = allocation->buffer();
@@ -6347,19 +6315,16 @@ public:
       if (allocator_->records_)
         allocator_->RecordGPUHeap(sources, transforms * sizeof(uint64_t), "transform addresses");
       StructureCompute(joined);
-      auto &pso = allocator_->EncodeComputeCommand<wmtcmd_compute_setpso>();
-      pso.type = WMTComputeCommandSetPSO;
+      auto &pso = RecordCommand<wmtcmd_compute_setpso>(*allocator_.ptr(), WMTComputeCommandSetPSO);
       pso.pso = device_->acceleration_structure_transforms;
       pso.threadgroup_size = {device_->GetSIMDWidth(), 1, 1};
       for (auto [offset, index] : {std::pair{sources_offset, 0}, std::pair{transposed_offset, 1}}) {
-        auto &buffer = allocator_->EncodeComputeCommand<wmtcmd_compute_setbuffer>();
-        buffer.type = WMTComputeCommandSetBuffer;
+        auto &buffer = RecordCommand<wmtcmd_compute_setbuffer>(*allocator_.ptr(), WMTComputeCommandSetBuffer);
         buffer.buffer = allocator_->gpu_heap_buffer_;
         buffer.offset = offset;
         buffer.index = index;
       }
-      auto &dispatch = allocator_->EncodeComputeCommand<wmtcmd_compute_dispatch>();
-      dispatch.type = WMTComputeCommandDispatchThreads;
+      auto &dispatch = RecordCommand<wmtcmd_compute_dispatch>(*allocator_.ptr(), WMTComputeCommandDispatchThreads);
       dispatch.size = {transforms, 1, 1};
       StructureBlits(joined);
     }
@@ -6384,26 +6349,22 @@ public:
 
     if (structure->instances) {
       conversion_pass = StructureCompute(joined);
-      auto &pso = allocator_->EncodeComputeCommand<wmtcmd_compute_setpso>();
-      pso.type = WMTComputeCommandSetPSO;
+      auto &pso = RecordCommand<wmtcmd_compute_setpso>(*allocator_.ptr(), WMTComputeCommandSetPSO);
       pso.pso = device_->acceleration_structure_instances;
       pso.threadgroup_size = {device_->GetSIMDWidth(), 1, 1};
       SM50_RAY_INSTANCE_CONVERSION conversion{
           inputs.InstanceDescs, kept ? kept->data.address : 0,
           inputs.DescsLayout == D3D12_ELEMENTS_LAYOUT_ARRAY_OF_POINTERS, inputs.NumDescs
       };
-      auto &bytes = allocator_->EncodeComputeCommand<wmtcmd_compute_setbytes>();
-      bytes.type = WMTComputeCommandSetBytes;
+      auto &bytes = RecordCommand<wmtcmd_compute_setbytes>(*allocator_.ptr(), WMTComputeCommandSetBytes);
       bytes.bytes.set(memcpy(allocator_->AllocateCPUHeap(sizeof(conversion), 16), &conversion, sizeof(conversion)));
       bytes.length = sizeof(conversion);
       bytes.index = 0;
-      auto &converted = allocator_->EncodeComputeCommand<wmtcmd_compute_setbuffer>();
-      converted.type = WMTComputeCommandSetBuffer;
+      auto &converted = RecordCommand<wmtcmd_compute_setbuffer>(*allocator_.ptr(), WMTComputeCommandSetBuffer);
       converted.buffer = structure->instances;
       converted.offset = 0;
       converted.index = 1;
-      auto &dispatch = allocator_->EncodeComputeCommand<wmtcmd_compute_dispatch>();
-      dispatch.type = WMTComputeCommandDispatchThreads;
+      auto &dispatch = RecordCommand<wmtcmd_compute_dispatch>(*allocator_.ptr(), WMTComputeCommandDispatchThreads);
       dispatch.size = {inputs.NumDescs, 1, 1};
     }
 
@@ -6695,8 +6656,9 @@ public:
     if (!structure)
       return;
     if (source->instances && PreBlit()) {
-      auto &instances = allocator_->EncodeBlitCommand<wmtcmd_blit_copy_from_buffer_to_buffer>();
-      instances.type = WMTBlitCommandCopyFromBufferToBuffer;
+      auto &instances = RecordCommand<wmtcmd_blit_copy_from_buffer_to_buffer>(
+          *allocator_.ptr(), WMTBlitCommandCopyFromBufferToBuffer
+      );
       instances.src = source->instances;
       instances.src_offset = 0;
       instances.dst = structure->instances;
@@ -6768,8 +6730,7 @@ public:
       allocator_->RecordGPUHeap(mapped, sizeof(dispatch), "ray dispatch");
     memcpy(mapped, &dispatch, sizeof(dispatch));
     BindRays(offset);
-    auto &threads = allocator_->EncodeComputeCommand<wmtcmd_compute_dispatch>();
-    threads.type = WMTComputeCommandDispatchThreads;
+    auto &threads = RecordCommand<wmtcmd_compute_dispatch>(*allocator_.ptr(), WMTComputeCommandDispatchThreads);
     threads.size = {pDesc->Width, pDesc->Height, pDesc->Depth};
   }
 
@@ -6792,16 +6753,14 @@ public:
     static_cast<ComputeEncoderData *>(allocator_->encoder_current)->rays = true;
     if (device_->NamesPasses())
       device_->NamePass(allocator_->encoder_current, state_object_->name, Rays.pipeline);
-    auto &pso = allocator_->EncodeComputeCommand<wmtcmd_compute_setpso>();
-    pso.type = WMTComputeCommandSetPSO;
+    auto &pso = RecordCommand<wmtcmd_compute_setpso>(*allocator_.ptr(), WMTComputeCommandSetPSO);
     pso.pso = Rays.pipeline;
     pso.threadgroup_size = {device_->GetSIMDWidth(), 1, 1};
     // the next compute dispatch binds its own pipeline again
     dirty_state_.set(DirtyState::ComputePipelineState);
     // dispatch_rays declares both buffers even when only local signatures use samplers.
     auto bind_empty = [&](uint8_t index) {
-      auto &binding = allocator_->EncodeComputeCommand<wmtcmd_compute_setbuffer>();
-      binding.type = WMTComputeCommandSetBuffer;
+      auto &binding = RecordCommand<wmtcmd_compute_setbuffer>(*allocator_.ptr(), WMTComputeCommandSetBuffer);
       binding.buffer = device_->GetNullBufferHandle();
       binding.offset = 0;
       binding.index = index;
@@ -6814,8 +6773,9 @@ public:
     }
     if (!rootsig_compute_ || rootsig_compute_->EncodedStaticSamplers.empty())
       bind_empty(SM50_BINDING_INDEX_STATIC_SAMPLERS);
-    auto &functions = allocator_->EncodeComputeCommand<wmtcmd_compute_setvisiblefunctiontable>();
-    functions.type = WMTComputeCommandSetVisibleFunctionTable;
+    auto &functions = RecordCommand<wmtcmd_compute_setvisiblefunctiontable>(
+        *allocator_.ptr(), WMTComputeCommandSetVisibleFunctionTable
+    );
     functions.table = Rays.table;
     functions.index = SM50_RAY_BINDING_FUNCTIONS;
   }
@@ -6823,8 +6783,7 @@ public:
   // the kernel's SM50_RAY_DISPATCH, in the GPU heap
   void
   BindRays(uint64_t Offset) {
-    auto &arguments = allocator_->EncodeComputeCommand<wmtcmd_compute_setbuffer>();
-    arguments.type = WMTComputeCommandSetBuffer;
+    auto &arguments = RecordCommand<wmtcmd_compute_setbuffer>(*allocator_.ptr(), WMTComputeCommandSetBuffer);
     arguments.buffer = allocator_->gpu_heap_buffer_;
     arguments.offset = Offset;
     arguments.index = SM50_RAY_BINDING_DISPATCH;
@@ -6873,16 +6832,17 @@ public:
     auto draw = [&](UINT x, UINT y, UINT z) {
       if (predication_region_) {
         auto offset = PredicateArguments(D3D12_DISPATCH_ARGUMENTS{x, y, z});
-        auto &cmd = allocator_->EncodeRenderCommand<wmtcmd_render_draw_meshthreadgroups_indirect>();
-        cmd.type = WMTRenderCommandDrawMeshThreadgroupsIndirect;
+        auto &cmd = RecordCommand<wmtcmd_render_draw_meshthreadgroups_indirect>(
+            *allocator_.ptr(), WMTRenderCommandDrawMeshThreadgroupsIndirect
+        );
         cmd.indirect_args_buffer = allocator_->gpu_heap_buffer_;
         cmd.indirect_args_offset = offset;
         cmd.object_threadgroup_size = size(pso_graphics_->object_threads);
         cmd.mesh_threadgroup_size = size(pso_graphics_->mesh_threads);
         return;
       }
-      auto &cmd = allocator_->EncodeRenderCommand<wmtcmd_render_draw_meshthreadgroups>();
-      cmd.type = WMTRenderCommandDrawMeshThreadgroups;
+      auto &cmd =
+          RecordCommand<wmtcmd_render_draw_meshthreadgroups>(*allocator_.ptr(), WMTRenderCommandDrawMeshThreadgroups);
       cmd.threadgroup_per_grid = {x, y, z};
       cmd.object_threadgroup_size = size(pso_graphics_->object_threads);
       cmd.mesh_threadgroup_size = size(pso_graphics_->mesh_threads);
@@ -7133,27 +7093,22 @@ public:
                       const float *scale = nullptr) {
     UsedTexture(source);
     StartComputePass();
-    auto &pso = allocator_->EncodeComputeCommand<wmtcmd_compute_setpso>();
-    pso.type = WMTComputeCommandSetPSO;
+    auto &pso = RecordCommand<wmtcmd_compute_setpso>(*allocator_.ptr(), WMTComputeCommandSetPSO);
     pso.pso = pipeline;
     pso.threadgroup_size = {8, 4, 1};
-    auto &from = allocator_->EncodeComputeCommand<wmtcmd_compute_settexture>();
-    from.type = WMTComputeCommandSetTexture;
+    auto &from = RecordCommand<wmtcmd_compute_settexture>(*allocator_.ptr(), WMTComputeCommandSetTexture);
     from.texture = view.handle;
     from.index = 0;
-    auto &to = allocator_->EncodeComputeCommand<wmtcmd_compute_settexture>();
-    to.type = WMTComputeCommandSetTexture;
+    auto &to = RecordCommand<wmtcmd_compute_settexture>(*allocator_.ptr(), WMTComputeCommandSetTexture);
     to.texture = output.handle;
     to.index = 1;
     if (scale) {
-      auto &bytes = allocator_->EncodeComputeCommand<wmtcmd_compute_setbytes>();
-      bytes.type = WMTComputeCommandSetBytes;
+      auto &bytes = RecordCommand<wmtcmd_compute_setbytes>(*allocator_.ptr(), WMTComputeCommandSetBytes);
       bytes.bytes.set(memcpy(allocator_->AllocateCPUHeap(sizeof(float[2]), 16), scale, sizeof(float[2])));
       bytes.length = sizeof(float[2]);
       bytes.index = 0;
     }
-    auto &dispatch = allocator_->EncodeComputeCommand<wmtcmd_compute_dispatch>();
-    dispatch.type = WMTComputeCommandDispatchThreads;
+    auto &dispatch = RecordCommand<wmtcmd_compute_dispatch>(*allocator_.ptr(), WMTComputeCommandDispatchThreads);
     dispatch.size = {uint32_t(output.width()), uint32_t(output.height()), 1};
   }
 
@@ -7207,8 +7162,9 @@ public:
       WMT::Texture source, uint32_t x, uint32_t y, uint32_t width, uint32_t height, const UpscalerCache::Fitted &fitted,
       uint32_t to_x, uint32_t to_y
   ) {
-    auto &copy = allocator_->EncodeBlitCommand<wmtcmd_blit_copy_from_texture_to_texture>();
-    copy.type = WMTBlitCommandCopyFromTextureToTexture;
+    auto &copy = RecordCommand<wmtcmd_blit_copy_from_texture_to_texture>(
+        *allocator_.ptr(), WMTBlitCommandCopyFromTextureToTexture
+    );
     copy.src = source.handle;
     copy.src_slice = copy.src_level = 0;
     copy.src_origin = {x, y, 0};

@@ -10,6 +10,9 @@
 // each sample of each source pixel gets its own value: a pixel's samples hold the multiples of `pixels` in an order
 // that turns with the pixel and slice, plus the pixel's index, drawn at sample frequency (stencil one sample and
 // pixel at a time, through SV_Coverage and the stencil reference). expectations fold the same values on the CPU.
+// a draw samples the opposite end of the texture it will resolve into. the transition to RESOLVE_DEST after
+// the draw keeps every pixel of that texture unchanged while the draw reads it, even on the first resolve.
+// https://learn.microsoft.com/en-us/windows/win32/api/d3d12/nf-d3d12-id3d12graphicscommandlist-resolvesubresource
 #include "d3d12_test.hpp"
 #include <algorithm>
 #include <bit>
@@ -30,6 +33,13 @@ uint4 ps_uint(float4 pos : SV_Position, uint s : SV_SampleIndex) : SV_Target { r
 int4 ps_sint(float4 pos : SV_Position, uint s : SV_SampleIndex) : SV_Target { return int(value(pos, s)) - BIAS; }
 float ps_depth(float4 pos : SV_Position, uint s : SV_SampleIndex) : SV_Depth { return value(pos, s) * SCALE; }
 uint ps_stencil() : SV_Coverage { return 1u << only; }
+
+Texture2D<float4> history : register(t0);
+float4 ps_history(float4 pos : SV_Position) : SV_Target {
+  uint2 size;
+  history.GetDimensions(size.x, size.y);
+  return history.Load(int3(size - 1 - uint2(pos.xy), 0)).brga;
+}
 
 Texture2DMS<float> kept : register(t0);
 RWStructuredBuffer<float> o : register(u0);
@@ -207,9 +217,10 @@ main(int argc, char **argv) {
   device->CreateShaderResourceView(decompressed.Get(), &kept, srv_heap->GetCPUDescriptorHandleForHeapStart());
 
   // a source's pipeline writes every sample of its plane; stencil's writes the reference where the shader covers
-  auto pipeline = [&](const Kind &k, const std::string &code, bool stencil, ComPtr<ID3D12PipelineState> &out) {
+  auto pipeline = [&](const Kind &k, const std::string &code, bool stencil, ID3D12RootSignature *signature,
+                      ComPtr<ID3D12PipelineState> &out) {
     D3D12_GRAPHICS_PIPELINE_STATE_DESC desc{};
-    desc.pRootSignature = draw_rs.Get();
+    desc.pRootSignature = signature;
     desc.VS = bytecode(vs);
     desc.PS = bytecode(code);
     desc.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
@@ -235,7 +246,8 @@ main(int argc, char **argv) {
   ComPtr<ID3D12PipelineState> draw[source_count], draw_stencil, read_pso;
   for (auto &kind : kinds) {
     bool stencil = kind.type == Stencil;
-    CHECK(pipeline(kind, stencil ? ps_stencil : ps[kind.source], stencil, stencil ? draw_stencil : draw[kind.source]));
+    CHECK(pipeline(kind, stencil ? ps_stencil : ps[kind.source], stencil, draw_rs.Get(),
+                   stencil ? draw_stencil : draw[kind.source]));
   }
   D3D12_COMPUTE_PIPELINE_STATE_DESC read_desc{read_rs.Get(), bytecode(cs)};
   CHECK(device->CreateComputePipelineState(&read_desc, IID_PPV_ARGS(&read_pso)));
@@ -495,6 +507,72 @@ main(int argc, char **argv) {
         printf("DECOMPRESS of mip %u at %u,%u: %g, want %g\n", last_mip, x, y, got, want);
     }
   readback->Unmap(0, nullptr);
-  printf("%s: %u wrong of %u texels in %zu resolves\n", failures ? "failed" : "passed", failures, texels, checks.size() + 2);
+
+  // red becomes green, then blue. sampling a pixel a finished tile has already overwritten would turn it twice.
+  constexpr UINT side = 512;
+  const auto &rgba = kinds[1];
+  const UINT colors[] = {0xff00ff00, 0xffff0000};
+  const float red[] = {1, 0, 0, 1};
+  auto shader = compiler.compile(hlsl, "ps_history", "ps", scaled(1));
+  ComPtr<ID3D12PipelineState> sample_history;
+  CHECK(pipeline(rgba, shader, false, read_rs.Get(), sample_history));
+  ComPtr<ID3D12Resource> target, history;
+  CHECK(texture(rgba.format, side, 1, 1, samples, target_flag(rgba), target_state(rgba), target));
+  CHECK(texture(rgba.format, side, 1, 1, 1, target_flag(rgba), target_state(rgba), history));
+  auto source_rtv = handle(rgba, 0), history_rtv = handle(rgba, 1);
+  device->CreateRenderTargetView(target.Get(), nullptr, source_rtv);
+  device->CreateRenderTargetView(history.Get(), nullptr, history_rtv);
+  device->CreateShaderResourceView(history.Get(), nullptr, srv_heap->GetCPUDescriptorHandleForHeapStart());
+  auto desc = history->GetDesc();
+  D3D12_PLACED_SUBRESOURCE_FOOTPRINT rows;
+  UINT64 bytes;
+  device->GetCopyableFootprints(&desc, 0, 1, 0, &rows, nullptr, nullptr, &bytes);
+  readback = buffer(device.Get(), D3D12_HEAP_TYPE_READBACK, bytes * std::size(colors), D3D12_RESOURCE_STATE_COPY_DEST);
+  CHECK(forget(readback.Get()));
+  CHECK(allocator->Reset());
+  CHECK(list->Reset(allocator.Get(), sample_history.Get()));
+  D3D12_VIEWPORT screen{0, 0, side, side, 0, 1};
+  D3D12_RECT all{0, 0, side, side};
+  list->RSSetViewports(1, &screen);
+  list->RSSetScissorRects(1, &all);
+  list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+  list->SetDescriptorHeaps(1, heaps);
+  list->SetGraphicsRootSignature(read_rs.Get());
+  list->SetGraphicsRootDescriptorTable(0, srv_heap->GetGPUDescriptorHandleForHeapStart());
+  list->OMSetRenderTargets(1, &source_rtv, FALSE, nullptr);
+  list->ClearRenderTargetView(history_rtv, red, 0, nullptr);
+  transition(list.Get(), history.Get(), target_state(rgba), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+  for (UINT frame = 0; frame < std::size(colors); frame++) {
+    list->DrawInstanced(3, 1, 0, 0);
+    transition(list.Get(), target.Get(), target_state(rgba), D3D12_RESOURCE_STATE_RESOLVE_SOURCE);
+    transition(list.Get(), history.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_RESOLVE_DEST);
+    list->ResolveSubresource(history.Get(), 0, target.Get(), 0, rgba.format);
+    D3D12_TEXTURE_COPY_LOCATION from{history.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX},
+        into{readback.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT};
+    into.PlacedFootprint = rows;
+    into.PlacedFootprint.Offset = frame * bytes;
+    transition(list.Get(), history.Get(), D3D12_RESOURCE_STATE_RESOLVE_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    list->CopyTextureRegion(&into, 0, 0, 0, &from, nullptr);
+    transition(list.Get(), history.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+    transition(list.Get(), target.Get(), D3D12_RESOURCE_STATE_RESOLVE_SOURCE, target_state(rgba));
+  }
+  CHECK(submit(device.Get(), queue.Get(), list.Get()));
+  CHECK(readback->Map(0, nullptr, (void **)&out));
+  for (UINT frame = 0; frame < std::size(colors); frame++) {
+    UINT wrong = 0;
+    for (UINT y = 0; y < side; y++)
+      for (UINT x = 0; x < side; x++, texels++) {
+        UINT got;
+        memcpy(&got, out + frame * bytes + y * rows.Footprint.RowPitch + x * sizeof(UINT), sizeof(got));
+        if (got != colors[frame] && wrong++ < 4)
+          printf("history frame %u at %u,%u: %08x, want %08x\n", frame, x, y, got, colors[frame]);
+      }
+    if (wrong)
+      printf("history frame %u: %u wrong of %u\n", frame, wrong, side * side);
+    failures += wrong;
+  }
+  readback->Unmap(0, nullptr);
+  printf("%s: %u wrong of %u texels in %zu resolves\n", failures ? "failed" : "passed", failures, texels,
+         checks.size() + 2 + std::size(colors));
   return failures != 0;
 }

@@ -822,7 +822,7 @@ struct SM50_SHADER_IA_INPUT_LAYOUT_DATA {
   enum SM50_INDEX_BUFFER_FORMAT index_buffer_format;
   uint32_t slot_mask;
   uint32_t num_elements;
-  struct SM50_IA_INPUT_ELEMENT *elements;
+  const struct SM50_IA_INPUT_ELEMENT *elements;
 };
 
 struct SM50_SHADER_GS_PASS_THROUGH_DATA {
