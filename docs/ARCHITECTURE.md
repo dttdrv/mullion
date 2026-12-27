@@ -158,6 +158,17 @@ included. Direct3D 11 has one residency set for the process, which holds its unt
 is within the budget. Past that, and for an allocation not in the set, each encoder names the resources it uses.
 Sparse mappings run on a separate Metal 4 queue, ordered explicitly against the work around them.
 
+**Default texture views.** When an application asks for a texture view without supplying a description,
+[`WholeTextureView`](../src/mullion/mullion_whole_view.hpp) fills the dimensions the APIs have in common.
+For example, a 3D shader resource view needs the mip count. A 3D render target view needs the depth at
+the first mip instead.
+
+[Direct3D 11](../src/d3d11/d3d11_resource_helper.cpp) handles cube textures and rejects a multisampled
+unordered access view. [Direct3D 12](../src/d3d12/d3d12_resource_helper.cpp) sets the default component
+mapping for a shader resource view and handles multisampled unordered access separately. Both reject a
+3D depth stencil view. Passing a [null resource](../src/d3d12/d3d12_device.cpp) with a shader resource
+view description takes a different path from omitting the description for a texture.
+
 ## 4. Descriptors and root arguments
 
 This boundary connects the API's state, the CPU's encoding, GPU memory and the loads the converted shaders make.
