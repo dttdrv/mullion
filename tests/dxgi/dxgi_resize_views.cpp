@@ -21,6 +21,7 @@ static void
 checks(Device *device, auto *context, HWND window, bool warp) {
   constexpr bool eleven = std::is_same_v<Device, ID3D11Device>;
   using Texture = std::conditional_t<eleven, ID3D11Texture2D, ID3D10Texture2D>;
+  using TextureDesc = std::conditional_t<eleven, D3D11_TEXTURE2D_DESC, D3D10_TEXTURE2D_DESC>;
   using Target = std::conditional_t<eleven, ID3D11RenderTargetView, ID3D10RenderTargetView>;
   using Input = std::conditional_t<eleven, ID3D11ShaderResourceView, ID3D10ShaderResourceView>;
 
@@ -58,6 +59,16 @@ checks(Device *device, auto *context, HWND window, bool warp) {
     ComPtr<Input> srv;
     if (!ok(chain->GetBuffer(0, IID_PPV_ARGS(&back)), "GetBuffer"))
       return;
+    TextureDesc ordinary{};
+    back->GetDesc(&ordinary);
+    ordinary.MiscFlags = 0;
+    ComPtr<Texture> separate;
+    ComPtr<Target> other_target;
+    ComPtr<Input> other_input;
+    if (!ok(device->CreateTexture2D(&ordinary, nullptr, &separate), "CreateTexture2D") ||
+        !ok(device->CreateRenderTargetView(separate.Get(), nullptr, &other_target), "other RTV") ||
+        !ok(device->CreateShaderResourceView(separate.Get(), nullptr, &other_input), "other SRV"))
+      return;
     auto resize = [&](const char *held, HRESULT wanted) {
       auto result = chain->ResizeBuffers(0, 64, 32, DXGI_FORMAT_UNKNOWN, 0);
       printf("%s %s: %#lx\n", input ? "SRV" : "RTV", held, result);
@@ -78,25 +89,37 @@ checks(Device *device, auto *context, HWND window, bool warp) {
       return;
     resize("held view", DXGI_ERROR_INVALID_CALL);
     auto bind = [&](auto *where) {
-      if (input)
-        where->PSSetShaderResources(0, 1, srv.GetAddressOf());
-      else
-        where->OMSetRenderTargets(1, rtv.GetAddressOf(), nullptr);
+      if (input) {
+        Input *slots[] = {srv.Get(), other_input.Get()};
+        where->PSSetShaderResources(0, 2, slots);
+      } else {
+        Target *slots[] = {rtv.Get(), other_target.Get()};
+        where->OMSetRenderTargets(2, slots, nullptr);
+      }
     };
     auto bound = [&] {
-      ComPtr<Input> in;
-      ComPtr<Target> out;
-      if (input)
-        context->PSGetShaderResources(0, 1, &in);
-      else
-        context->OMGetRenderTargets(1, &out, nullptr);
-      return in || out;
+      auto check = [](auto &slots, auto *other) {
+        expect(slots[1] == other, "lost the unrelated view");
+        bool present = slots[0] != nullptr;
+        for (auto *view : slots)
+          if (view)
+            view->Release();
+        return present;
+      };
+      if (input) {
+        Input *slots[2]{};
+        context->PSGetShaderResources(0, 2, slots);
+        return check(slots, other_input.Get());
+      }
+      Target *slots[2]{};
+      context->OMGetRenderTargets(2, slots, nullptr);
+      return check(slots, other_target.Get());
     };
     const char *kind = input ? "SRV" : "RTV";
     bind(context);
     expect(bound(), "the %s never bound", kind);
     resize("bound and held", DXGI_ERROR_INVALID_CALL);
-    printf("%s bound after a refused resize: %u\n", kind, unsigned(bound()));
+    expect(!bound(), "a refused resize kept the %s bound", kind);
     bind(context);
     expect(bound(), "the %s never rebound", kind);
     srv.Reset();
@@ -119,6 +142,7 @@ checks(Device *device, auto *context, HWND window, bool warp) {
       srv.Reset();
       rtv.Reset();
       resize("same view on both contexts", DXGI_ERROR_INVALID_CALL);
+      expect(!bound(), "kept the immediate %s with a deferred reference", kind);
       context->ClearState();
       if (!ok(deferred->FinishCommandList(FALSE, &recorded), "FinishCommandList"))
         return;
