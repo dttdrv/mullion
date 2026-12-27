@@ -90,10 +90,10 @@ diagnostic, including the count and digest of any wrong results. The run fails o
 a listed test that passes. A change that fixes a known failure removes its entry. The runner's exit status alone does
 not show that every test passed.
 
-**3.5 Measure a speed change.** [CODE.md 5.1](docs/CODE.md#5-performance) says what to measure. The pull request
-gives the conditions, the number of runs and their spread, and shows that the output did not change:
-`tests/perf/perf_probe.py run` writes every value its scenes printed for a build into a file, and
-`tests/perf/perf_probe.py compare` sets two such files side by side.
+**3.5 Measure a speed change.** Show [what work went away](docs/CODE.md#5-performance) and
+[what changed over the whole run](docs/TESTING.md#10-performance). Give the conditions, the individual
+results and their spread. Show that both builds did the same work and produced the right output. When a
+change reaches [several APIs](docs/ARCHITECTURE.md#following-a-draw), name the ones you exercised.
 
 **3.6 Without the right Mac, open a draft.** A contributor without access to a Mac, or to the GPU family a change
 affects, opens the pull request as a draft and lists the checks that are missing. It can be reviewed, and leaves draft

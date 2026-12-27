@@ -95,9 +95,9 @@ Planned work is tracked in the [roadmap](https://github.com/dttdrv/mullion/discu
 | Did the GPU produce the right result? | [Direct3D tests](tests) render or compute a result, read it back and compare it with the API contract. The shader tests also check generated AIR with Apple's verifier. |
 | Would the test catch a regression? | [Fault patches](tests/breaks) reintroduce a specific error. A useful test fails for that reason and passes again with the original code. |
 | How does Mullion compare with other implementations? | [Conformance results](tests/conformance) record individual verdicts from [vkd3d-proton](https://github.com/HansKristian-Work/vkd3d-proton) and [Wine](https://gitlab.winehq.org/wine/wine). A missing suite has no recorded result. |
-| Did the whole frame get faster? | [Performance probes](tests/perf) separate CPU recording, GPU execution and completion. A result for one workload applies to that workload. |
+| Did the whole frame get faster? | [Compare complete runs](docs/TESTING.md#10-performance) and use the [performance probes](tests/perf) to find which work changed. |
 
-[Testing](docs/TESTING.md) covers the test environment, validation, repeats and comparison with previous results. [Architecture](docs/ARCHITECTURE.md) traces a call from the game to Metal and back.
+[Follow a draw](docs/ARCHITECTURE.md#following-a-draw) from Direct3D 9, 10, 11 or 12 to the commands they share. [Testing](docs/TESTING.md#checking-a-shared-draw) shows how to check both recording paths.
 
 ## Settings
 
