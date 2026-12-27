@@ -2114,7 +2114,7 @@ public:
     ia.InputLayout = static_cast<IMTLD3D11InputLayout *>(pInputLayout);
     ia.layout = ia.InputLayout ? ia.InputLayout->GetManagedInputLayout() : nullptr;
     // the table packs just the layout's slots, in order
-    auto slots = ia.layout ? ia.layout->input_slot_mask() : 0u;
+    auto slots = ia.layout ? ia.layout->slot_mask : 0u;
     if (std::exchange(ia.vertex_slots, slots) != slots)
       ia.VertexBuffers.set_dirty();
     InvalidateRenderPipeline();

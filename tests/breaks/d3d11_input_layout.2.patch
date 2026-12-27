@@ -1,13 +1,12 @@
 # treat every input register as covered
-diff --git a/src/d3d11/d3d11_input_layout.cpp b/src/d3d11/d3d11_input_layout.cpp
---- a/src/d3d11/d3d11_input_layout.cpp
-+++ b/src/d3d11/d3d11_input_layout.cpp
-@@ -19,7 +19,7 @@
- 
-   using namespace microsoft;
-   uint16_t append_offset[32] = {0};
+--- a/src/mullion/mullion_input_layout.hpp
++++ b/src/mullion/mullion_input_layout.hpp
+@@ -27,7 +27,7 @@
+   constexpr bool d3d11 = std::is_same_v<Element, D3D11_INPUT_ELEMENT_DESC>;
+   uint32_t append_offset[D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT]{};
+   const Element *previous[std::size(append_offset)]{};
 -  uint32_t register_mask = 0;
 +  uint32_t register_mask = ~uint32_t(0);
- 
-   CSignatureParser parser;
-   HRESULT hr =
+   constexpr auto registers = std::numeric_limits<decltype(register_mask)>::digits;
+   slot_mask = 0;
+   elements.reserve(descs.size());

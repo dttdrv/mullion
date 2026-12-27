@@ -600,7 +600,7 @@ public:
       ID3D11InputLayout **ppInputLayout) override {
     InitReturnPtr(ppInputLayout);
 
-    if (!pInputElementDescs)
+    if (!pInputElementDescs || NumElements > D3D11_IA_VERTEX_INPUT_STRUCTURE_ELEMENT_COUNT)
       return E_INVALIDARG;
     if (!pShaderBytecodeWithInputSignature || BytecodeLength < sizeof(microsoft::DXBCHeader) ||
         microsoft::DXBCGetSizeAssumingValidPointer(pShaderBytecodeWithInputSignature) > BytecodeLength)
