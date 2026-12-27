@@ -6,7 +6,7 @@
 #ifndef __AIRCONV_H
 #define __AIRCONV_H
 
-#define AIRCONV_VERSION 232
+#define AIRCONV_VERSION 233
 
 #ifdef __cplusplus
 #include <string>
@@ -227,6 +227,8 @@ struct MTL_SHADER_REFLECTION {
   };
   uint16_t ConstantBufferSlotMask;
   uint16_t SamplerSlotMask;
+  /* any stream in this stage's output signature declares SV_Position */
+  uint32_t PositionOutput;
   uint64_t UAVSlotMask;
   uint64_t SRVSlotMaskHi;
   uint64_t SRVSlotMaskLo;
