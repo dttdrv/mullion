@@ -48,16 +48,17 @@ build the exact head and the result of merging it into the current `main`. Both 
 with assertions, NVAPI and NGX enabled. Set `pr` and fetch both commits before running these commands.
 
 ```sh
-head=$(gh pr view "$pr" --json headRefOid --jq .headRefOid)
-base=$(gh api repos/dttdrv/mullion/git/ref/heads/main --jq .object.sha)
+repo=dttdrv/mullion
+head=$(gh pr view "$pr" --repo "$repo" --json headRefOid --jq .headRefOid) || exit 1
+base=$(gh api "repos/$repo/git/ref/heads/main" --jq .object.sha) || exit 1
 tree=$(git merge-tree --write-tree "$base" "$head") || exit 1
 request="$pr $head $base $tree"
-gh workflow run ci.yml --ref main -f smoke="$request"
+gh workflow run ci.yml --repo "$repo" --ref main -f smoke="$request"
 ```
 
-Check the successful dispatch's workflow SHA, run ID and attempt. Download its `smoke-<run>-<attempt>`
-archive, compare its SHA-256 with GitHub's artifact digest and extract to an empty directory. From the
-reviewed workflow checkout verify both builds before using either.
+Check that the dispatch succeeded at `$base`. Set `run` and `attempt` to its run ID and attempt number.
+Download its `smoke-<run>-<attempt>` archive, compare its SHA-256 with GitHub's artifact digest and
+extract it to an empty `$directory`. From the reviewed workflow checkout verify both builds before using either.
 
 ```sh
 bash .github/smoke.sh verify "$directory" "$request" "$base $run $attempt"
