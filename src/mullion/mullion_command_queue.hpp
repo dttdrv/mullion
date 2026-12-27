@@ -205,16 +205,14 @@ private:
   mullion::thread encodeThread;
   mullion::thread finishThread;
   WMT::Device device;
-  struct Metal3 {
+  struct Metal3 : SubmissionQueue<false> {
     static constexpr uint64_t frequency = 1'000'000'000;
-    WMT::Reference<WMT::CommandQueue> queue;
-    std::array<WMT::Reference<WMT::CommandBuffer>, kCommandChunkCount> buffers;
+    std::array<WMT::Reference<Buffer>, kCommandChunkCount> buffers;
   };
-  struct Metal4 {
-    WMT::Reference<WMT::MTL4CommandQueue> queue;
+  struct Metal4 : SubmissionQueue<true> {
     WMT::Reference<WMT::Fence> fence;
     uint64_t frequency;
-    std::array<WMT::Reference<WMT::Metal4CommandBuffer>, kCommandChunkCount> buffers;
+    std::array<WMT::Reference<Buffer>, kCommandChunkCount> buffers;
 
     WMT::Reference<WMT::Metal4CommandBuffer> NewBuffer(WMT::SharedEvent event, uint64_t value);
   };

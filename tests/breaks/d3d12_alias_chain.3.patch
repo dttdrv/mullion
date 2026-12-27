@@ -12,4 +12,4 @@ index 0fefc83..d184d50 100644
 +        if (order_aliases_ && buffers[k])
            buffers[k].orderAliases();
        } else {
-         buffers[k] = queue_.commandBuffer();
+         buffers[k] = submit_.queue.commandBuffer();

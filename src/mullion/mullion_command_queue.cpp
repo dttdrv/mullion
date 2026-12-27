@@ -144,14 +144,12 @@ CommandQueue::CommandQueue(WMT::Device device) :
                        : 0;
   if (frequency) {
     auto &backend = backend_.emplace<Metal4>();
-    backend.queue = device.newMTL4CommandQueue();
     backend.fence = device.newFence();
     backend.frequency = frequency;
-  } else {
-    std::get<Metal3>(backend_).queue = device.newCommandQueue(kCommandChunkCount);
   }
   std::visit(
       [this](auto &backend) {
+        backend.Create(this->device, kCommandChunkCount);
         encodeThread = mullion::thread([this, &backend] { EncodingThread(backend); });
         finishThread = mullion::thread([this, &backend] { WaitForFinishThread(backend); });
       },
@@ -175,7 +173,8 @@ CommandQueue::SplitMetal4(uint64_t seq) {
       device.sampleTimestamps(buffer.cpu_begin, buffer.gpu_begin);
     buffer.earlier.push_back({diag::Now(), attached});
   }
-  attached.commit(argument_encoding_ctx.uses_residency_set ? heartbeat::Settle(false) : WMT::ResidencySet{});
+  backend.SetDeviceResidency(argument_encoding_ctx.uses_residency_set ? heartbeat::Settle(false) : WMT::ResidencySet{});
+  attached.commit({});
   attached = backend.NewBuffer(event, chunks[seq].chunk_event_id);
   return attached;
 }
@@ -291,17 +290,15 @@ CommandQueue::EncodingThread(Backend &backend) {
         device.sampleTimestamps(buffer.cpu_begin, buffer.gpu_begin);
       buffer.committed = diag::Now();
     }
-    auto set = resident ? heartbeat::Settle(false) : WMT::ResidencySet{};
+    backend.SetDeviceResidency(resident ? heartbeat::Settle(false) : WMT::ResidencySet{});
     committing_event_.store(chunk.chunk_event_id, std::memory_order_relaxed);
     FLIGHT_HEAVY(
         Gpu, "context queue %p: chunk %llu of frame %llu commits as %#llx", this, seq, chunk.frame_, cmdbuf.handle
     );
     if constexpr (std::same_as<Backend, Metal4>) {
-      cmdbuf.commit(set);
+      cmdbuf.commit({});
       backend.queue.signalEvent(event, chunk.chunk_event_id);
     } else {
-      if (set)
-        cmdbuf.useResidencySet(set);
       cmdbuf.commit();
     }
     heartbeat::Submitted();

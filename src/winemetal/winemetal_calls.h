@@ -324,7 +324,9 @@
   G(WMTDiagNow, uint64_t, uint64_ret, (void), (), clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW))                          \
   X(CacheWriter_finish)                                                                                                \
   D(MTLCommandBuffer_useResidencySet, obj_obj_noret, (obj_handle_t cmdbuf, obj_handle_t set), (cmdbuf, set),           \
-      [(id<MTLCommandBuffer>)params->handle useResidencySet:(id<MTLResidencySet>)params->arg])
+      [(id<MTLCommandBuffer>)params->handle useResidencySet:(id<MTLResidencySet>)params->arg])                        \
+  D(MTLCommandQueue_removeResidencySet, obj_obj_noret, (obj_handle_t queue, obj_handle_t set), (queue, set),           \
+      [(id<MTLCommandQueue>)params->handle removeResidencySet:(id<MTLResidencySet>)params->arg])
 
 #define WMT_UNPAREN(...) __VA_ARGS__
 #define WMT_UNIX_CALL_CODE(name, ...) WMTUnix_##name,

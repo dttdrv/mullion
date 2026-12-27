@@ -2,7 +2,7 @@
 --- a/src/mullion/mullion_command_queue.cpp
 +++ b/src/mullion/mullion_command_queue.cpp
 @@ -294,2 +294,13 @@
-     auto set = resident ? heartbeat::Settle(false) : WMT::ResidencySet{};
+     backend.SetDeviceResidency(resident ? heartbeat::Settle(false) : WMT::ResidencySet{});
 +    uint64_t omitted = 0;
 +    for (auto word : chunk.readback.omitted)
 +      omitted = std::max(omitted, *word);

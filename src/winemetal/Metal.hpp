@@ -802,11 +802,6 @@ public:
   }
 
   void
-  useResidencySet(ResidencySet set) {
-    MTLCommandBuffer_useResidencySet(handle, set.handle);
-  }
-
-  void
   commitSignaling(SharedEvent event, uint64_t value) {
     MTLCommandBuffer_commitSignaling(handle, event.handle, value);
   }
@@ -1177,11 +1172,6 @@ public:
   }
 
   void
-  addResidencySet(ResidencySet residency_set) {
-    MTLCommandQueue_addResidencySet(handle, residency_set.handle);
-  }
-
-  void
   signalEvent(Event event, uint64_t value) {
     MTL4CommandQueue_signalEvent(handle, event.handle, value);
   }
@@ -1203,11 +1193,6 @@ public:
   CommandBuffer
   commandBuffer() {
     return CommandBuffer{MTLCommandQueue_commandBuffer(handle)};
-  }
-
-  void
-  addResidencySet(ResidencySet residency_set) {
-    MTLCommandQueue_addResidencySet(handle, residency_set.handle);
   }
 };
 

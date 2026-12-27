@@ -4,7 +4,7 @@
 +++ b/src/d3d12/d3d12_command_queue.cpp
 @@ -1184,4 +1184,6 @@
        } else {
-         inflight->cmdbuf = encoded ? std::move(encoded) : queue->queue_.commandBuffer();
+         inflight->cmdbuf = encoded ? std::move(encoded) : queue->submit_.queue.commandBuffer();
 +        inflight->cmdbuf.encodeSignalEvent(queue->slot_events_[seq % kCommandQueueSize], seq);
 +        inflight->signals = true;
        }
