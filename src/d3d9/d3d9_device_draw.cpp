@@ -620,19 +620,11 @@ MTLD3D9Device::DrawPrimitive(D3DPRIMITIVETYPE type, UINT start_vertex, UINT prim
     return S_OK;
   if (!primitive_count_fits(primitive_count))
     return D3DERR_INVALIDCALL;
-  if (!streams_[0].buffer || !draw_declaration())
+  // the declaration can read other streams. Windows also accepts a draw after UP cleared stream zero.
+  if (!draw_declaration())
     return D3DERR_INVALIDCALL;
-  // a UINT vertex bound times a UINT stride plus a UINT offset always fits in uint64_t.
-  // Windows allows short buffers, so only reject actual wrap on direct draws.
-  const uint64_t end = uint64_t(start_vertex) + count;
-  if (end > UINT_MAX) {
-      return D3DERR_INVALIDCALL;
-    for (const auto &stream : streams_) {
-      uint64_t bytes;
-      if (stream.buffer && (__builtin_mul_overflow(end, stream.stride, &bytes) || bytes > UINT64_MAX - stream.offset))
-        return D3DERR_INVALIDCALL;
-    }
-  }
+  if (uint64_t(start_vertex) + count > UINT_MAX)
+    return D3DERR_INVALIDCALL;
 
   HRESULT hr = prepare_draw();
   if (FAILED(hr))
