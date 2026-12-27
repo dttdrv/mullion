@@ -5,9 +5,8 @@ body:
   - type: markdown
     attributes:
       value: |
-        One issue covers one problem, after checking that it is not already
-        [reported](https://github.com/dttdrv/mullion/issues). Anything that could not be found out is written as
-        "unknown", and a suspected cause is kept apart from what was seen.
+        Search [existing issues](https://github.com/dttdrv/mullion/issues) first. Open one report per problem.
+        Write "unknown" for details you cannot find. Remove personal information before posting. Attachments are public.
   - type: dropdown
     id: area
     attributes:
@@ -24,8 +23,8 @@ body:
     attributes:
       label: What happens
       description: >-
-        What was expected, what happened instead, and whether it happens every time. For a test, the failure it
-        reported, not only its name. For documentation, the instruction that is wrong or missing.
+        What did you expect and what happened? How often? Include the failure the test reported or the instruction
+        that was wrong or missing.
     validations:
       required: true
   - type: textarea
@@ -51,18 +50,16 @@ body:
     attributes:
       label: Environment
       description: >-
-        The host system and its architecture, build options, and compiler, SDK and dependency versions. For a test,
-        also the Mac, the macOS and Wine versions, the shader front end and the GPU family options. A documentation
-        problem can leave this empty.
+        For a build, include the host architecture, build options, compiler, SDK and dependency versions.
+        For a test, add the Mac, macOS and Wine versions, test architecture, shader front end, GPU family and
+        validation settings. You can leave this empty for a documentation problem.
   - type: textarea
     id: evidence
     attributes:
       label: Output
       description: >-
-        The first error, with the whole build or test log attached as a file, or what shows the documentation
-        problem. A file that could not be obtained is named, with the reason. For a test: what tests/run.py
-        printed, and the test's log, whose path it prints under each test that did not pass.
-        Attachments are public, so they are checked for
-        personal information first.
+        Quote the first error and attach the complete build or test log. For a test, include the output of
+        [tests/run.py](https://github.com/dttdrv/mullion/blob/main/tests/run.py), which prints the log path
+        for each failure. For documentation, show how you found the problem. If you could not get a file, say why.
     validations:
       required: true

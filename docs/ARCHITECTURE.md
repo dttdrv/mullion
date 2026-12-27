@@ -7,39 +7,35 @@ crosses each boundary, and the invariants each layer keeps. How a change is prep
 
 ## 1. The overall shape
 
-Mullion is a set of Windows DLLs that a game loads through Wine in place of Direct3D, and a native macOS library
-that talks to Metal. Each API records work in its own form before the GPU runs it:
+Wine loads Mullion's Windows DLLs in place of Direct3D. A native macOS library calls Metal. Direct3D 9 and 10 draw
+through Direct3D 11. Direct3D 12 records its own command lists. All four use the same render pass and draw records
+on their way to Metal.
 
-```
-Direct3D 9 call --+
-Direct3D 10 call -+
-                  v
-Direct3D 11 call -> captured operation -> encoding thread --+
-                                                            +-> bridge command records -> Metal command buffer
-Direct3D 12 call -> bridge command records in the allocator +
-                                    ^
-shader bytecode (DXBC or DXIL) -> airconv -> Metal library
-```
+### Following a draw
 
-A Direct3D 11 draw passes through these steps, and the thread that runs each one matters as much as the code:
+Take a triangle list with three vertices, one instance and no index buffer. There is no predication, geometry
+shader or tessellation in this example.
 
-| Step | Where it runs | Code |
-|---|---|---|
-| 1. The game sets state and calls `Draw`. The context compares the state with what it last recorded and appends an operation to the current chunk. | the game's thread | [`d3d11_context_impl.cpp`](../src/d3d11/d3d11_context_impl.cpp) |
-| 2. A flush, a present or a wait for the GPU hands the chunk over. | the game's thread | [`d3d11_context_imm.cpp`](../src/d3d11/d3d11_context_imm.cpp) |
-| 3. The operations run and become render, compute and copy passes, which are merged where the order allows it. | the encoding thread | [`mullion_context.cpp`](../src/mullion/mullion_context.cpp) |
-| 4. Each pass crosses the bridge as one list of commands and is encoded with Metal. | the encoding thread | [`winemetal_unix.c`](../src/winemetal/unix/winemetal_unix.c) |
-| 5. The command buffer completes, and the chunk's memory and objects are released. | the completion thread | [`mullion_command_queue.cpp`](../src/mullion/mullion_command_queue.cpp) |
+| What the game calls | Where to follow it |
+|---|---|
+| Direct3D 9 `DrawPrimitive(D3DPT_TRIANGLELIST, 0, 1)` | [`draw_vertices`](../src/d3d9/d3d9_device_draw.cpp) sets the topology and calls `Draw(3, 0)` on the Direct3D 11 context. The 1 counts primitives. A triangle fan takes the indexed path instead. |
+| Direct3D 10 `Draw(3, 0)` | [`MTLD3D10Device::Draw`](../src/d3d10/d3d10_device.cpp) forwards the vertex count and first vertex to the Direct3D 11 context. [`d3d10core.cpp`](../src/d3d10/d3d10core.cpp) creates the device. |
+| Direct3D 11 `Draw(3, 0)` | [`DrawDirect`](../src/d3d11/d3d11_context_impl.cpp) records an operation. On the encoding thread it resolves the render pass barrier and calls `ArgumentEncodingContext::drawPrimitives`. |
+| Direct3D 12 `DrawInstanced(3, 1, 0, 0)` | [`DrawInstanced`](../src/d3d12/d3d12_command_list.cpp) prepares the draw and appends it to the pass in the command allocator as the game records the list. |
 
-The game's thread is usually the one that limits the frame rate, so work moves from the first two steps to the later
-ones where it can.
+Both recording paths call [`AppendDirectDraw`](../src/mullion/mullion_context.hpp) with a `RenderEncoderData` and
+the same four draw arguments. The caller supplies the storage. If the preceding buffer offsets are still the last
+allocation in the current block and the draw fits, the two become one `WMTRenderCommandDrawWithOffsets`. Otherwise
+the draw gets its own `WMTRenderCommandDraw`. A pass can span blocks, so a pointer to its last command alone cannot
+tell us whether that command can grow.
 
-Direct3D 11 and Direct3D 12 record and submit work in two separate ways
-([section 2](#2-recording-submission-and-completion)). They share resources, shader conversion, the bridge to Metal
-and presentation. Direct3D 9 and 10 are implemented on Direct3D 11. Direct3D 10 is a thin layer
-([`d3d10_device.cpp`](../src/d3d10/d3d10_device.cpp)), and its device is created through Direct3D 11
-([`d3d10core.cpp`](../src/d3d10/d3d10core.cpp)). Direct3D 9 differs more and has
-[a section of its own](#9-direct3d-9).
+The [bridge](#6-the-bridge) reads both forms in [`winemetal_unix.c`](../src/winemetal/unix/winemetal_unix.c).
+The Metal 3 and Metal 4 encoders each apply the offsets before drawing. Even when a missing pipeline suppresses
+the draw, later draws still inherit the offsets. A change to the
+[record layout](../src/winemetal/winemetal.h) has to reach both readers and
+[both recording paths](TESTING.md#checking-a-shared-draw).
+
+### Ownership
 
 | Directory | Owns |
 |---|---|
@@ -47,7 +43,7 @@ and presentation. Direct3D 9 and 10 are implemented on Direct3D 11. Direct3D 10 
 | [`src/d3d11`](../src/d3d11), [`src/d3d10`](../src/d3d10) | the Direct3D 11 and 10 interfaces, their contexts and D3D11On12 |
 | [`src/d3d9`](../src/d3d9) | Direct3D 9 on Direct3D 11: its device, state, fixed function and shader translator |
 | [`src/d3d12`](../src/d3d12) | the Direct3D 12 device, command lists, queues, descriptors, pipelines and resources |
-| [`src/mullion`](../src/mullion) | what the APIs share: the device, the command encoding under Direct3D 9 to 11, buffers and textures, presentation, the shader cache |
+| [`src/mullion`](../src/mullion) | shared pass and command records, buffers and textures, presentation and shader cache. The Direct3D 9 to 11 device and queue also live here. |
 | [`src/airconv`](../src/airconv) | shader conversion from DXBC and DXIL to Metal IR |
 | [`src/winemetal`](../src/winemetal) | the bridge: Metal objects on the Windows side, and their native implementation in [`unix/`](../src/winemetal/unix) |
 
@@ -62,8 +58,8 @@ Direct3D 12 device, and orders the two queues through fences and shared events
 **Processes.** The native library is always arm64. An ARM64 game calls it through the ARM64 half of the ARM64X DLLs and
 an x64 game through the ARM64EC half, so an emulator such as FEX translates the game's own code and Mullion's runs
 natively. A 32-bit game loads separate i386 DLLs, which the emulator translates along with the game, and which call
-the same native library. Work on the game's thread therefore costs a 32-bit game more than it costs an x64 one, and
-work done past the bridge costs the same for all three.
+the same native library. When [comparing timings](TESTING.md#10-performance), record the game's architecture
+and emulator separately from Wine's architecture.
 
 ## 2. Recording, submission and completion
 
@@ -109,18 +105,25 @@ that replaces an object behind such a pointer records a new reference first.
 [`d3d12_command_allocator.hpp`](../src/d3d12/d3d12_command_allocator.hpp)). A bundle keeps its calls and replays them
 against the state of the list that executes it.
 
-`ExecuteCommandLists` takes what the lists recorded, keeps their allocators alive, and hands the encoding to the queue's
-own thread, so that the application's thread goes on recording
-([`d3d12_command_queue.cpp`](../src/d3d12/d3d12_command_queue.cpp)). That thread creates Metal encoders, applies the
-barriers, and passes the recorded commands to the bridge. A queue that waits on a fence holds its later work back until
-the fence is signalled. Destroying the queue can cancel held work instead: its allocators are then released without the
-completion callbacks, and that work never retires. Another thread waits for completion, resolves results the CPU reads,
-releases the allocators, and signals the fences that follow.
+`ExecuteCommandLists` saves the start of each recording and a reference to its allocator in
+[`RecordedList`](../src/d3d12/d3d12_command_queue.cpp). The application can [reset the list][list-reset] while
+those commands are still executing. Looking up the recording on the list later could run the next frame's commands.
+
+The queue decides which passes can share an encoder across lists (`PlanJoins`) and which fences each pass needs
+(`NextSync`). `EncodePass` sends the recorded commands to the bridge. `EncodeParallel` can distribute eligible
+passes across several encoding threads. The completion thread resolves results the CPU reads and releases the
+references held for that work.
+
+A fence wait can hold later work on the queue. Once the queue knows which committed signal will reach the
+value, it can let the GPU wait on a shared event (`Follow`). The CPU need not wait for the signal to complete.
+Destroying the queue can cancel work still held on it. Its allocators are then released without completion
+callbacks.
 
 Waiting for its lists before an allocator is reset is the application's duty, as
 [`ID3D12CommandAllocator::Reset`][allocator-reset] specifies. An allocator reset earlier logs an error and leaves what
 its lists recorded to the queues, which keep it until the work they were given has completed.
 
+[list-reset]: https://learn.microsoft.com/en-us/windows/win32/api/d3d12/nf-d3d12-id3d12graphicscommandlist-reset
 [allocator-reset]: https://learn.microsoft.com/en-us/windows/win32/api/d3d12/nf-d3d12-id3d12commandallocator-reset
 
 **Threads.** Direct3D 11's queue owns an encoding thread, a completion thread and a thread that listens for shared
@@ -299,14 +302,41 @@ What Mullion reports is decided in four steps, which a change follows in order:
 3. **What the API reports.** Each API answers its own feature queries. Direct3D 11 selects its feature level in
    [`d3d11.cpp`](../src/d3d11/d3d11.cpp) and fills its option reports in
    [`d3d11_inspection.cpp`](../src/d3d11/d3d11_inspection.cpp). Direct3D 12 answers in
-   [`d3d12_device.cpp`](../src/d3d12/d3d12_device.cpp), and derives its maximum feature level from the options it
-   reports.
+   [`d3d12_device.cpp`](../src/d3d12/d3d12_device.cpp). Its feature level counts three
+   [emulated features](COMPATIBILITY.md#emulated-features) even when a game querying each one sees it as unsupported.
 4. **What creation accepts, and which path runs.** Resource and pipeline creation check the same capabilities, and
    choose between native and emulated paths.
 
 A GPU family, a Metal language version, a Direct3D feature level and a single feature's support are four separate
 things, and a change keeps them apart. [CODE.md 2.2](CODE.md#2-the-direct3d-contract) gives the rule they serve: a
 capability is reported only when everything it promises works.
+
+### Metal 3 and Metal 4
+
+The [native bridge's deployment target](../meson.build) sets the oldest macOS version it can load on. The
+[Wine build](../README.md#requirements) and the [features the game requests](COMPATIBILITY.md) have their own limits.
+
+On macOS 26 and later, [Apple's GPU table](https://developer.apple.com/metal/Metal-Feature-Set-Tables.pdf) lists
+Metal 4 on M1 (Apple7), M2 (Apple8) and later families. For Direct3D 12, [`UsesMetal4`](../src/d3d12/d3d12_device.hpp)
+also requires Apple9 or later, starting with M3. On M1 and M2 a Metal 4 acceleration structure build could
+[complete and still miss every ray](https://github.com/dttdrv/mullion/commit/436167f7a2d4a7d319aecacdd78f2bd210276b1e).
+Mullion selects the Metal 3 [command queue](../src/d3d12/d3d12_command_queue.cpp) on those chips even for games
+that never trace a ray.
+
+`MULLION_D3D12_METAL4=0` selects the Metal 3 queue for comparison. On a newer GPU this changes how commands are
+encoded. It leaves the hardware's supported sample counts, texture layouts and ray tracing capabilities intact.
+
+### MetalFX
+
+The [NGX implementation](../src/nvngx/nvngx_d3d12.cpp) translates game requests to MetalFX. The [command list](../src/d3d12/d3d12_command_list.cpp) records inputs, sizes and history resets. The [native bridge](../src/winemetal/unix/winemetal_unix.c) creates and encodes the MetalFX objects.
+
+| Game request | MetalFX operation | Conditions to check |
+|---|---|---|
+| Super Resolution | Temporal upscaling | Device support, input and output sizes, motion vectors and depth. |
+| Ray Reconstruction | Denoised temporal upscaling | The game supplies `nvngx_dlssd.dll`. The bridge queries denoised scaler support for the selected queue on macOS 26 or later. |
+| Frame Generation | Frame interpolation | The game supplies `nvngx_dlssg.dll`. Mullion currently uses macOS 27's [internally managed previous frame](https://developer.apple.com/documentation/metalfx/mtlfxframeinterpolatordescriptor/requiresprevcolortexture). |
+
+The [MetalFX test](../tests/d3d12/d3d12_metalfx.cpp) changes input sizes and checks frame history. For a history error, compare consecutive outputs across the resize or reset. A single correct screenshot can miss a stale frame.
 
 ## 9. Direct3D 9
 
