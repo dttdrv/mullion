@@ -1,12 +1,12 @@
 # a part's sides each start at the points of the one before, not after them
 --- a/src/airconv/shaders/air_tessellation.metal
 +++ b/src/airconv/shaders/air_tessellation.metal
-@@ -790,7 +790,7 @@
+@@ -853,7 +853,7 @@
    int s = part.first, base = 0, inner = inner_segments(patch, s);
-   while (t >= patch.ring0[s] + inner) {
-     t -= patch.ring0[s] + inner;
--    base += patch.ring0[s] + inner + 2;
-+    base += patch.ring0[s] + 1;
+   while (t >= patch.segments(s) + inner) {
+     t -= patch.segments(s) + inner;
+-    base += patch.segments(s) + inner + 2;
++    base += patch.segments(s) + 1;
      inner = inner_segments(patch, ++s);
    }
-   tess_step step = ring_step(templates, inner, patch.ring0[s], t);
+   tess_step step = ring_step(templates, inner, patch.segments(s), t);
