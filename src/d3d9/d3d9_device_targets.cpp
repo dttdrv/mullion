@@ -673,7 +673,8 @@ MTLD3D9Device::record(StateKey key) {
     // Apply skips a NULL vertex declaration; the BeginStateBlock snapshot still needs the device cleared back to
     // that NULL (Wine stateblock.c abort chain expects DEFAULT after End).
     StateValue decl;
-    if (SUCCEEDED(recording_snapshot_->stored_key(StateKey{StateKey::Declaration, 0, 0}, decl)) && !decl.object)
+    if (SUCCEEDED(recording_snapshot_->stored_key(StateKey{StateKey::Declaration, 0, 0}, decl)) &&
+        !std::get<ComPtr<IDirect3DVertexDeclaration9>>(decl))
       SetVertexDeclaration(nullptr);
     recording_ = was_recording;
   };

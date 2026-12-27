@@ -9,6 +9,8 @@
 // restored, and Apply leaves it alone.
 #pragma once
 #include "d3d9_common.hpp"
+#include <array>
+#include <variant>
 #include <vector>
 
 namespace mullion::d3d9 {
@@ -53,27 +55,18 @@ struct StateKey {
   }
 };
 
-// the value a state had: a word for a state, a register's four components for a constant, the object a texture, shader,
-// declaration, stream or index buffer is, and the viewport's own structure
-struct StateValue {
-  DWORD value = 0;
-  float floats[4] = {};
-  int ints[4] = {};
-  WINBOOL flags[4] = {};
-  ComPtr<IUnknown> object;
-  D3DVIEWPORT9 viewport{};
-  RECT scissor{};
-  D3DMATRIX matrix{};
-  D3DLIGHT9 light{};
-  D3DMATERIAL9 material{};
-  WINBOOL enabled = FALSE;
-  UINT offset = 0;
-  UINT stride = 0;
-  // a constant range's data, which is longer than four components when several registers were set at once
-  std::vector<float> float_range;
-  std::vector<int> int_range;
-  std::vector<WINBOOL> flag_range;
+struct CapturedStream {
+  ComPtr<IDirect3DVertexBuffer9> buffer;
+  UINT offset;
+  UINT stride;
 };
+
+// boolean shader constants are WINBOOLs (int), one per register instead of four.
+using StateValue = std::variant<
+    DWORD, UINT, WINBOOL, std::array<float, 4>, std::vector<float>, std::vector<int>,
+    D3DMATRIX, D3DLIGHT9, D3DMATERIAL9, D3DVIEWPORT9, RECT, CapturedStream,
+    ComPtr<IDirect3DBaseTexture9>, ComPtr<IDirect3DVertexShader9>, ComPtr<IDirect3DPixelShader9>,
+    ComPtr<IDirect3DVertexDeclaration9>, ComPtr<IDirect3DIndexBuffer9>>;
 
 class MTLD3D9StateBlock final : private Object9, public IDirect3DStateBlock9 {
 public:
