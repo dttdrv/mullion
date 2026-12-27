@@ -1093,6 +1093,7 @@ public:
     resolved_.clear();
     hoisted_ = nullptr;
     hoisted_for_ = nullptr;
+    repeats_.reset();
     structure_run_ = {};
     // a bundle's initial state is its first call
     if (pInitialPipelineState && type_ == D3D12_COMMAND_LIST_TYPE_BUNDLE)
@@ -2863,7 +2864,7 @@ public:
     allocator_->InvalidateCurrentPass();
   }
 
-  bool
+  void
   PreBlit() {
     if (!allocator_->encoder_current || allocator_->encoder_current->type != EncoderType::Blit) {
       allocator_->InvalidateCurrentPass();
@@ -2873,7 +2874,6 @@ public:
       render->cmd_head.next.set(0);
       render->cmd_tail = (wmtcmd_base *)&render->cmd_head;
     }
-    return true;
   }
 
   // whether a barrier before the open render pass began, and none since, left `resource` (or its `subresource`) in
@@ -2931,8 +2931,9 @@ public:
       DecomposeSubresource(desc, range.IndexOrFirstMipLevel, &mip, &slice, &plane);
       mips = slices = 1;
     }
-    if (mip >= desc.MipLevels || slice >= desc.DepthOrArraySize || !PreBlit())
+    if (mip >= desc.MipLevels || slice >= desc.DepthOrArraySize)
       return;
+    PreBlit();
     mips = std::min<UINT>(mips, desc.MipLevels - mip);
     slices = std::min<UINT>(slices, desc.DepthOrArraySize - slice);
     UsedTexture(base.ptr());
@@ -2987,7 +2988,7 @@ public:
     }
   };
 
-  bool
+  void
   PreCopy(
       Hoisted &hoisted, ID3D12Resource *pDst, UINT DstSubresource, ID3D12Resource *pSrc, UINT SrcSubresource
   ) {
@@ -3005,18 +3006,13 @@ public:
     if (hoisted_for_ != render || hoisted_ != allocator_->encoder_last) {
       // a pass of its own, after the passes before the render pass, which follows it when it ends
       allocator_->encoder_current = nullptr;
-      hoisted_ = allocator_->AllocatePass<BlitEncoderData>();
-      hoisted_->type = EncoderType::Blit;
-      hoisted_->cmd_head.type = WMTBlitCommandNop;
-      hoisted_->cmd_head.next.set(0);
-      hoisted_->cmd_tail = (wmtcmd_base *)&hoisted_->cmd_head;
+      PreBlit();
+      hoisted_ = static_cast<BlitEncoderData *>(allocator_->encoder_current);
       allocator_->InvalidateCurrentPass();
       hoisted_for_ = render;
     }
-    hoisted.list = this;
     hoisted.render = render;
     allocator_->encoder_current = hoisted_;
-    return true;
   }
 
   // the last copy CopyInComputePass made, the barrier after it, and where it ended in both buffers
@@ -3069,8 +3065,7 @@ public:
     if (CopyInComputePass(from, SrcOffset, to, DstOffset, ByteCount))
       return;
     Hoisted hoisted{this};
-    if (!PreCopy(hoisted, pDstBuffer, 0, pSrcBuffer, 0))
-      return;
+    PreCopy(hoisted, pDstBuffer, 0, pSrcBuffer, 0);
 
     obj_handle_t src = from->buffer();
     obj_handle_t dst = to->buffer();
@@ -3160,6 +3155,52 @@ public:
     in.origin = dst_origin;
   }
 
+  struct RepeatedUpload {
+    const wmtcmd_blit_copy_from_buffer_to_texture &tile;
+    wmtcmd_blit_copy_from_texture_to_texture &copy;
+  };
+  std::optional<RepeatedUpload> repeats_;
+
+  bool
+  JoinUpload(const wmtcmd_blit_copy_from_buffer_to_texture &next, uint32_t texel_size) {
+    auto tail = static_cast<BlitEncoderData *>(allocator_->encoder_current)->cmd_tail;
+    auto run = repeats_ && &repeats_->copy == static_cast<void *>(tail) ? &*repeats_ : nullptr;
+    if (!run && tail->type != WMTBlitCommandCopyFromBufferToTexture)
+      return false;
+    auto previous = run ? nullptr : reinterpret_cast<wmtcmd_blit_copy_from_buffer_to_texture *>(tail);
+    auto &tile = run ? run->tile : *previous;
+    auto end = run ? run->copy.dst_origin.x + run->copy.src_size.width : tile.origin.x + tile.size.width;
+    if (next.origin.x != end || next.origin.y != tile.origin.y || next.dst != tile.dst || next.level != tile.level ||
+        next.slice != tile.slice || next.src != tile.src || next.bytes_per_row != tile.bytes_per_row ||
+        next.size.height != tile.size.height || tile.options != WMTBlitOptionNone)
+      return false;
+    // two boxes of one image can share a blit if they continue the same rows on both sides.
+    if (previous && texel_size && next.src_offset == tile.src_offset + tile.size.width * texel_size &&
+        (tile.size.width + next.size.width) * texel_size <= tile.bytes_per_row) {
+      previous->size.width += next.size.width;
+      return true;
+    }
+    if (next.src_offset != tile.src_offset || next.size.width != tile.size.width)
+      return false;
+    // repeated bytes double the strip already on the GPU. each Metal copy reads only earlier writes,
+    // never part of its own destination. a sparse texture can drop those writes.
+    if (run && tile.origin.x + run->copy.src_size.width + tile.size.width <= run->copy.dst_origin.x) {
+      run->copy.src_size.width += tile.size.width;
+      return true;
+    }
+
+    auto &copy = allocator_->EncodeBlitCommand<wmtcmd_blit_copy_from_texture_to_texture>();
+    copy.type = WMTBlitCommandCopyFromTextureToTexture;
+    copy.src = copy.dst = tile.dst;
+    copy.src_level = copy.dst_level = tile.level;
+    copy.src_slice = copy.dst_slice = tile.slice;
+    copy.src_origin = tile.origin;
+    copy.src_size = tile.size;
+    copy.dst_origin = next.origin;
+    repeats_.emplace(tile, copy);
+    return true;
+  }
+
   void STDMETHODCALLTYPE
   CopyTextureRegion(
       const D3D12_TEXTURE_COPY_LOCATION *pDst, UINT DstX, UINT DstY, UINT DstZ, const D3D12_TEXTURE_COPY_LOCATION *pSrc,
@@ -3170,10 +3211,10 @@ public:
     PredicatedPasses predicated(this);
     if (!pDst || !pSrc)
       return;
-    auto src_desc = pSrc->pResource->GetDesc();
     auto dst_desc = pDst->pResource->GetDesc();
     // MULLION_TRACE_RESOURCE=heavy: every texture copy, where from and where to
-    if (trace::Heavy(trace::Resource))
+    if (trace::Heavy(trace::Resource)) {
+      auto src_desc = pSrc->pResource->GetDesc();
       TRACE_IN(Resource, "CopyTextureRegion to ", pDst->pResource, " (", dst_desc.Width, "x", dst_desc.Height,
                " format ", uint32_t(dst_desc.Format), ") ",
                pDst->Type == D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX ? "subresource " : "footprint at ",
@@ -3191,6 +3232,7 @@ public:
                pSrcBox ? str::format(" box ", pSrcBox->left, ",", pSrcBox->top, ",", pSrcBox->front, "-", pSrcBox->right,
                                      ",", pSrcBox->bottom, ",", pSrcBox->back)
                        : std::string());
+    }
     CopySync synced(
         this, pDst->pResource,
         pDst->Type == D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX ? pDst->SubresourceIndex
@@ -3199,21 +3241,9 @@ public:
         pSrc->Type == D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX ? pSrc->SubresourceIndex
                                                                 : D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES
     );
-    // a copy into a texture may run before the render pass, but not one of RGB32 or D24 texels, which a kernel
-    // converts
-    Hoisted hoisted{this};
-    MTL_DXGI_FORMAT_DESC hoisted_format;
-    if (pDst->Type == D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX &&
-        SUCCEEDED(MTLQueryDXGIFormat(device_->GetMTLDevice(), dst_desc.Format, hoisted_format)) &&
-        !(hoisted_format.Flag & (MTL_DXGI_FORMAT_EMULATED_RGB32 | MTL_DXGI_FORMAT_EMULATED_D24))) {
-      if (!PreCopy(hoisted, pDst->pResource, pDst->SubresourceIndex, pSrc->pResource,
-                   pSrc->Type == D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX ? pSrc->SubresourceIndex : 0))
-        return;
-    } else if (!PreBlit())
-      return;
-
     uint32_t src_level = 0, src_slice = 0, src_planar = 0;
     uint32_t dst_level = 0, dst_slice = 0, dst_planar = 0;
+    MTL_DXGI_FORMAT_DESC src_format;
     D3D12_BOX src_box, full_src_box;
 
     if (pSrc->Type == D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT) {
@@ -3224,7 +3254,12 @@ public:
           pSrc->PlacedFootprint.Footprint.Depth
       };
     } else {
+      auto src_desc = pSrc->pResource->GetDesc();
       DecomposeSubresource(src_desc, pSrc->SubresourceIndex, &src_level, &src_slice, &src_planar);
+      if (FAILED(MTLQueryDXGIFormat(device_->GetMTLDevice(), src_desc.Format, src_format, src_planar))) {
+        WARN("CopyTextureRegion: unsupported format ", src_desc.Format);
+        return;
+      }
       full_src_box = GetResourceExtent(src_desc, src_level);
       auto texture = static_cast<MTLD3D12Resource *>(pSrc->pResource)->texture.ptr();
       if (texture && texture->chroma) {
@@ -3257,13 +3292,22 @@ public:
       }
       auto dst_planar_count = dst_format.PlanarCount;
 
+      // RGB32 and D24 need a conversion kernel, so their copies must end the current render pass.
+      Hoisted hoisted{this};
+      if (dst_format.Flag & (MTL_DXGI_FORMAT_EMULATED_RGB32 | MTL_DXGI_FORMAT_EMULATED_D24))
+        PreBlit();
+      else
+        PreCopy(hoisted, pDst->pResource, pDst->SubresourceIndex, pSrc->pResource,
+                pSrc->Type == D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX ? pSrc->SubresourceIndex : 0);
+
       if (pSrc->Type == D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT) {
         auto &src = static_cast<MTLD3D12Resource *>(pSrc->pResource)->buffer;
         if (!src)
           return;
 
-        MTL_DXGI_FORMAT_DESC src_format;
-        if (FAILED(MTLQueryDXGIFormat(device_->GetMTLDevice(), pSrc->PlacedFootprint.Footprint.Format, src_format))) {
+        if (pSrc->PlacedFootprint.Footprint.Format == dst_desc.Format && !dst_planar) {
+          src_format = dst_format;
+        } else if (FAILED(MTLQueryDXGIFormat(device_->GetMTLDevice(), pSrc->PlacedFootprint.Footprint.Format, src_format))) {
           WARN("CopyTextureRegion: unsupported format ", pSrc->PlacedFootprint.Footprint.Format);
           return;
         }
@@ -3302,7 +3346,7 @@ public:
                                    pSrc->PlacedFootprint.Footprint.RowPitch, upload, upload_offset, row_pitch, size))
             return;
         }
-        auto &cmd_cp = allocator_->EncodeBlitCommand<wmtcmd_blit_copy_from_buffer_to_texture>();
+        wmtcmd_blit_copy_from_buffer_to_texture cmd_cp{};
         cmd_cp.type = upload == source ? WMTBlitCommandCopyFromBufferToTexture : WMTBlitCommandCopyFromScratchToTexture;
         cmd_cp.src = upload;
         cmd_cp.src_offset = upload_offset;
@@ -3322,17 +3366,16 @@ public:
                              ? (dst_planar ? WMTBlitOptionStencilFromDepthStencil : WMTBlitOptionDepthFromDepthStencil)
                              : WMTBlitOptionNone;
         cmd_cp.origin = {DstX, DstY, DstZ};
+        if (upload == source && dst_planar_count == 1 && dst->textureType() == WMTTextureType2D &&
+            !dst->isSparse() && JoinUpload(cmd_cp, dst_block_width == 1 ? dst_format.BytesPerTexel : 0))
+          return;
+        allocator_->EncodeBlitCommand<wmtcmd_blit_copy_from_buffer_to_texture>() = cmd_cp;
       } else {
         auto resource = static_cast<MTLD3D12Resource *>(pSrc->pResource);
         if (!resource->texture)
           return;
         auto src = resource->texture->plane(src_planar);
 
-        MTL_DXGI_FORMAT_DESC src_format;
-        if (FAILED(MTLQueryDXGIFormat(device_->GetMTLDevice(), src_desc.Format, src_format, src_planar))) {
-          WARN("CopyTextureRegion: unsupported format ", src_desc.Format);
-          return;
-        }
         auto src_planar_count = src_format.PlanarCount;
 
         // copy between depth-stencil texture is tricky
@@ -3394,6 +3437,7 @@ public:
       auto &dst = static_cast<MTLD3D12Resource *>(pDst->pResource)->buffer;
       if (!dst)
         return;
+      PreBlit();
 
       MTL_DXGI_FORMAT_DESC dst_format;
       if (FAILED(MTLQueryDXGIFormat(device_->GetMTLDevice(), pDst->PlacedFootprint.Footprint.Format, dst_format))) {
@@ -3407,11 +3451,6 @@ public:
           return;
         auto src = resource->texture->plane(src_planar);
 
-        MTL_DXGI_FORMAT_DESC src_format;
-        if (FAILED(MTLQueryDXGIFormat(device_->GetMTLDevice(), src_desc.Format, src_format, src_planar))) {
-          WARN("CopyTextureRegion: unsupported format ", src_desc.Format);
-          return;
-        }
         auto src_planar_count = src_format.PlanarCount;
 
         auto block_width = dst_format.Flag & MTL_DXGI_FORMAT_BC ? 4 : 1;
@@ -3480,12 +3519,11 @@ public:
     // a texture of two planes copies itself through CopyTextureRegion
     Hoisted hoisted{this};
     if (DstDesc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER ||
-        !(pSrc->texture->chroma || pDst->texture->chroma)) {
-      if (!PreCopy(hoisted, pDstResource, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, pSrcResource,
-                   D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES))
-        return;
-    } else if (!PreBlit())
-      return;
+        !(pSrc->texture->chroma || pDst->texture->chroma))
+      PreCopy(hoisted, pDstResource, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, pSrcResource,
+              D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES);
+    else
+      PreBlit();
 
     if (DstDesc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
       auto &cmd_cp = allocator_->EncodeBlitCommand<wmtcmd_blit_copy_from_buffer_to_buffer>();
@@ -3542,8 +3580,7 @@ public:
     if (RejectInRenderPass())
       return;
     PredicatedPasses predicated(this);
-    if (!PreBlit())
-      return;
+    PreBlit();
     // the buffer holds each tile as 64KB of rows a full tile wide, in the region's order; packed tiles are undefined
     Tiling tiling(tiled_resource);
     auto res = static_cast<MTLD3D12Resource *>(tiled_resource);
@@ -5826,8 +5863,9 @@ public:
       std::pair<obj_handle_t, uint64_t> From, std::pair<obj_handle_t, uint64_t> To, uint64_t Length,
       WMTBlitCommandType Type = WMTBlitCommandCopyFromBufferToBuffer
   ) {
-    if (!From.first || !To.first || !Length || !PreBlit())
+    if (!From.first || !To.first || !Length)
       return;
+    PreBlit();
     auto &cmd = allocator_->EncodeBlitCommand<wmtcmd_blit_copy_from_buffer_to_buffer>();
     cmd.type = Type;
     cmd.src = From.first;
@@ -6694,7 +6732,8 @@ public:
         AccelerationStructureAt(DestAccelerationStructureData, compacted ? compacted : source->size, source->instance_count);
     if (!structure)
       return;
-    if (source->instances && PreBlit()) {
+    if (source->instances) {
+      PreBlit();
       auto &instances = allocator_->EncodeBlitCommand<wmtcmd_blit_copy_from_buffer_to_buffer>();
       instances.type = WMTBlitCommandCopyFromBufferToBuffer;
       instances.src = source->instances;
