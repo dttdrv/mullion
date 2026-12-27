@@ -2,6 +2,10 @@ name: CI Build
 
 on:
   workflow_dispatch:
+    inputs:
+      smoke:
+        description: "Only build the Mac smoke pair. Enter PR number, head SHA, main SHA and merge tree, separated by spaces."
+        type: string
   push:
     branches: [main]
     tags: ['v*']
@@ -19,7 +23,7 @@ on:
 # only pushes to main save compiler caches. let the active run finish and keep just the latest push pending.
 # a new revision of a pull request still cancels its old build
 concurrency:
-  group: ci-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
+  group: ci-${{ github.event_name }}-${{ github.event.pull_request.number || inputs.smoke || github.ref }}
   cancel-in-progress: ${{ github.event_name != 'push' || github.ref != 'refs/heads/main' }}
 
 permissions:
@@ -42,10 +46,48 @@ env:
   CCACHE_SLOPPINESS: "time_macros,include_file_mtime,pch_defines"
 
 jobs:
+  # a developer runs the draws locally. build both sources on one Mac with one set of tools.
+  smoke:
+    if: github.event_name == 'workflow_dispatch' && inputs.smoke != ''
+    runs-on: macos-26
+    timeout-minutes: 120
+    permissions:
+      contents: read
+      pull-requests: read
+    steps:
+      - name: Checkout the workflow and build tools
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Verify the pull request and integration tree
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REQUEST: ${{ inputs.smoke }}
+        run: bash .github/smoke.sh prepare
+
+      - uses: ./.github/actions/mac
+        with:
+          cache: release
+
+      - name: Build the head and integration with assertions
+        env:
+          REQUEST: ${{ inputs.smoke }}
+        run: |
+          bash .github/smoke.sh build
+          bash .github/smoke.sh verify smoke "$REQUEST" "$GITHUB_SHA $GITHUB_RUN_ID $GITHUB_RUN_ATTEMPT"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: smoke-${{ github.run_id }}-${{ github.run_attempt }}
+          path: smoke
+          retention-days: 7
+          if-no-files-found: error
+
   # on Linux, before any Mac: the workflows, scripts, conformance verdicts and fault patches, and whether the change
   # touches anything a build reads
   checks:
-    if: github.event_name != 'schedule'
+    if: github.event_name != 'schedule' && !inputs.smoke
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -455,7 +497,8 @@ jobs:
   # the one check a pull request must pass. it runs whatever happened above, so that a failed or cancelled job fails
   # it; a job skipped because the change touches no code counts as passed
   ci:
-    if: always()
+    name: ${{ inputs.smoke && 'regular checks' || 'ci' }}
+    if: always() && !inputs.smoke
     needs:
       - checks
       - keep-toolchains

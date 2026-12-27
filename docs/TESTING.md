@@ -43,6 +43,32 @@ type.
 **2.3 Build first, then run.** Building and installing finish before tests run, and nothing replaces the libraries under
 test while they run. A test that loads a library from a build in progress shows nothing about either build.
 
+**2.4 Build a pull request for local draws.** For an open pull request from this repository to `main`, CI can
+build the exact head and the result of merging it into the current `main`. Both use the same Mac and Clang 23,
+with assertions, NVAPI and NGX enabled. Set `pr` and fetch both commits before running these commands.
+
+```sh
+head=$(gh pr view "$pr" --json headRefOid --jq .headRefOid)
+base=$(gh api repos/dttdrv/mullion/git/ref/heads/main --jq .object.sha)
+tree=$(git merge-tree --write-tree "$base" "$head") || exit 1
+request="$pr $head $base $tree"
+gh workflow run ci.yml --ref main -f smoke="$request"
+```
+
+Check the successful dispatch's workflow SHA, run ID and attempt. Download its `smoke-<run>-<attempt>`
+archive, compare its SHA-256 with GitHub's artifact digest and extract to an empty directory. From the
+reviewed workflow checkout verify both builds before using either.
+
+```sh
+bash .github/smoke.sh verify "$directory" "$request" "$base $run $attempt"
+```
+
+Each `source` file lists the commit, tree and parents. The integration commit exists only in this run.
+Use `--build "$directory/head" --build "$programs"` with `tests/run.py`, then repeat with
+`"$directory/integration"` first. The second build supplies separately verified test programs.
+Run the same cases with `--fresh` on both GPU families. Check both tips again before reporting the result.
+This dispatch builds the libraries only. Leave the input empty for normal CI.
+
 ## 3. A clean environment
 
 Tests run in a Wine installation and a Wine prefix used for nothing else. Both start without other graphics libraries or
