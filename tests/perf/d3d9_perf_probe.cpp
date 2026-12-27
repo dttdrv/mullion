@@ -12,7 +12,7 @@ using Clock = std::chrono::steady_clock;
 
 namespace {
 
-enum class Pattern { Interleaved, Grouped, InUse, Alternating, Steady };
+enum class Pattern { Interleaved, Grouped, InUse, Ranges, Append, Alternating, Steady };
 
 struct Scene {
   const char *name;
@@ -30,6 +30,10 @@ constexpr Scene scenes[] = {
     {"managed_grouped", Pattern::Grouped, D3DPOOL_MANAGED, "draw all markers before editing the managed mesh"},
     {"dynamic_in_use", Pattern::InUse, D3DPOOL_DEFAULT, "redraw the same dynamic marker slot after each edit"},
     {"managed_in_use", Pattern::InUse, D3DPOOL_MANAGED, "redraw the same managed marker slot after each edit"},
+    {"dynamic_ranges", Pattern::Ranges, D3DPOOL_DEFAULT, "draw a new dynamic marker slot after each edit"},
+    {"dynamic_append", Pattern::Append, D3DPOOL_DEFAULT, "append the same dynamic ranges with NOOVERWRITE"},
+    {"system_ranges", Pattern::Ranges, D3DPOOL_SYSTEMMEM, "draw a new system memory marker slot after each edit"},
+    {"system_append", Pattern::Append, D3DPOOL_SYSTEMMEM, "append the same system memory ranges with NOOVERWRITE"},
     {"sprites", Pattern::Alternating, D3DPOOL_DEFAULT, "clip and texture sprites, alternating opaque and translucent"},
     {"sprites_steady", Pattern::Steady, D3DPOOL_DEFAULT, "clip and texture the same sprites, all translucent"},
 };
@@ -71,15 +75,16 @@ struct Mesh {
   static DWORD marker(UINT i, UINT frame) { return ((1 + (i + frame) % 45) << 16) | 0x0a07; }
 
   int init(IDirect3DDevice9 *device, const Scene &scene) {
-    layers = scene.pattern == Pattern::InUse ? 1 : 8;
+    layers = scene.pattern == Pattern::Interleaved || scene.pattern == Pattern::Grouped ? 8 : 1;
+    const UINT markers = scene.pattern == Pattern::Ranges || scene.pattern == Pattern::Append ? edits : 1;
     const UINT count = layers * cells;
-    const DWORD usage = D3DUSAGE_WRITEONLY | (scene.pool == D3DPOOL_DEFAULT ? D3DUSAGE_DYNAMIC : 0);
-    CHECK(device->CreateVertexBuffer(sizeof(Quad) * (count + 1), usage, fvf, scene.pool, &buffer, nullptr));
+    const DWORD usage = D3DUSAGE_WRITEONLY | (scene.pool == D3DPOOL_MANAGED ? 0 : D3DUSAGE_DYNAMIC);
+    CHECK(device->CreateVertexBuffer(sizeof(Quad) * (count + markers), usage, fvf, scene.pool, &buffer, nullptr));
     void *data;
     CHECK(buffer->Lock(0, 0, &data, 0));
     for (UINT i = 0; i < count; ++i)
       static_cast<Quad *>(data)[i] = quad(i, base(i));
-    static_cast<Quad *>(data)[count] = quad(0, 0);
+    std::fill_n(static_cast<Quad *>(data) + count, markers, quad(0, 0));
     CHECK(buffer->Unlock());
     changed.fill(edits);
     for (UINT i = 0; i < edits; ++i) {
@@ -95,9 +100,9 @@ struct Mesh {
     return 0;
   }
 
-  HRESULT update(UINT slot, const Quad &vertices) {
+  HRESULT update(UINT slot, const Quad &vertices, DWORD flags) {
     void *data;
-    const HRESULT hr = buffer->Lock(slot * sizeof(Quad), sizeof(Quad), &data, 0);
+    const HRESULT hr = buffer->Lock(slot * sizeof(Quad), sizeof(Quad), &data, flags);
     if (FAILED(hr))
       return hr;
     memcpy(data, vertices.data(), sizeof(Quad));
@@ -107,6 +112,7 @@ struct Mesh {
   int draw(IDirect3DDevice9 *device, Pattern pattern, UINT frame) {
     const UINT count = layers * cells;
     CHECK(device->SetStreamSource(0, nullptr, 0, sizeof(Vertex)));
+    const DWORD flags = pattern == Pattern::Append ? D3DLOCK_NOOVERWRITE : 0;
     auto mark = [&](UINT i) {
       const auto vertices = quad(i, marker(i, frame));
       return device->DrawPrimitiveUP(D3DPT_TRIANGLELIST, 2, vertices.data(), sizeof(Vertex));
@@ -118,13 +124,15 @@ struct Mesh {
     for (UINT i = 0; i < edits; ++i) {
       if (pattern == Pattern::Interleaved) {
         CHECK(mark(i));
-      } else if (pattern == Pattern::InUse) {
-        CHECK(update(count, quad(i, marker(i, frame))));
+      } else if (pattern != Pattern::Grouped) {
+        // the first ordinary write ends the previous frame's NOOVERWRITE interval.
+        const UINT slot = count + (pattern == Pattern::InUse ? 0 : i);
+        CHECK(update(slot, quad(i, marker(i, frame)), i ? flags : 0));
         CHECK(device->SetStreamSource(0, buffer.Get(), 0, sizeof(Vertex)));
-        CHECK(device->DrawPrimitive(D3DPT_TRIANGLELIST, count * 6, 2));
+        CHECK(device->DrawPrimitive(D3DPT_TRIANGLELIST, slot * 6, 2));
       }
       const UINT slot = slots[i];
-      CHECK(update(slot, quad(slot, base(slot) + tint(i, frame))));
+      CHECK(update(slot, quad(slot, base(slot) + tint(i, frame)), flags));
     }
     CHECK(device->SetStreamSource(0, buffer.Get(), 0, sizeof(Vertex)));
     CHECK(device->DrawPrimitive(D3DPT_TRIANGLELIST, 0, count * 2));

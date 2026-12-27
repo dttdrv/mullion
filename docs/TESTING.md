@@ -270,8 +270,11 @@ list on the GPU. Work submitted separately, such as the worker lists in `mt_subm
 `gpu` is elapsed time from the final submission to fence completion in a separate pass of 60 serialized frames.
 On Direct3D 9, use `tests/perf/d3d9_perf_probe.exe`. The `dynamic` and `managed` scenes alternate 96 small mesh
 edits with draws from application memory. The matching `_grouped` scenes do the same work with the draws first.
-The `_in_use` scenes rewrite a marker slot between draws that read it. The `sprites` scene clips and textures
-4,096 sprites, alternating opaque and translucent draws. In `sprites_steady` every sprite is translucent.
+The `_in_use` scenes rewrite a marker slot between draws that read it. `dynamic_ranges` and `system_ranges`
+write each marker to its own slot in a bound buffer. The matching `_append` scenes use `D3DLOCK_NOOVERWRITE`
+after the first ordinary write of each frame. Compare each pair to catch whole-buffer copies on disjoint writes.
+The `sprites` scene clips and textures 4,096 sprites, alternating opaque and translucent draws. In `sprites_steady`
+every sprite is translucent.
 
 The Direct3D 9 probe waits for each frame's event, including warmup. The `api` interval ends with the event
 submission. The `frame` interval includes the wait and `gpu` comes from timestamp queries. The `completed_ms`
