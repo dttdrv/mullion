@@ -62,6 +62,8 @@ float4 ps(V v) : SV_Target { return color * tint + float4(v.uv, 0, 0) * VARIANT;
 float4 ps_tex(V v) : SV_Target { return tex.Sample(smp, v.uv) * color; }
 )hlsl";
 
+constexpr UINT atlas_side = 1024;
+
 struct Probe {
   ComPtr<ID3D11Device> device;
   ComPtr<ID3D11DeviceContext> context;
@@ -197,7 +199,7 @@ setup() {
     p.textures[i] = make_texture(256, 256, D3D11_BIND_SHADER_RESOURCE);
     CHECK(p.device->CreateShaderResourceView(p.textures[i].Get(), nullptr, &p.srvs[i]));
   }
-  p.atlas = make_texture(1024, 1024, D3D11_BIND_SHADER_RESOURCE);
+  p.atlas = make_texture(atlas_side, atlas_side, D3D11_BIND_SHADER_RESOURCE);
   p.staging = make_texture(256, 256, 0, D3D11_USAGE_STAGING, D3D11_CPU_ACCESS_READ);
   D3D11_SAMPLER_DESC sampler{D3D11_FILTER_MIN_MAG_MIP_LINEAR, D3D11_TEXTURE_ADDRESS_WRAP, D3D11_TEXTURE_ADDRESS_WRAP,
                              D3D11_TEXTURE_ADDRESS_WRAP};
@@ -349,6 +351,70 @@ struct Scene {
   std::function<void(UINT)> frame;
   std::function<void(UINT)> check = [](UINT) { check_quad(0xff0000ff); };
 };
+
+// both routes replace the same image, including a changing texel in every tile, and sample the entire result
+enum class AtlasUpload { Whole, Tiled };
+
+template <AtlasUpload mode>
+static Scene
+atlas_upload() {
+  constexpr UINT side = atlas_side, tile = 16, pitch = side * sizeof(uint32_t);
+  constexpr bool tiled = mode == AtlasUpload::Tiled;
+  static std::vector<uint32_t> image;
+  auto init = [] {
+    image.resize(side * side);
+    for (UINT y = 0; y < side; y++)
+      for (UINT x = 0; x < side; x++)
+        image[y * side + x] = 0xff000000u | (x * side + y);
+    float values[8] = {-1, -1, 2, 2, 1, 1, 1, 1};
+    full_cb = make_buffer(sizeof(values), D3D11_BIND_CONSTANT_BUFFER, D3D11_USAGE_IMMUTABLE, 0, values);
+    CHECK(p.device->CreateShaderResourceView(p.atlas.Get(), nullptr, &p.srvs[15]));
+  };
+  auto frame = [](UINT f) {
+    auto c = p.context.Get();
+    for (UINT y = 0; y < side; y += tile)
+      for (UINT x = 0; x < side; x += tile) {
+        auto origin = &image[y * side + x];
+        *origin = 0xff000000u | (((y * side + x) ^ (f * 1237 + 1)) & 0x00ffffff);
+        if constexpr (tiled) {
+          D3D11_BOX box{x, y, 0, x + tile, y + tile, 1};
+          c->UpdateSubresource(p.atlas.Get(), 0, &box, origin, pitch, 0);
+        }
+      }
+    if constexpr (!tiled)
+      c->UpdateSubresource(p.atlas.Get(), 0, nullptr, image.data(), pitch, 0);
+    D3D11_VIEWPORT viewport{0, 0, side, side, 0, 1};
+    c->RSSetViewports(1, &viewport);
+    c->PSSetShader(p.ps_tex.Get(), nullptr, 0);
+    c->PSSetShaderResources(0, 1, p.srvs[15].GetAddressOf());
+    c->VSSetConstantBuffers(0, 1, full_cb.GetAddressOf());
+    c->PSSetConstantBuffers(0, 1, full_cb.GetAddressOf());
+    c->Draw(4, 0);
+  };
+  auto check = [](UINT f) {
+    auto c = p.context.Get();
+    auto output = make_texture(side, side, 0, D3D11_USAGE_STAGING, D3D11_CPU_ACCESS_READ);
+    D3D11_BOX box{0, 0, 0, side, side, 1};
+    c->CopySubresourceRegion(output.Get(), 0, 0, 0, 0, p.target.Get(), 0, &box);
+    D3D11_MAPPED_SUBRESOURCE mapped;
+    CHECK(c->Map(output.Get(), 0, D3D11_MAP_READ, 0, &mapped));
+    for (UINT y = 0; y < side; y++) {
+      auto row = static_cast<const char *>(mapped.pData) + mapped.RowPitch * (side - 1 - y);
+      for (UINT x = 0; x < side; x++) {
+        auto actual = reinterpret_cast<const uint32_t *>(row)[x], expected = image[y * side + x];
+        if (actual != expected) {
+          printf("failed: frame %u pixel %u,%u got %#010x expected %#010x\n", f, x, y, actual, expected);
+          exit(1);
+        }
+      }
+    }
+    c->Unmap(output.Get(), 0);
+    printf("pixels checked %u\n", side * side);
+  };
+  return {tiled ? "atlas_tiled" : "atlas_whole",
+          tiled ? "4096 padded 16x16 uploads and a 1024x1024 textured draw" : "one 1024x1024 upload and a textured draw",
+          init, frame, check};
+}
 
 static std::vector<Scene>
 scenes() {
@@ -580,6 +646,8 @@ scenes() {
          ComPtr<ID3D11Texture2D> depth;
          CHECK(p.device->CreateTexture2D(&desc, &data, &depth));
        }, nullptr},
+      atlas_upload<AtlasUpload::Whole>(),
+      atlas_upload<AtlasUpload::Tiled>(),
       {"texture_updates", "200 64x64 UpdateSubresource uploads into a 1024x1024 atlas (fonts, UI)", [] {}, [c](UINT f) {
          static std::vector<uint32_t> pixels(64 * 64, 0xff00ff00);
          for (UINT i = 0; i < 200; i++) {
@@ -861,6 +929,7 @@ main(int argc, char **argv) {
   // an event can signal before its timestamps are readable. keep them until after the timed loop.
   struct Timing {
     ComPtr<ID3D11Query> disjoint, begin, end;
+    double api, frame;
   };
   std::vector<Timing> timings(frames + warmup);
   for (auto &t : timings) {
@@ -874,9 +943,6 @@ main(int argc, char **argv) {
       ;
     CHECK(hr);
   };
-  std::vector<double> api, frame, gpu;
-  api.reserve(frames);
-  frame.reserve(frames);
   auto wait_for_frame = [&](UINT slot) {
     BOOL finished = FALSE;
     read(done[slot].Get(), finished);
@@ -885,47 +951,46 @@ main(int argc, char **argv) {
       exit(1);
     }
   };
-  double first = 0, measured_start = 0;
-  for (UINT f = 0; f < frames + warmup; f++) {
-    UINT slot = f % inflight;
-    if (f == warmup && warmup)
-      wait_for_frame((f - 1) % inflight);
-    double start = now_ms();
-    if (f == warmup)
-      measured_start = start;
-    if ((f < warmup ? f : f - warmup) >= inflight)
-      wait_for_frame(slot);
-    auto &t = timings[f];
-    p.context->Begin(t.disjoint.Get());
-    p.context->End(t.begin.Get());
-    base_state();
-    double recording = now_ms();
-    scene->frame(f);
-    double recorded = now_ms();
-    p.context->End(t.end.Get());
-    p.context->End(t.disjoint.Get());
-    p.context->End(done[slot].Get());
-    p.context->Flush();
-    double ended = now_ms();
-    if (f == 0)
-      first = ended - start;
-    if (f >= warmup) {
-      api.push_back(recorded - recording);
-      frame.push_back(ended - start);
+  auto submit = [&](UINT start_frame, UINT frame_count) {
+    for (UINT i = 0; i < frame_count; i++) {
+      UINT slot = i % inflight;
+      double start = now_ms();
+      if (i >= inflight)
+        wait_for_frame(slot);
+      auto &t = timings[start_frame + i];
+      p.context->Begin(t.disjoint.Get());
+      p.context->End(t.begin.Get());
+      base_state();
+      double recording = now_ms();
+      scene->frame(start_frame + i);
+      t.api = now_ms() - recording;
+      p.context->End(t.end.Get());
+      p.context->End(t.disjoint.Get());
+      p.context->End(done[slot].Get());
+      p.context->Flush();
+      t.frame = now_ms() - start;
     }
-  }
-  wait_for_frame((frames + warmup - 1) % inflight);
-  double completed = now_ms() - measured_start;
-  for (UINT f = warmup; f < timings.size(); f++) {
-    auto &t = timings[f];
+    wait_for_frame((frame_count - 1) % inflight);
+  };
+  if (warmup)
+    submit(0, warmup);
+  double start = now_ms();
+  submit(warmup, frames);
+  double completed = now_ms() - start;
+
+  std::vector<double> api(frames), frame(frames), gpu(frames);
+  for (UINT i = 0; i < frames; i++) {
+    auto &t = timings[warmup + i];
+    api[i] = t.api;
+    frame[i] = t.frame;
     D3D11_QUERY_DATA_TIMESTAMP_DISJOINT range{};
     UINT64 begin, end;
     read(t.disjoint.Get(), range);
     read(t.begin.Get(), begin);
     read(t.end.Get(), end);
     if (range.Disjoint || !range.Frequency || end <= begin)
-      return printf("failed: invalid GPU timestamp range for frame %u\n", f), 1;
-    gpu.push_back(double(end - begin) * 1000.0 / double(range.Frequency));
+      return printf("failed: invalid GPU timestamp range for frame %u\n", warmup + i), 1;
+    gpu[i] = double(end - begin) * 1000.0 / double(range.Frequency);
   }
   if (scene->check)
     scene->check(warmup + frames - 1);
@@ -934,7 +999,7 @@ main(int argc, char **argv) {
   printf("api median %.3f p95 %.3f ms\n", percentile(api, 0.5), percentile(api, 0.95));
   printf("frame median %.3f p95 %.3f ms\n", percentile(frame, 0.5), percentile(frame, 0.95));
   printf("gpu median %.3f p95 %.3f ms\n", percentile(gpu, 0.5), percentile(gpu, 0.95));
-  printf("first %.3f ms\n", first);
+  printf("first %.3f ms\n", timings.front().frame);
   printf("completed %.3f ms\n", completed);
   printf("D3D11_PERF_PROBE_OK %s\n", scene->name);
   return 0;
