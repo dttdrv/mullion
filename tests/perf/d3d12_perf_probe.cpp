@@ -4617,6 +4617,12 @@ static std::vector<double> read_timestamps(UINT frames)
 
 static constexpr UINT serialized = 60;
 
+static void drain(const Scene &scene)
+{
+    // Present submits more work after the slot fence.
+    wait_fence(scene.present ? signal_queue() : p.fence_value);
+}
+
 static void run_scene(const Scene &scene, UINT frames, UINT warmup, double init_ms)
 {
     std::vector<double> cpu, api, gpu, work;
@@ -4624,7 +4630,7 @@ static void run_scene(const Scene &scene, UINT frames, UINT warmup, double init_
     api.reserve(frames);
     work.reserve(frames);
     gpu.reserve(serialized);
-    double first = 0, t = qpc_ms(), last_present = t;
+    double first = 0, completed = 0, measured_start = qpc_ms(), last_present = measured_start;
     // Timed frames, then serialized frames: each is submitted and waited for, and its
     // submit-to-completion time is the "gpu" figure (independent of timestamp queries).
     for (UINT f = 0; f < g_frames_total; f++)
@@ -4632,7 +4638,10 @@ static void run_scene(const Scene &scene, UINT frames, UINT warmup, double init_
         bool timed = f >= warmup && f < warmup + frames, sync = f >= warmup + frames;
         if (f == warmup + frames)
         {
-            wait_fence(p.fence_value);
+            drain(scene);
+            completed = qpc_ms() - measured_start;
+            for (auto &e : extras.values) e.second /= frames;
+            extras.frozen = true;
             if (scene.check) scene.check();
         }
         MSG msg;
@@ -4683,13 +4692,17 @@ static void run_scene(const Scene &scene, UINT frames, UINT warmup, double init_
         if (scene.present)
             CHECK(p.swapchain->Present(scene.sync_interval, scene.sync_interval ? 0 : DXGI_PRESENT_ALLOW_TEARING));
         double now = qpc_ms();
-        if (f == 0) first = init_ms + (now - t);
+        if (f == 0) first = init_ms + (now - measured_start);
         if (timed) cpu.push_back(now - last_present);
         last_present = now;
-        if (f + 1 == warmup) extras.values.clear();
-        if (f + 1 == warmup + frames) { for (auto &e : extras.values) e.second /= frames; extras.frozen = true; }
+        if (f + 1 == warmup)
+        {
+            drain(scene);
+            extras.values.clear();
+            measured_start = last_present = qpc_ms();
+        }
     }
-    wait_fence(p.fence_value);
+    drain(scene);
     CHECK(p.device->GetDeviceRemovedReason());
 
     report("cpu", cpu);
@@ -4698,6 +4711,7 @@ static void run_scene(const Scene &scene, UINT frames, UINT warmup, double init_
     report("gpu", gpu);
     report("gputs", read_timestamps(frames));
     printf("first %.3f ms\n", first);
+    printf("completed %.3f ms\n", completed);
     // Extras are per frame over the timed frames (accumulation during the serialized frames is dropped).
     for (auto &e : extras.values) printf("extra %s=%.4f\n", e.first.c_str(), e.second);
 }

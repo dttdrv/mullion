@@ -84,6 +84,8 @@ else:
                 (d12(), "Device error: command buffer failed", 0), (d12(), "", 4),
                 (d12().replace("draws", "empty"), "", 0), (d12().replace("gputs frames 2", "gputs frames 1"), "", 0),
                 (d12().replace("extra init_ms=2\n", ""), "", 0), ("extra value=nan\n" + d12(), "", 0),
+                (d12() + "\ncompleted 0.1 ms", "", 0), (d12() + "\ncompleted nan ms", "", 0),
+                (d12() + "\ncompleted 3 ms\ncompleted 4 ms", "", 0),
                 (d12() + "\nD3D12_PERF_PROBE_OK draws", "", 0),
                 (d12().replace("gpu frames 60", "gpu frames 59"), "", 0), (d12(0), "", 0),
                 ("extra unsupported=1\n" + d12(), "", 0), ("D3D12_PERF_PROBE_OK draws", "", 0)):
@@ -117,6 +119,20 @@ else:
         scene = json.loads(self.report.read_text())["scenes"]["draws"]
         self.assertEqual((scene["frame_median"], scene["gpu_median"]), (1, 0.4))
         self.assertNotEqual(self.measure((D11.replace("samples 2", "samples 1"), "", 0), menu=menu), 0)
+
+    def test_completed_work(self):
+        for rows, menu in ((D11, "draws: quads"), (d12(), "draws  quads")):
+            with self.subTest(menu=menu):
+                before = self.root / "before.json"
+                for elapsed, path in ((10, before), (13, self.report)):
+                    self.assertEqual(self.measure((rows + f"\ncompleted {elapsed} ms", "", 0), menu=menu), 0)
+                    result = json.loads(self.report.read_text())
+                    self.assertEqual(result["scenes"]["draws"].get("completed_ms"), elapsed)
+                    path.write_text(json.dumps(result))
+                self.assertEqual(self.command("compare", before, self.report, "--max-regression", "10"), 1)
+                self.assertIn("REGRESSION", self.stdout.getvalue())
+                self.assertEqual(self.measure((rows, "", 0), menu=menu), 0)
+                self.assertNotEqual(self.command("compare", before, self.report), 0)
 
     def test_comparison(self):
         before = self.root / "before.json"

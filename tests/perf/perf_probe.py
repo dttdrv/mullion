@@ -116,10 +116,12 @@ def parse(text, api, scene, frames):
             for name, value in zip(("mean", "median", "p95", "max"), row[1:]):
                 values[f"{kind}_{name}"] = float(value)
         for key, value in re.findall(r"^extra (\w+)=(.*)$", text, re.MULTILINE):
-            if key in values or key in ("unsupported", "ok", "status", "wall_s", "error", "runs", "first_ms"):
+            if key in values or key in ("unsupported", "ok", "status", "wall_s", "error", "runs", "first_ms", "completed_ms"):
                 raise ValueError(f"unexpected extra {key}")
             values[key] = float(value)
     values["first_ms"] = float(one(r"first ([\d.]+) ms", "first frame"))
+    if re.search(r"^completed\b", text, re.MULTILINE):
+        values["completed_ms"] = float(one(r"completed ([\d.]+) ms", "completed work"))
     check_metrics(values, api, frames)
     return values
 
@@ -143,6 +145,11 @@ def check_metrics(values, api, frames):
             raise ValueError(f"invalid {kind} mean or maximum")
     if values.get("first_ms", 0) <= 0 or any(not math.isfinite(v) for v in values.values() if isinstance(v, float)):
         raise ValueError("invalid probe timing")
+    if "completed_ms" in values:
+        # elapsed time includes the last queue wait. intervals are reported to three decimal places.
+        minimum = values["frame_p95"] if api == "D3D11" else max(values["cpu_max"], (values["cpu_mean"] - 0.0005) * frames - 0.0005)
+        if values["completed_ms"] < minimum:
+            raise ValueError("completed work shorter than measured frames")
 
 
 def measure(wine, exe, scene, spec, args, env):
@@ -231,9 +238,10 @@ def cmd_run(args, builds, wine, env):
         data["scenes"][scene] = result
         if result["ok"]:
             gpu = "main-list GPU" if api == "D3D12" else "GPU"
+            elapsed = f"completed {result['completed_ms']:.3f} ms  " if "completed_ms" in result else ""
             print(f"{scene:22} frame {result[frame + '_median']:.3f} (p95 {result[frame + '_p95']:.3f}) "
                   f"API {result['api_median']:.3f} {gpu} {result[device + '_median']:.3f} ms  "
-                  f"frame medians {result['repeat_cpu_medians']}", flush=True)
+                  f"{elapsed}frame medians {result['repeat_cpu_medians']}", flush=True)
         elif all(r.get("unsupported") for r in runs):
             unsupported += 1
             print(f"{scene:22} UNSUPPORTED  {result['error']}", flush=True)
@@ -313,7 +321,8 @@ def cmd_compare(args):
             left, right = ([r[key] for r in group] for group in sides)
             x, y = statistics.median(left), statistics.median(right)
             change = f"{100 * (y - x) / x:+.1f}%" if x else "n/a"
-            exceeded = limit is not None and key.endswith(("_median", "_p95")) and y > x * (1 + limit / 100)
+            gated = key.endswith(("_median", "_p95")) or key == "completed_ms"
+            exceeded = limit is not None and gated and y > x * (1 + limit / 100)
             slower |= exceeded
             print(f"{scene:22} {key:25} {x:12.4f} {y:12.4f} {change:>8}  "
                   f"{min(left):.4f}..{max(left):.4f}  {min(right):.4f}..{max(right):.4f}"
@@ -341,7 +350,7 @@ def main():
     run.add_argument("--out", type=Path)
     cmp = sub.add_parser("compare")
     cmp.add_argument("files", nargs="+", type=Path, help="BEFORE AFTER pairs in the same order")
-    cmp.add_argument("--max-regression", type=float, help="fail if a median or p95 increases by more than this percent")
+    cmp.add_argument("--max-regression", type=float, help="limit the percent increase in median, p95 or completed time")
     args = parser.parse_args()
     if args.cmd == "run":
         if min(args.frames, args.repeat, args.timeout) < 1 or args.warmup < 0:

@@ -256,8 +256,13 @@ tests/perf/perf_probe.py compare before1.json after1.json before2.json after2.js
 `--repeat` launches a fresh process for each repetition. The summary uses the median of each metric across launches.
 `--keep best` shows the launch with the shortest median frame interval. Both save every launch. The comparison
 always uses all launches and shows their ranges. An optional limit, 10% above, fails on an increase beyond it in
-any median or p95. Choose it from repeated measurements of the unchanged build. A threshold alone cannot establish
+any median, p95 or completed time. Choose it from repeated measurements of the unchanged build. A threshold cannot establish
 a speedup. Older files without individual launches can be displayed but cannot enforce a limit.
+
+On both APIs, `completed_ms` is the elapsed time for the whole measured block. It starts after warm-up work finishes
+and ends when the queue completes the last measured frame. This excludes pixel checks, timestamp readback and the
+serialized pass. It does not measure when a monitor displays the result. Probes without this line remain readable
+and can only be compared to one another.
 
 On Direct3D 12, `cpu` is the frame interval including presentation. `work` ends at the queue signal and `api` also
 excludes the initial wait for a free frame slot. Both include waits inside the scene. `gputs` measures the main
