@@ -132,15 +132,16 @@ executable('dxilops', ['dxilops.cpp'], include_directories : llvm_include_path_d
 test('host_dxbc_hash', executable('host_dxbc_hash', ['dxbchash.cpp'], override_options : ['cpp_std=c++20'], native : true),
      suite : 'host')
 # the bridge's shader store, which is Objective-C built as the bridge builds it
-test('host_shader_store',
-     executable('host_shader_store', ['shader_store.c', '../../src/winemetal/unix/cache.c'],
-                include_directories : [mullion_include_path, include_directories('../../src/winemetal', '../../src/airconv')],
-                c_args : ['-ObjC', '-w'],
-                # the native architecture reaches only C++ links (the project's link arguments)
-                link_args : ['-arch', native_compiler_arch, '-framework', 'Foundation', '-framework', 'Metal',
-                             '-lsqlite3'],
-                native : true),
-     suite : 'host', timeout : 120)
+shader_store = executable('host_shader_store', ['shader_store.c', '../../src/winemetal/unix/cache.c'],
+           include_directories : [mullion_include_path, include_directories('../../src/winemetal', '../../src/airconv')],
+           c_args : ['-ObjC', '-w'],
+           # the native architecture reaches only C++ links (the project's link arguments)
+           link_args : ['-arch', native_compiler_arch, '-framework', 'Foundation', '-framework', 'Metal',
+                        '-lsqlite3'],
+           native : true)
+test('host_shader_store', shader_store, suite : 'host', timeout : 120)
+benchmark('host_shader_store', shader_store, args : ['bench'], suite : 'host', timeout : 120)
+benchmark('host_shader_store_held', shader_store, args : ['bench-held'], suite : 'host', timeout : 120)
 # converted texture reads and atomics through Apple's verifier, which xcrun finds beside Metal's compiler
 test('host_texel_forms',
      executable('host_texel_forms', 'texel_forms.cpp', dependencies : airconv_host_dep,

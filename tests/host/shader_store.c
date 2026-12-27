@@ -17,6 +17,7 @@
 #include <stdatomic.h>
 #include <sys/file.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 #define WINEMETAL_API
 #include "winemetal_thunks.h"
@@ -60,6 +61,63 @@ has_files(uint64_t key, const uint64_t *files, size_t count) {
   dispatch_release(flat);
   dispatch_release(value);
   return right;
+}
+
+static int
+compare_time(const void *a, const void *b) {
+  uint64_t left = *(const uint64_t *)a, right = *(const uint64_t *)b;
+  return (left > right) - (left < right);
+}
+
+// tiny records isolate queue lookup. each group ends with an archive, as when a shard fills.
+static int
+benchmark_store(int lock) {
+  enum { groups = 512, per_group = 32, count = groups * per_group };
+  uint64_t elapsed[groups], keys[per_group];
+  unsigned unexpected = 0, missing = 0;
+  struct unixcall_generic_index_archive index = {writer, {keys}, sizeof(*keys), per_group, 0};
+  uint64_t started = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
+  for (uint64_t group = 0; group < groups; group++) {
+    uint64_t begin = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
+    for (unsigned i = 0; i < per_group; i++) {
+      uint64_t key = group * per_group + i;
+      keys[i] = count + key;
+      dispatch_data_t found = get(keys[i]);
+      if (found) {
+        dispatch_release(found);
+        unexpected++;
+      }
+      dispatch_data_t value = dispatch_data_create(&key, sizeof(key), NULL, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
+      put(key, value);
+      dispatch_release(value);
+    }
+    index.file = group + 1;
+    cache_index_archive(&index);
+    elapsed[group] = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) - begin;
+  }
+  uint64_t submitted = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
+  for (uint64_t key = 0; key < count; key++)
+    missing += !has_files(key, &key, 1);
+  uint64_t read = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
+  if (lock >= 0)
+    close(lock);
+  if (_CacheWriter_finish(NULL))
+    return printf("failed: did not drain %d records\n", count), 1;
+  uint64_t stored = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
+  if (unexpected || missing)
+    return printf("failed: %u unexpected archives, %u missing shader values\n", unexpected, missing), 1;
+  for (uint64_t key = 0; key < count; key++) {
+    uint64_t file = key / per_group + 1;
+    if (!has_files(key, &key, 1) || !has_files(count + key, &file, 1))
+      return printf("failed: stored value or archive file for %llu\n", key), 1;
+  }
+  qsort(elapsed, groups, sizeof(*elapsed), compare_time);
+  printf("shader store %s, %d records, %d archive updates, submit %.3f ms, lookup %.3f ms, drain %.3f ms, "
+         "submit through drain %.3f ms, submit per %d records p50 %.3f us, p95 %.3f us, p99 %.3f us, max %.3f us\n",
+         lock >= 0 ? "held" : "free", count, groups, (submitted - started) / 1e6, (read - submitted) / 1e6,
+         (stored - read) / 1e6, (stored - started) / 1e6, per_group, elapsed[groups / 2] / 1e3,
+         elapsed[groups * 95 / 100] / 1e3, elapsed[groups * 99 / 100] / 1e3, elapsed[groups - 1] / 1e3);
+  return 0;
 }
 
 // from a few bytes to several of the store's pages
@@ -202,13 +260,22 @@ main(int argc, char **argv) {
   }
   bool detach = argc > 1 && !strcmp(argv[1], "detach");
   bool blocked = argc > 1 && !strcmp(argv[1], "blocked");
+  bool pressure = argc == 2 && !strcmp(argv[1], "bench-held");
   int fd = -1;
-  if (detach || blocked) {
+  if (detach || blocked || pressure) {
     NSString *lock = [NSString stringWithFormat:@"%s/shaders_test.v1.db-lock", directory];
     fd = open(lock.fileSystemRepresentation, O_RDWR);
     if (fd < 0 || flock(fd, LOCK_EX | LOCK_NB))
       return printf("failed: could not block the store writer\n"), 1;
-    alarm(16);
+  }
+  if (pressure || (argc == 2 && !strcmp(argv[1], "bench"))) {
+    int result = benchmark_store(fd);
+    [(id)reader release];
+    [(id)writer release];
+    [[NSFileManager defaultManager] removeItemAtPath:[NSString stringWithUTF8String:directory] error:nil];
+    if (!result)
+      puts("passed");
+    return result;
   }
   if (detach) {
     for (uint64_t i = 0; i < kEach; i++)
@@ -220,7 +287,8 @@ main(int argc, char **argv) {
     index.count = 1;
     index.file = 0;
     cache_index_archive(&index);
-    dispatch_data_t rejected = dispatch_data_create(&index.file, sizeof(index.file), NULL, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
+    dispatch_data_t rejected =
+        dispatch_data_create(&index.file, sizeof(index.file), NULL, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
     put(detached, rejected);
     dispatch_release(rejected);
     index.file = 12;
@@ -244,6 +312,7 @@ main(int argc, char **argv) {
     _exit(_CacheWriter_finish(NULL));
   }
   if (blocked) {
+    alarm(16);
     // A competing writer can outlive the last PE thread. Keep the lock through normal Unix exit: a second
     // unbounded drain in atexit would never return. The alarm also catches an unbounded first wait.
     // no write can reach disk. lookups must see the latest set or removal even across archive updates.
