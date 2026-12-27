@@ -189,17 +189,21 @@ hold_directory(NSString *path, NSString *kept) {
   return fd;
 }
 
-// the batches of writes no store has yet, each beside its store's path, in the order they were begun. the last of a
-// writer takes more writes until its block runs, and none changes after that
+// one batch writing and one collecting need no extra index. when archives or other writers seal more
+// batches before the queue catches up, keep the newest one for each pending key.
+typedef NSMutableDictionary<NSData *, id> WriteBatch;
+typedef NSMutableDictionary<NSData *, WriteBatch *> PendingWrites;
 static os_unfair_lock enqueue_lock = OS_UNFAIR_LOCK_INIT;
 static NSMutableArray<NSArray *> *unwritten;
+static NSMutableDictionary<NSString *, PendingWrites *> *backlog;
 
 // whether a write of `key` is still queued, and its value, retained, or nil for a removal: a shader asked for again
 // just after its conversion is not converted twice
 static bool
 find_unwritten(NSString *path, NSData *key, dispatch_data_t *value) {
-  id found = nil;
   os_unfair_lock_lock(&enqueue_lock);
+  WriteBatch *latest = backlog ? backlog[path][key] : nil;
+  id found = latest[key];
   for (NSUInteger i = unwritten.count; i-- && !found;)
     if ([unwritten[i][0] isEqualToString:path])
       found = unwritten[i][1][key];
@@ -303,7 +307,7 @@ static _Atomic(dispatch_queue_t) write_queue;
 static atomic_bool detached;
 // only the last queued block can absorb more writes. the block owns both references.
 static CacheWriter *tail_writer;
-static NSMutableDictionary *tail_batch;
+static WriteBatch *tail_batch;
 
 // a process that ends in order writes what it still has queued; one that is killed loses that, and converts it again
 static void
@@ -348,6 +352,17 @@ writes(void) {
     atexit(finish_writes);
   });
   return atomic_load_explicit(&write_queue, memory_order_acquire);
+}
+
+static NSMutableData *
+new_store_key(const void *bytes, uint64_t length) {
+  NSMutableData *key = [[NSMutableData alloc] initWithBytes:&length length:sizeof(length)];
+  [key appendBytes:bytes length:length];
+  // airconv reads the Unix environment, which Windows environment changes do not update
+  const char *skip = (getenv("MULLION_AIRCONV_SKIP") ?: getenv("DXMT_AIRCONV_SKIP"));
+  if (skip)
+    [key appendBytes:skip length:strlen(skip)];
+  return key;
 }
 
 @implementation CacheWriter
@@ -445,15 +460,26 @@ writes(void) {
     return;
   os_unfair_lock_lock(&enqueue_lock);
   if (tail_writer != self) {
-    NSMutableDictionary *batch = [[NSMutableDictionary alloc] init];
+    WriteBatch *batch = [[NSMutableDictionary alloc] init];
     tail_writer = self;
     tail_batch = batch;
-    if (!unwritten)
-      unwritten = [[NSMutableArray alloc] init];
-    // the calling thread may have no pool of its own
-    NSArray *entry = [[NSArray alloc] initWithObjects:_dbPath, batch, nil];
-    [unwritten addObject:entry];
-    [entry release];
+    PendingWrites *pending = nil;
+    if (backlog || unwritten.count == 2) {
+      if (!backlog)
+        backlog = [[NSMutableDictionary alloc] init];
+      pending = backlog[_dbPath];
+      if (!pending) {
+        pending = [[NSMutableDictionary alloc] init];
+        backlog[_dbPath] = pending;
+        [pending release];
+      }
+    } else {
+      if (!unwritten)
+        unwritten = [[NSMutableArray alloc] init];
+      NSArray *entry = [[NSArray alloc] initWithObjects:_dbPath, batch, nil];
+      [unwritten addObject:entry];
+      [entry release];
+    }
     dispatch_async(writes(), ^{
       os_unfair_lock_lock(&enqueue_lock);
       if (tail_batch == batch) {
@@ -464,15 +490,38 @@ writes(void) {
       @autoreleasepool {
         [self writeBatch:batch];
       }
-      // a lookup finds them in the store from here on
+      // a later batch may already hold a newer value. don't stop readers for the entire sweep.
+      if (pending)
+        for (NSData *key in batch) {
+          os_unfair_lock_lock(&enqueue_lock);
+          if (pending[key] == batch)
+            [pending removeObjectForKey:key];
+          os_unfair_lock_unlock(&enqueue_lock);
+        }
       os_unfair_lock_lock(&enqueue_lock);
-      [unwritten removeObjectIdenticalTo:entry];
+      if (!pending)
+        [unwritten removeObjectAtIndex:0];
+      else if (!pending.count) {
+        [backlog removeObjectForKey:_dbPath];
+        if (!backlog.count) {
+          [backlog release];
+          backlog = nil;
+        }
+      }
       os_unfair_lock_unlock(&enqueue_lock);
     });
     [batch release];
   }
   // readers see the transaction at commit, including the last set or removal of each key
-  tail_batch[key] = (id)value ?: [NSNull null];
+  id change = (id)value ?: [NSNull null];
+  if (backlog) {
+    NSData *name = [key copy];
+    tail_batch[name] = change;
+    backlog[_dbPath][name] = tail_batch;
+    [name release];
+  } else {
+    tail_batch[key] = change;
+  }
   os_unfair_lock_unlock(&enqueue_lock);
 }
 
@@ -537,7 +586,7 @@ writes(void) {
   if (!_archive_stmt) {
     NSString *sql = [NSString stringWithFormat:
         @"INSERT INTO cache_%llu (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = "
-         "CASE WHEN length(value) %% %zu THEN excluded.value ELSE "
+         "CASE WHEN length(value) = 0 OR length(value) %% %zu THEN excluded.value ELSE "
          "CAST(substr(value, -%zu) || excluded.value AS BLOB) END",
         _version, sizeof(file), (WMTArchiveFileLimit - 1) * sizeof(file)];
     if (sqlite3_prepare_v2(_db, sql.UTF8String, -1, &_archive_stmt, NULL) != SQLITE_OK) {
@@ -545,11 +594,7 @@ writes(void) {
       return;
     }
   }
-  NSMutableData *key = [NSMutableData dataWithBytes:&stride length:sizeof(stride)];
-  [key increaseLengthBy:stride];
-  const char *skip = (getenv("MULLION_AIRCONV_SKIP") ?: getenv("DXMT_AIRCONV_SKIP"));
-  if (skip)
-    [key appendBytes:skip length:strlen(skip)];
+  NSMutableData *key = [new_store_key(keys.bytes, stride) autorelease];
   if (![self lockStore])
     return;
   int rc = sqlite3_exec(_db, "BEGIN IMMEDIATE", NULL, NULL, NULL);
@@ -599,11 +644,7 @@ _CacheReader_alloc_init(void *obj) {
 int
 _CacheReader_get(void *obj) {
   struct unixcall_cache_get *params = obj;
-  NSMutableData *key = [[NSMutableData alloc] initWithBytes:&params->key_length length:sizeof(params->key_length)];
-  [key appendBytes:params->key.ptr length:params->key_length];
-  const char *skip = (getenv("MULLION_AIRCONV_SKIP") ?: getenv("DXMT_AIRCONV_SKIP"));
-  if (skip)
-    [key appendBytes:skip length:strlen(skip)];
+  NSData *key = new_store_key(params->key.ptr, params->key_length);
   CacheReader *reader = (CacheReader *)params->cache;
   params->ret_data = (obj_handle_t)[reader get:key];
   [key release];
@@ -622,12 +663,7 @@ _CacheWriter_alloc_init(void *obj) {
 int
 _CacheWriter_set(void *obj) {
   struct unixcall_cache_set *params = obj;
-  // airconv reads the Unix environment, which Windows environment changes do not update
-  NSMutableData *key = [[NSMutableData alloc] initWithBytes:&params->key_length length:sizeof(params->key_length)];
-  [key appendBytes:params->key.ptr length:params->key_length];
-  const char *skip = (getenv("MULLION_AIRCONV_SKIP") ?: getenv("DXMT_AIRCONV_SKIP"));
-  if (skip)
-    [key appendBytes:skip length:strlen(skip)];
+  NSData *key = new_store_key(params->key.ptr, params->key_length);
   CacheWriter *writer = (CacheWriter *)params->cache;
   [writer set:key value:(dispatch_data_t)params->value_data];
   [key release];
@@ -637,7 +673,8 @@ _CacheWriter_set(void *obj) {
 void
 cache_index_archive(const struct unixcall_generic_index_archive *params) {
   uint64_t stride = params->stride, file = params->file;
-  if (!stride || !params->count || params->count > SIZE_MAX / stride || atomic_load(&detached))
+  if (!params->writer || !params->keys.ptr || !stride || !params->count || params->count > SIZE_MAX / stride ||
+      atomic_load(&detached))
     return;
   CacheWriter *writer = (CacheWriter *)params->writer;
   NSData *keys = [[NSData alloc] initWithBytes:params->keys.ptr length:params->count * stride];

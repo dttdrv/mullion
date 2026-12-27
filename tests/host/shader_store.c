@@ -3,8 +3,8 @@
 // are queued and take effect in the order they were asked for, a removal among them; and a process that ends in
 // order has stored everything it queued, so the next process finds it. Wine's process detach must finish the writes
 // before the Unix exit handlers run, and MULLION_CACHE_ROOT moves relative cache paths under one directory. what one
-// version of the converter stored is
-// a file of its own, and a process that opens the store at one version removes idle older versions, with those
+// version of the converter stored is a file of its own. an archive appends its file to each pipeline's list, keeping
+// only the newest files. a process that opens the store at one version removes idle older versions, with those
 // of a store from before versions had their own, and keeps newer versions' and everything else. the pipeline archive's
 // files (d3d12_device.cpp, WMTRemoveOtherVersions) go the same way: those of older converter versions, and those named
 // before versions, go, and this version's, newer versions', another Metal version's and the store's stay.
@@ -26,6 +26,7 @@ int _CacheReader_get(void *obj);
 int _CacheWriter_alloc_init(void *obj);
 int _CacheWriter_set(void *obj);
 int _CacheWriter_finish(void *obj);
+void cache_index_archive(const struct unixcall_generic_index_archive *params);
 int _WMTRemoveOtherVersions(void *obj);
 NSString *resolve_cache_dir(NSString *path, bool path_is_file);
 extern char **environ;
@@ -45,6 +46,20 @@ get(uint64_t key) {
   struct unixcall_cache_get params = {reader, {(void *)&key}, sizeof(key), 0};
   _CacheReader_get(&params);
   return (dispatch_data_t)params.ret_data;
+}
+
+static bool
+has_files(uint64_t key, const uint64_t *files, size_t count) {
+  dispatch_data_t value = get(key);
+  if (!value)
+    return false;
+  const void *bytes;
+  size_t size;
+  dispatch_data_t flat = dispatch_data_create_map(value, &bytes, &size);
+  bool right = size == count * sizeof(*files) && !memcmp(bytes, files, size);
+  dispatch_release(flat);
+  dispatch_release(value);
+  return right;
 }
 
 // from a few bytes to several of the store's pages
@@ -149,6 +164,8 @@ main(int argc, char **argv) {
     sqlite3 *locked = NULL;
     if (sqlite3_open(database.fileSystemRepresentation, &locked) != SQLITE_OK ||
         sqlite3_exec(locked, "PRAGMA journal_mode=DELETE; CREATE TABLE cache_1(key BLOB PRIMARY KEY, value BLOB NOT NULL);"
+                             "CREATE TRIGGER reject_zero BEFORE INSERT ON cache_1 WHEN new.value = zeroblob(8) "
+                             "BEGIN SELECT RAISE(ABORT, 'rejected test write'); END;"
                              "BEGIN; SELECT * FROM cache_1;", NULL, NULL, NULL) != SQLITE_OK)
       return printf("failed: setting up a reader in rollback mode: %s\n", sqlite3_errmsg(locked)), 1;
     _CacheWriter_alloc_init(&params);
@@ -169,28 +186,80 @@ main(int argc, char **argv) {
     return 0;
   }
   const uint64_t queued = (uint64_t)1 << 40, detached = (uint64_t)1 << 41;
+  const uint64_t keys[] = {9010, 9011, 9012, 9013, 9014, 9015};
+  struct unixcall_generic_index_archive index = {writer, {keys}, sizeof(*keys), 1, 9};
   // the process that only queues, and ends
   if (argc > 1 && !strcmp(argv[1], "queue")) {
     for (uint64_t i = 0; i < kQueued; i++)
       store(queued | i, 3);
+    // a valid list, an empty BLOB and a partial file number from an older store
+    cache_index_archive(&index);
+    put(keys[1], dispatch_data_empty);
+    dispatch_data_t partial = dispatch_data_create("x", 1, NULL, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
+    put(keys[2], partial);
+    dispatch_release(partial);
     return 0;
   }
-  if (argc > 1 && !strcmp(argv[1], "detach")) {
+  bool detach = argc > 1 && !strcmp(argv[1], "detach");
+  bool blocked = argc > 1 && !strcmp(argv[1], "blocked");
+  int fd = -1;
+  if (detach || blocked) {
+    NSString *lock = [NSString stringWithFormat:@"%s/shaders_test.v1.db-lock", directory];
+    fd = open(lock.fileSystemRepresentation, O_RDWR);
+    if (fd < 0 || flock(fd, LOCK_EX | LOCK_NB))
+      return printf("failed: could not block the store writer\n"), 1;
+    alarm(16);
+  }
+  if (detach) {
     for (uint64_t i = 0; i < kEach; i++)
       store(detached | i, 4);
+    index.count = sizeof(keys) / sizeof(*keys);
+    index.file = 11;
+    cache_index_archive(&index);
+    // neither rejected write may roll back the shaders or archive entries on either side.
+    index.count = 1;
+    index.file = 0;
+    cache_index_archive(&index);
+    dispatch_data_t rejected = dispatch_data_create(&index.file, sizeof(index.file), NULL, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
+    put(detached, rejected);
+    dispatch_release(rejected);
+    index.file = 12;
+    cache_index_archive(&index);
+    uint64_t file = 13;
+    dispatch_data_t replacement = dispatch_data_create(&file, sizeof(file), NULL, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
+    put(keys[3], replacement);
+    dispatch_release(replacement);
+    put(keys[4], NULL);
+    index.keys.ptr = keys + 3;
+    index.count = 3;
+    index.file = 17;
+    cache_index_archive(&index);
+    index.keys.ptr = keys + 5;
+    index.count = 1;
+    for (index.file = 20; index.file <= 20 + WMTArchiveFileLimit; index.file++)
+      cache_index_archive(&index);
+    close(fd);
     [(id)writer release];
     // Wine can end the Unix process before atexit finishes. Only the bridge's detach handler gets to drain here.
     _exit(_CacheWriter_finish(NULL));
   }
-  if (argc > 1 && !strcmp(argv[1], "blocked")) {
+  if (blocked) {
     // A competing writer can outlive the last PE thread. Keep the lock through normal Unix exit: a second
     // unbounded drain in atexit would never return. The alarm also catches an unbounded first wait.
-    NSString *lock = [NSString stringWithFormat:@"%s/shaders_test.v1.db-lock", directory];
-    int fd = open(lock.fileSystemRepresentation, O_RDWR);
-    if (fd < 0 || flock(fd, LOCK_EX | LOCK_NB))
-      return printf("failed: could not block the store writer\n"), 1;
-    alarm(16);
+    // no write can reach disk. lookups must see the latest set or removal even across archive updates.
     store(detached, 5);
+    store(detached + 1, 5);
+    store(detached + 2, 5);
+    cache_index_archive(&index);
+    store(detached, 6);
+    cache_index_archive(&index);
+    put(detached + 1, NULL);
+    cache_index_archive(&index);
+    store(detached, 7);
+    if (!holds(detached, 7) || get(detached + 1) || !holds(detached + 2, 5)) {
+      close(fd);
+      return printf("wrong: a queued replacement, removal or earlier write was lost before commit\n"), 1;
+    }
     [(id)writer release];
     if (!_CacheWriter_finish(NULL))
       return printf("wrong: reported a completed drain while the store is locked\n"), 1;
@@ -245,6 +314,15 @@ main(int argc, char **argv) {
     missing += !holds(detached | i, 4);
   if (missing) {
     printf("wrong: %u of %d entries not stored at process detach\n", missing, kEach);
+    wrong++;
+  }
+  uint64_t latest[WMTArchiveFileLimit];
+  for (unsigned i = 0; i < WMTArchiveFileLimit; i++)
+    latest[i] = 21 + i;
+  if (!has_files(keys[0], (uint64_t[]){9, 11, 12}, 3) || !has_files(keys[1], (uint64_t[]){11}, 1) ||
+      !has_files(keys[2], (uint64_t[]){11}, 1) || !has_files(keys[3], (uint64_t[]){13, 17}, 2) ||
+      !has_files(keys[4], (uint64_t[]){17}, 1) || !has_files(keys[5], latest, WMTArchiveFileLimit)) {
+    printf("wrong: archive files were lost or stored out of order across process detach\n");
     wrong++;
   }
   arguments[1] = "blocked";
