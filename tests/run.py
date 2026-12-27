@@ -826,8 +826,9 @@ def machines(binary, env, programs):
     for kind, key, fallback in (("x86_64", "amd64", "xtajit64.dll"), ("i386", "x86", "xtajit.dll")):
         if kind not in programs or kind == "i386" and kind not in own:
             continue
-        query = subprocess.run([binary, "reg", "query", rf"HKLM\Software\Microsoft\Wow64\{key}", "/ve", "/reg:64"],
-                               env=env, stdin=subprocess.DEVNULL, capture_output=True, timeout=30)
+        with alone():
+            query = subprocess.run([binary, "reg", "query", rf"HKLM\Software\Microsoft\Wow64\{key}", "/ve", "/reg:64"],
+                                   env=env, stdin=subprocess.DEVNULL, capture_output=True, timeout=30)
         if query.returncode not in (0, 1):
             killed(query, binary)
         value = re.search(rb"\bREG_SZ\s+([^\r\n]+)", query.stdout)
@@ -848,6 +849,17 @@ def cloned(args):
     return args.wine
 
 
+def release_turn():
+    # the next stage can wait for this Wine while its new owner waits for our GPU turn.
+    lock = os.environ.get("MULLION_TEST_LOCK")
+    with HOLDERS:
+        if hasattr(alone, "marker"):
+            alone.marker.unlink(missing_ok=True)
+            del alone.marker
+        if lock and HOLDERS.kept and owned(lock):
+            let_go(lock)
+
+
 @contextlib.contextmanager
 def session(args):
     """keep a Wine's installed libraries unchanged until its tests finish, even between GPU turns"""
@@ -856,19 +868,21 @@ def session(args):
         lock = os.open(cloned(args), os.O_RDONLY | os.O_DIRECTORY)
         lifetime.callback(os.close, lock)
         fcntl.flock(lock, fcntl.LOCK_EX)
+        lifetime.callback(release_turn)
         builds, binary, base = environment(args)
         if not getattr(args, "benchmark", False):
             if binary and (wine_root(binary) / "lib/wine/aarch64-windows").is_dir():
                 # after a GPU queue wait Wine can restart wineboot under zombies, which faults after fork on macOS.
                 # keep one plain client until the runner closes its stdin, even if the runner itself dies.
-                client = lifetime.enter_context(subprocess.Popen(
-                    [binary, "cmd.exe", "/d"], env=base, stdin=subprocess.PIPE, stdout=subprocess.PIPE
-                ))
-                if not select.select([client.stdout], [], [], QUIET)[0]:
-                    client.terminate()
-                    raise subprocess.TimeoutExpired(client.args, QUIET)
-                if not client.stdout.read(1):
-                    raise Unusable(f"{binary}: cmd ended before its prompt")
+                with alone():
+                    client = lifetime.enter_context(subprocess.Popen(
+                        [binary, "cmd.exe", "/d"], env=base, stdin=subprocess.PIPE, stdout=subprocess.PIPE
+                    ))
+                    if not select.select([client.stdout], [], [], QUIET)[0]:
+                        client.terminate()
+                        raise subprocess.TimeoutExpired(client.args, QUIET)
+                    if not client.stdout.read(1):
+                        raise Unusable(f"{binary}: cmd ended before its prompt")
             base.update(ZOMBIES)
         yield builds, binary, base
 
@@ -923,12 +937,13 @@ def environment(args):
                     raise Unusable(f"{path}: use the arm64 build's libraries with an arm64 Wine")
                 if not kind or not (lib / f"{kind}-windows").is_dir():
                     raise Unusable(f"{path}: {wine} cannot install {kind} libraries")
-        if not (prefix / "drive_c").exists():
-            killed(subprocess.run([binary, "wineboot", "-u"], env=base, stdin=subprocess.DEVNULL), binary)
-        # a display mode a test asks for is Wine's to give (win32u, sysparams.c), never the machine's display's: in
-        # every prefix, as one made before the runner set this changes the real display
-        killed(subprocess.run([binary, "reg", "add", r"HKCU\Software\Wine\X11 Driver", "/v", "EmulateModeset", "/d", "Y",
-                               "/f"], env=base, stdin=subprocess.DEVNULL), binary)
+        with alone():
+            if not (prefix / "drive_c").exists():
+                killed(subprocess.run([binary, "wineboot", "-u"], env=base, stdin=subprocess.DEVNULL), binary)
+            # a display mode a test asks for is Wine's to give (win32u, sysparams.c), never the machine's display's: in
+            # every prefix, as one made before the runner set this changes the real display
+            killed(subprocess.run([binary, "reg", "add", r"HKCU\Software\Wine\X11 Driver", "/v", "EmulateModeset", "/d", "Y",
+                                   "/f"], env=base, stdin=subprocess.DEVNULL), binary)
     except Unusable as reason:
         print(f"{reason}\n", flush=True)
         return builds, None, base
