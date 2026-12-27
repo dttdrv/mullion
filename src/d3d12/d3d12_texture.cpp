@@ -1534,7 +1534,7 @@ public:
         return FAIL(E_INVALIDARG);
       UINT first = 0, size = 1;
       if (ViewDesc.ViewDimension == UAV_DIMENSION_TEXTURE2DMSARRAY) {
-        auto &array = reinterpret_cast<const TEX2DMS_ARRAY_UAV &>(ViewDesc.Texture2D);
+        const auto array = std::bit_cast<TEX2DMS_ARRAY_UAV>(ViewDesc.Texture2D);
         if (!Holds(0, 1, array.FirstArraySlice, array.ArraySize))
           return FAIL(E_INVALIDARG);
         first = array.FirstArraySlice;
