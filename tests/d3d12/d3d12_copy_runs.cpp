@@ -7,7 +7,87 @@
 // came from.
 // https://learn.microsoft.com/en-us/windows/win32/api/d3d12/nf-d3d12-id3d12graphicscommandlist-copybufferregion
 #include "d3d12_test.hpp"
+#include <algorithm>
 #include <vector>
+
+// the upload is filled after Close. recording cannot take a snapshot of the texels.
+// https://learn.microsoft.com/en-us/windows/win32/api/d3d12/nf-d3d12-id3d12graphicscommandlist-copytextureregion
+static int
+texture_runs(ID3D12Device *device, ID3D12CommandQueue *queue, ID3D12GraphicsCommandList *list) {
+  constexpr UINT width = 118, height = 15, pitch = D3D12_TEXTURE_DATA_PITCH_ALIGNMENT;
+  constexpr UINT tile = 5, rows = 3, stride = 4 * D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT;
+  constexpr auto format = DXGI_FORMAT_R16_UINT;
+  constexpr auto write = D3D12_RESOURCE_STATE_COPY_DEST, read = D3D12_RESOURCE_STATE_COPY_SOURCE;
+  D3D12_RESOURCE_DESC desc{D3D12_RESOURCE_DIMENSION_TEXTURE2D, 0, width, height, 1, 1, format, {1, 0}};
+  D3D12_HEAP_PROPERTIES heap{D3D12_HEAP_TYPE_DEFAULT};
+  ComPtr<ID3D12Resource> target;
+  CHECK(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, write, nullptr, IID_PPV_ARGS(&target)));
+  auto upload = buffer(device, D3D12_HEAP_TYPE_UPLOAD, stride * 3, D3D12_RESOURCE_STATE_GENERIC_READ);
+  auto download = buffer(device, D3D12_HEAP_TYPE_READBACK, height * pitch, write);
+  CHECK(upload && download ? S_OK : E_FAIL);
+  CHECK(forget(download.Get()));
+  D3D12_TEXTURE_COPY_LOCATION src{upload.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT};
+  D3D12_TEXTURE_COPY_LOCATION dst{target.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
+  UINT16 expected[height][width];
+  auto copy = [&](UINT x, UINT y, UINT slot, UINT row_pitch) {
+    auto count = (std::min)(tile, width - x);
+    src.PlacedFootprint = {slot * stride, {format, count, rows, 1, row_pitch}};
+    list->CopyTextureRegion(&dst, x, y, 0, &src, nullptr);
+    for (UINT j = 0; j < rows; j++)
+      for (UINT i = 0; i < count; i++)
+        expected[y + j][x + i] = UINT16(1 + (slot * stride + j * row_pitch) / sizeof(UINT16) + i);
+  };
+  for (UINT x = 0; x < width; x += tile) {
+    copy(x, 0, 0, pitch);
+    if (x != tile)
+      continue;
+    // a write to the first tile breaks the run. later copies still read the original upload.
+    copy(0, 0, 2, pitch);
+  }
+  for (UINT x = 0; x < width; x += tile)
+    copy(x, rows, x < 17 * tile ? 1 : 2, pitch);
+  for (UINT x = 0; x < width; x += tile)
+    copy(x, 2 * rows, 1, (x / tile % 2 + 1) * pitch);
+  for (UINT x = 0; x < width; x += tile) {
+    transition(list, target.Get(), write, read);
+    transition(list, target.Get(), read, write);
+    copy(x, 3 * rows, 2, pitch);
+  }
+  // adjacent destination boxes, with a two-texel gap in the middle of each source row.
+  src.PlacedFootprint = {0, {format, width + 2, rows, 1, pitch}};
+  for (UINT x = 0; x < width;) {
+    UINT left = x < 60 ? x : x + 2;
+    UINT count = (std::min)(x % 12 ? 8u : 4u, width - x);
+    D3D12_BOX box{left, 0, 0, left + count, rows, 1};
+    list->CopyTextureRegion(&dst, x, 4 * rows, 0, &src, &box);
+    x += count;
+  }
+  for (UINT j = 0; j < rows; j++)
+    for (UINT i = 0; i < width; i++)
+      expected[4 * rows + j][i] = UINT16(1 + j * pitch / sizeof(UINT16) + i + (i >= 60 ? 2 : 0));
+  transition(list, target.Get(), write, read);
+  D3D12_TEXTURE_COPY_LOCATION out{download.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT};
+  out.PlacedFootprint.Footprint = {format, width, height, 1, pitch};
+  list->CopyTextureRegion(&out, 0, 0, 0, &dst, nullptr);
+  CHECK(list->Close());
+  UINT16 *words;
+  CHECK(upload->Map(0, nullptr, (void **)&words));
+  for (UINT i = 0; i < stride * 3 / sizeof(UINT16); i++)
+    words[i] = UINT16(i + 1);
+  upload->Unmap(0, nullptr);
+  CHECK(execute(device, queue, list));
+  CHECK(download->Map(0, nullptr, (void **)&words));
+  UINT wrong = 0;
+  for (UINT y = 0; y < height; y++)
+    for (UINT x = 0; x < width; x++) {
+      auto got = words[y * pitch / sizeof(UINT16) + x];
+      if (got != expected[y][x] && !wrong++)
+        printf("texture %u,%u holds %04x, want %04x\n", x, y, got, expected[y][x]);
+    }
+  download->Unmap(0, nullptr);
+  expect(!wrong, "%u wrong texture values", wrong);
+  return verdict();
+}
 
 int
 main(int argc, char **argv) {
@@ -98,5 +178,7 @@ main(int argc, char **argv) {
         printf("destination %u byte %llu holds %04x, want %04x\n", i, at * 2, got[i * size / 2 + at], want[i][at]);
   readback->Unmap(0, nullptr);
   expect(!wrong, "%u wrong values", wrong);
-  return verdict();
+  CHECK(allocator->Reset());
+  CHECK(list->Reset(allocator.Get(), nullptr));
+  return texture_runs(device.Get(), queue.Get(), list.Get());
 }

@@ -5,13 +5,14 @@
 //   holds its edge.
 // - the components a texture is stored in are the ones a shader reads (A8R8G8B8), and a compressed one (DXT1) is
 //   uploaded as the blocks it is stored as and sampled as the colours they make.
-// - a stage with no texture samples D3D9's default texture, one opaque white texel.
+// - a programmable sampler without a texture reads opaque black (Wine visual.c unbound_sampler_test).
 // - each stage a program samples is that stage's texture: a second stage's texture reaches its own sampler and its own
 //   texel, which a draw that sampled only stage 0 could not say.
 // - both a hand-written ps_2_0 (the tokens of this test, so the translator is proved without a compiler) and one
 //   Microsoft's compiler makes of HLSL at test time draw the same pixels.
 // https://learn.microsoft.com/en-us/windows/win32/direct3dhlsl/texld---ps-2-0
 // https://learn.microsoft.com/en-us/windows/win32/direct3d9/d3dsamplerstatetype
+#include "d3d9_frame.hpp"
 #include <windows.h>
 #include <d3d9.h>
 #include <d3d11.h>
@@ -24,17 +25,11 @@
 
 using Microsoft::WRL::ComPtr;
 
-#define CHECK(x)                                                                                                       \
-  if (FAILED(x)) {                                                                                                     \
-    printf("failed: %s (line %d)\n", #x, __LINE__);                                                                    \
-    return 1;                                                                                                          \
-  }
-
 namespace {
 
 const UINT kClient = 64;
 // what a frame is cleared to: a colour no texel has, so a pixel of it says the draw left that pixel alone
-const D3DCOLOR kClear = D3DCOLOR_XRGB(0, 0, 0);
+const D3DCOLOR kClear = D3DCOLOR_XRGB(81, 39, 105);
 const DWORD kClearPixel = kClear & 0x00FFFFFF;
 
 // the colours the test's texture is made of, one a column: a texel that is its own makes a filter or an address mode
@@ -191,18 +186,7 @@ main() {
   ComPtr<IDirect3DSurface9> readback;
   CHECK(device->CreateOffscreenPlainSurface(kClient, kClient, D3DFMT_X8R8G8B8, D3DPOOL_SYSTEMMEM, &readback, nullptr));
   ComPtr<IDirect3DSurface9> back_buffer;
-  auto pixel = [&](UINT x, UINT y) -> DWORD {
-    if (!back_buffer)
-      return 0;
-    D3DLOCKED_RECT locked{};
-    if (FAILED(device->GetRenderTargetData(back_buffer.Get(), readback.Get())) ||
-        FAILED(readback->LockRect(&locked, nullptr, D3DLOCK_READONLY)))
-      return 0;
-    const DWORD *row = (const DWORD *)((const char *)locked.pBits + (size_t)y * locked.Pitch);
-    const DWORD got = row[x] & 0x00FFFFFF;
-    readback->UnlockRect();
-    return got;
-  };
+  auto pixel = d3d9_test::pixel_reader(device, back_buffer, readback, expect);
 
   auto draw_quad = [&](float u0, float v0, float u1, float v1) -> HRESULT {
     Vertex vertices[4];
@@ -329,13 +313,12 @@ main() {
     expect(halved(pixel(8, 30), half(kColumnPixels[0])), "the first stage's column is not what the two sampled");
     expect(halved(pixel(24, 30), half(kColumnPixels[1])), "the second stage did not halve the first stage's green");
   }
-  // and the same draw with the second stage empty: the default white texel leaves the first stage's colour alone
+  // multiplying by an unbound second sampler clears every colour channel.
   CHECK(device->SetTexture(1, nullptr));
   hr = draw_quad(0.0f, 0.0f, 1.0f, 1.0f);
   expect(SUCCEEDED(hr), "a draw whose second stage is empty was refused");
   printf("probe: one stage set 8,30=%06lx\n", (unsigned long)pixel(8, 30));
-  expect(pixel(8, 30) == kColumnPixels[0], "an empty second stage did not sample the default white texel");
-  CHECK(device->SetTexture(1, nullptr));
+  expect(pixel(8, 30) == 0, "an empty second sampler did not multiply the first sample by black");
   CHECK(device->SetVertexShader(vertex_shader.Get()));
   CHECK(device->SetPixelShader(pixel_shader.Get()));
 
@@ -472,12 +455,16 @@ main() {
     CHECK(device->SetPixelShader(pixel_shader.Get()));
   }
 
-  // ---- a stage with no texture samples the default texture: one opaque white texel ---------------------------------
+  // blending over a coloured clear distinguishes opaque black from transparent black and a missing draw.
   CHECK(device->SetTexture(0, nullptr));
+  CHECK(device->SetRenderState(D3DRS_SRCBLEND, D3DBLEND_SRCALPHA));
+  CHECK(device->SetRenderState(D3DRS_DESTBLEND, D3DBLEND_INVSRCALPHA));
+  CHECK(device->SetRenderState(D3DRS_ALPHABLENDENABLE, TRUE));
   hr = draw_quad(0.0f, 0.0f, 1.0f, 1.0f);
   expect(SUCCEEDED(hr), "a draw that samples an empty stage was refused");
   printf("probe: default 32,32=%06lx\n", (unsigned long)pixel(32, 32));
-  expect(pixel(32, 32) == kColumnPixels[3], "a stage with no texture did not sample the default white texel");
+  expect(pixel(32, 32) == 0, "an empty sampler did not replace the background with opaque black");
+  CHECK(device->SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE));
 
   // ---- a state block puts back what a draw reads, not only what Get* returns ---------------------------------------
   {

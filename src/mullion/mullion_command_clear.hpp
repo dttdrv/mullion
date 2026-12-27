@@ -396,7 +396,7 @@ public:
 
 private:
   WMT::Device device_;
-  SimpleCommandContext<Context> ctx_;
+  PassRecorder<Context> ctx_;
   WMT::Reference<WMT::ComputePipelineState> cs_clear_buffer_uint_;
   WMT::Reference<WMT::ComputePipelineState> cs_clear_buffer_float_;
   WMT::Reference<WMT::ComputePipelineState> cs_clear_tbuffer_uint_;
@@ -508,7 +508,7 @@ public:
   }
 
   InternalCommandLibrary &lib_;
-  SimpleCommandContext<Context> ctx_;
+  PassRecorder<Context> ctx_;
   Rc<Texture> clearing_texture_;
   TextureViewKey clearing_texture_view_;
 };

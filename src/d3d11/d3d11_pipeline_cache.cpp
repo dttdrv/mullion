@@ -3,6 +3,7 @@
 #include "d3d11_device.hpp"
 #include "d3d11_shader.hpp"
 #include "d3d11_pipeline.hpp"
+#include "mullion_input_layout.hpp"
 #include "mullion_shader_cache.hpp"
 #include "mullion_stream_output.hpp"
 #include "DXBCParser/BlobContainer.h"
@@ -118,43 +119,13 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
     }
   };
 
-  class CachedInputLayout final : public InputLayout {
-  private:
-  public:
-    CachedInputLayout(
-        std::vector<MTL_SHADER_INPUT_LAYOUT_ELEMENT_DESC> &&attributes,
-        uint32_t input_slot_mask)
-        : attributes_(std::move(attributes)), input_slot_mask_(input_slot_mask) {
-      Sha1HashState h;
-      h.update(input_slot_mask);
-      h.update(attributes_.size());
-      for (auto &el : attributes_) {
-        h.update(el);
-      }
-      sha1_ = h.final();
-    }
-
-    virtual uint32_t input_slot_mask() final { return input_slot_mask_; }
-
-    virtual uint32_t input_layout_element(
-        MTL_SHADER_INPUT_LAYOUT_ELEMENT_DESC **ppElements) final {
-      *ppElements = attributes_.data();
-      return attributes_.size();
-    }
-
-    virtual Sha1Digest &sha1() final { return sha1_; }
-
-    std::vector<MTL_SHADER_INPUT_LAYOUT_ELEMENT_DESC> attributes_;
-    Sha1Digest sha1_;
-    uint32_t input_slot_mask_;
-  };
-
   ShaderCache& scache_;
 
   MTLD3D11Device *device;
   StateObjectCache<D3D11_BLEND_DESC1, IMTLD3D11BlendState> blend_states;
 
-  std::unordered_map<MTL_INPUT_LAYOUT_DESC, std::unique_ptr<CachedInputLayout>> input_layouts;
+  // the key owns its layout's elements. entries survive rehash and live until device teardown.
+  std::unordered_map<MTL_INPUT_LAYOUT_DESC, InputLayout> input_layouts;
   mullion::mutex mutex_ia_;
 
   StateObjectCache<MTL_STREAM_OUTPUT_DESC, IMTLD3D11StreamOutputLayout>
@@ -333,29 +304,29 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
                          const D3D11_INPUT_ELEMENT_DESC *pInputElementDesc,
                          UINT NumElements,
                          IMTLD3D11InputLayout **ppInputLayout) override {
-    std::lock_guard<mullion::mutex> lock(mutex_ia_);
-    std::vector<MTL_SHADER_INPUT_LAYOUT_ELEMENT_DESC> buffer(NumElements);
-    uint32_t num_metal_ia_elements;
-    HRESULT hr;
-    if (FAILED(hr = ExtractMTLInputLayoutElements(
-            device, pShaderBytecodeWithInputSignature, pInputElementDesc,
-            NumElements, buffer.data(), &num_metal_ia_elements))) {
+    MTL_INPUT_LAYOUT_DESC elements;
+    uint32_t slots;
+    HRESULT hr = ExtractInputLayout(
+        device->GetMTLDevice(), pShaderBytecodeWithInputSignature,
+        std::span(pInputElementDesc, NumElements), device->vertex_inputs.slots, elements, slots
+    );
+    if (FAILED(hr))
       return hr;
-    }
     if (!ppInputLayout)
       return S_FALSE;
-    buffer.resize(num_metal_ia_elements);
-    auto it = input_layouts.find(buffer);
-    if (it == input_layouts.end()) {
-      uint32_t input_slot_mask = 0;
-      for (auto &element : buffer) {
-        input_slot_mask |= (1 << element.Slot);
-      }
-      auto layout = std::make_unique<CachedInputLayout>(std::vector(buffer), input_slot_mask);
-      it = input_layouts.emplace(std::move(buffer), std::move(layout)).first;
+
+    std::lock_guard<mullion::mutex> lock(mutex_ia_);
+    auto [it, created] = input_layouts.try_emplace(std::move(elements));
+    if (created) {
+      const auto &key = it->first;
+      Sha1HashState h;
+      h.update(slots).update(key.size());
+      for (const auto &element : key)
+        h.update(element);
+      it->second = {key, slots, h.final()};
     }
-    *ppInputLayout = ref(new MTLD3D11InputLayout(device, it->second.get()));
-    return hr;
+    *ppInputLayout = ref(new MTLD3D11InputLayout(device, &it->second));
+    return S_OK;
   }
 
   HRESULT

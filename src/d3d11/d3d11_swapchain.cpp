@@ -135,12 +135,13 @@ public:
     // a composition swap chain has no window to take a size of 0 from
     if (!hWnd && (!Width || !Height))
       return DXGI_ERROR_INVALID_CALL;
-    // a view still bound that the application has released is not its reference: Dead Cells and other games of Heaps
-    // release the back buffer's view and resize without unbinding it
-    for (const auto &buffer : backbuffers_)
-      if (buffer->GetPrivateRefCount() > 1 + device_context_->ReleasedViews(buffer.ptr(), false))
-        return DXGI_ERROR_INVALID_CALL;
     if (!backbuffers_.empty()) {
+      // DXGI drops immediate bindings even when the application or a deferred context still holds the view.
+      for (const auto &buffer : backbuffers_)
+        device_context_->UnbindBackBuffer(buffer.ptr(), BackBufferUse::Resize);
+      for (const auto &buffer : backbuffers_)
+        if (buffer->GetPrivateRefCount() > 1)
+          return DXGI_ERROR_INVALID_CALL;
       // queued commands can release their textures; retained command lists cannot (IDXGISwapChain::ResizeBuffers)
       device_context_->WaitUntilGPUIdle();
       for (const auto &buffer : backbuffers_)
@@ -247,8 +248,6 @@ public:
     }
     desc_ = desc;
     backbuffer_desc_ = backbuffer_desc;
-    for (const auto &buffer : backbuffers_)
-      device_context_->ReleasedViews(buffer.ptr(), true);
     backbuffers_ = std::move(backbuffers);
     settings_.Resized();
     screen_.reread();
@@ -456,7 +455,7 @@ public:
     });
     if (!(PresentFlags & DXGI_PRESENT_DO_NOT_SEQUENCE)) {
       if (desc_.SwapEffect >= DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL)
-        device_context_->UnbindResource(backbuffers_[0].ptr());
+        device_context_->UnbindBackBuffer(backbuffers_[0].ptr(), BackBufferUse::Present);
       rotate_backbuffers(chunk);
     }
     device_context_->Commit();

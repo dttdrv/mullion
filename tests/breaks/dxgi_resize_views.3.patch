@@ -1,0 +1,20 @@
+# keep the public resource wrapper alive while an executed list waits for retirement
+# family native
+--- a/src/d3d11/d3d11_context_impl.cpp
++++ b/src/d3d11/d3d11_context_impl.cpp
+@@ -2853,7 +2853,6 @@
+       if (resource->dxgi_usage_ & DXGI_USAGE_BACK_BUFFER) {
+         auto &buffers = ctx_state.current_cmdlist->back_buffers;
+-        const auto &texture = resource->texture();
+-        if (std::ranges::find(buffers, texture) == buffers.end())
+-          buffers.push_back(texture);
++        if (std::ranges::find(buffers, resource, [](const auto &buffer) { return buffer.ptr(); }) == buffers.end())
++          buffers.emplace_back(resource);
+       }
+     }
+@@ -7093,4 +7092,4 @@
+     std::vector<Com<MTLD3D11EventQuery, false>> ended_events;
+   };
+-  std::vector<Rc<Texture>> back_buffers;
++  std::vector<Com<D3D11ResourceCommon, false>> back_buffers;
+   std::deque<Region> regions = std::deque<Region>(1);

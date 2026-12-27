@@ -6,7 +6,7 @@ name the families it runs as, the GPU's own when it has none; a `# validate` lin
 Metal's validation. a diagnostic after `# validate` names the exact assertion or Metal usage error to provoke.
 the source is copied beside the first build, the patch applied, and built with that build's options. run.py runs
 every front end of the test on that build. a fault is caught when the test reports a new wrong result or the
-specified assertion. a skip, unexpected crash or incomplete run on either build gives no answer.
+specified diagnostic. a skip, unexpected crash or incomplete run on either build gives no answer.
 
   faults.py --build <library build> --build <tests build> --wine <wine> [--prefix <prefix>] <test or patch> ...
 """
