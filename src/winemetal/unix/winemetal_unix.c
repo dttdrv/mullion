@@ -318,6 +318,7 @@ void cache_index_archive(const struct unixcall_generic_index_archive *params);
 static void metal4_render_pass(const struct unixcall_generic_metal4_render_pass *params);
 
 static void metal4_age_pools(id queue, bool drain);
+static void metal4_commit_and_signal(obj_handle_t handle);
 
 #define WMT_UNPACK_GET(name, type, block, parameters, inputs, unix)                                                    \
   static NTSTATUS _##name(void *obj) {                                                                                 \
@@ -6703,6 +6704,16 @@ _MTL4CommandBuffer_commit(void *obj) {
     [options release];
   }
   return STATUS_SUCCESS;
+}
+
+static void
+metal4_commit_and_signal(obj_handle_t handle) {
+  if (@available(macOS 26.0, *)) {
+    struct unixcall_generic_obj_obj_noret commit = {.handle = handle};
+    _MTL4CommandBuffer_commit(&commit);
+    MullionMetal4Buffer *state = (MullionMetal4Buffer *)handle;
+    [state->queue signalEvent:state->event value:state->value];
+  }
 }
 
 static NTSTATUS

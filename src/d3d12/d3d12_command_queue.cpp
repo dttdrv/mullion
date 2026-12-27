@@ -1412,7 +1412,7 @@ private:
 
     // a slot is the scope's from here to its retirement: it is waited for and counted under the lock, so two
     // submitters never pass one free slot, and counted before the completion thread hears of it. `encoded` is a
-    // command buffer of the queue's encoded already (Metal 3), which the slot then has
+    // command buffer encoded by a worker, with alias ordering already applied
     void
     Start(WMT::Reference<MetalCommandBuffer> encoded = {}) {
       auto seq = queue->inflight_cmdbuf_seq_.load(std::memory_order_relaxed);
@@ -1420,15 +1420,13 @@ private:
       queue->reserved_.store(seq);
       inflight = &queue->submissions_[seq];
       pool = WMT::MakeAutoreleasePool();
+      const bool needs_alias_ordering = Metal4 && !encoded && queue->order_aliases_;
+      inflight->cmdbuf = encoded ? std::move(encoded) : queue->submit_.Begin(seq);
       if constexpr (Metal4) {
-        const bool needs_alias_ordering = !encoded && queue->order_aliases_;
-        inflight->cmdbuf = encoded ? std::move(encoded) : queue->NewCommandBuffer(seq);
         if (!inflight->cmdbuf)
           queue->device_->LoseDevice();
         else if (needs_alias_ordering)
           inflight->cmdbuf.orderAliases();
-      } else {
-        inflight->cmdbuf = encoded ? std::move(encoded) : queue->submit_.queue.commandBuffer();
       }
       if (queue->profile_) {
         auto &buffer = queue->profile_->buffers[seq % kCommandQueueSize];
@@ -1556,17 +1554,6 @@ private:
     return CommittingScope(this, std::unique_lock(mutex_commit_));
   }
 
-  // a Metal 4 command buffer for the slot of sequence number `seq`, which completion_'s event reaches after its work;
-  // the global residency set is attached once at queue level (addResidencySet) rather than per command buffer
-  WMT::Reference<MetalCommandBuffer>
-  NewCommandBuffer(uint64_t seq) {
-    return submit_.queue.newCommandBuffer(
-        fence_, completion_->event, seq,
-        {kCustomBufferArgumentIndex0 + 1, D3D12_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT,
-         D3D12_COMMONSHADER_SAMPLER_SLOT_COUNT, WMTMetal4SharedRaster}
-    );
-  }
-
 public:
   ULONG STDMETHODCALLTYPE
   Release() override {
@@ -1638,19 +1625,24 @@ public:
     desc_.NodeMask = 1; // typically 1 GPU only
 
     auto metal_device = device_->GetMTLDevice();
-    // the submission slots and the buffers encoded ahead of them by the workers
-    submit_.Create(metal_device, kCommandQueueSize + kMaxEncodeThreads);
-    if (!submit_.queue)
-      return FAIL(E_FAIL);
-    submit_.SetDeviceResidency(device_->GetGlobalResidencySet());
+    fence_ = metal_device.newFence();
+    if (!fence_)
+      return E_FAIL;
     if constexpr (Metal4) {
       completion_ = std::make_shared<Completion>();
-      completion_->queue = submit_.queue;
       completion_->event = metal_device.newSharedEvent();
       if (!completion_->event)
         return E_OUTOFMEMORY;
+      submit_.Create(
+          metal_device, fence_, completion_->event,
+          {kCustomBufferArgumentIndex0 + 1, D3D12_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT,
+           D3D12_COMMONSHADER_SAMPLER_SLOT_COUNT, WMTMetal4SharedRaster}
+      );
+      completion_->queue = submit_.queue;
       timestamp_frequency_ = MTLDevice_queryTimestampFrequency(metal_device);
     } else {
+      // the submission slots and the buffers encoded ahead of them by the workers
+      submit_.Create(metal_device, kCommandQueueSize + kMaxEncodeThreads);
       alias_event_ = metal_device.newSharedEvent();
       if (!alias_event_)
         return E_OUTOFMEMORY;
@@ -1658,9 +1650,11 @@ public:
           if (!(event = metal_device.newSharedEvent()))
             return E_OUTOFMEMORY;
     }
+    if (!submit_.queue)
+      return FAIL(E_FAIL);
+    submit_.SetDeviceResidency(device_->GetGlobalResidencySet());
     gate_->device = device_;
 
-    fence_ = metal_device.newFence();
     for (auto &fence : group_fences_)
       if (!(fence = metal_device.newFence()))
         return E_FAIL;
@@ -2790,18 +2784,17 @@ public:
           carried[k + 1] = false;
     }
     // a part's command buffer is the slot's after the one before, which commits it next
+    const uint64_t first = Metal4 ? inflight_cmdbuf_seq_.load(std::memory_order_relaxed) : 0;
     for (unsigned k = 1; k < parts; k++) {
-      if constexpr (Metal4) {
-        buffers[k] = NewCommandBuffer(inflight_cmdbuf_seq_.load(std::memory_order_relaxed) + k);
-        // each part's encoders run apart from the first part's, so each orders aliased memory itself
-        if ((order_aliases_ || carried[k]) && buffers[k])
-          buffers[k].orderAliases();
-      } else {
-        buffers[k] = submit_.queue.commandBuffer();
-      }
+      buffers[k] = submit_.Begin(first + k);
       if (!buffers[k]) {
         device_->LoseDevice();
         return Parts::Lost;
+      }
+      if constexpr (Metal4) {
+        // each part's encoders run apart from the first part's, so each orders aliased memory itself
+        if (order_aliases_ || carried[k])
+          buffers[k].orderAliases();
       }
     }
     // the parts the encoding threads have yet to finish, under the lock

@@ -123,8 +123,7 @@ public:
     auto t1 = clock::now();
 #endif
     CommandBuffer cmdbuf = buffer;
-    readback = diag::profile ? enc.flushCommands<true>(cmdbuf, chunk_id, chunk_event_id)
-                            : enc.flushCommands<false>(cmdbuf, chunk_id, chunk_event_id);
+    readback = diag::profile ? enc.flushCommands<true>(cmdbuf, chunk_id) : enc.flushCommands<false>(cmdbuf, chunk_id);
 #ifdef MULLION_DEBUG
     enc.frame.command_buffer_count++;
     enc.frame.encode_prepare_interval += t1 - t0;
@@ -213,8 +212,6 @@ private:
     WMT::Reference<WMT::Fence> fence;
     uint64_t frequency;
     std::array<WMT::Reference<Buffer>, kCommandChunkCount> buffers;
-
-    WMT::Reference<WMT::Metal4CommandBuffer> NewBuffer(WMT::SharedEvent event, uint64_t value);
   };
   std::variant<Metal3, Metal4> backend_;
 

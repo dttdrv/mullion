@@ -703,7 +703,7 @@ public:
   AllocatedTempBufferSlice allocateTempBuffer1(size_t size, size_t alignment);
 
   template <bool Profile, typename CommandBuffer>
-  QueryReadbacks flushCommands(CommandBuffer cmdbuf, uint64_t seqId, uint64_t event_seq_id);
+  QueryReadbacks flushCommands(CommandBuffer cmdbuf, uint64_t seqId);
 
   uint64_t currentSeqId() {return seq_id_;}
 

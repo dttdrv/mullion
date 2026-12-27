@@ -146,21 +146,18 @@ CommandQueue::CommandQueue(WMT::Device device) :
     auto &backend = backend_.emplace<Metal4>();
     backend.fence = device.newFence();
     backend.frequency = frequency;
+    // the two texture slots are for the presenter's own passes
+    backend.Create(device, backend.fence, event, {kCustomBufferArgumentIndex0 + 1, 2, 0, WMTMetal4SeparateRaster});
+  } else {
+    std::get<Metal3>(backend_).Create(device, kCommandChunkCount);
   }
   std::visit(
       [this](auto &backend) {
-        backend.Create(this->device, kCommandChunkCount);
         encodeThread = mullion::thread([this, &backend] { EncodingThread(backend); });
         finishThread = mullion::thread([this, &backend] { WaitForFinishThread(backend); });
       },
       backend_
   );
-}
-
-WMT::Reference<WMT::Metal4CommandBuffer>
-CommandQueue::Metal4::NewBuffer(WMT::SharedEvent event, uint64_t value) {
-  // the two texture slots are for the presenter's own passes
-  return queue.newCommandBuffer(fence, event, value, {kCustomBufferArgumentIndex0 + 1, 2, 0, WMTMetal4SeparateRaster});
 }
 
 WMT::Metal4CommandBuffer
@@ -175,7 +172,7 @@ CommandQueue::SplitMetal4(uint64_t seq) {
   }
   backend.SetDeviceResidency(argument_encoding_ctx.uses_residency_set ? heartbeat::Settle(false) : WMT::ResidencySet{});
   attached.commit({});
-  attached = backend.NewBuffer(event, chunks[seq].chunk_event_id);
+  attached = backend.Begin(chunks[seq].chunk_event_id);
   return attached;
 }
 
@@ -267,15 +264,13 @@ CommandQueue::EncodingThread(Backend &backend) {
     auto &chunk = chunks[seq];
     capture_state.frame(device, chunk.frame_);
     auto &cmdbuf = backend.buffers[seq % kCommandChunkCount];
-    if constexpr (std::same_as<Backend, Metal4>) {
+    if constexpr (std::same_as<Backend, Metal4>)
       if (chunk.resource_initializer_event_id)
         backend.queue.waitForEvent(initializer.event(), chunk.resource_initializer_event_id);
-      cmdbuf = backend.NewBuffer(event, chunk.chunk_event_id);
-    } else {
-      cmdbuf = backend.queue.commandBuffer();
+    cmdbuf = backend.Begin(chunk.chunk_event_id);
+    if constexpr (std::same_as<Backend, Metal3>)
       if (chunk.resource_initializer_event_id)
         cmdbuf.encodeWaitForEvent(initializer.event(), chunk.resource_initializer_event_id);
-    }
     // past the budget, encoders name what they use so macOS can page out the rest
     const bool resident = device.currentAllocatedSize() <= memory::Budget(device);
     argument_encoding_ctx.uses_residency_set = resident;
@@ -295,12 +290,10 @@ CommandQueue::EncodingThread(Backend &backend) {
     FLIGHT_HEAVY(
         Gpu, "context queue %p: chunk %llu of frame %llu commits as %#llx", this, seq, chunk.frame_, cmdbuf.handle
     );
-    if constexpr (std::same_as<Backend, Metal4>) {
-      cmdbuf.commit({});
-      backend.queue.signalEvent(event, chunk.chunk_event_id);
-    } else {
-      cmdbuf.commit();
-    }
+    if constexpr (std::same_as<Backend, Metal4>)
+      MTL4CommandBuffer_commitAndSignal(cmdbuf);
+    else
+      MTLCommandBuffer_commitAndSignal(cmdbuf, event, chunk.chunk_event_id);
     heartbeat::Submitted();
     ready_for_commit.advance();
   }

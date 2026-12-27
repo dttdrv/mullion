@@ -14,17 +14,37 @@ class SubmissionQueue {
   // borrowed from the device or the allocation heartbeat. only the submitter changes membership.
   WMT::ResidencySet resident_;
 
+  // borrowed while recording. Metal 4 retains both objects when it starts each buffer.
+  struct Timeline {
+    WMT::Fence fence;
+    WMT::SharedEvent event;
+    WMTMetal4BindingLayout bindings;
+  };
+  struct Implicit {};
+  [[no_unique_address]] std::conditional_t<Metal4, Timeline, Implicit> timeline_;
+
 public:
   using Queue = std::conditional_t<Metal4, WMT::MTL4CommandQueue, WMT::CommandQueue>;
   using Buffer = std::conditional_t<Metal4, WMT::Metal4CommandBuffer, WMT::CommandBuffer>;
   WMT::Reference<Queue> queue;
 
   void
-  Create(WMT::Device device, uint64_t capacity) {
+  Create(WMT::Device device, uint64_t capacity) requires (!Metal4) {
+    queue = device.newCommandQueue(capacity);
+  }
+
+  void
+  Create(WMT::Device device, WMT::Fence fence, WMT::SharedEvent event, WMTMetal4BindingLayout bindings) requires Metal4 {
+    queue = device.newMTL4CommandQueue();
+    timeline_ = {fence, event, bindings};
+  }
+
+  WMT::Reference<Buffer>
+  Begin(uint64_t value) {
     if constexpr (Metal4)
-      queue = device.newMTL4CommandQueue();
+      return queue.newCommandBuffer(timeline_.fence, timeline_.event, value, timeline_.bindings);
     else
-      queue = device.newCommandQueue(capacity);
+      return queue.commandBuffer();
   }
 
   // transient heap sets stay on their individual buffers. Metal may enumerate those heaps on reuse.

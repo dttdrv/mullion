@@ -1115,7 +1115,7 @@ ArgumentEncodingContext::$$setEncodingContext(uint64_t seq_id) {
 
 template <bool Profile, typename CommandBuffer>
 QueryReadbacks
-ArgumentEncodingContext::flushCommands(CommandBuffer cmdbuf, uint64_t seqId, uint64_t event_seq_id) {
+ArgumentEncodingContext::flushCommands(CommandBuffer cmdbuf, uint64_t seqId) {
   constexpr bool metal4 = std::is_same_v<CommandBuffer, WMT::Metal4CommandBuffer>;
   assert(!encoder_current);
   resview_ = {{}};
@@ -1742,9 +1742,6 @@ ArgumentEncodingContext::flushCommands(CommandBuffer cmdbuf, uint64_t seqId, uin
   discard_last_ = nullptr;
   encoder_count_ = 0;
 
-  if constexpr (!metal4)
-    cmdbuf.encodeSignalEvent(queue_.event, event_seq_id);
-
   for (size_t i = cpu_buffer_chunks_.size() - 1; i > current_buffer_chunk_; i--) {
     if (++cpu_buffer_chunks_[i].underused_times > kEncodingContextCPUHeapLifetime) {
       cpu_buffer_chunks_.pop_back();
@@ -1754,10 +1751,10 @@ ArgumentEncodingContext::flushCommands(CommandBuffer cmdbuf, uint64_t seqId, uin
   return readbacks;
 }
 
-template QueryReadbacks ArgumentEncodingContext::flushCommands<false>(WMT::CommandBuffer, uint64_t, uint64_t);
-template QueryReadbacks ArgumentEncodingContext::flushCommands<true>(WMT::CommandBuffer, uint64_t, uint64_t);
-template QueryReadbacks ArgumentEncodingContext::flushCommands<false>(WMT::Metal4CommandBuffer, uint64_t, uint64_t);
-template QueryReadbacks ArgumentEncodingContext::flushCommands<true>(WMT::Metal4CommandBuffer, uint64_t, uint64_t);
+template QueryReadbacks ArgumentEncodingContext::flushCommands<false>(WMT::CommandBuffer, uint64_t);
+template QueryReadbacks ArgumentEncodingContext::flushCommands<true>(WMT::CommandBuffer, uint64_t);
+template QueryReadbacks ArgumentEncodingContext::flushCommands<false>(WMT::Metal4CommandBuffer, uint64_t);
+template QueryReadbacks ArgumentEncodingContext::flushCommands<true>(WMT::Metal4CommandBuffer, uint64_t);
 
 namespace {
 
