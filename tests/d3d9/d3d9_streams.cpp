@@ -160,12 +160,7 @@ main() {
   ComPtr<IDirect3DSurface9> readback;
   CHECK(device->CreateOffscreenPlainSurface(kWidth, kHeight, D3DFMT_X8R8G8B8, D3DPOOL_SYSTEMMEM, &readback, nullptr));
   ComPtr<IDirect3DSurface9> back_buffer;
-  auto pixel = [&](UINT x, UINT y) {
-    DWORD rgb = 0;
-    if (FAILED(d3d9_test::read_rgb(device.Get(), back_buffer.Get(), readback.Get(), x, y, rgb)))
-      expect(false, "back buffer read failed");
-    return rgb;
-  };
+  auto pixel = d3d9_test::pixel_reader(device, back_buffer, readback, expect);
   auto frame = [&](bool indexed, UINT instances_count) -> HRESULT {
     CHECK(device->Clear(0, nullptr, D3DCLEAR_TARGET | D3DCLEAR_ZBUFFER, D3DCOLOR_XRGB(0, 0, 255), 1.0f, 0));
     CHECK(device->BeginScene());

@@ -92,12 +92,7 @@ main() {
   ComPtr<IDirect3DSurface9> readback;
   CHECK(device->CreateOffscreenPlainSurface(kClient, kClient, D3DFMT_X8R8G8B8, D3DPOOL_SYSTEMMEM, &readback, nullptr));
   ComPtr<IDirect3DSurface9> back_buffer;
-  auto pixel = [&](UINT x, UINT y) {
-    DWORD rgb = 0;
-    if (FAILED(d3d9_test::read_rgb(device.Get(), back_buffer.Get(), readback.Get(), x, y, rgb)))
-      expect(false, "back buffer read failed");
-    return rgb;
-  };
+  auto pixel = d3d9_test::pixel_reader(device, back_buffer, readback, expect);
   // ---- DrawIndexedPrimitiveUP: the arrays the call is given, through both index formats ----------------------------
   {
     Vertex vertices[4];

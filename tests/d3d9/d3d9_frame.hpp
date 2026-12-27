@@ -19,16 +19,26 @@
 
 namespace d3d9_test {
 
-inline HRESULT
-read_rgb(IDirect3DDevice9 *device, IDirect3DSurface9 *source, IDirect3DSurface9 *staging, UINT x, UINT y, DWORD &rgb) {
-  if (!source)
-    return E_POINTER;
-  D3DLOCKED_RECT locked{};
-  CHECK(device->GetRenderTargetData(source, staging));
-  CHECK(staging->LockRect(&locked, nullptr, D3DLOCK_READONLY));
-  const auto *row = static_cast<const BYTE *>(locked.pBits) + (size_t)y * locked.Pitch;
-  rgb = reinterpret_cast<const DWORD *>(row)[x] & 0x00FFFFFF;
-  return staging->UnlockRect();
+// each frame replaces the back buffer after drawing, so read through the caller's live ComPtr.
+inline auto
+pixel_reader(Microsoft::WRL::ComPtr<IDirect3DDevice9> &device, Microsoft::WRL::ComPtr<IDirect3DSurface9> &source,
+             Microsoft::WRL::ComPtr<IDirect3DSurface9> &staging, auto &expect) {
+  return [&](UINT x, UINT y) -> DWORD {
+    auto checked = [&](HRESULT hr, const char *call) {
+      if (FAILED(hr)) {
+        printf("failed: %s (hr %#lx)\n", call, (unsigned long)hr);
+        expect(false, "back buffer read failed");
+      }
+      return SUCCEEDED(hr);
+    };
+    D3DLOCKED_RECT locked{};
+    if (!checked(source ? device->GetRenderTargetData(source.Get(), staging.Get()) : E_POINTER, "GetRenderTargetData") ||
+        !checked(staging->LockRect(&locked, nullptr, D3DLOCK_READONLY), "LockRect"))
+      return 0;
+    const auto *row = static_cast<const BYTE *>(locked.pBits) + (size_t)y * locked.Pitch;
+    const DWORD rgb = reinterpret_cast<const DWORD *>(row)[x] & 0x00FFFFFF;
+    return checked(staging->UnlockRect(), "UnlockRect") ? rgb : 0;
+  };
 }
 
 // the frame's size in pixels, and the space the device's matrices take a vertex to: the NDC of a pixel is
@@ -130,8 +140,10 @@ public:
       return false;
     for (UINT y = 0; y < kSize; y++)
       memcpy(&pixels_[(size_t)y * kSize], (const char *)locked.pBits + (size_t)y * locked.Pitch, kSize * 4);
-    readback_->UnlockRect();
-    return true;
+    const HRESULT hr = readback_->UnlockRect();
+    if (FAILED(hr))
+      printf("failed: UnlockRect (hr %#lx)\n", (unsigned long)hr);
+    return SUCCEEDED(hr);
   }
   // one pixel of the frame read last, without its alpha: an X8R8G8B8 target has no room for the alpha D3DCOLOR_XRGB
   // writes

@@ -185,12 +185,7 @@ main() {
 
   // the frame's back buffer, taken once a draw has ended, as the triangle test takes its frames'
   ComPtr<IDirect3DSurface9> back_buffer;
-  auto pixel = [&](UINT x, UINT y) {
-    DWORD rgb = 0;
-    if (FAILED(d3d9_test::read_rgb(device.Get(), back_buffer.Get(), readback.Get(), x, y, rgb)))
-      expect(false, "back buffer read failed");
-    return rgb;
-  };
+  auto pixel = d3d9_test::pixel_reader(device, back_buffer, readback, expect);
 
   // a triangle in clip space whose colour is the vertex colour, and the constants the shaders multiply by
   const Vertex triangle[3] = {{-0.5f, -0.5f, 0.0f, kCyan}, {0.5f, -0.5f, 0.0f, kCyan}, {0.0f, 0.5f, 0.0f, kCyan}};
