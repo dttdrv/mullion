@@ -5758,18 +5758,22 @@ public:
   template <bool IndexedDraw>
   bool
   StreamOutputRasterizes() {
-    auto layout = StreamOutputLayout();
-    if (!layout || GetManagedShader<PipelineStage::Geometry>() || layout->RasterizedStream() != 0 ||
-        PassesPrimitivesThrough())
+    if (stream_pass_ != StreamPass::Write)
       return false;
-    so_raster_pass_ = true;
+    stream_pass_ = StreamPass::Rasterize;
     InvalidateRenderPipeline();
     auto status = PreDraw<IndexedDraw>();
-    so_raster_pass_ = false;
+    stream_pass_ = StreamPass::Single;
     InvalidateRenderPipeline();
     return status == DrawCallStatus::Ordinary;
   }
-  bool so_raster_pass_ = false;
+  enum class StreamPass { Single, Write, Rasterize };
+  StreamPass stream_pass_ = StreamPass::Single;
+
+  bool
+  Rasterizes(ManagedShader pixel, ManagedShader last) {
+    return pixel || (last->reflection().PositionOutput && DepthStencilState()->IsEnabled());
+  }
 
   template <PipelineStage Type>
   ManagedShader
@@ -5804,7 +5808,12 @@ public:
     Desc.GeometryShader = GS;
     Desc.InputLayout = state_.InputAssembler.layout;
     // stream output alone that also rasterizes draws a second time, as an ordinary pipeline
-    Desc.SOLayout = so_raster_pass_ ? nullptr : StreamOutputLayout();
+    const bool raster_pass = stream_pass_ == StreamPass::Rasterize;
+    Desc.SOLayout = raster_pass ? nullptr : StreamOutputLayout();
+    Desc.GSPassthrough = GS && !Desc.SOLayout ? GS->reflection().GeometryShader.GSPassThrough : ~0u;
+    auto last = Desc.DomainShader ? Desc.DomainShader : Desc.VertexShader;
+    if (GS && Desc.GSPassthrough == ~0u)
+      last = GS;
     const auto &targets = pass_targets_;
     Desc.NumColorAttachments = targets.colors_count;
     std::ranges::copy(targets.colors, Desc.ColorAttachmentFormats);
@@ -5812,10 +5821,9 @@ public:
     Desc.DepthStencilFormat = targets.depth_stencil;
     Desc.DepthUnorm24 = targets.unorm24 && PS && PS->reflection().PixelShader.DepthOutput;
     Desc.TopologyClass = to_metal_primitive_topology(state_.InputAssembler.Topology);
-    bool ds_enabled = DepthStencilState()->IsEnabled();
     // FIXME: corner case: DSV is not bound or missing planar
     Desc.RasterizationEnabled =
-        (PS || ds_enabled) && (!Desc.SOLayout || Desc.SOLayout->RasterizedStream() != D3D11_SO_NO_RASTERIZED_STREAM);
+        Rasterizes(PS, last) && (!Desc.SOLayout || Desc.SOLayout->RasterizedStream() != D3D11_SO_NO_RASTERIZED_STREAM);
     clips_ = Desc.RasterizationEnabled;
     if (!Desc.RasterizationEnabled)
       Desc.PixelShader = nullptr; // Even rasterization is disabled, Metal still checks if VS-PS signatures match.
@@ -5837,13 +5845,11 @@ public:
         kept |= (Desc.SampleMask >> 2 * i & 3 ? 1u : 0u) << i;
       Desc.SampleMask = kept;
     }
-    Desc.GSPassthrough = GS && !Desc.SOLayout ? GS->reflection().GeometryShader.GSPassThrough : ~0u;
-    Desc.ForcedSamples = so_raster_pass_ || Desc.SOLayout || !Desc.PixelShader ? 0 : TargetIndependent();
+    Desc.ForcedSamples = raster_pass || Desc.SOLayout || !Desc.PixelShader ? 0 : TargetIndependent();
     // at more than one raster sample, a pixel shader whose runs are seen tests the last pre-raster stage's clip
     // distances itself (D3D11.3 15.4.1), where Metal would cut the primitive and run a pixel on the cut once for each
     // piece; at one, a pixel's center is in one piece alone, and Metal's cut spares the pixels past it. a geometry
     // shader after tessellation still clips in Metal. a target-independent rasterizer's shader clips the forced samples
-    auto last = GS && Desc.GSPassthrough == ~0u ? GS : Desc.DomainShader ? Desc.DomainShader : Desc.VertexShader;
     Desc.ClipDistances = Desc.PixelShader && !(Desc.DomainShader && GS) &&
                                  (Desc.ForcedSamples ||
                                   (std::max(pass_samples, rs->ForcedSampleCount()) > 1 &&
@@ -5852,7 +5858,7 @@ public:
                              ? last->reflection().ClipDistances
                              : 0;
     Desc.PassThrough =
-        !so_raster_pass_ && (PassesPrimitivesThrough() || (IndexedDraw && !state_.InputAssembler.IndexBuffer));
+        !raster_pass && (PassesPrimitivesThrough() || (IndexedDraw && !state_.InputAssembler.IndexBuffer));
     Desc.InputPrimitive = !GS && (Desc.SOLayout || Desc.PassThrough) ? to_input_primitive(state_.InputAssembler.Topology) : 0;
     Desc.QuadLines = !GS && Desc.PassThrough && QuadLines();
     // or a geometry shader's emitted lines and wireframe triangles, and triangles to bias, but for a target-independent
@@ -5955,16 +5961,17 @@ public:
 
   OrdinaryDraw
   BoundOrdinaryDraw() {
+    auto vertex = GetManagedShader<PipelineStage::Vertex>();
     auto pixel = GetManagedShader<PipelineStage::Pixel>();
     return {
-        .vertex = GetManagedShader<PipelineStage::Vertex>(),
+        .vertex = vertex,
         .pixel = pixel,
         .layout = state_.InputAssembler.layout,
         .blend = state_.OutputMerger.BlendState ? state_.OutputMerger.BlendState : default_blend_state,
         .rasterizer = RasterizerState(),
         .topology = state_.InputAssembler.Topology,
         .sample_mask = state_.OutputMerger.SampleMask,
-        .rasterizes = pixel || DepthStencilState()->IsEnabled(),
+        .rasterizes = Rasterizes(pixel, vertex),
         .sampler_emulations = PixelSamplerEmulations(),
     };
   }
@@ -6101,14 +6108,14 @@ public:
     MTL_GRAPHICS_PIPELINE_DESC pipelineDesc;
     InitializeGraphicsPipelineDesc<IndexedDraw>(pipelineDesc);
     device->CreateGeometryPipeline(&pipelineDesc, &pipeline);
-    EmitST([pso = std::move(pipeline)](ArgumentEncodingContext &enc) {
+    const bool separate = pipelineDesc.SOLayout && !pipelineDesc.GeometryShader && !pipelineDesc.PassThrough &&
+                          pipelineDesc.RasterizationEnabled && pipelineDesc.SOLayout->RasterizedStream() == 0;
+    stream_pass_ = separate ? StreamPass::Write : StreamPass::Single;
+    EmitST([pso = std::move(pipeline), separate](ArgumentEncodingContext &enc) {
       auto render_encoder = enc.currentRenderEncoder();
       render_encoder->use_geometry = 1;
-      if (enc.pipelineStatisticsActive()) {
-        auto desc = pso->description;
-        render_encoder->statistics_separate_rasterization =
-            desc->SOLayout && !desc->GeometryShader && desc->SOLayout->RasterizedStream() == 0 && !desc->PassThrough;
-      }
+      if (enc.pipelineStatisticsActive())
+        render_encoder->statistics_separate_rasterization = separate;
       MTL_COMPILED_GRAPHICS_PIPELINE GraphicsPipeline{};
       pso->GetPipeline(&GraphicsPipeline, ShadersCount(enc, *pso->description)); // may block
       render_encoder->so_count_pso = GraphicsPipeline.StreamOutputCount;
@@ -6224,8 +6231,8 @@ public:
       miss.emplace(draw, recent);
     }
     auto GS = GetManagedShader<PipelineStage::Geometry>();
-    if ((StreamOutputLayout() && !so_raster_pass_) || (GS && GS->reflection().GeometryShader.GSPassThrough == ~0u) ||
-        PassesPrimitivesThrough()) {
+    if ((StreamOutputLayout() && stream_pass_ != StreamPass::Rasterize) ||
+        (GS && GS->reflection().GeometryShader.GSPassThrough == ~0u) || PassesPrimitivesThrough()) {
       return FinalizeGeometryRenderPipeline<IndexedDraw>();
     }
 
@@ -6313,7 +6320,7 @@ public:
           if ((mask >> slot) & 1)
             UseWrappedResource(entry.Buffer.ptr(), {}, false);
       }
-      if (!so_raster_pass_ && StreamOutputLayout())
+      if (StreamOutputLayout() && stream_pass_ != StreamPass::Rasterize)
         for (const auto &[slot, entry] : state_.StreamOutput.Targets)
           UseWrappedResource(entry.Buffer.ptr(), {}, true);
       for (const auto &rtv : state_.OutputMerger.RTVs)

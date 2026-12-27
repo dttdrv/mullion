@@ -231,25 +231,6 @@ VertexShaderVaryings(const D3D12_SHADER_BYTECODE &VS) {
   return 4 * std::popcount(registers);
 }
 
-// whether the last stage before the rasterizer gives it a position (SV_Position in its output signature); true when the
-// signature cannot be read. one that does not (a shader that only writes UAVs) rasterizes nothing in Direct3D, and
-// Metal refuses its function with rasterization on
-static bool
-OutputsPosition(const D3D12_SHADER_BYTECODE &Stage) {
-  using namespace microsoft;
-  CSignatureParser5 parser;
-  if (!Stage.pShaderBytecode || FAILED(DXBCGetOutputSignature(Stage.pShaderBytecode, &parser)))
-    return true;
-  for (uint32_t stream = 0; stream < parser.NumStreams(); stream++) {
-    const D3D11_SIGNATURE_PARAMETER *parameters;
-    uint32_t count = parser.Signature(stream)->GetParameters(&parameters);
-    for (uint32_t i = 0; i < count; i++)
-      if (parameters[i].SystemValue == D3D10_SB_NAME_POSITION)
-        return true;
-  }
-  return false;
-}
-
 void
 MTLD3D12PipelineState::DumpShaders(std::initializer_list<D3D12_SHADER_BYTECODE> Shaders) {
   // MULLION_TRACE_SHADER=heavy: into shaders/ next to the trace log
@@ -732,7 +713,7 @@ protected:
     uint32_t primitive; // D3D10_SB_PRIMITIVE of the geometry shader's input, or of the topology type
     // without a geometry shader, the mesh stage passes the vertex shader's primitives on to the rasterizer
     bool pass_through;
-    bool positionless; // no stage gives the rasterizer a position (OutputsPosition)
+    bool positionless; // no stage gives the rasterizer a position
     bool clip_distance_varyings, cull_distance_varyings;
     bool quad_lines, diamond_lines, depth_bias, barycentrics;
     // conservative rasterization, of the hull of a triangle's pixels where it can, and how the pixel shader
@@ -1518,27 +1499,35 @@ public:
 
     Name({&ids.vs, &ids.hs, &ids.ds, &ids.gs, &ids.ps, &ids.ms, &ids.as});
 
+    struct RasterStage {
+      const void *bytecode;
+      const MTL_SHADER_REFLECTION *reflection;
+      uint32_t primitive;
+    };
+    RasterStage raster_stage{pDesc->VS.pShaderBytecode, &ref_vs, uint32_t(pDesc->PrimitiveTopologyType)};
     if (mesh_shader) {
       if (FAILED(hr = InitializeShader(device_, ids.ms, &shader_ms, &ref_ms)) ||
           (AS.pShaderBytecode && FAILED(hr = InitializeShader(device_, ids.as, &shader_as, &ref_as))))
         return hr;
+      raster_stage = {MS.pShaderBytecode, &ref_ms, ref_ms.OutputPrimitive};
       std::copy_n(ref_ms.ThreadgroupSize, 3, mesh_threads);
       if (AS.pShaderBytecode)
         std::copy_n(ref_as.ThreadgroupSize, 3, object_threads);
     } else if (FAILED(hr = InitializeShader(device_, ids.vs, &shader_vs, &ref_vs)))
       return hr;
-    if (tessellation && (FAILED(hr = InitializeShader(device_, ids.hs, &shader_hs, &ref_hs)) ||
-                         FAILED(hr = InitializeShader(device_, ids.ds, &shader_ds, &ref_ds))))
-      return hr;
-    if (pDesc->GS.pShaderBytecode && FAILED(hr = InitializeShader(device_, ids.gs, &shader_gs, &ref_gs)))
-      return hr;
-    // points and lines take no depth bias (D3D11.3 15.10): those of the last stage that makes primitives. the topology
-    // type's point, line and triangle are D3D_PRIMITIVE's
-    uint32_t made = pDesc->GS.pShaderBytecode ? ref_gs.OutputPrimitive
-                    : tessellation             ? ref_hs.OutputPrimitive
-                    : mesh_shader              ? ref_ms.OutputPrimitive
-                                               : uint32_t(pDesc->PrimitiveTopologyType);
-    unbiased = made == D3D_PRIMITIVE_POINT || made == D3D_PRIMITIVE_LINE;
+    if (tessellation) {
+      if (FAILED(hr = InitializeShader(device_, ids.hs, &shader_hs, &ref_hs)) ||
+          FAILED(hr = InitializeShader(device_, ids.ds, &shader_ds, &ref_ds)))
+        return hr;
+      raster_stage = {pDesc->DS.pShaderBytecode, &ref_ds, ref_hs.OutputPrimitive};
+    }
+    if (pDesc->GS.pShaderBytecode) {
+      if (FAILED(hr = InitializeShader(device_, ids.gs, &shader_gs, &ref_gs)))
+        return hr;
+      raster_stage = {pDesc->GS.pShaderBytecode, &ref_gs, ref_gs.OutputPrimitive};
+    }
+    // points and lines take no depth bias (D3D11.3 15.10). topology types match D3D_PRIMITIVE for these.
+    unbiased = raster_stage.primitive == D3D_PRIMITIVE_POINT || raster_stage.primitive == D3D_PRIMITIVE_LINE;
     // a geometry shader of points, lines or triangles takes what the stage before it makes: the primitives of the
     // topology type, with their adjacency or without, or the tessellator's, which have none. Direct3D 12 refuses
     // another input (vkd3d-proton's test_gs_topology_mismatch, which runs on Windows)
@@ -1561,13 +1550,12 @@ public:
         bool(pDesc->GS.pShaderBytecode) ? ref_gs.GeometryShader.Primitive : uint32_t(pDesc->PrimitiveTopologyType);
     gs_instances = bool(pDesc->GS.pShaderBytecode) ? ref_gs.GeometryShader.InstanceCount : 1;
     // the stage before stream output and the rasterizer: the geometry shader, or the domain or vertex shader
-    auto last_stage = pDesc->GS.pShaderBytecode ? pDesc->GS : tessellation ? pDesc->DS : pDesc->VS;
     std::vector<SM50_STREAM_OUTPUT_ELEMENT2> so_elements;
     SM50_SHADER_COMMON_DATA common;
     SM50_SHADER_STREAM_OUTPUT_DATA so_data{};
     if (stream_output) {
       if (FAILED(hr = ExtractStreamOutputElements(
-              last_stage.pShaderBytecode, std::span(pDesc->StreamOutput.pSODeclaration, pDesc->StreamOutput.NumEntries),
+              raster_stage.bytecode, std::span(pDesc->StreamOutput.pSODeclaration, pDesc->StreamOutput.NumEntries),
               std::span(pDesc->StreamOutput.pBufferStrides, pDesc->StreamOutput.NumStrides), so_elements
           )))
         return hr;
@@ -1663,7 +1651,8 @@ public:
     bias_units = pDesc->RasterizerState.DepthBias, bias_clamp = pDesc->RasterizerState.DepthBiasClamp,
     bias_slope = pDesc->RasterizerState.SlopeScaledDepthBias;
     // stages without a position run for what they write and draw nothing
-    const bool positionless = !pDesc->PS.pShaderBytecode && !OutputsPosition(mesh_shader ? MS : last_stage);
+    const auto &last = *raster_stage.reflection;
+    const bool positionless = !pDesc->PS.pShaderBytecode && !last.PositionOutput;
     // a plain vertex function returns void then (RasterizationDisabled). clip distances keep the old path
     const bool unrasterized = plain && positionless && !stream_output && !ref_vs.ClipDistances;
     bool pass_through = plain && !unrasterized && pDesc->PrimitiveTopologyType != D3D12_PRIMITIVE_TOPOLOGY_TYPE_PATCH &&
@@ -1707,7 +1696,7 @@ public:
                              (forced || (!conservative && !diamond_lines &&
                                          std::max(pDesc->SampleDesc.Count, pDesc->RasterizerState.ForcedSampleCount) > 1 &&
                                          (ref_ps.UAVSlotMask || ref_ps.PixelShader.HasCoverageInput)))
-                         ? (pDesc->GS.pShaderBytecode ? ref_gs : tessellation ? ref_ds : ref_vs).ClipDistances
+                         ? last.ClipDistances
                          : 0;
     // what the stage before the rasterizer takes of it
     SM50_SHADER_GS_PASS_THROUGH_DATA clip_data{};
@@ -1826,10 +1815,7 @@ public:
       data_ps.coarse_shading = false;
       // D24's depth, which Metal keeps as 32-bit float, is the shader's rounded to 24 bits (D3D11.3 17.11)
       data_ps.unorm24_depth = pDesc->DSVFormat == DXGI_FORMAT_D24_UNORM_S8_UINT && ref_ps.PixelShader.DepthOutput;
-      // the primitive's shading rate, from the stage before the rasterizer: a domain or mesh shader has none
-      data_ps.shading_rate_varying = bool(pDesc->GS.pShaderBytecode)      ? ref_gs.ShadingRateOutput
-                                     : tessellation || mesh_shader ? 0
-                                                                   : ref_vs.ShadingRateOutput;
+      data_ps.shading_rate_varying = last.ShadingRateOutput;
       coarse_shading = !ref_ps.PixelShader.FineShading;
 
       auto outputs = PixelShaderOutputFormats(ref_ps.PixelShader, {color_formats_, pDesc->NumRenderTargets},
