@@ -32,6 +32,7 @@ enum { kReaderConnections = 8, kBusyTimeoutMs = 100 };
 @interface CacheReader () {
   NSString *_dbPath;
   NSString *_sqlGet;
+  int _directory_fd;
   // the connections no lookup is using. a lookup takes one, or opens another when all are taken, so the lookups of
   // different threads do not wait for each other
   os_unfair_lock _lock;
@@ -140,8 +141,8 @@ name_version(NSString *name, NSString *stem) {
 // no version reads what another stored, so a store that kept each grew by a whole version's conversions at every new
 // one: the files beside `stem` whose names start as its does and not as `kept`'s go, those of older versions. a newer
 // version's stay: two runtimes of different Mullions can share a game's cache (MetalSharp's FEX and x86_64 builds),
-// and the older one would otherwise remove the newer one's at every switch between them. a process that still has
-// one open keeps it until it ends. `archives`, when given, takes the numbers of `kept`'s archive files
+// and the older one would otherwise remove the newer one's at every switch between them. `archives`, when given,
+// takes the numbers of `kept`'s archive files
 static void
 remove_other_versions(NSString *stem, NSString *kept, NSMutableData *archives) {
   NSString *directory = [stem stringByDeletingLastPathComponent];
@@ -164,6 +165,28 @@ remove_other_versions(NSString *stem, NSString *kept, NSMutableData *archives) {
       unlink([[directory stringByAppendingPathComponent:name] fileSystemRepresentation]);
     }
   }
+}
+
+// an open database and a new one at the same path would share their WAL. only a writer starting alone
+// can remove old versions. hold the directory shared until SQLite closes its last connection.
+static int
+hold_directory(NSString *path, NSString *kept) {
+  NSString *directory = [path stringByDeletingLastPathComponent];
+  int fd = open(directory.fileSystemRepresentation, O_SEARCH | O_CLOEXEC);
+  if (fd < 0) {
+    NSLog(@"[Cache] Failed to open %@: %s", directory, strerror(errno));
+    return -1;
+  }
+  if (kept && !flock(fd, LOCK_EX | LOCK_NB))
+    remove_other_versions([[path stringByDeletingPathExtension] stringByAppendingString:@"."], kept, nil);
+  while (flock(fd, LOCK_SH)) {
+    if (errno == EINTR)
+      continue;
+    NSLog(@"[Cache] Failed to lock %@: %s", directory, strerror(errno));
+    close(fd);
+    return -1;
+  }
+  return fd;
 }
 
 // the batches of writes no store has yet, each beside its store's path, in the order they were begun. the last of a
@@ -190,6 +213,7 @@ find_unwritten(NSString *path, NSData *key, dispatch_data_t *value) {
 
 - (instancetype)initWithPath:(NSString *)path version:(uint64_t)version {
   if ((self = [super init])) {
+    _directory_fd = -1;
     _lock = OS_UNFAIR_LOCK_INIT;
     NSString *dbPath = resolve_cache_dir(path, true);
     if (!dbPath) {
@@ -200,7 +224,8 @@ find_unwritten(NSString *path, NSData *key, dispatch_data_t *value) {
     _dbPath = [versioned(dbPath, version) copy];
     _sqlGet = [[NSString alloc] initWithFormat:@"SELECT value FROM cache_%llu WHERE key = ?;", version];
     // the first connection tells whether the store can be read at all
-    if (!reader_open(_dbPath, _sqlGet, &_idle[0])) {
+    _directory_fd = hold_directory(dbPath, nil);
+    if (_directory_fd < 0 || !reader_open(_dbPath, _sqlGet, &_idle[0])) {
       [self release];
       return nil;
     }
@@ -255,6 +280,8 @@ find_unwritten(NSString *path, NSData *key, dispatch_data_t *value) {
 - (void)dealloc {
   for (unsigned i = 0; i < _idle_count; i++)
     reader_close(_idle[i]);
+  if (_directory_fd >= 0)
+    close(_directory_fd);
   [_dbPath release];
   [_sqlGet release];
   [super dealloc];
@@ -267,7 +294,7 @@ find_unwritten(NSString *path, NSData *key, dispatch_data_t *value) {
   sqlite3 *_db;
   sqlite3_stmt *_stmt, *_delete_stmt, *_archive_stmt;
   uint64_t _version;
-  int _lock_fd;
+  int _lock_fd, _directory_fd;
 }
 - (void)writeBatch:(NSDictionary *)batch;
 @end
@@ -327,7 +354,7 @@ writes(void) {
 
 - (instancetype)initWithPath:(NSString *)path version:(uint64_t)version {
   if ((self = [super init])) {
-    _lock_fd = -1;
+    _lock_fd = _directory_fd = -1;
     _version = version;
     NSString *dbPath = resolve_cache_dir(path, true);
     if (!dbPath) {
@@ -336,10 +363,13 @@ writes(void) {
       return nil;
     }
 
-    // those of the name itself among them: a store from before a version had its own
-    remove_other_versions([[dbPath stringByDeletingPathExtension] stringByAppendingString:@"."],
-                          versioned(dbPath, version), nil);
-    dbPath = _dbPath = [versioned(dbPath, version) copy];
+    _dbPath = [versioned(dbPath, version) copy];
+    _directory_fd = hold_directory(dbPath, _dbPath);
+    if (_directory_fd < 0) {
+      [self release];
+      return nil;
+    }
+    dbPath = _dbPath;
     NSString *lockPath = [dbPath stringByAppendingString:@"-lock"];
     _lock_fd = open([lockPath fileSystemRepresentation], O_RDWR | O_CREAT, 0666);
     if (_lock_fd < 0) {
@@ -549,6 +579,8 @@ writes(void) {
     sqlite3_close(_db);
   if (_lock_fd >= 0)
     close(_lock_fd);
+  if (_directory_fd >= 0)
+    close(_directory_fd);
   [_dbPath release];
   [super dealloc];
 }

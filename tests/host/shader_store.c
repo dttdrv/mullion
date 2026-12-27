@@ -4,7 +4,7 @@
 // order has stored everything it queued, so the next process finds it. Wine's process detach must finish the writes
 // before the Unix exit handlers run, and MULLION_CACHE_ROOT moves relative cache paths under one directory. what one
 // version of the converter stored is
-// a file of its own, and a process that opens the store at one version removes the files of older versions, with those
+// a file of its own, and a process that opens the store at one version removes idle older versions, with those
 // of a store from before versions had their own, and keeps newer versions' and everything else. the pipeline archive's
 // files (d3d12_device.cpp, WMTRemoveOtherVersions) go the same way: those of older converter versions, and those named
 // before versions, go, and this version's, newer versions', another Metal version's and the store's stay.
@@ -254,14 +254,25 @@ main(int argc, char **argv) {
     printf("wrong: a blocked write changed the stored value\n");
     wrong++;
   }
-  // files as an earlier store left them, and two that are not the store's
+  // a newer converter may start while an older one still uses the database and its WAL.
+  char *another[] = {argv[0], "other", (char *)directory, NULL};
   NSFileManager *files = [NSFileManager defaultManager];
   NSString *folder = [NSString stringWithUTF8String:directory];
+  if (posix_spawn(&child, argv[0], NULL, NULL, another, environ) || waitpid(child, &status, 0) != child || status)
+    return printf("failed: the concurrent version ended with %d\n", status), 1;
+  if (![files fileExistsAtPath:[folder stringByAppendingPathComponent:@"shaders_test.v1.db"]]) {
+    printf("wrong: a newer converter removed a live shader store\n");
+    wrong++;
+  }
+  [(id)reader release];
+  [(id)writer release];
+  if (_CacheWriter_finish(NULL))
+    return printf("failed: could not drain the original store\n"), 1;
+  // files as an earlier store left them, and two that are not the store's
   NSArray<NSString *> *left = @[@"shaders_test.db", @"shaders_test.db-wal", @"shaders_test.v0.db"];
   NSArray<NSString *> *unrelated = @[@"shaders_tests.db", @"pipelines_400_0.metallib"];
   for (NSString *name in [left arrayByAddingObjectsFromArray:unrelated])
     [files createFileAtPath:[folder stringByAppendingPathComponent:name] contents:[NSData data] attributes:nil];
-  char *another[] = {argv[0], "other", (char *)directory, NULL};
   if (posix_spawn(&child, argv[0], NULL, NULL, another, environ) || waitpid(child, &status, 0) != child || status)
     return printf("failed: the process of another version ended with %d\n", status), 1;
   NSArray<NSString *> *now = [files contentsOfDirectoryAtPath:folder error:nil];
