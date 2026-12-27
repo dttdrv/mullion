@@ -27,7 +27,9 @@
 #include "d3d12_command_allocator.hpp"
 #include "d3d12_device.hpp"
 #include "mullion_async_presenter.hpp"
+#include "mullion_render_pass.hpp"
 #include "mullion_scaler.hpp"
+#include "mullion_submission.hpp"
 #include "d3d12_pageable.hpp"
 #include "dxgi_interfaces.h"
 #include "dxgi_frame_latency.hpp"
@@ -897,7 +899,7 @@ public:
   void
   Outlast(const std::shared_ptr<void> &kept) {
     std::lock_guard<mullion::mutex> lock(held_mutex_);
-    if (held_.empty() && !gate_->closed && !inflight_cmdbuf_count_.load())
+    if (held_.empty() && !gate_->closed && !InFlight())
       return;
     // consecutive releases follow the same work and need only one wait
     if (held_.empty() || !std::holds_alternative<Releases>(held_.back()))
@@ -914,7 +916,7 @@ private:
     for (auto queue : queues_)
       if (queue->device_ == device_)
         text += str::format(text.empty() ? "" : ", ", queue == this ? "this " : "", queue, " ",
-                            queue->inflight_cmdbuf_count_.load(), " in flight");
+                            queue->InFlight(), " in flight");
     return text;
   }
 
@@ -1061,7 +1063,6 @@ private:
   }
 
   std::atomic_uint64_t inflight_cmdbuf_seq_ = 1;
-  std::atomic_uint64_t inflight_cmdbuf_count_ = 0;
   std::atomic_uint64_t inflight_cmdbuf_stop_ = 0;
 
   std::shared_ptr<GPURecordTotals> record_totals_;
@@ -1125,7 +1126,15 @@ private:
   // the path of the queue's open events, which only its held work changes and reads (BeginEvent)
   std::string queue_events_;
 
-  std::array<InflightCommandBuffer, kCommandQueueSize> inflight_cmdbuf_pool_;
+  SubmissionRing<InflightCommandBuffer, kCommandQueueSize> submissions_;
+  // Outlast includes the slot the producer has reserved but not yet published.
+  std::atomic_uint64_t reserved_{0};
+
+  uint64_t
+  InFlight() const {
+    auto completed = submissions_.retired.signaledValue();
+    return reserved_.load() - completed;
+  }
   mullion::thread inflight_cmdbuf_wait_thread_;
 
   // a command buffer that does not complete stops the queue with no error from Metal: a thread reports the one the
@@ -1163,7 +1172,7 @@ private:
         continue;
       }
       watched_seq_ = 0;
-      auto &inflight = inflight_cmdbuf_pool_[seq % kCommandQueueSize];
+      auto &inflight = submissions_[seq];
       std::string encoders;
       for (auto count : inflight.encoders)
         encoders += std::to_string(count) + " ";
@@ -1198,7 +1207,7 @@ private:
       wait_while(inflight_cmdbuf_seq_, internal_seq, std::memory_order_acquire);
       if (inflight_cmdbuf_stop_.load() == internal_seq)
         break;
-      auto &inflight = inflight_cmdbuf_pool_[internal_seq % kCommandQueueSize];
+      auto &inflight = submissions_[internal_seq];
 
       for (auto *gate = inflight.gate.get(); gate; gate = gate->before.get())
         gate->Retire();
@@ -1208,8 +1217,7 @@ private:
           inflight.latency->release();
         inflight = {};
         retired_->Reach(internal_seq);
-        inflight_cmdbuf_count_.fetch_sub(1, std::memory_order_release);
-        inflight_cmdbuf_count_.notify_one();
+        submissions_.retired.advance();
         internal_seq++;
         continue;
       }
@@ -1385,8 +1393,7 @@ private:
       SettleFeedback(false);
       retired_->Reach(internal_seq);
 
-      inflight_cmdbuf_count_.fetch_sub(1, std::memory_order_release);
-      inflight_cmdbuf_count_.notify_one();
+      submissions_.retired.advance();
 
       internal_seq++;
     }
@@ -1409,10 +1416,10 @@ private:
     // command buffer of the queue's encoded already (Metal 3), which the slot then has
     void
     Start(WMT::Reference<MetalCommandBuffer> encoded = {}) {
-      wait_while(queue->inflight_cmdbuf_count_, kCommandQueueSize, std::memory_order_acquire);
-      queue->inflight_cmdbuf_count_.fetch_add(1, std::memory_order_relaxed);
       auto seq = queue->inflight_cmdbuf_seq_.load(std::memory_order_relaxed);
-      inflight = &queue->inflight_cmdbuf_pool_[seq % kCommandQueueSize];
+      queue->submissions_.waitForSlot(seq);
+      queue->reserved_.store(seq);
+      inflight = &queue->submissions_[seq];
       pool = WMT::MakeAutoreleasePool();
       if constexpr (Metal4) {
         const bool needs_alias_ordering = !encoded && queue->order_aliases_;
@@ -2406,58 +2413,12 @@ public:
         draw(open.encoder, open.depth_bounds ? reinterpret_cast<const wmtcmd_render_nop *>(&full) : &data->cmd_head);
         break;
       }
-      WMTRenderPassInfo render_pass_info;
-      WMT::InitializeRenderPassInfo(render_pass_info);
-      {
-        for (unsigned i = 0; i < std::size(render_pass_info.colors); i++) {
-          auto &color_data = data->colors[i];
-          if (!color_data.attachment)
-            continue;
-          auto &color_info = render_pass_info.colors[i];
-          color_info.texture = color_data.attachment.texture();
-          color_info.load_action = color_data.load_action;
-          color_info.store_action = color_data.store_action;
-          color_info.level = color_data.level;
-          color_info.slice = color_data.slice;
-          color_info.depth_plane = color_data.depth_plane;
-          color_info.clear_color = color_data.clear_color;
-          color_info.resolve_texture = color_data.resolve_attachment.texture();
-          color_info.resolve_level = color_data.resolve_level;
-          color_info.resolve_slice = color_data.resolve_slice;
-          color_info.resolve_depth_plane = color_data.resolve_depth_plane;
-        }
-        if (data->depth.attachment) {
-          auto &depth_info = render_pass_info.depth;
-          auto &depth_data = data->depth;
-          depth_info.texture = depth_data.attachment.texture();
-          depth_info.load_action = depth_data.load_action;
-          depth_info.store_action = depth_data.store_action;
-          depth_info.level = depth_data.level;
-          depth_info.slice = depth_data.slice;
-          depth_info.depth_plane = depth_data.depth_plane;
-          depth_info.clear_depth = depth_data.clear_depth;
-        }
-        if (data->stencil.attachment) {
-          auto &stencil_info = render_pass_info.stencil;
-          auto &stencil_data = data->stencil;
-          stencil_info.texture = stencil_data.attachment.texture();
-          stencil_info.load_action = stencil_data.load_action;
-          stencil_info.store_action = stencil_data.store_action;
-          stencil_info.level = stencil_data.level;
-          stencil_info.slice = stencil_data.slice;
-          stencil_info.depth_plane = stencil_data.depth_plane;
-          stencil_info.clear_stencil = stencil_data.clear_stencil;
-        }
-        render_pass_info.default_raster_sample_count = data->default_raster_sample_count;
-        render_pass_info.programmed_samples = data->programmed_samples;
-        std::ranges::copy(data->sample_positions, render_pass_info.sample_positions);
-        render_pass_info.render_target_array_length = data->render_target_array_length;
-        render_pass_info.render_target_width = data->render_target_width;
-        render_pass_info.render_target_height = data->render_target_height;
-        render_pass_info.visibility_buffer = data->visibility_buffer;
-        // a slot is zero until the one pass that counts in it does (VisibilitySlot)
-        render_pass_info.visibility_accumulate = true;
-      }
+      auto render_pass_info = BuildRenderPassInfo(*data);
+      render_pass_info.programmed_samples = data->programmed_samples;
+      std::ranges::copy(data->sample_positions, render_pass_info.sample_positions);
+      render_pass_info.visibility_buffer = data->visibility_buffer;
+      // a slot is zero until the one pass that counts in it does (VisibilitySlot)
+      render_pass_info.visibility_accumulate = true;
       // its work before it, and that of the passes that go on in it
       auto befores = [&](auto &&each) {
         auto pass = data;
@@ -2705,12 +2666,7 @@ public:
     case EncoderType::Resolve: {
       auto data = static_cast<ResolveEncoderData *>(current);
 
-      WMTRenderPassInfo info;
-      WMT::InitializeRenderPassInfo(info);
-      info.colors[0].texture = data->src.texture();
-      info.colors[0].load_action = WMTLoadActionLoad;
-      info.colors[0].store_action = WMTStoreActionStoreAndMultisampleResolve;
-      info.colors[0].resolve_texture = data->dst.texture();
+      auto info = BuildRenderPassInfo(*data);
 
       if (diag::trace_encoders)
         inflight.physical[WMTMetal4Render]++;

@@ -184,14 +184,27 @@ WinMain(HINSTANCE instance, HINSTANCE, LPSTR, int) {
   expect("half-pixel offset lights column 1", 1, 32, 0xFFFFFFFF);
   expect("half-pixel offset leaves column 0", 0, 32, 0xFF000000);
 
-  float size = 8.0f;
-  device->SetRenderState(D3DRS_POINTSIZE, f2dw(size));
+  // on a hardware vertex processing device MaxPointSize <= 1 means every point is one pixel.
+  constexpr float requested = 8.0f;
+  D3DCAPS9 caps{};
+  if (FAILED(device->GetDeviceCaps(&caps)) ||
+      FAILED(device->SetRenderState(D3DRS_POINTSIZE, f2dw(requested))) ||
+      FAILED(device->SetRenderState(D3DRS_POINTSIZE_MAX, f2dw(requested)))) {
+    printf("FAIL: point size setup\n");
+    return 1;
+  }
+  printf("point size requested %g, device limit %g\n", requested, caps.MaxPointSize);
   clear(0xFF000000);
   Vertex point = {0, 0, 0, 0xFFFFFF00};
   device->DrawPrimitiveUP(D3DPT_POINTLIST, 1, &point, sizeof(Vertex));
   expect("point center", 32, 32, 0xFFFFFF00);
-  expect("point size 8", 29, 29, 0xFFFFFF00);
-  expect("point edge", 22, 22, 0xFF000000);
+  const float size = caps.MaxPointSize < requested ? caps.MaxPointSize : requested;
+  const int inside = size > 1 ? int((size - 1) / 2) : 0;
+  const int outside = int(size / 2) + 1;
+  if (inside)
+    expect("point inside clamped extent", 32 - inside, 32 - inside, 0xFFFFFF00);
+  expect("point outside clamped extent", 32 - outside, 32, 0xFF000000);
+  expect("point outside clamped extent vertically", 32, 32 + outside, 0xFF000000);
 
   device->SetRenderState(D3DRS_SHADEMODE, D3DSHADE_FLAT);
   clear(0xFF000000);

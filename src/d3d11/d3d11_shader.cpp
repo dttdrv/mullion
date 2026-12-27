@@ -127,6 +127,17 @@ compile_task(MTLD3D11Device *pDevice, ManagedShader shader, const char *prefix, 
   return std::make_unique<GeneralShaderCompileTask<Proc, kind>>(pDevice, shader, std::move(proc), std::move(name), digest);
 }
 
+static SM50_SHADER_IA_INPUT_LAYOUT_DATA
+input_layout_argument(ManagedInputLayout layout, SM50_INDEX_BUFFER_FORMAT format, void *next) {
+  SM50_SHADER_IA_INPUT_LAYOUT_DATA data{next, SM50_SHADER_IA_INPUT_LAYOUT, format, 0, 0, nullptr};
+  if (layout) {
+    data.slot_mask = layout->slot_mask;
+    data.num_elements = layout->elements.size();
+    data.elements = layout->elements.data();
+  }
+  return data;
+}
+
 template <>
 std::unique_ptr<CompiledShader>
 CreateVariantShader(MTLD3D11Device *pDevice, ManagedShader shader,
@@ -137,7 +148,7 @@ CreateVariantShader(MTLD3D11Device *pDevice, ManagedShader shader,
   h.update(variant.rasterization_disabled);
   h.update(variant.clip_distance_varyings);
   if (variant.input_layout_handle)
-    h.update(variant.input_layout_handle->sha1());
+    h.update(variant.input_layout_handle->digest);
 
   auto proc = [=](const char *func_name, SM50_SHADER_COMMON_DATA *common) -> LibraryData {
     if (shader->reflection().VertexID)
@@ -152,12 +163,7 @@ CreateVariantShader(MTLD3D11Device *pDevice, ManagedShader shader,
     data_gs_passthrough.next = common;
     if (variant.input_layout_handle) {
       data_gs_passthrough.next = &data_ia_layout;
-      data_ia_layout.type = SM50_SHADER_IA_INPUT_LAYOUT;
-      data_ia_layout.next = common;
-      data_ia_layout.slot_mask = variant.input_layout_handle->input_slot_mask();
-      data_ia_layout
-          .num_elements = variant.input_layout_handle->input_layout_element(
-          (MTL_SHADER_INPUT_LAYOUT_ELEMENT_DESC **)&data_ia_layout.elements);
+      data_ia_layout = input_layout_argument(variant.input_layout_handle, SM50_INDEX_BUFFER_FORMAT_NONE, common);
     }
 
     auto handle = shader->handle();
@@ -291,24 +297,15 @@ CreateVariantShader(MTLD3D11Device *pDevice, ManagedShader shader,
   h.update(variant.max_potential_tess_factor);
   h.update(variant.mesh_vertex_size);
   if (variant.input_layout_handle)
-    h.update(variant.input_layout_handle->sha1());
+    h.update(variant.input_layout_handle->digest);
   h.update(variant.max_mesh_threadgroups);
   if (variant.geometry_shader_handle)
     h.update(variant.geometry_shader_handle->sha1());
   hash_stream_output(h, variant.stream_output);
   auto proc = [=](const char *func_name, SM50_SHADER_COMMON_DATA *common) -> LibraryData {
-    SM50_SHADER_IA_INPUT_LAYOUT_DATA ia_layout{};
     SM50_SHADER_PSO_TESSELLATOR_DATA pso_tess{};
     SM50_SHADER_STREAM_OUTPUT_DATA stream_output;
-    ia_layout.index_buffer_format = variant.index_buffer_format;
-    if (variant.input_layout_handle) {
-      ia_layout.slot_mask = variant.input_layout_handle->input_slot_mask();
-      ia_layout.num_elements = variant.input_layout_handle->input_layout_element(
-          reinterpret_cast<MTL_SHADER_INPUT_LAYOUT_ELEMENT_DESC **>(&ia_layout.elements)
-      );
-    }
-    ia_layout.type = SM50_SHADER_IA_INPUT_LAYOUT;
-    ia_layout.next = &pso_tess;
+    auto ia_layout = input_layout_argument(variant.input_layout_handle, variant.index_buffer_format, &pso_tess);
     pso_tess.type = SM50_SHADER_PSO_TESSELLATOR;
     pso_tess.next = stream_output_argument(variant.stream_output, stream_output, common);
     pso_tess.max_potential_tess_factor = variant.max_potential_tess_factor;
@@ -381,20 +378,13 @@ CreateVariantShader(MTLD3D11Device *pDevice, ManagedShader shader,
   h.update(variant.strip_topology);
   hash_stream_output(h, variant.stream_output);
   if (variant.input_layout_handle)
-    h.update(variant.input_layout_handle->sha1());
+    h.update(variant.input_layout_handle->digest);
   auto proc = [=](const char *func_name, SM50_SHADER_COMMON_DATA *common) -> LibraryData {
     SM50_SHADER_STREAM_OUTPUT_DATA stream_output;
-    SM50_SHADER_IA_INPUT_LAYOUT_DATA ia_layout{};
-    ia_layout.index_buffer_format = variant.index_buffer_format;
-    if (variant.input_layout_handle) {
-      ia_layout.slot_mask = variant.input_layout_handle->input_slot_mask();
-      ia_layout.num_elements =
-          variant.input_layout_handle->input_layout_element(
-              (MTL_SHADER_INPUT_LAYOUT_ELEMENT_DESC **)&ia_layout.elements);
-    }
-
-    ia_layout.type = SM50_SHADER_IA_INPUT_LAYOUT;
-    ia_layout.next = stream_output_argument(variant.stream_output, stream_output, common);
+    auto ia_layout = input_layout_argument(
+        variant.input_layout_handle, variant.index_buffer_format,
+        stream_output_argument(variant.stream_output, stream_output, common)
+    );
 
     SM50_SHADER_PSO_GEOMETRY_SHADER_DATA geometry{};
     geometry.type = SM50_SHADER_PSO_GEOMETRY_SHADER;

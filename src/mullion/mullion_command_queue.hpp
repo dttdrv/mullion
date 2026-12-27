@@ -24,6 +24,7 @@
 #include "mullion_capture.hpp"
 #include "mullion_command.hpp"
 #include "mullion_command_list.hpp"
+#include "mullion_submission.hpp"
 #include "mullion_context.hpp"
 #include "mullion_diag.hpp"
 #include "mullion_counter.hpp"
@@ -179,15 +180,13 @@ private:
   uint64_t observed_event_ = 0;
   // the GPU has finished a chunk, and its results are published
   CpuFence cpu_coherent;
-  // the chunk's commands are destroyed too, with the references they held: its slot and their memory are free
-  CpuFence retired_;
   CpuFence frame_latency_fence_;
   std::atomic_bool stopped;
   std::atomic_bool draining_ = false;
   uint64_t drain_last_seq_ = 0;
   bool encoding_cancelled_ = false;
 
-  std::array<CommandChunk, kCommandChunkCount> chunks;
+  SubmissionRing<CommandChunk, kCommandChunkCount> chunks;
   uint64_t encoder_seq = 1;
   uint64_t frame_count = 0;
   uint64_t awaited_until_frame_ = 0;
@@ -255,7 +254,7 @@ public:
   }
 
   void OnCompletion(uint64_t seq, std::function<void()> &&action) {
-    auto &completed = chunks[seq % kCommandChunkCount].completed;
+    auto &completed = chunks[seq].completed;
     completed = [previous = std::move(completed), action = std::move(action)] {
       if (previous)
         previous();
@@ -266,7 +265,7 @@ public:
 
   CommandChunk *
   CurrentChunk() {
-    return &chunks[CurrentSeqId() % kCommandChunkCount];
+    return &chunks[CurrentSeqId()];
   };
 
   uint64_t
@@ -376,7 +375,7 @@ public:
   void
   WaitRetired(uint64_t seq) {
     WaitCPUFence(seq);
-    retired_.wait(seq);
+    chunks.retired.wait(seq);
   }
 
   UploadSlice
@@ -413,7 +412,7 @@ public:
   void *
   AllocateCommandData(size_t size, size_t alignment) {
     return cpu_command_allocator.allocate(size, alignment, [this] {
-      return std::pair{CurrentSeqId(), retired_.signaledValue()};
+      return std::pair{CurrentSeqId(), chunks.retired.signaledValue()};
     });
   }
 

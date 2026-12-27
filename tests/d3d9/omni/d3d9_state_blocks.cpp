@@ -122,11 +122,15 @@ WinMain(HINSTANCE instance, HINSTANCE, LPSTR, int) {
   device->SetTextureStageState(0, D3DTSS_TEXCOORDINDEX, 1);
   device->LightEnable(0, FALSE);
   device->SetFVF(D3DFVF_XYZRHW);
-  pixel->Apply();
+  check("apply pixel state", pixel->Apply() == D3D_OK);
   check("PIXELSTATE restores pixel states", rs(D3DRS_SRCBLEND) == D3DBLEND_SRCALPHA &&
-                                                tss(0, D3DTSS_COLOROP) == D3DTOP_MODULATE);
-  check("PIXELSTATE leaves vertex states", rs(D3DRS_LIGHTING) == FALSE && tss(0, D3DTSS_TEXCOORDINDEX) == 1);
-  vertex->Apply();
+                                                tss(0, D3DTSS_COLOROP) == D3DTOP_MODULATE &&
+                                                tss(0, D3DTSS_TEXCOORDINDEX) == 0);
+  check("PIXELSTATE leaves lighting", rs(D3DRS_LIGHTING) == FALSE);
+  // TEXCOORDINDEX belongs to both subsets. change it before the second Apply too.
+  check("change shared state", device->SetTextureStageState(0, D3DTSS_TEXCOORDINDEX, 1) == D3D_OK &&
+                                   tss(0, D3DTSS_TEXCOORDINDEX) == 1);
+  check("apply vertex state", vertex->Apply() == D3D_OK);
   BOOL enabled = FALSE;
   DWORD fvf = 0;
   device->GetLightEnable(0, &enabled);

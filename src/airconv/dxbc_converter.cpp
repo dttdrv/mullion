@@ -2018,11 +2018,15 @@ static int SM50InitializeUncached(
   auto sm50_shader = new SM50ShaderInternal();
   auto shader_info = &(sm50_shader->shader_info);
 
-  if (!library) {
+  bool position_output = false;
+  for (UINT stream = 0; stream < outputParser.NumStreams(); ++stream) {
+    auto signature = outputParser.Signature(stream);
     const D3D11_SIGNATURE_PARAMETER *parameters;
-    outputParser.RastSignature()->GetParameters(&parameters);
-    for (unsigned i = 0; i < outputParser.RastSignature()->GetNumParameters(); i++) {
-      sm50_shader->output_signature.push_back(Signature(parameters[i]));
+    auto count = signature->GetParameters(&parameters);
+    for (UINT i = 0; i < count; ++i) {
+      position_output |= parameters[i].SystemValue == D3D10_SB_NAME_POSITION;
+      if (signature == outputParser.RastSignature())
+        sm50_shader->output_signature.emplace_back(parameters[i]);
     }
   }
 
@@ -2267,6 +2271,7 @@ static int SM50InitializeUncached(
       sm50_shader->args_reflection.size() > 0 ? 30 : ~0u;
     pRefl->ConstantBufferSlotMask = binding_cbuffer_mask;
     pRefl->SamplerSlotMask = binding_sampler_mask;
+    pRefl->PositionOutput = position_output;
     pRefl->SRVSlotMaskHi = binding_srv_hi_mask;
     pRefl->SRVSlotMaskLo = binding_srv_lo_mask;
     pRefl->UAVSlotMask = binding_uav_mask;
