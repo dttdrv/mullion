@@ -1,0 +1,14 @@
+# let a tile's resolve overwrite history a later tile may still read
+# family native
+# family native-metal3
+--- a/src/d3d12/d3d12_command_list.cpp
++++ b/src/d3d12/d3d12_command_list.cpp
+@@ -5708,7 +5708,7 @@
+       // a finished tile must not overwrite pixels another tile still reads, even on this list's first resolve.
+       // a clear alone reads nothing. otherwise the destination had to be in RESOLVE_DEST throughout the pass.
+       if (auto last = allocator_->encoder_last;
+-          last->type == EncoderType::Render && (!last->commands || !NamedInPass(pDstResource))) {
++          last->type == EncoderType::Render) {
+         for (auto &color : static_cast<RenderEncoderData *>(last)->colors) {
+           if (!color.attachment || color.store_action != WMTStoreActionStore || color.resolve_attachment ||
+               color.attachment->allocation != source.allocation || !(color.attachment->key == source.key))
