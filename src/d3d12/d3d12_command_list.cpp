@@ -5142,6 +5142,8 @@ public:
         // the resolver runs first, in the pass of the dispatches
         if (!allocator_->encoder_current || allocator_->encoder_current->type != EncoderType::Compute)
           StartComputePass();
+        else if (static_cast<ComputeEncoderData *>(allocator_->encoder_current)->rays)
+          allocator_->OrderDispatches();
         cmd = allocator_->EncodeComputeResolver(sig, MaxCommandCount);
         BeginRays(pipeline);
       } else {
