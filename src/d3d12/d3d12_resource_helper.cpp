@@ -17,257 +17,80 @@
  */
 
 #include "d3d12_device.hpp"
+#include "mullion_whole_view.hpp"
+#include <bit>
 
 namespace mullion {
 
-template <>
+template <> struct ViewDimensions<D3D12_SHADER_RESOURCE_VIEW_DESC> {
+  static constexpr auto line = D3D12_SRV_DIMENSION_TEXTURE1D, lines = D3D12_SRV_DIMENSION_TEXTURE1DARRAY,
+                        plane = D3D12_SRV_DIMENSION_TEXTURE2D, planes = D3D12_SRV_DIMENSION_TEXTURE2DARRAY,
+                        multisample = D3D12_SRV_DIMENSION_TEXTURE2DMS,
+                        multisamples = D3D12_SRV_DIMENSION_TEXTURE2DMSARRAY, volume = D3D12_SRV_DIMENSION_TEXTURE3D;
+};
+template <> struct ViewDimensions<D3D12_RENDER_TARGET_VIEW_DESC> {
+  static constexpr auto line = D3D12_RTV_DIMENSION_TEXTURE1D, lines = D3D12_RTV_DIMENSION_TEXTURE1DARRAY,
+                        plane = D3D12_RTV_DIMENSION_TEXTURE2D, planes = D3D12_RTV_DIMENSION_TEXTURE2DARRAY,
+                        multisample = D3D12_RTV_DIMENSION_TEXTURE2DMS,
+                        multisamples = D3D12_RTV_DIMENSION_TEXTURE2DMSARRAY, volume = D3D12_RTV_DIMENSION_TEXTURE3D;
+};
+template <> struct ViewDimensions<D3D12_DEPTH_STENCIL_VIEW_DESC> {
+  static constexpr auto line = D3D12_DSV_DIMENSION_TEXTURE1D, lines = D3D12_DSV_DIMENSION_TEXTURE1DARRAY,
+                        plane = D3D12_DSV_DIMENSION_TEXTURE2D, planes = D3D12_DSV_DIMENSION_TEXTURE2DARRAY,
+                        multisample = D3D12_DSV_DIMENSION_TEXTURE2DMS,
+                        multisamples = D3D12_DSV_DIMENSION_TEXTURE2DMSARRAY;
+};
+template <> struct ViewDimensions<D3D12_UNORDERED_ACCESS_VIEW_DESC> {
+  static constexpr auto line = D3D12_UAV_DIMENSION_TEXTURE1D, lines = D3D12_UAV_DIMENSION_TEXTURE1DARRAY,
+                        plane = D3D12_UAV_DIMENSION_TEXTURE2D, planes = D3D12_UAV_DIMENSION_TEXTURE2DARRAY,
+                        volume = D3D12_UAV_DIMENSION_TEXTURE3D;
+};
+
+template <typename View>
 HRESULT
-ExtractEntireResourceViewDescription<D3D12_DEPTH_STENCIL_VIEW_DESC>(
-    const D3D12_RESOURCE_DESC &ResourceDesc, D3D12_DEPTH_STENCIL_VIEW_DESC *pViewDescOut
-) {
-  pViewDescOut->Flags = D3D12_DSV_FLAG_NONE;
-  pViewDescOut->Format = ResourceDesc.Format;
-  switch (ResourceDesc.Dimension) {
-  case D3D12_RESOURCE_DIMENSION_BUFFER: {
-    ERR("Unsupported buffer DSV");
+ExtractEntireResourceViewDescription(const D3D12_RESOURCE_DESC &res, View *out) {
+  *out = {};
+  out->Format = res.Format;
+  if constexpr (std::is_same_v<View, D3D12_SHADER_RESOURCE_VIEW_DESC>)
+    out->Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+
+  WholeTextureView view{*out, res.MipLevels};
+  const UINT slices = res.DepthOrArraySize;
+  switch (res.Dimension) {
+  case D3D12_RESOURCE_DIMENSION_BUFFER:
+    ERR("Unsupported default buffer view");
     return E_FAIL;
-  }
-  case D3D12_RESOURCE_DIMENSION_TEXTURE1D: {
-    if (ResourceDesc.DepthOrArraySize > 1) {
-      pViewDescOut->ViewDimension = D3D12_DSV_DIMENSION_TEXTURE1DARRAY;
-      pViewDescOut->Texture1DArray.MipSlice = 0;
-      pViewDescOut->Texture1DArray.FirstArraySlice = 0;
-      pViewDescOut->Texture1DArray.ArraySize = ResourceDesc.DepthOrArraySize;
+  case D3D12_RESOURCE_DIMENSION_TEXTURE1D:
+    view.line(slices);
+    break;
+  case D3D12_RESOURCE_DIMENSION_TEXTURE2D:
+    if (res.SampleDesc.Count <= 1) {
+      view.plane(slices);
+    } else if constexpr (std::is_same_v<View, D3D12_UNORDERED_ACCESS_VIEW_DESC>) {
+      out->ViewDimension = slices > 1 ? UAV_DIMENSION_TEXTURE2DMSARRAY : UAV_DIMENSION_TEXTURE2DMS;
+      out->Texture2D = std::bit_cast<D3D12_TEX2D_UAV>(TEX2DMS_ARRAY_UAV{0, slices});
     } else {
-      pViewDescOut->ViewDimension = D3D12_DSV_DIMENSION_TEXTURE1D;
-      pViewDescOut->Texture1D.MipSlice = 0;
+      view.multisample(slices);
     }
     break;
-  }
-  case D3D12_RESOURCE_DIMENSION_TEXTURE2D: {
-    if (ResourceDesc.SampleDesc.Count > 1) {
-      if (ResourceDesc.DepthOrArraySize > 1) {
-        pViewDescOut->ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2DMSARRAY;
-        pViewDescOut->Texture2DMSArray.FirstArraySlice = 0;
-        pViewDescOut->Texture2DMSArray.ArraySize = ResourceDesc.DepthOrArraySize;
-      } else {
-        pViewDescOut->ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2DMS;
-      }
+  case D3D12_RESOURCE_DIMENSION_TEXTURE3D:
+    if constexpr (std::is_same_v<View, D3D12_DEPTH_STENCIL_VIEW_DESC>) {
+      ERR("Unsupported 3d DSV");
+      return E_FAIL;
     } else {
-      if (ResourceDesc.DepthOrArraySize > 1) {
-        pViewDescOut->ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2DARRAY;
-        pViewDescOut->Texture2DArray.MipSlice = 0;
-        pViewDescOut->Texture2DArray.FirstArraySlice = 0;
-        pViewDescOut->Texture2DArray.ArraySize = ResourceDesc.DepthOrArraySize;
-      } else {
-        pViewDescOut->ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2D;
-        pViewDescOut->Texture2D.MipSlice = 0;
-      }
+      view.volume(slices);
     }
     break;
-  }
-  case D3D12_RESOURCE_DIMENSION_TEXTURE3D: {
-    ERR("Unsupported 3d DSV");
-    return E_FAIL;
-  }
   default:
     return FAIL(E_INVALIDARG);
   }
-
   return S_OK;
 }
 
-template <>
-HRESULT
-ExtractEntireResourceViewDescription<D3D12_RENDER_TARGET_VIEW_DESC>(
-    const D3D12_RESOURCE_DESC &ResourceDesc, D3D12_RENDER_TARGET_VIEW_DESC *pViewDescOut
-) {
-  pViewDescOut->Format = ResourceDesc.Format;
-  switch (ResourceDesc.Dimension) {
-  case D3D12_RESOURCE_DIMENSION_BUFFER: {
-    ERR("Unsupported buffer RTV");
-    return E_FAIL;
-  }
-  case D3D12_RESOURCE_DIMENSION_TEXTURE1D: {
-    if (ResourceDesc.DepthOrArraySize > 1) {
-      pViewDescOut->ViewDimension = D3D12_RTV_DIMENSION_TEXTURE1DARRAY;
-      pViewDescOut->Texture1DArray.MipSlice = 0;
-      pViewDescOut->Texture1DArray.FirstArraySlice = 0;
-      pViewDescOut->Texture1DArray.ArraySize = ResourceDesc.DepthOrArraySize;
-    } else {
-      pViewDescOut->ViewDimension = D3D12_RTV_DIMENSION_TEXTURE1D;
-      pViewDescOut->Texture1D.MipSlice = 0;
-    }
-    break;
-  }
-  case D3D12_RESOURCE_DIMENSION_TEXTURE2D: {
-    if (ResourceDesc.SampleDesc.Count > 1) {
-      if (ResourceDesc.DepthOrArraySize > 1) {
-        pViewDescOut->ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2DMSARRAY;
-        pViewDescOut->Texture2DMSArray.FirstArraySlice = 0;
-        pViewDescOut->Texture2DMSArray.ArraySize = ResourceDesc.DepthOrArraySize;
-      } else {
-        pViewDescOut->ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2DMS;
-      }
-    } else {
-      if (ResourceDesc.DepthOrArraySize > 1) {
-        pViewDescOut->ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2DARRAY;
-        pViewDescOut->Texture2DArray.MipSlice = 0;
-        pViewDescOut->Texture2DArray.FirstArraySlice = 0;
-        pViewDescOut->Texture2DArray.ArraySize = ResourceDesc.DepthOrArraySize;
-        pViewDescOut->Texture2DArray.PlaneSlice = 0; // FIXME(resource-planar)
-      } else {
-        pViewDescOut->ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2D;
-        pViewDescOut->Texture2D.MipSlice = 0;
-        pViewDescOut->Texture2D.PlaneSlice = 0; // FIXME(resource-planar)
-      }
-    }
-    break;
-  }
-  case D3D12_RESOURCE_DIMENSION_TEXTURE3D: {
-    pViewDescOut->ViewDimension = D3D12_RTV_DIMENSION_TEXTURE3D;
-    pViewDescOut->Texture3D.FirstWSlice = 0;
-    pViewDescOut->Texture3D.WSize = ResourceDesc.DepthOrArraySize;
-    pViewDescOut->Texture3D.MipSlice = 0;
-    break;
-  }
-  default:
-    return FAIL(E_INVALIDARG);
-  }
-
-  return S_OK;
-}
-
-template <>
-HRESULT
-ExtractEntireResourceViewDescription<D3D12_SHADER_RESOURCE_VIEW_DESC>(
-    const D3D12_RESOURCE_DESC &ResourceDesc, D3D12_SHADER_RESOURCE_VIEW_DESC *pViewDescOut
-) {
-  pViewDescOut->Format = ResourceDesc.Format;
-  switch (ResourceDesc.Dimension) {
-  case D3D12_RESOURCE_DIMENSION_BUFFER: {
-    ERR("Unsupported buffer SRV");
-    return E_FAIL;
-  }
-  case D3D12_RESOURCE_DIMENSION_TEXTURE1D: {
-    if (ResourceDesc.DepthOrArraySize > 1) {
-      pViewDescOut->ViewDimension = D3D12_SRV_DIMENSION_TEXTURE1DARRAY;
-      pViewDescOut->Shader4ComponentMapping = kDefaultShader4Component;
-      pViewDescOut->Texture1DArray.MostDetailedMip = 0;
-      pViewDescOut->Texture1DArray.MipLevels = ResourceDesc.MipLevels;
-      pViewDescOut->Texture1DArray.FirstArraySlice = 0;
-      pViewDescOut->Texture1DArray.ArraySize = ResourceDesc.DepthOrArraySize;
-      pViewDescOut->Texture1DArray.ResourceMinLODClamp = 0;
-    } else {
-      pViewDescOut->ViewDimension = D3D12_SRV_DIMENSION_TEXTURE1D;
-      pViewDescOut->Shader4ComponentMapping = kDefaultShader4Component;
-      pViewDescOut->Texture1D.MostDetailedMip = 0;
-      pViewDescOut->Texture1D.MipLevels = ResourceDesc.MipLevels;
-      pViewDescOut->Texture1D.ResourceMinLODClamp = 0;
-    }
-    break;
-  }
-  case D3D12_RESOURCE_DIMENSION_TEXTURE2D: {
-    if (ResourceDesc.SampleDesc.Count > 1) {
-      if (ResourceDesc.DepthOrArraySize > 1) {
-        pViewDescOut->ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DMSARRAY;
-        pViewDescOut->Shader4ComponentMapping = kDefaultShader4Component;
-        pViewDescOut->Texture2DMSArray.FirstArraySlice = 0;
-        pViewDescOut->Texture2DMSArray.ArraySize = ResourceDesc.DepthOrArraySize;
-      } else {
-        pViewDescOut->ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DMS;
-        pViewDescOut->Shader4ComponentMapping = kDefaultShader4Component;
-      }
-    } else {
-      if (ResourceDesc.DepthOrArraySize > 1) {
-        pViewDescOut->ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DARRAY;
-        pViewDescOut->Shader4ComponentMapping = kDefaultShader4Component;
-        pViewDescOut->Texture2DArray.MostDetailedMip = 0;
-        pViewDescOut->Texture2DArray.MipLevels = ResourceDesc.MipLevels;
-        pViewDescOut->Texture2DArray.FirstArraySlice = 0;
-        pViewDescOut->Texture2DArray.ArraySize = ResourceDesc.DepthOrArraySize;
-        pViewDescOut->Texture2DArray.PlaneSlice = 0; // FIXME(resource-planar)
-        pViewDescOut->Texture2DArray.ResourceMinLODClamp = 0;
-      } else {
-        pViewDescOut->ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
-        pViewDescOut->Shader4ComponentMapping = kDefaultShader4Component;
-        pViewDescOut->Texture2D.MostDetailedMip = 0;
-        pViewDescOut->Texture2D.MipLevels = ResourceDesc.MipLevels;
-        pViewDescOut->Texture2D.PlaneSlice = 0; // FIXME(resource-planar)
-        pViewDescOut->Texture2D.ResourceMinLODClamp = 0;
-      }
-    }
-    break;
-  }
-  case D3D12_RESOURCE_DIMENSION_TEXTURE3D: {
-    pViewDescOut->ViewDimension = D3D12_SRV_DIMENSION_TEXTURE3D;
-    pViewDescOut->Shader4ComponentMapping = kDefaultShader4Component;
-    pViewDescOut->Texture3D.MostDetailedMip = 0;
-    pViewDescOut->Texture3D.MipLevels = ResourceDesc.MipLevels;
-    pViewDescOut->Texture3D.ResourceMinLODClamp = 0;
-    break;
-  }
-  default:
-    return FAIL(E_INVALIDARG);
-  }
-
-  return S_OK;
-}
-
-template <>
-HRESULT
-ExtractEntireResourceViewDescription<D3D12_UNORDERED_ACCESS_VIEW_DESC>(
-    const D3D12_RESOURCE_DESC &ResourceDesc, D3D12_UNORDERED_ACCESS_VIEW_DESC *pViewDescOut
-) {
-  pViewDescOut->Format = ResourceDesc.Format;
-  switch (ResourceDesc.Dimension) {
-  case D3D12_RESOURCE_DIMENSION_BUFFER: {
-    ERR("Unsupported buffer UAV");
-    return E_FAIL;
-  }
-  case D3D12_RESOURCE_DIMENSION_TEXTURE1D: {
-    if (ResourceDesc.DepthOrArraySize > 1) {
-      pViewDescOut->ViewDimension = D3D12_UAV_DIMENSION_TEXTURE1DARRAY;
-      pViewDescOut->Texture1DArray.MipSlice = 0;
-      pViewDescOut->Texture1DArray.FirstArraySlice = 0;
-      pViewDescOut->Texture1DArray.ArraySize = ResourceDesc.DepthOrArraySize;
-    } else {
-      pViewDescOut->ViewDimension = D3D12_UAV_DIMENSION_TEXTURE1D;
-      pViewDescOut->Texture1D.MipSlice = 0;
-    }
-    break;
-  }
-  case D3D12_RESOURCE_DIMENSION_TEXTURE2D: {
-    if (ResourceDesc.SampleDesc.Count > 1) {
-      pViewDescOut->ViewDimension =
-          ResourceDesc.DepthOrArraySize > 1 ? UAV_DIMENSION_TEXTURE2DMSARRAY : UAV_DIMENSION_TEXTURE2DMS;
-      reinterpret_cast<TEX2DMS_ARRAY_UAV &>(pViewDescOut->Texture2D) = {0, ResourceDesc.DepthOrArraySize};
-    } else if (ResourceDesc.DepthOrArraySize > 1) {
-      pViewDescOut->ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2DARRAY;
-      pViewDescOut->Texture2DArray.MipSlice = 0;
-      pViewDescOut->Texture2DArray.FirstArraySlice = 0;
-      pViewDescOut->Texture2DArray.ArraySize = ResourceDesc.DepthOrArraySize;
-      pViewDescOut->Texture2DArray.PlaneSlice = 0; // FIXME(resource-planar)
-    } else {
-      pViewDescOut->ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
-      pViewDescOut->Texture2D.MipSlice = 0;
-      pViewDescOut->Texture2D.PlaneSlice = 0; // FIXME(resource-planar)
-    }
-    break;
-  }
-  case D3D12_RESOURCE_DIMENSION_TEXTURE3D: {
-    pViewDescOut->ViewDimension = D3D12_UAV_DIMENSION_TEXTURE3D;
-    pViewDescOut->Texture3D.FirstWSlice = 0;
-    pViewDescOut->Texture3D.WSize = ResourceDesc.DepthOrArraySize;
-    pViewDescOut->Texture3D.MipSlice = 0;
-    break;
-  }
-  default:
-    return FAIL(E_INVALIDARG);
-  }
-
-  return S_OK;
-}
+template HRESULT ExtractEntireResourceViewDescription(const D3D12_RESOURCE_DESC &, D3D12_SHADER_RESOURCE_VIEW_DESC *);
+template HRESULT ExtractEntireResourceViewDescription(const D3D12_RESOURCE_DESC &, D3D12_RENDER_TARGET_VIEW_DESC *);
+template HRESULT ExtractEntireResourceViewDescription(const D3D12_RESOURCE_DESC &, D3D12_DEPTH_STENCIL_VIEW_DESC *);
+template HRESULT ExtractEntireResourceViewDescription(const D3D12_RESOURCE_DESC &, D3D12_UNORDERED_ACCESS_VIEW_DESC *);
 
 constexpr D3D12_RESOURCE_STATES kExclusiveWrite =
     D3D12_RESOURCE_STATE_RENDER_TARGET | D3D12_RESOURCE_STATE_UNORDERED_ACCESS | D3D12_RESOURCE_STATE_DEPTH_WRITE |

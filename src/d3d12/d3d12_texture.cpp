@@ -158,7 +158,8 @@ PopulateWMTTextureInfo(
       Desc.DepthOrArraySize > slices)
     return FAIL(E_INVALIDARG);
 
-  if (Format.Flag & MTL_DXGI_FORMAT_VIDEO_PLANAR) {
+  const bool video_planar = Format.Flag & MTL_DXGI_FORMAT_VIDEO_PLANAR;
+  if (video_planar) {
     if (Desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D ||
         ((Desc.Width | Desc.Height) & 1) || Desc.MipLevels != 1 || Desc.SampleDesc.Count != 1 ||
         Desc.SampleDesc.Quality || Desc.Layout != D3D12_TEXTURE_LAYOUT_UNKNOWN ||
@@ -275,8 +276,8 @@ PopulateWMTTextureInfo(
   WMTTextureUsage Usage = ORIGINAL_FORMAT(InfoOut.pixel_format) == WMTPixelFormatDepth32Float_Stencil8
                               ? WMTTextureUsagePixelFormatView : WMTTextureUsageUnknown;
   // a shader can write either view of a declared format list, or the first view can follow a recorded upload.
-  // both must address the same storage. linear/sRGB pairs alone need no extra usage.
-  if ((Format.Flag & MTL_DXGI_FORMAT_EMULATED_RGB32) || CastableLayouts ||
+  // both must address the same storage. each NV12 plane also takes UNORM and UINT views.
+  if ((Format.Flag & MTL_DXGI_FORMAT_EMULATED_RGB32) || CastableLayouts || video_planar ||
       (!Device->GetMTLDevice().supportsFamily(WMTGPUFamilyApple10) && (Format.Flag & MTL_DXGI_FORMAT_TYPELESS) &&
        !DepthStencilPlanarFlags(WMTPixelFormat(ORIGINAL_FORMAT(InfoOut.pixel_format))) &&
        CastsAcrossLayouts(Device->GetMTLDevice(), Desc.Format, false)))
@@ -352,7 +353,7 @@ PopulateWMTTextureInfo(
       // asked for by itself, was decided with its texture
       if (Plane != ~0u)
         return S_OK;
-      if (!(Format.Flag & MTL_DXGI_FORMAT_VIDEO_PLANAR)) {
+      if (!video_planar) {
         if (SmallResourceEstimate(Desc, Format) > D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT)
           return E_INVALIDARG;
         return S_OK;
@@ -1534,7 +1535,7 @@ public:
         return FAIL(E_INVALIDARG);
       UINT first = 0, size = 1;
       if (ViewDesc.ViewDimension == UAV_DIMENSION_TEXTURE2DMSARRAY) {
-        auto &array = reinterpret_cast<const TEX2DMS_ARRAY_UAV &>(ViewDesc.Texture2D);
+        const auto array = std::bit_cast<TEX2DMS_ARRAY_UAV>(ViewDesc.Texture2D);
         if (!Holds(0, 1, array.FirstArraySlice, array.ArraySize))
           return FAIL(E_INVALIDARG);
         first = array.FirstArraySlice;

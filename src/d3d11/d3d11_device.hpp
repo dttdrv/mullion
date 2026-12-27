@@ -11,6 +11,7 @@
 #include "mullion_memory.hpp"
 #include "mullion_texture.hpp"
 #include "thread.hpp"
+#include <algorithm>
 #include <atomic>
 #include <utility>
 #include <vector>
@@ -21,6 +22,7 @@ struct IMTLD3D11RasterizerState;
 
 namespace mullion {
 enum class D3D10UnbindKind { Sampler, ShaderResourceView, RenderTargetView, Predicate };
+enum class BackBufferUse { Present, Resize };
 }
 
 DEFINE_COM_INTERFACE("3a3f085a-d0fe-4324-b0ae-fe04de18571c",
@@ -28,8 +30,7 @@ DEFINE_COM_INTERFACE("3a3f085a-d0fe-4324-b0ae-fe04de18571c",
     : public ID3D11DeviceContext4 {
   virtual void WaitUntilGPUIdle() = 0;
   virtual void PrepareFlush() = 0;
-  virtual void UnbindResource(ID3D11Resource *pResource) = 0;
-  virtual UINT ReleasedViews(ID3D11Resource *pResource, bool unbind) = 0;
+  virtual void UnbindBackBuffer(ID3D11Resource *buffer, mullion::BackBufferUse use) = 0;
   virtual void UnbindReleasedD3D10(mullion::D3D10UnbindKind kind) = 0;
   virtual void Commit() = 0;
   virtual HRESULT WaitEvent(WMT::SharedEvent event, UINT64 value, ID3D12Fence *fence) = 0;
@@ -108,6 +109,17 @@ private:
 
 class MTLD3D11Device : public ID3D11Device5 {
 public:
+  struct VertexInputLimits {
+    UINT slots, elements;
+
+    UINT
+    BoundCount(UINT first, UINT count) const {
+      return first < slots ? std::min(count, slots - first) : 0;
+    }
+  };
+
+  explicit MTLD3D11Device(VertexInputLimits limits) : vertex_inputs(limits) {}
+  const VertexInputLimits vertex_inputs;
 
   virtual WMT::Device STDMETHODCALLTYPE GetMTLDevice() = 0;
 

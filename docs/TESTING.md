@@ -162,6 +162,31 @@ lacks is a skip. Support that the API version, feature level or reported tier re
 missing, the test fails. A capability Mullion reports and then fails to provide is a failure as well, and a support
 check does not hide it.
 
+### Checking a shared draw
+
+For a change to [`AppendDirectDraw`](ARCHITECTURE.md#following-a-draw), start with one run that reaches the
+shared code through both recorders. Use an ARM64X build with all four APIs and their tests built.
+
+```sh
+tests/run.py --build build --wine "$WINE_ROOT" --clone --exact \
+    d3d9_draw_contract d3d10_draw d3d11_default_updates d3d12_instances d3d12_steady
+```
+
+The [Direct3D 9 test](../tests/d3d9/d3d9_draw_contract.cpp) checks what a draw accepts and the state it leaves
+behind. [Direct3D 10](../tests/d3d10/d3d10_draw.cpp) checks which vertices and instances reach the shader.
+[`d3d11_default_updates`](../tests/d3d11/d3d11_default_updates.cpp) reads the pixels drawn after a buffer
+changes. [`d3d12_instances`](../tests/d3d12/d3d12_instances.cpp) checks direct, bundled and indirect draws
+against the expected inputs. [`d3d12_steady`](../tests/d3d12/d3d12_steady.cpp) checks frame zero against
+the scene and later frames against frame zero. A stable wrong picture fails too.
+
+These are starting cases. For a change to how offsets and draws share a record, also exercise the last allocation
+in a block and a draw that crosses into the next block. Check the bound data and the pixels in both cases.
+An input test alone can miss this path. [`d3d11_ia_draws`](../tests/d3d11/d3d11_ia_draws.cpp) checks the
+values by stream output and disables rasterization on Direct3D 11.
+Use a [failing control](#7-failing-controls-and-repeats) to show that a wrong offset is detected. Cover the
+[affected ABIs](#2-building-the-tests), [queues](#8-gpu-families) and validation runs separately. The
+`ExecuteIndirect` caveat in 6.1 applies to the Direct3D 12 cases here.
+
 ## 7. Failing controls and repeats
 
 **7.1 A control fails for the defect.** A failing control runs the same test with the same expectations on the code
@@ -187,10 +212,14 @@ on that GPU.
 
 ## 9. Conformance, coverage and faults
 
-**9.1 Known failures stay failures.** A known failure is listed with its test and case, its configuration, what it
-reported, its cause and the issue that tracks it: `tests/known.txt` has a line for each, `<family> <test> <what it said>
--- <cause>`, where a failure says how many results were wrong and gives a digest of them. `--known` names another list,
-and `--record` writes a run's own in that form. A run compares its results with that list. A changed report from a
+**9.1 Known failures stay failures.** The [runner](../tests/run.py) compares ordinary runs with
+[`tests/known.txt`](../tests/known.txt). With `--validate` or `--validate-shaders` it looks for
+`tests/known-validated.txt`. A missing default list counts as empty, so every failure or skip is new. Use
+`--known` to select another existing list.
+
+List each known failure with its test and case, configuration, diagnostic, cause and tracking issue. Each line
+has the form `<family> <test> <what it said> -- <cause>`. A failure gives the number of wrong results and a digest
+of them. `--record` writes a complete run's results in this form. A changed report from a
 listed test, a new failure, an unexpected pass and a missing result each show as a difference. A change that fixes a
 listed failure removes it. A crash, a timeout or a test that stopped early is never a known failure, since it hides the
 cases after it. The list compared against is an identified, reviewed baseline, and a change to it, or to an expected
@@ -235,14 +264,37 @@ from measurements on ARM64 Wine.
 
 ## 10. Performance
 
-A performance run starts from the work the change removes ([CODE.md 5.1](CODE.md#5-performance)) and compares the same
-source with and without the change, after both have shown correct output: `tests/perf/perf_probe.py run` measures a
-build's scenes into a file, `compare` sets two such files side by side, and `tests/run.py --benchmark` runs the
-benchmarks the tests declare. Inputs, build options, the machine's load, shader compilers, cache state and warm-up match
-between the two, and runs alternate between them. Timed runs have validation off, record any other diagnostics that were
-on, and last long enough to measure the effect claimed. Every repetition is kept, with CPU submission time, GPU time and
-total time reported separately, along with the number of runs, their spread and their slowest cases. Shader compilation
-and steady execution are measured separately. A run excluded from the result stays in the report with its reason.
+Start with the work the change removes ([CODE.md 5.1](CODE.md#5-performance)) and the time the player waits for.
+A faster draw call can leave a frame unchanged. For example, reducing a frame from 10 ms to 9 ms gives a
+speedup of 10 / 9 or about 1.11×. A tenfold speedup of that frame would have to save 9 ms. Work that
+overlaps the GPU may save less elapsed time than it saves CPU time.
+
+**Measure the same work.** Compare release builds from the same source with and without the change. Verify the
+loaded DLLs and native bridge. Match the Wine build, emulator settings, Mac, power source, resolution, frame
+limit, upscaling and frame generation. Keep other GPU jobs and builds out of timed runs. Alternate builds and
+start each repetition in a fresh process. Separate cold launches, shader compilation and steady play.
+
+**Check the output first.** Match the scene and camera route, shader compilers, cache state and warm-up.
+Check the draw counts or scene markers at both ends, read back the result and inspect errors in the log.
+For flicker, check consecutive frames, including a change in the expected picture. For a claim about what the
+player sees, capture the [actual window](../CONTRIBUTING.md#1-reporting-a-problem). A
+[Metal capture](DEBUGGING.md#5-capture-a-metal-frame) shows the commands and resources. Run validation and
+[profiling](DEBUGGING.md#7-read-a-hang-or-a-slow-frame) separately. On Direct3D 12, `MULLION_DIAG=profile`,
+GPU record checks and encoder tracing each disable parallel encoding in the
+[queue](../src/d3d12/d3d12_command_queue.cpp).
+
+**Time the complete run.** For a fixed number of frames, finish the warm-up before starting the clock.
+Keep the usual number of frames in flight and time through completion of the last frame. Adding a wait after
+every frame serializes a pipeline that would otherwise overlap frames. Divide the baseline elapsed time by
+the changed build's elapsed time for the same work. Keep CPU recording time, process CPU time, GPU time and
+elapsed time separate. They can overlap. A fence confirms completion of work on a queue. Use presentation
+timestamps for the times frames reached the screen.
+
+`tests/run.py --benchmark` runs the registered benchmarks. `tests/perf/perf_probe.py run` measures individual
+scenes and `compare` reads the saved results. Keep each launch's output, the median and range, the slowest
+stretch and the reason for any exclusion. Compare repeated runs of the unchanged build first. A difference
+within that spread is inconclusive. Report a result for the workload measured. For a shared change, include
+the other callers and a scene that leaves the changed path idle.
 
 ## 11. What a pull request reports
 

@@ -188,7 +188,7 @@ void
 CommandQueue::CommitCurrentChunk() {
   auto began = profile_ ? diag::Now() : 0;
   auto chunk_id = CurrentSeqId();
-  auto &chunk = chunks[chunk_id % kCommandChunkCount];
+  auto &chunk = chunks[chunk_id];
   chunk.chunk_id = chunk_id;
   chunk.chunk_event_id = GetNextEventSeqId();
   chunk.frame_ = frame_count;
@@ -201,16 +201,16 @@ CommandQueue::CommitCurrentChunk() {
   ready_for_encode.advance();
 
   // the next recording reuses the slot one ring behind it, after the completion thread has reset it.
-  auto completed = retired_.signaledValue();
+  auto completed = chunks.retired.signaledValue();
   if (chunk_id - completed >= kCommandChunkCount) {
 #ifdef MULLION_DEBUG
     auto start = clock::now();
 #endif
-    retired_.wait(chunk_id + 1 - kCommandChunkCount);
+    chunks.waitForSlot(chunk_id + 1);
 #ifdef MULLION_DEBUG
     recording.commit_interval += clock::now() - start;
 #endif
-    completed = retired_.signaledValue();
+    completed = chunks.retired.signaledValue();
   }
   cpu_command_allocator.free_blocks(completed);
   if (profile_)
@@ -265,7 +265,7 @@ CommandQueue::EncodingThread() {
     if (stopped.load() || (draining_.load(std::memory_order_acquire) && internal_seq > drain_last_seq_))
       break;
     // perform...
-    auto &chunk = chunks[internal_seq % kCommandChunkCount];
+    auto &chunk = chunks[internal_seq];
     CommitChunkInternal(chunk, internal_seq);
     if (encoding_cancelled_)
       break;
@@ -285,7 +285,7 @@ CommandQueue::WaitForFinishThread() {
     ready_for_commit.wait(internal_seq + 1);
     if (stopped.load())
       break;
-    auto &chunk = chunks[internal_seq % kCommandChunkCount];
+    auto &chunk = chunks[internal_seq];
     // the chunk's work is done once its event says so, some 10 us before Metal calls the buffer completed, which only
     // the GPU times and the counter samples need
     auto cmdbuf = std::move(chunk.attached_cmdbuf);
@@ -365,7 +365,7 @@ CommandQueue::WaitForFinishThread() {
     cpu_coherent.signal(internal_seq);
 
     chunk.reset();
-    retired_.signal(internal_seq);
+    chunks.retired.advance();
 
     staging_allocator.free_blocks(internal_seq);
     copy_temp_allocator.free_blocks(internal_seq);
@@ -383,11 +383,11 @@ CommandQueue::WaitForFinishThread() {
 }
 
 void CommandQueue::Retain(uint64_t seq, Allocation* allocation) {
-  auto &chunk = chunks[seq % kCommandChunkCount];
+  auto &chunk = chunks[seq];
   auto &tracker = chunk.ref_tracker;
   constexpr size_t block_size = decltype(reftracker_storage_allocator)::block_size;
   while (unlikely(!tracker.track(allocation))) {
-    auto [temp_buffer, _] = reftracker_storage_allocator.allocate(seq, retired_.signaledValue(), block_size, 1);
+    auto [temp_buffer, _] = reftracker_storage_allocator.allocate(seq, chunks.retired.signaledValue(), block_size, 1);
     tracker.addStorage(temp_buffer.get(), block_size);
   }
 };

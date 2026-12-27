@@ -1,0 +1,34 @@
+# allocate the NV12 planes for normalized views alone and try to sample them as integers
+# validate
+--- a/src/d3d12/d3d12_texture.cpp
++++ b/src/d3d12/d3d12_texture.cpp
+@@ -158,8 +158,7 @@
+       Desc.DepthOrArraySize > slices)
+     return FAIL(E_INVALIDARG);
+
+-  const bool video_planar = Format.Flag & MTL_DXGI_FORMAT_VIDEO_PLANAR;
+-  if (video_planar) {
++  if (Format.Flag & MTL_DXGI_FORMAT_VIDEO_PLANAR) {
+     if (Desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D ||
+         ((Desc.Width | Desc.Height) & 1) || Desc.MipLevels != 1 || Desc.SampleDesc.Count != 1 ||
+         Desc.SampleDesc.Quality || Desc.Layout != D3D12_TEXTURE_LAYOUT_UNKNOWN ||
+@@ -276,8 +275,8 @@
+   WMTTextureUsage Usage = ORIGINAL_FORMAT(InfoOut.pixel_format) == WMTPixelFormatDepth32Float_Stencil8
+                               ? WMTTextureUsagePixelFormatView : WMTTextureUsageUnknown;
+   // a shader can write either view of a declared format list, or the first view can follow a recorded upload.
+-  // both must address the same storage. each NV12 plane also takes UNORM and UINT views.
+-  if ((Format.Flag & MTL_DXGI_FORMAT_EMULATED_RGB32) || CastableLayouts || video_planar ||
++  // both must address the same storage. linear/sRGB pairs alone need no extra usage.
++  if ((Format.Flag & MTL_DXGI_FORMAT_EMULATED_RGB32) || CastableLayouts ||
+       (!Device->GetMTLDevice().supportsFamily(WMTGPUFamilyApple10) && (Format.Flag & MTL_DXGI_FORMAT_TYPELESS) &&
+        !DepthStencilPlanarFlags(WMTPixelFormat(ORIGINAL_FORMAT(InfoOut.pixel_format))) &&
+        CastsAcrossLayouts(Device->GetMTLDevice(), Desc.Format, false)))
+@@ -353,7 +352,7 @@
+       // asked for by itself, was decided with its texture
+       if (Plane != ~0u)
+         return S_OK;
+-      if (!video_planar) {
++      if (!(Format.Flag & MTL_DXGI_FORMAT_VIDEO_PLANAR)) {
+         if (SmallResourceEstimate(Desc, Format) > D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT)
+           return E_INVALIDARG;
+         return S_OK;
