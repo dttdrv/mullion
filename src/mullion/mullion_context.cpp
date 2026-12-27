@@ -1220,10 +1220,11 @@ ArgumentEncodingContext::flushCommands(CommandBuffer cmdbuf, uint64_t seqId) {
     if (readbacks.timestamp && encoder_index > 1 &&
         encoders[encoder_count - encoder_index + 1]->type == EncoderType::SampleTimestamp) {
       switch (current->type) {
+      // not a clear: Metal can sample a render pass that only clears before its clear, or store no sample at all (an
+      // M1 Pro, from 16x16 pixels). the blit of the query, behind a queue barrier, samples after it
       case EncoderType::Render:
       case EncoderType::Compute:
       case EncoderType::Blit:
-      case EncoderType::Clear:
       case EncoderType::Resolve: {
         auto next = static_cast<SampleTimestampData *>(encoders[encoder_count - encoder_index + 1]);
         if (!samples.sample_buffer)
