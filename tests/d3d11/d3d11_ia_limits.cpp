@@ -1,5 +1,5 @@
 // https://learn.microsoft.com/windows/win32/direct3d11/overviews-direct3d-11-devices-downlevel-intro
-// observe how the runtime treats layout limits separately from the slots accepted when binding.
+// the same slots are checked on unused elements, even when no object is requested.
 #define WIN32_LEAN_AND_MEAN
 #include "../trace.hpp"
 #include <d3d10_1.h>
@@ -46,6 +46,10 @@ measure(Device *device, auto *context, D3D_FEATURE_LEVEL level, bool warp) {
   constexpr UINT slots = D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT;
   constexpr UINT elements = D3D11_IA_VERTEX_INPUT_STRUCTURE_ELEMENT_COUNT;
   constexpr UINT stride = D3D11_REQ_MULTI_ELEMENT_STRUCTURE_SIZE_IN_BYTES;
+  constexpr UINT d10_elements = D3D10_IA_VERTEX_INPUT_STRUCTURE_ELEMENT_COUNT;
+  constexpr UINT d10_slots = D3D10_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT;
+  const UINT slot_limit = level < D3D_FEATURE_LEVEL_10_1 ? d10_slots : slots;
+  const UINT element_limit = level < D3D_FEATURE_LEVEL_10_1 ? d10_elements : elements;
   Element fields[elements + 1]{};
   for (UINT i = 0; i <= elements; ++i) {
     fields[i].SemanticName = i ? "COLOR" : "POSITION";
@@ -57,20 +61,17 @@ measure(Device *device, auto *context, D3D_FEATURE_LEVEL level, bool warp) {
     ComPtr<Layout> created;
     auto hr = device->CreateInputLayout(fields, count, code->GetBufferPointer(), code->GetBufferSize(), &created);
     auto check = device->CreateInputLayout(fields, count, code->GetBufferPointer(), code->GetBufferSize(), nullptr);
-    printf("layout %u slots %u,%u byte %u create %#lx validate %#lx\n", count, fields[0].InputSlot, fields[1].InputSlot,
-           fields[0].AlignedByteOffset, hr, check);
-    expect((hr == S_OK) == bool(created), "creation returned %#lx and pointer %p", hr, created.Get());
-    if (count > elements || fields[0].InputSlot >= slots || fields[1].InputSlot >= slots)
-      expect(hr == E_INVALIDARG && check == E_INVALIDARG, "outside the D3D11 limits: creation %#lx, check %#lx", hr, check);
-    return hr;
+    const bool valid = count <= element_limit && fields[0].InputSlot < slot_limit &&
+                       (count == 1 || fields[1].InputSlot < slot_limit);
+    expect(hr == (valid ? S_OK : E_INVALIDARG) && check == (valid ? S_FALSE : E_INVALIDARG) && bool(created) == valid,
+           "%u elements, slots %u,%u offset %u: creation %#lx, validation %#lx, object %u", count, fields[0].InputSlot,
+           fields[1].InputSlot, fields[0].AlignedByteOffset, hr, check, unsigned(bool(created)));
   };
-  ok(layout(1), "ordinary input");
-  constexpr UINT d10_elements = D3D10_IA_VERTEX_INPUT_STRUCTURE_ELEMENT_COUNT;
+  layout(1);
   for (UINT count : {d10_elements, d10_elements + 1, elements, elements + 1})
     layout(count);
-  constexpr UINT first = D3D10_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT;
   for (UINT i : {0u, 1u}) {
-    for (UINT slot : {first - 1, first, slots - 1, slots}) {
+    for (UINT slot : {d10_slots - 1, d10_slots, slots - 1, slots}) {
       fields[i].InputSlot = slot;
       layout(2);
     }
@@ -87,16 +88,16 @@ measure(Device *device, auto *context, D3D_FEATURE_LEVEL level, bool warp) {
   ComPtr<Buffer> buffer;
   if (!ok(device->CreateBuffer(&desc, nullptr, &buffer), "CreateBuffer"))
     return;
-  for (UINT slot : {0u, first - 1, first, slots - 1}) {
+  for (UINT slot : {0u, d10_slots - 1, d10_slots, slots - 1}) {
     for (UINT bytes : {0u, stride, stride + 4}) {
       UINT offset = stride;
       context->IASetVertexBuffers(slot, 1, buffer.GetAddressOf(), &bytes, &offset);
       ComPtr<Buffer> bound;
       UINT got = ~0u, start = ~0u;
       context->IAGetVertexBuffers(slot, 1, &bound, &got, &start);
-      printf("slot %u stride %u bound %u stride %u offset %u\n", slot, bytes, bound.Get() == buffer.Get(), got, start);
-      if (!slot && bytes == stride)
-        expect(bound.Get() == buffer.Get() && got == bytes && start == offset, "valid binding lost");
+      const bool valid = slot < slot_limit;
+      expect(bound.Get() == (valid ? buffer.Get() : nullptr) && got == (valid ? bytes : 0) && start == (valid ? offset : 0),
+             "slot %u stride %u: bound %u, stride %u offset %u", slot, bytes, unsigned(bool(bound)), got, start);
     }
   }
 }
