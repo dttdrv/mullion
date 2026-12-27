@@ -88,7 +88,7 @@ def selected(build, tests, outputs, changed):
     return chosen
 
 
-def report(build, host, tests, skip):
+def report(build, host, tests, skip, status):
     expected = Counter(t["name"] for t in tests)
     results = []
     if tests:
@@ -113,7 +113,9 @@ def report(build, host, tests, skip):
     if path := os.environ.get("GITHUB_STEP_SUMMARY"):
         with open(path, "a") as summary:
             print(*lines, "", sep="\n", file=summary)
-    if ran != expected:
+    if status:
+        raise SystemExit(status)
+    if ran != expected or counts["OK"] != len(tests):
         raise SystemExit("\n".join(lines))
 
 
@@ -151,9 +153,7 @@ def main():
     if tests:
         status = subprocess.run(["meson", "test", "-C", build, "--no-rebuild", "--print-errorlogs",
                                  *(t["name"] for t in tests)], check=False).returncode
-    report(build, host, tests, a.skip)
-    if status:
-        raise SystemExit(status)
+    report(build, host, tests, a.skip, status)
 
 
 if __name__ == "__main__":

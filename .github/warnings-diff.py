@@ -24,9 +24,9 @@ def gh(*args):
 def warnings(run, log_flags, *, split):
     jobs = gh(f"repos/{{owner}}/{{repo}}/actions/runs/{run}/jobs", "--paginate", "--jq",
               '.jobs[] | select(.conclusion == "success" and (.name | startswith("build-"))) | "\\(.id)\\t\\(.name)"')
-    required = {RELEASE, "test-host", "test-host-sanitizers"}
-    if split or "\tbuild-debugoptimized" in jobs:
-        required.add("debugoptimized")
+    # release builds ARM64X and WoW64 separately. older runs also built debug in this job.
+    required = {"build-release", "build-win32", "test-host", "test-host-sanitizers"}
+    required.add("debugoptimized" if split or "\tbuild-debugoptimized" in jobs else "build")
     out, counts = {}, Counter()
     for entry in jobs.splitlines():
         job, name = entry.split("\t", 1)
@@ -34,14 +34,17 @@ def warnings(run, log_flags, *, split):
         if not log.strip():
             sys.exit(f"missing log for {name} in run {run}")
         stage = name
+        release_dir = None
         for line in re.sub(r"\x1b\[[0-9;]*m", "", log).splitlines():
             if m := re.match(r"^\S+ ##\[group\]Mullion (\S+)$", line):
                 stage = m.group(1)
             elif re.match(r"^\S+ ##\[endgroup\]$", line):
                 stage = name
+            elif stage == RELEASE and (m := re.match(r"^\S+ Build dir: (.+)$", line)):
+                release_dir = posixpath.basename(m.group(1))
             # a group header alone cannot distinguish a clean build from a missing log
             elif re.match(r"^\S+ (?:\[(\d+)/\1\] |ninja: no work to do\.$)", line):
-                required.discard(stage)
+                required.discard(release_dir if stage == RELEASE else stage)
                 out.setdefault(stage, {})
             elif m := WARNING.match(line):
                 path, number, message, flag = m.groups()
