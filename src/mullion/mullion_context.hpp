@@ -702,8 +702,8 @@ public:
   
   AllocatedTempBufferSlice allocateTempBuffer1(size_t size, size_t alignment);
 
-  template <bool Profile = false>
-  QueryReadbacks flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId, uint64_t event_seq_id);
+  template <bool Profile, typename CommandBuffer>
+  QueryReadbacks flushCommands(CommandBuffer cmdbuf, uint64_t seqId, uint64_t event_seq_id);
 
   uint64_t currentSeqId() {return seq_id_;}
 
@@ -731,6 +731,11 @@ public:
   Rc<TimestampQuery> *deferred_timestamp_queries = nullptr;
   void sampleTimestamp(Rc<TimestampQuery> &&query);
 
+  void barrierOnQueue(WMT::Metal4CommandBuffer cmdbuf) {
+    cmdbuf.orderAliases();
+    // no encoder may follow it in this command buffer
+    barrier_carried_ = true;
+  }
   void barrierOnQueue(WMT::CommandBuffer cmdbuf) {
     barrier_index_++;
     cmdbuf.encodeSignalEvent(barrier_event_, barrier_index_);
@@ -850,6 +855,7 @@ private:
 
   WMT::Reference<WMT::Event> barrier_event_;
   uint64_t barrier_index_ = 0;
+  bool barrier_carried_ = false;
 
   uint64_t intrapass_barrier_control_bits_ = 0;
 };

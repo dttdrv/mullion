@@ -45,6 +45,14 @@ FlightTrace(trace::Category category, const char *format, Args... args) {
 }
 
 struct TimestampSamples {
+  // Metal 4 counter heaps return device ticks. Metal 3 samples and profile records use nanoseconds.
+  static uint64_t
+  Nanoseconds(uint64_t sample, uint64_t frequency) {
+    if (sample == UINT64_MAX || !frequency || frequency == 1'000'000'000)
+      return sample;
+    return uint64_t(static_cast<unsigned __int128>(sample) * 1'000'000'000 / frequency);
+  }
+
   mullion::mutex mutex;
   mullion::condition_variable returned;
   std::vector<WMT::Reference<WMT::CounterSampleBuffer>> free;
@@ -414,6 +422,11 @@ struct ProfileBuffer {
     std::string event;
   };
   uint64_t submitted = 0, committed = 0, cpu_begin = 0, gpu_begin = 0;
+  struct Segment {
+    uint64_t committed;
+    WMT::Reference<WMT::Metal4CommandBuffer> commands;
+  };
+  std::vector<Segment> earlier;
   uint32_t presents = 0, timestamps = 0;
   std::vector<Samples> samples;
   std::vector<Pass> passes;

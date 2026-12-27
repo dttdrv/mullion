@@ -278,7 +278,7 @@ public:
     info.color_format = format;
     info.output_format = upscaled->texture()->pixelFormat();
     info.hdr = format == WMTPixelFormatRGBA16Float;
-    scaler = new SpatialScaler(device_->GetMTLDevice(), info);
+    scaler = new SpatialScaler(device_->GetMTLDevice(), info, device_->GetMullionDevice().queue().usesMetal4());
     D3D11_ASSERT(scaler && "otherwise metalfx failed to initialize");
     return S_OK;
   }

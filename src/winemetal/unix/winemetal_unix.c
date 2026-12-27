@@ -5785,10 +5785,11 @@ _DispatchData_getBytes(void *obj) {
 }
 
 enum {
-  // D3D12 shares roots, samplers and views. Its other vertex and fragment arguments use disjoint slots.
+  // D3D12 shares roots, samplers and views. D3D11 can bind different buffers at the same vertex and fragment slot.
   Metal4RasterBinding,
   Metal4ObjectBinding,
   Metal4MeshBinding,
+  Metal4VertexBinding,
   Metal4ComputeBinding,
   Metal4BindingStageCount
 };
@@ -5831,7 +5832,8 @@ API_AVAILABLE(macos(26.0)) @interface MullionMetal4Buffer : NSObject {
   id<MTLIndirectCommandBuffer> parts;
   NSUInteger parts_used;
   uint64_t value;
-  struct WMTMetal4BindingCounts bindings;
+  struct WMTMetal4BindingLayout bindings;
+  unsigned vertex_table;
   struct WMTMetal4Feedback feedback;
   bool finished;
   dispatch_group_t feedback_ready;
@@ -5909,7 +5911,7 @@ API_AVAILABLE(macos(26.0)) @interface MullionMetal4Parts : NSObject {
   MTL4RenderPassDescriptor *render_desc;
   id<MTL4ArgumentTable> tables[Metal4BindingStageCount];
   // what the tables were made for
-  struct WMTMetal4BindingCounts bindings;
+  struct WMTMetal4BindingLayout bindings;
 }
 @end
 
@@ -6183,7 +6185,8 @@ API_AVAILABLE(macos(26.0)) metal4_table(MullionMetal4Encoder *state, unsigned st
     state->tables_set[stage] = true;
     if (state->render) {
       const MTLRenderStages stages[] = {
-          MTLRenderStageVertex | MTLRenderStageFragment, MTLRenderStageObject, MTLRenderStageMesh
+          MTLRenderStageFragment | (owner->vertex_table == Metal4RasterBinding ? MTLRenderStageVertex : 0),
+          MTLRenderStageObject, MTLRenderStageMesh, MTLRenderStageVertex
       };
       [(id<MTL4RenderCommandEncoder>)state->encoder setArgumentTable:owner->tables[stage] atStages:stages[stage]];
     } else {
@@ -6261,6 +6264,7 @@ CREATES(_MTL4CommandBuffer_new)(void *obj) {
     state->event = [(id<MTLSharedEvent>)p->event retain];
     state->value = p->value;
     state->bindings = p->bindings;
+    state->vertex_table = p->bindings.raster == WMTMetal4SeparateRaster ? Metal4VertexBinding : Metal4RasterBinding;
     state->feedback_ready = dispatch_group_create();
     MullionMetal4Parts *parts = nil;
     @synchronized(state->queue) {
@@ -6613,30 +6617,31 @@ _MTL4CommandEncoder_endEncoding(void *obj) {
     MullionMetal4Encoder *state = (MullionMetal4Encoder *)p->handle;
     if (!state)
       return STATUS_SUCCESS;
-    if (state->samples.sample_buffer) {
-      if (state->render) {
-        if (SamplesVertexStage(&state->samples))
-          [(id<MTL4RenderCommandEncoder>)state->encoder
-              writeTimestampWithGranularity:MTL4TimestampGranularityPrecise
-                                 afterStage:MTLRenderStageVertex
-                                   intoHeap:(id<MTL4CounterHeap>)state->samples.sample_buffer
-                                    atIndex:state->samples.start_of_encoder_sample_index + 1];
-        [(id<MTL4RenderCommandEncoder>)state->encoder
-            writeTimestampWithGranularity:MTL4TimestampGranularityPrecise
-                               afterStage:MTLRenderStageFragment
-                                 intoHeap:(id<MTL4CounterHeap>)state->samples.sample_buffer
-                                  atIndex:state->samples.end_of_encoder_sample_index];
-      } else {
-        metal4_stamp_compute_end(state);
-        [state->owner closeCompute];
-      }
-      state->samples.sample_buffer = 0;
-    }
+    id<MTL4CounterHeap> heap = (id<MTL4CounterHeap>)state->samples.sample_buffer;
     if (state->render) {
+      if (heap && SamplesVertexStage(&state->samples)) {
+        id<MTL4RenderCommandEncoder> encoder = (id<MTL4RenderCommandEncoder>)state->encoder;
+        [encoder writeTimestampWithGranularity:MTL4TimestampGranularityPrecise
+                                    afterStage:MTLRenderStageVertex
+                                      intoHeap:heap
+                                       atIndex:state->samples.start_of_encoder_sample_index + 1];
+        [encoder writeTimestampWithGranularity:MTL4TimestampGranularityPrecise
+                                    afterStage:MTLRenderStageFragment
+                                      intoHeap:heap
+                                       atIndex:state->samples.end_of_encoder_sample_index];
+        heap = nil;
+      }
       [state->owner clearBindings:Metal4ComputeBinding];
       [state finish];
+      // with no draws both encoder timestamps precede the stage. the clear or resolve ends with the pass.
+      if (heap)
+        [state->owner->buffer writeTimestampIntoHeap:heap atIndex:state->samples.end_of_encoder_sample_index];
+    } else if (heap) {
+      metal4_stamp_compute_end(state);
+      [state->owner closeCompute];
     } else if (!p->arg)
       [state->owner closeCompute];
+    state->samples.sample_buffer = 0;
   }
   return STATUS_SUCCESS;
 }
@@ -7102,10 +7107,14 @@ API_AVAILABLE(macos(26.0)) metal4_render(MullionMetal4Encoder *state, const stru
     case WMTRenderCommandSetFragmentScratch:
       [state->owner->transient addObject:(id<MTLBuffer>)((const struct wmtcmd_render_setbuffer *)next)->buffer];
       __attribute__((fallthrough));
-    case WMTRenderCommandSetVertexBuffer:
     case WMTRenderCommandSetFragmentBuffer: {
       struct wmtcmd_render_setbuffer *body = (struct wmtcmd_render_setbuffer *)next;
       metal4_buffer(state, Metal4RasterBinding, body->buffer, body->offset, body->index);
+      break;
+    }
+    case WMTRenderCommandSetVertexBuffer: {
+      struct wmtcmd_render_setbuffer *body = (struct wmtcmd_render_setbuffer *)next;
+      metal4_buffer(state, state->owner->vertex_table, body->buffer, body->offset, body->index);
       break;
     }
     case WMTRenderCommandSetMeshBuffer: {
@@ -7123,7 +7132,8 @@ API_AVAILABLE(macos(26.0)) metal4_render(MullionMetal4Encoder *state, const stru
       const struct wmtcmd_render_setbufferoffsets *moves = (const struct wmtcmd_render_setbufferoffsets *)next;
       for (unsigned i = 0; i < moves->count; i++) {
         enum WMTRenderStages stage = moves->slots[i].stage;
-        unsigned table = stage == WMTRenderStageObject ? Metal4ObjectBinding
+        unsigned table = stage == WMTRenderStageVertex ? state->owner->vertex_table
+                         : stage == WMTRenderStageObject ? Metal4ObjectBinding
                          : stage == WMTRenderStageMesh ? Metal4MeshBinding
                                                        : Metal4RasterBinding;
         metal4_offset(state, table, moves->offsets[i], moves->slots[i].index);
@@ -7142,6 +7152,16 @@ API_AVAILABLE(macos(26.0)) metal4_render(MullionMetal4Encoder *state, const stru
     case WMTRenderCommandSetFragmentBytes: {
       struct wmtcmd_render_setbytes *body = (struct wmtcmd_render_setbytes *)next;
       metal4_bytes(state, Metal4RasterBinding, body->bytes.ptr, body->length, body->index);
+      break;
+    }
+    case WMTRenderCommandSetVertexBytes: {
+      struct wmtcmd_render_setbytes *body = (struct wmtcmd_render_setbytes *)next;
+      metal4_bytes(state, state->owner->vertex_table, body->bytes.ptr, body->length, body->index);
+      break;
+    }
+    case WMTRenderCommandSetMeshBytes: {
+      struct wmtcmd_render_setbytes *body = (struct wmtcmd_render_setbytes *)next;
+      metal4_bytes(state, Metal4MeshBinding, body->bytes.ptr, body->length, body->index);
       break;
     }
     case WMTRenderCommandSetFragmentTexture: {

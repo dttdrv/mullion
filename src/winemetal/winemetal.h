@@ -2729,8 +2729,10 @@ WINEMETAL_API void MetalDrawable_countPresent(obj_handle_t drawable, obj_handle_
 WINEMETAL_API void WMTPresentStatistics_get(obj_handle_t statistics, struct WMTPresentStatistics *out);
 
 enum WMTMetal4Stream : uint32_t { WMTMetal4Render, WMTMetal4Compute, WMTMetal4Blit, WMTMetal4AccelerationStructure };
-struct WMTMetal4BindingCounts {
+enum WMTMetal4RasterLayout : uint32_t { WMTMetal4SharedRaster, WMTMetal4SeparateRaster };
+struct WMTMetal4BindingLayout {
   uint32_t buffers, textures, samplers;
+  enum WMTMetal4RasterLayout raster;
 };
 struct WMTMetal4Feedback {
   uint32_t status, render_passes, compute_passes;
@@ -2745,7 +2747,7 @@ struct WMTMetal4QueueFeedback {
 };
 WINEMETAL_API obj_handle_t MTL4CommandBuffer_new(
     obj_handle_t queue, obj_handle_t fence, obj_handle_t event, uint64_t value,
-    struct WMTMetal4BindingCounts bindings
+    struct WMTMetal4BindingLayout bindings
 );
 // a compute-class `samples` that starts where the previous pass's end was sampled gets that sample as its start
 WINEMETAL_API obj_handle_t MTL4CommandBuffer_encoder(

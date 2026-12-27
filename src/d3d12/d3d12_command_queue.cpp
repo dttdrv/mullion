@@ -1324,7 +1324,7 @@ private:
           // the profile's clock is nanoseconds, the queries' the queue's frequency
           for (uint32_t i = 0; i < pass.count; i++) {
             auto time = pass.first == ~0u ? ~uint64_t(0) : clock[i + 1 == pass.count ? pass.last : pass.first + i];
-            line += str::format('\t', time == ~uint64_t(0) ? time : Rescale(time, kGPUTimestampFrequency, timestamp_frequency_));
+            line += str::format('\t', diag::TimestampSamples::Nanoseconds(time, timestamp_frequency_));
           }
           lines += line + '\n';
           if (!pass.event.empty())
@@ -1561,11 +1561,11 @@ private:
   // the global residency set is attached once at queue level (addResidencySet) rather than per command buffer
   WMT::Reference<MetalCommandBuffer>
   NewCommandBuffer(uint64_t seq) {
-    return WMT::Reference<MetalCommandBuffer>(MTL4CommandBuffer_new(
-        queue_, fence_, completion_->event, seq,
+    return queue_.newCommandBuffer(
+        fence_, completion_->event, seq,
         {kCustomBufferArgumentIndex0 + 1, D3D12_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT,
-         D3D12_COMMONSHADER_SAMPLER_SLOT_COUNT}
-    ));
+         D3D12_COMMONSHADER_SAMPLER_SLOT_COUNT, WMTMetal4SharedRaster}
+    );
   }
 
 public:

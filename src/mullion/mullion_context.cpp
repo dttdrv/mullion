@@ -1113,9 +1113,10 @@ ArgumentEncodingContext::$$setEncodingContext(uint64_t seq_id) {
   seq_id_ = seq_id;
 }
 
-template <bool Profile>
+template <bool Profile, typename CommandBuffer>
 QueryReadbacks
-ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId, uint64_t event_seq_id) {
+ArgumentEncodingContext::flushCommands(CommandBuffer cmdbuf, uint64_t seqId, uint64_t event_seq_id) {
+  constexpr bool metal4 = std::is_same_v<CommandBuffer, WMT::Metal4CommandBuffer>;
   assert(!encoder_current);
   resview_ = {{}};
 
@@ -1169,7 +1170,7 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
   visibility_result_offsets_.clear();
   pixel_segments_.clear();
 
-  readbacks.timestamp = timestamp_state_.flush(cmdbuf, queue_.timestamp_samples);
+  readbacks.timestamp = timestamp_state_.flush(metal4 ? queue_.metal4Frequency() : 0, queue_.timestamp_samples);
 
   auto sampled_blit = [&](WMTSampleBufferAttachmentInfo &sample) {
     // an empty blit gets no sample, and shaders can read the dummy buffer concurrently
@@ -1188,6 +1189,26 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
   WMTSampleBufferAttachmentInfo timestamp_sample{};
   std::optional<EncoderId> stamped_pass;
   diag::DebugGroups groups;
+  // events are operations of a Metal 4 queue, between its command buffers: what the chunk encoded before one is
+  // committed first
+  unsigned committed_encoder_count = 0;
+  auto carry_barrier = [&] {
+    if constexpr (metal4)
+      if (std::exchange(barrier_carried_, false))
+        cmdbuf.orderAliases();
+  };
+  carry_barrier();
+  auto split = [&] {
+    if constexpr (metal4) {
+      if (committed_encoder_count == metal_encoder_count)
+        return;
+      if (diag::events)
+        groups.Enter(cmdbuf, {});
+      cmdbuf = queue_.SplitMetal4(seqId);
+      carry_barrier();
+      committed_encoder_count = metal_encoder_count;
+    }
+  };
   while (encoder_index) {
     auto current = encoders[encoder_count - encoder_index];
     if (diag::events)
@@ -1476,10 +1497,10 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
     case EncoderType::Present: {
       auto data = static_cast<PresentData *>(current);
       data->state.layer_props.display_sync_enabled = data->after > 0;
-      auto wait = [&](WMT::RenderCommandEncoder encoder) {
+      auto wait = [&](auto encoder) {
         data->fence_wait.forEach([&](auto id) { encoder.waitForFence(fence_pool_[id], WMTRenderStageFragment); });
       };
-      auto update = [&](WMT::RenderCommandEncoder encoder) {
+      auto update = [&](auto encoder) {
         data->fence_update.forEach([&](auto id) { encoder.updateFence(fence_pool_[id], WMTRenderStageFragment); });
       };
       if (auto &async = data->async_presenter) {
@@ -1489,7 +1510,12 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
             data->presenter->encodeCommandsToTarget(
                 cmdbuf, data->backbuffer, data->state, wait, update, seqId, &metal_encoder_count, slot->texture
             );
-            cmdbuf.encodeSignalEvent(async->readyEvent(), slot->ready_serial);
+            if constexpr (metal4) {
+              split();
+              queue_.metal4Queue().signalEvent(async->readyEvent(), slot->ready_serial);
+            } else {
+              cmdbuf.encodeSignalEvent(async->readyEvent(), slot->ready_serial);
+            }
             async->publishSlot(*slot);
             data->~PresentData();
             break;
@@ -1612,13 +1638,25 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
     }
     case EncoderType::SignalEvent: {
       auto data = static_cast<SignalEventData *>(current);
-      cmdbuf.encodeSignalEvent(data->event, data->value);
+      split();
+      if constexpr (metal4) {
+        queue_.metal4Queue().signalEvent(data->event, data->value);
+        readbacks.events.push_back(std::move(data->event));
+      } else {
+        cmdbuf.encodeSignalEvent(data->event, data->value);
+      }
       data->~SignalEventData();
       break;
     }
     case EncoderType::WaitForEvent: {
       auto data = static_cast<WaitForEventData *>(current);
-      cmdbuf.encodeWaitForEvent(data->event, data->value);
+      split();
+      if constexpr (metal4) {
+        queue_.metal4Queue().waitForEvent(data->event, data->value);
+        readbacks.events.push_back(std::move(data->event));
+      } else {
+        cmdbuf.encodeWaitForEvent(data->event, data->value);
+      }
       data->~WaitForEventData();
       break;
     }
@@ -1677,7 +1715,8 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
   discard_last_ = nullptr;
   encoder_count_ = 0;
 
-  cmdbuf.encodeSignalEvent(queue_.event, event_seq_id);
+  if constexpr (!metal4)
+    cmdbuf.encodeSignalEvent(queue_.event, event_seq_id);
 
   for (size_t i = cpu_buffer_chunks_.size() - 1; i > current_buffer_chunk_; i--) {
     if (++cpu_buffer_chunks_[i].underused_times > kEncodingContextCPUHeapLifetime) {
@@ -1690,6 +1729,8 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
 
 template QueryReadbacks ArgumentEncodingContext::flushCommands<false>(WMT::CommandBuffer, uint64_t, uint64_t);
 template QueryReadbacks ArgumentEncodingContext::flushCommands<true>(WMT::CommandBuffer, uint64_t, uint64_t);
+template QueryReadbacks ArgumentEncodingContext::flushCommands<false>(WMT::Metal4CommandBuffer, uint64_t, uint64_t);
+template QueryReadbacks ArgumentEncodingContext::flushCommands<true>(WMT::Metal4CommandBuffer, uint64_t, uint64_t);
 
 namespace {
 

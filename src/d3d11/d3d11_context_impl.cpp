@@ -6862,7 +6862,9 @@ public:
           found = idle.base() - 1;
         }
       }
-      Rc<TemporalScaler::Preparation> made = new TemporalScaler::Preparation(device, inputs.describe(*support_), false);
+      Rc<TemporalScaler::Preparation> made = new TemporalScaler::Preparation(
+          device, inputs.describe(*support_), ctx_->ctx_state.cmd_queue.usesMetal4()
+      );
       if (found == cache.end())
         found = cache.emplace(found);
       *found = {inputs, pass_width, pass_height, std::move(made), std::move(mv_downscaled)};

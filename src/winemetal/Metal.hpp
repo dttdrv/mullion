@@ -1188,9 +1188,13 @@ public:
   }
 };
 
-// maps tiles of placement sparse resources to tiles of placement heaps (Metal 4)
 class MTL4CommandQueue : public Object {
 public:
+  Reference<Metal4CommandBuffer>
+  newCommandBuffer(Fence fence, SharedEvent event, uint64_t value, WMTMetal4BindingLayout bindings) {
+    return Reference<Metal4CommandBuffer>(MTL4CommandBuffer_new(handle, fence.handle, event.handle, value, bindings));
+  }
+
   template <typename Operations>
   void
   updateMappings(Object resource, bool texture, Object heap, const Operations &operations) {

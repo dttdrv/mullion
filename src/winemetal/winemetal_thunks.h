@@ -647,8 +647,7 @@ struct unixcall_wmtflight_write {
 struct unixcall_metal4_new {
   obj_handle_t queue, fence, event;
   uint64_t value;
-  struct WMTMetal4BindingCounts bindings;
-  uint32_t padding;
+  struct WMTMetal4BindingLayout bindings;
   obj_handle_t ret;
 };
 struct unixcall_metal4_encoder {
