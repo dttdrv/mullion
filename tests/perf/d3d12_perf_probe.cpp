@@ -9,9 +9,10 @@
 // (frame latency waitable, maximum latency 2), three frames in flight. Only the present scene
 // presents: presentation is paced by the window server (an unfocused window is composited at the
 // display's refresh rate), which would hide every other cost. Prints, for the frames after the
-// warm-up: cpu (time between frames), work (CPU time from the frame's start through its
-// submission), and gpu (submit-to-completion time of serialized frames run afterwards): mean,
-// median, 95th percentile and max; the first frame's CPU time, any scene-specific values
+// warm-up: cpu (time between frames), work (frame start through submission, including the
+// previous use of the slot), api (recording through submission after that wait), gputs (GPU
+// timestamps of the main list), and gpu (submit-to-completion of serialized frames run afterwards): mean,
+// median, 95th percentile and max, the first frame including scene init, any scene-specific values
 // ("extra name=value"), then D3D12_PERF_PROBE_OK SCENE.
 // Shaders are DXBC (d3dcompiler_47), as most D3D12 games ship theirs, except the [dxil] scenes'; the salt
 // makes compiles cold.
@@ -28,6 +29,7 @@
 #include <string>
 #include <vector>
 #include <algorithm>
+#include <charconv>
 #include <functional>
 #include <thread>
 #include <mutex>
@@ -38,6 +40,13 @@
 static const UINT W = 1920, H = 1080, FRAMES_IN_FLIGHT = 3, HEAP_SIZE = 16384;
 static const DXGI_FORMAT BACKBUFFER_FORMAT = DXGI_FORMAT_R8G8B8A8_UNORM;
 static const DXGI_FORMAT HDR_FORMAT = DXGI_FORMAT_R16G16B16A16_FLOAT;
+
+static bool count(const char *arg, UINT &value)
+{
+    auto end = arg + strlen(arg);
+    auto result = std::from_chars(arg, end, value);
+    return result.ec == std::errc{} && result.ptr == end;
+}
 
 static double qpc_ms()
 {
@@ -79,7 +88,7 @@ struct Probe
     UINT frame_index = 0;
 };
 static Probe p;
-static UINT g_frames_total;   // warm-up + timed frames of this run (scenes that pre-build per-frame variants)
+static UINT g_frames_total;   // warm-up, timed and serialized frames for scenes that pre-build per-frame variants
 
 static D3D12_CPU_DESCRIPTOR_HANDLE rtv(UINT i) { auto h = p.rtv_heap->GetCPUDescriptorHandleForHeapStart(); h.ptr += (SIZE_T)i * p.rtv_size; return h; }
 static D3D12_CPU_DESCRIPTOR_HANDLE dsv(UINT i = 0) { auto h = p.dsv_heap->GetCPUDescriptorHandleForHeapStart(); h.ptr += (SIZE_T)i * p.device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_DSV); return h; }
@@ -139,6 +148,29 @@ static D3D12_GPU_VIRTUAL_ADDRESS upload_alloc(UINT64 size, void **cpu)
     return va;
 }
 
+static void write_constants(void *cpu, UINT draw)
+{
+    // vs_quad and ps_flat read two float4s here. after wrap these slots still contain texture bytes.
+    const float values[8] = { 0, 0, 0, 0, (float)draw };
+    memcpy(cpu, values, sizeof(values));
+}
+
+static D3D12_GPU_VIRTUAL_ADDRESS upload_constants(UINT draw = 0)
+{
+    void *cpu;
+    auto cb = upload_alloc(D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT, &cpu);
+    write_constants(cpu, draw);
+    return cb;
+}
+
+static void texture_copies()
+{
+    // a table of eight starting at any of the next 1000 slots, including the last
+    constexpr UINT n = std::size(p.textures);
+    for (UINT i = n; i < n + 1000 + n - 1; ++i)
+        p.device->CreateShaderResourceView(p.textures[i % n], nullptr, srv_cpu(i));
+}
+
 static void barrier(ID3D12GraphicsCommandList *l, ID3D12Resource *r, D3D12_RESOURCE_STATES before, D3D12_RESOURCE_STATES after)
 {
     D3D12_RESOURCE_BARRIER b = {};
@@ -155,7 +187,8 @@ static void wait_fence(UINT64 value)
     if (p.fence->GetCompletedValue() >= value)
         return;
     CHECK(p.fence->SetEventOnCompletion(value, p.event));
-    WaitForSingleObject(p.event, INFINITE);
+    if (WaitForSingleObject(p.event, INFINITE) != WAIT_OBJECT_0)
+        CHECK(HRESULT_FROM_WIN32(GetLastError()));
 }
 
 static UINT64 signal_queue()
@@ -596,13 +629,6 @@ static void setup()
     for (UINT i = 0; i < FRAMES_IN_FLIGHT; i++)
         p.device->CreateRenderTargetView(p.backbuffers[i], nullptr, rtv(i));
 
-    D3D12_QUERY_HEAP_DESC qh = {};
-    qh.Type = D3D12_QUERY_HEAP_TYPE_TIMESTAMP;
-    qh.Count = 2 * FRAMES_IN_FLIGHT;
-    CHECK(p.device->CreateQueryHeap(&qh, IID_PPV_ARGS(&p.timestamps)));
-    p.timestamp_readback = create_buffer(16 * FRAMES_IN_FLIGHT, D3D12_HEAP_TYPE_READBACK);
-    CHECK(p.queue->GetTimestampFrequency(&p.timestamp_frequency));
-
     // Graphics root signature: root constants b0, root CBV b1, SRV table t0-t7, static sampler s0.
     D3D12_DESCRIPTOR_RANGE range = { D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 8, 0, 0, 0 };
     D3D12_ROOT_PARAMETER rp[3] = {};
@@ -700,6 +726,7 @@ struct Scene
     bool present = false;   // Only the present scenes pace by the swap chain; the rest run offscreen.
     UINT sync_interval = 0;
     bool dxil = false;      // Needs SM 6 shaders: the runner fills the DXIL cache with the aarch64 probe first.
+    std::function<void()> check;
 };
 
 static void set_quad_state(ID3D12GraphicsCommandList *l, ID3D12PipelineState *pso)
@@ -707,10 +734,7 @@ static void set_quad_state(ID3D12GraphicsCommandList *l, ID3D12PipelineState *ps
     l->SetGraphicsRootSignature(p.root_signature);
     l->SetPipelineState(pso);
     l->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-    void *cpu;
-    D3D12_GPU_VIRTUAL_ADDRESS cb = upload_alloc(256, &cpu);
-    memset(cpu, 0, 256);
-    l->SetGraphicsRootConstantBufferView(1, cb);
+    l->SetGraphicsRootConstantBufferView(1, upload_constants());
     l->SetGraphicsRootDescriptorTable(2, srv_gpu(0));
 }
 
@@ -737,6 +761,81 @@ static void submit_and_wait(ID3D12GraphicsCommandList *l)
     wait_fence(signal_queue());
 }
 
+enum class Grid { Flat, Textured, AlternatingBlend };
+
+// sample each visible cell of small_quad after the timed work. overlapping draws share one cell.
+static void check_grid(Grid grid, UINT draws, UINT threads = 1)
+{
+    bool flat = grid == Grid::Flat;
+    if (!flat && getenv("PROBE_TINY_SCISSOR"))
+    {
+        printf("extra checked_pixels=0\n");
+        return;
+    }
+    auto target = flat ? p.backbuffers[p.frame_index] : p.hdr_targets[0];
+    auto state = flat ? D3D12_RESOURCE_STATE_PRESENT : D3D12_RESOURCE_STATE_RENDER_TARGET;
+    auto desc = target->GetDesc();
+    D3D12_TEXTURE_COPY_LOCATION dst = { nullptr, D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT };
+    UINT64 bytes;
+    p.device->GetCopyableFootprints(&desc, 0, 1, 0, &dst.PlacedFootprint, nullptr, nullptr, &bytes);
+    dst.pResource = create_buffer(bytes, D3D12_HEAP_TYPE_READBACK);
+    uint8_t *pixels;
+    D3D12_RANGE none = {};
+    CHECK(dst.pResource->Map(0, &none, (void **)&pixels));
+    memset(pixels, 0, bytes);
+    dst.pResource->Unmap(0, nullptr);
+    D3D12_TEXTURE_COPY_LOCATION src = { target, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX };
+    auto allocator = p.allocators[p.frame_index];
+    CHECK(allocator->Reset());
+    CHECK(p.list->Reset(allocator, nullptr));
+    barrier(p.list, target, state, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    p.list->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+    barrier(p.list, target, D3D12_RESOURCE_STATE_COPY_SOURCE, state);
+    submit_and_wait(p.list);
+
+    bool covered[64 * 64] = {};
+    for (UINT t = 0; t < threads; ++t)
+        for (UINT i = 0; i < draws; ++i)
+            covered[(t * 1000 + i) % std::size(covered)] = true;
+    CHECK(dst.pResource->Map(0, nullptr, (void **)&pixels));
+    UINT checked = 0, wrong = 0;
+    for (UINT i = 0; i < std::size(covered); ++i)
+    {
+        if (!covered[i]) continue;
+        ++checked;
+        UINT x = W * (i % 64) / 64;
+        double center = H * (1.0 - (i / 64) / 64.0);
+        UINT y = std::min((UINT)center, H - 1);
+        auto pixel = pixels + y * dst.PlacedFootprint.Footprint.RowPitch + (flat ? 4 : 8) * x;
+        // ps_flat writes interpolated UVs in green and blue. allow one UNORM step for rasterization and rounding.
+        double g = 255 * (0.5 + 0.5 / (0.01 * W));
+        double b = 255 * (0.5 + (center - y - 0.5) / (0.01 * H));
+        // ps_tex averages eight opaque samples. ps_ui writes 0.5 alpha to alternating groups of six.
+        uint16_t alpha = grid == Grid::AlternatingBlend && i / 6 % 2 ? 0x3800 : 0x3c00;
+        bool ok = flat ? fabs(pixel[1] - g) <= 1 && fabs(pixel[2] - b) <= 1 && pixel[3] == 255
+                       : ((const uint16_t *)pixel)[3] == alpha;
+        if (!ok)
+        {
+            if (!wrong)
+            {
+                if (flat)
+                    printf("wrong: grid %u,%u GBA %u %u %u, expected %.2f %.2f 255\n", x, y, pixel[1], pixel[2], pixel[3], g, b);
+                else
+                    printf("wrong: grid %u,%u alpha %04x, expected %04x\n", x, y, ((const uint16_t *)pixel)[3], alpha);
+            }
+            ++wrong;
+        }
+    }
+    dst.pResource->Unmap(0, &none);
+    dst.pResource->Release();
+    printf("extra checked_pixels=%u\n", checked);
+    if (wrong)
+    {
+        printf("failed: %u wrong of %u draw grid pixels\n", wrong, checked);
+        exit(3);
+    }
+}
+
 static std::vector<Scene> base_scenes()
 {
     static ID3D12PipelineState *flat, *heavy, *texd, *input, *flat_depth, *flat_hdr, *flat_msaa, *compute, *psos[16];
@@ -751,6 +850,7 @@ static std::vector<Scene> base_scenes()
     static ID3D12Resource *indirect_args;
 
     auto base = [] { flat = create_pso({}); };
+    constexpr UINT quad_draws = 5000;
     // one pipeline statistics query around all of a frame's draws, resolved per frame; without it, the same draws
     auto statistics_scene = [](const char *name, const char *desc, UINT draws, bool counted) {
         return Scene{ name, desc, [counted] {
@@ -777,25 +877,23 @@ static std::vector<Scene> base_scenes()
         { "draws", "5000 draws, root constants per draw", base, [](UINT f) {
             set_quad_state(p.list, flat);
             double t = qpc_ms();
-            for (UINT i = 0; i < 5000; i++) small_quad(p.list, i, f * 0.01f);
-            extras.add("record_us_per_draw", (qpc_ms() - t) * 1000.0 / 5000);
-        } },
+            for (UINT i = 0; i < quad_draws; i++) small_quad(p.list, i, f * 0.01f);
+            extras.add("record_us_per_draw", (qpc_ms() - t) * 1000.0 / quad_draws);
+        }, false, 0, false, [] { check_grid(Grid::Flat, quad_draws); } },
         { "draws_rootcbv", "5000 draws, a fresh root CBV per draw (Unity's pattern)", base, [](UINT f) {
             set_quad_state(p.list, flat);
             double t = qpc_ms();
-            for (UINT i = 0; i < 5000; i++)
+            for (UINT i = 0; i < quad_draws; i++)
             {
-                void *cpu;
-                D3D12_GPU_VIRTUAL_ADDRESS cb = upload_alloc(64, &cpu);
-                ((float *)cpu)[4] = (float)i;
+                auto cb = upload_constants(i);
                 p.list->SetGraphicsRootConstantBufferView(1, cb);
                 small_quad(p.list, i, f * 0.01f);
             }
-            extras.add("record_us_per_draw", (qpc_ms() - t) * 1000.0 / 5000);
-        } },
+            extras.add("record_us_per_draw", (qpc_ms() - t) * 1000.0 / quad_draws);
+        }, false, 0, false, [] { check_grid(Grid::Flat, quad_draws); } },
         { "draws_tables", "5000 draws, descriptor table switch per draw", [] {
             flat = create_pso({});
-            for (UINT i = 8; i < 8 + 1024; i++) p.device->CreateShaderResourceView(p.textures[i % 8], nullptr, srv_cpu(i));
+            texture_copies();
         }, [](UINT f) {
             set_quad_state(p.list, flat);
             double t = qpc_ms();
@@ -894,8 +992,7 @@ static std::vector<Scene> base_scenes()
             desc.SampleDesc.Count = 1;
             desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
             static ID3D12Resource *reserved;
-            if (FAILED(p.device->CreateReservedResource(&desc, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&reserved))))
-                fprintf(stderr, "alias_barriers: no reserved buffer\n");
+            CHECK(p.device->CreateReservedResource(&desc, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&reserved)));
         }, [](UINT f) {
             set_quad_state(p.list, flat);
             for (UINT i = 0; i < 300; i++)
@@ -1334,7 +1431,6 @@ static std::vector<Scene> more_scenes()
     static ID3D12CommandSignature *draw_sig;
 
     auto hdr_srvs = [] { for (int i = 0; i < 3; i++) p.device->CreateShaderResourceView(p.hdr_targets[i], nullptr, srv_cpu(SRV_HDR + i)); };
-    auto texture_copies = [] { for (UINT i = 8; i < 8 + 1000; i++) p.device->CreateShaderResourceView(p.textures[i % 8], nullptr, srv_cpu(i)); };
     auto make_image = [] {
         image = create_texture(W, H, HDR_FORMAT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         p.device->CreateUnorderedAccessView(image, nullptr, nullptr, srv_cpu(UAV_IMAGE));
@@ -1457,7 +1553,7 @@ static std::vector<Scene> more_scenes()
 
     return {
         { "unity_frame", "a Unity-shaped frame: 400-draw shadow map, 800 opaque draws with a root CBV each, 4 post passes, "
-                         "3 compute passes with UAV barriers, composite and 300 UI quads", [make_shadow, hdr_srvs, make_image, make_cimg, texture_copies] {
+                         "3 compute passes with UAV barriers, composite and 300 UI quads", [make_shadow, hdr_srvs, make_image, make_cimg] {
             make_shadow(); hdr_srvs(); make_image(); make_cimg(); texture_copies();
             PsoDesc d; d.rt = HDR_FORMAT; d.depth = true; d.ps = "ps_tex"; opaque = create_pso(d);
             d = {}; d.rt = HDR_FORMAT; d.ps = "ps_post"; post = create_pso(d);
@@ -1478,9 +1574,7 @@ static std::vector<Scene> more_scenes()
             set_quad_state(l, opaque);
             for (UINT i = 0; i < 800; i++)
             {
-                void *cpu;
-                D3D12_GPU_VIRTUAL_ADDRESS cb = upload_alloc(256, &cpu);
-                ((float *)cpu)[4] = (float)i;
+                auto cb = upload_constants(i);
                 l->SetGraphicsRootConstantBufferView(1, cb);
                 if (i % 16 == 0) l->SetGraphicsRootDescriptorTable(2, srv_gpu(8 + (i / 16) * 8 % 992));
                 small_quad(l, i, f * 0.01f);
@@ -1610,7 +1704,7 @@ static std::vector<Scene> more_scenes()
             }
             back_to_backbuffer(p.list);
         } },
-        { "bindless", "2000 draws indexing a 1000-texture unbounded table per draw (SM 5.1 dynamic indexing)", [texture_copies] {
+        { "bindless", "2000 draws indexing a 1000-texture unbounded table per draw (SM 5.1 dynamic indexing)", [] {
             texture_copies();
             D3D12_DESCRIPTOR_RANGE range = { D3D12_DESCRIPTOR_RANGE_TYPE_SRV, UINT_MAX, 0, 1, 0 };
             D3D12_ROOT_PARAMETER rp[2] = {};
@@ -1664,8 +1758,7 @@ static std::vector<Scene> more_scenes()
             }
         }, [](UINT f) {
             p.list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-            void *cpu;
-            D3D12_GPU_VIRTUAL_ADDRESS cb = upload_alloc(256, &cpu);
+            auto cb = upload_constants();
             double t = qpc_ms();
             for (UINT i = 0; i < 3000; i++)
             {
@@ -1699,7 +1792,7 @@ static std::vector<Scene> more_scenes()
             p.list->SetDescriptorHeaps(1, heaps);
             extras.add("record_us_per_draw", (qpc_ms() - t) * 1000.0 / 2000);
         } },
-        { "ui_quads", "4000 small blended, textured quads, a texture change every 8", [texture_copies] {
+        { "ui_quads", "4000 small blended, textured quads, a texture change every 8", [] {
             texture_copies();
             PsoDesc d; d.ps = "ps_ui"; d.blend = true; ui = create_pso(d);
         }, [](UINT f) {
@@ -1869,10 +1962,11 @@ static ID3D12RootSignature *srv_uav_root_signature()
     return serialize_root_signature(rsd);
 }
 
-static void unsupported(const char *what)
+[[noreturn]] static void unsupported(const char *what)
 {
     printf("extra unsupported=1\n");
     printf("unsupported: %s\n", what);
+    exit(77);
 }
 
 // A scene of ray-traced geometry: a BLAS of a 32x32 grid of triangles (2048), TLAS of N instances.
@@ -2141,7 +2235,7 @@ cbuffer C : register(b0) { uint4 rc; };
 )";
 
     auto rt_init = [](UINT grid, UINT instances) {
-        if (!raytracing_supported()) return false;
+        if (!raytracing_supported()) unsupported("raytracing 1.1");
         make_rt_geometry(rt, grid, instances);
         rt_out = create_buffer(1920 * 1080 * 4, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         rt_rs = srv_uav_root_signature();
@@ -2152,7 +2246,6 @@ cbuffer C : register(b0) { uint4 rc; };
             build_tlas(l4, rt);
             l4->Release();
         });
-        return true;
     };
     auto list4 = [] { ID3D12GraphicsCommandList4 *l4 = nullptr; CHECK(p.list->QueryInterface(IID_PPV_ARGS(&l4))); return l4; };
     auto math = [](const char *type, const char *type3) {
@@ -2269,7 +2362,7 @@ float4 ps_math(V i) : SV_Target
                               ps = shader_code(mesh_hlsl, "ps_main", "ps_6_5");
             D3D12_FEATURE_DATA_D3D12_OPTIONS7 o7 = {};
             p.device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS7, &o7, sizeof(o7));
-            if (o7.MeshShaderTier < D3D12_MESH_SHADER_TIER_1) { unsupported("mesh shaders"); return; }
+            if (o7.MeshShaderTier < D3D12_MESH_SHADER_TIER_1) unsupported("mesh shaders");
             D3D12_ROOT_SIGNATURE_DESC rsd = {};
             mesh_rs = serialize_root_signature(rsd);
             D3D12_RASTERIZER_DESC rast = {};
@@ -2308,7 +2401,6 @@ float4 ps_math(V i) : SV_Target
             CHECK(dev2->CreatePipelineState(&sd, IID_PPV_ARGS(&mesh_pso)));
             dev2->Release();
         }, [](UINT) {
-            if (!mesh_pso) return;
             ID3D12GraphicsCommandList6 *l6 = nullptr;
             CHECK(p.list->QueryInterface(IID_PPV_ARGS(&l6)));
             l6->SetGraphicsRootSignature(mesh_rs);
@@ -2317,26 +2409,23 @@ float4 ps_math(V i) : SV_Target
             l6->Release();
         }, false, 0, true },
         { "rt_blas_build", "a 32768-triangle bottom-level acceleration structure rebuilt every frame", [rt_init] {
-            if (!rt_init(128, 1)) unsupported("raytracing 1.1");
+            rt_init(128, 1);
         }, [list4](UINT) {
-            if (!rt.blas) return;
             auto *l4 = list4();
             build_blas(l4, rt);
             l4->Release();
         } },
         { "rt_tlas_build", "a top-level acceleration structure of 4096 instances rebuilt every frame", [rt_init] {
-            if (!rt_init(16, 4096)) unsupported("raytracing 1.1");
+            rt_init(16, 4096);
         }, [list4](UINT) {
-            if (!rt.tlas) return;
             auto *l4 = list4();
             build_tlas(l4, rt);
             l4->Release();
         } },
         { "rt_query", "inline ray tracing (RayQuery) in compute: one ray per 1080p pixel into 1024 instances of a 2048-triangle mesh", [rt_init] {
-            if (!rt_init(32, 1024)) { unsupported("raytracing 1.1"); return; }
+            rt_init(32, 1024);
             rq_pso = compute_pso_from(rt_rs, shader_code(rq_hlsl, "main", "cs_6_5"));
         }, [](UINT) {
-            if (!rq_pso) return;
             p.list->SetComputeRootSignature(rt_rs);
             p.list->SetPipelineState(rq_pso);
             p.list->SetComputeRootShaderResourceView(0, rt.tlas->GetGPUVirtualAddress());
@@ -2344,7 +2433,7 @@ float4 ps_math(V i) : SV_Target
             p.list->Dispatch(1920 / 8, 1080 / 8, 1);
         }, false, 0, true },
         { "rt_dispatch_rays", "DispatchRays: one ray per 1080p pixel with closest-hit and miss shaders, same scene as rt_query", [rt_init] {
-            if (!rt_init(32, 1024)) { unsupported("raytracing 1.1"); return; }
+            rt_init(32, 1024);
             std::vector<char> lib = shader_code(rays_hlsl, "", "lib_6_3");
             ID3D12Device5 *dev5 = nullptr;
             CHECK(p.device->QueryInterface(IID_PPV_ARGS(&dev5)));
@@ -2379,7 +2468,6 @@ float4 ps_math(V i) : SV_Target
             props->Release();
             dev5->Release();
         }, [list4](UINT) {
-            if (!rt_so) return;
             auto *l4 = list4();
             D3D12_GPU_VIRTUAL_ADDRESS base = table->GetGPUVirtualAddress();
             D3D12_DISPATCH_RAYS_DESC rays = {};
@@ -2399,7 +2487,7 @@ float4 ps_math(V i) : SV_Target
         { "sampler_feedback", "WriteSamplerFeedbackLevel for every 1080p pixel into a MinMip map of a 2048x2048 texture", [] {
             D3D12_FEATURE_DATA_D3D12_OPTIONS7 o7 = {};
             p.device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS7, &o7, sizeof(o7));
-            if (o7.SamplerFeedbackTier < D3D12_SAMPLER_FEEDBACK_TIER_0_9) { unsupported("sampler feedback"); return; }
+            if (o7.SamplerFeedbackTier < D3D12_SAMPLER_FEEDBACK_TIER_0_9) unsupported("sampler feedback");
             ID3D12Device8 *dev8 = nullptr;
             CHECK(p.device->QueryInterface(IID_PPV_ARGS(&dev8)));
             fb_tex = create_texture(2048, 2048, DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_FLAG_NONE,
@@ -2431,7 +2519,6 @@ float4 ps_math(V i) : SV_Target
             fb_pso = compute_pso_from(fb_rs, shader_code(fb_hlsl, "cs_feedback", "cs_6_5"));
             rt_out = create_buffer(256, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         }, [](UINT) {
-            if (!fb_pso) return;
             p.list->SetComputeRootSignature(fb_rs);
             p.list->SetPipelineState(fb_pso);
             p.list->SetComputeRootDescriptorTable(0, srv_gpu(SRV_FB));
@@ -2463,7 +2550,7 @@ float4 ps_math(V i) : SV_Target
             p.list->Dispatch(1920 / 8, 1080 / 8, 1);
         }, false, 0, true },
         { "bindless_sm66", "2000 draws sampling ResourceDescriptorHeap[index] (SM 6.6 directly indexed heap)", [] {
-            for (UINT i = 8; i < 8 + 1000; i++) p.device->CreateShaderResourceView(p.textures[i % 8], nullptr, srv_cpu(i));
+            texture_copies();
             D3D12_ROOT_PARAMETER1 rp = {};
             rp.ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
             rp.Constants = { 0, 0, 8 };
@@ -2707,10 +2794,7 @@ static std::vector<Scene> feature_scenes()
         p.list->SetGraphicsRootSignature(rs ? rs : p.root_signature);
         p.list->SetPipelineState(pso);
         p.list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-        void *cpu;
-        D3D12_GPU_VIRTUAL_ADDRESS cb = upload_alloc(256, &cpu);
-        memset(cpu, 0, 256);
-        p.list->SetGraphicsRootConstantBufferView(1, cb);
+        p.list->SetGraphicsRootConstantBufferView(1, upload_constants());
         p.list->SetGraphicsRootDescriptorTable(2, srv_gpu(0));
     };
 
@@ -2730,21 +2814,21 @@ static std::vector<Scene> feature_scenes()
             D3D12_FEATURE_DATA_D3D12_OPTIONS o = {};
             p.device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS, &o, sizeof(o));
             if (mode && o.ConservativeRasterizationTier < (inner ? D3D12_CONSERVATIVE_RASTERIZATION_TIER_3 : D3D12_CONSERVATIVE_RASTERIZATION_TIER_1))
-            { unsupported("conservative rasterization tier"); return; }
+                unsupported("conservative rasterization tier");
             PsoDesc d;
             if (inner) { d.hlsl = viewid_src.c_str(); d.ps = "ps_inner"; d.vs_target = "vs_6_0"; d.ps_target = "ps_6_0"; }
             d.tweak = [mode](D3D12_GRAPHICS_PIPELINE_STATE_DESC &g) { g.RasterizerState.ConservativeRaster = mode; };
             pso_a = create_pso(d);
         });
     };
-    auto conservative_frame = [bind, quads](UINT f) { if (!pso_a) return; bind(nullptr, pso_a); quads(2000, 0.015f, f); };
+    auto conservative_frame = [bind, quads](UINT f) { bind(nullptr, pso_a); quads(2000, 0.015f, f); };
 
     // Depth bounds (emulated against a depth snapshot) vs the same depth-tested draws without.
     auto bounds_init = [](bool bounds) {
         return std::function<void()>([bounds] {
             D3D12_FEATURE_DATA_D3D12_OPTIONS2 o2 = {};
             p.device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS2, &o2, sizeof(o2));
-            if (bounds && !o2.DepthBoundsTestSupported) { unsupported("depth bounds"); return; }
+            if (bounds && !o2.DepthBoundsTestSupported) unsupported("depth bounds");
             std::vector<char> vs = shader_code(common_hlsl, "vs_quad", "vs_5_0"), ps = shader_code(common_hlsl, "ps_flat", "ps_5_0");
             pso_a = stream_pso(p.root_signature, vs, ps, BACKBUFFER_FORMAT, true, nullptr);
             if (!bounds)
@@ -2755,7 +2839,6 @@ static std::vector<Scene> feature_scenes()
     };
     auto bounds_frame = [bind](bool bounds) {
         return std::function<void(UINT)>([bind, bounds](UINT f) {
-            if (!pso_a) return;
             auto h = rtv(p.frame_index);
             auto d = dsv(0);
             p.list->ClearDepthStencilView(d, D3D12_CLEAR_FLAG_DEPTH, 0.5f, 0, 0, nullptr);
@@ -2777,7 +2860,7 @@ static std::vector<Scene> feature_scenes()
         return std::function<void()>([logic] {
             D3D12_FEATURE_DATA_D3D12_OPTIONS o = {};
             p.device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS, &o, sizeof(o));
-            if (logic && !o.OutputMergerLogicOp) { unsupported("logic ops"); return; }
+            if (logic && !o.OutputMergerLogicOp) unsupported("logic ops");
             target = create_texture(W, H, DXGI_FORMAT_R8G8B8A8_UINT, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_STATE_RENDER_TARGET);
             p.device->CreateRenderTargetView(target, nullptr, rtv(RTV_FEATURE));
             PsoDesc d; d.hlsl = feat_src.c_str(); d.ps = "ps_uint"; d.rt = DXGI_FORMAT_R8G8B8A8_UINT;
@@ -2789,7 +2872,6 @@ static std::vector<Scene> feature_scenes()
         });
     };
     auto logic_frame = [bind, quads](UINT f) {
-        if (!pso_a) return;
         auto h = rtv(RTV_FEATURE);
         p.list->OMSetRenderTargets(1, &h, FALSE, nullptr);
         bind(nullptr, pso_a);
@@ -2907,7 +2989,7 @@ static std::vector<Scene> feature_scenes()
         return std::function<void()>([three_d] {
             D3D12_FEATURE_DATA_D3D12_OPTIONS o = {};
             p.device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS, &o, sizeof(o));
-            if (o.TiledResourcesTier < (three_d ? D3D12_TILED_RESOURCES_TIER_3 : D3D12_TILED_RESOURCES_TIER_1)) { unsupported("tiled resources tier"); return; }
+            if (o.TiledResourcesTier < (three_d ? D3D12_TILED_RESOURCES_TIER_3 : D3D12_TILED_RESOURCES_TIER_1)) unsupported("tiled resources tier");
             D3D12_RESOURCE_DESC rd = {};
             rd.Dimension = three_d ? D3D12_RESOURCE_DIMENSION_TEXTURE3D : D3D12_RESOURCE_DIMENSION_TEXTURE2D;
             rd.Width = three_d ? 256 : 4096;
@@ -2971,7 +3053,6 @@ static std::vector<Scene> feature_scenes()
         });
     };
     auto tiled_sample_frame = [bind](UINT f) {
-        if (!pso_a) return;
         bind(nullptr, pso_a);
         p.list->SetGraphicsRootDescriptorTable(2, srv_gpu(SRV_TILED));
         for (UINT i = 0; i < 20; i++) fullscreen(p.list, f * 0.01f);
@@ -2987,13 +3068,12 @@ static std::vector<Scene> feature_scenes()
         { "vrs_tier2", "20 full-screen heavy quads at a 2x2 shading rate with a shading-rate image (compare fill)", [] {
             D3D12_FEATURE_DATA_D3D12_OPTIONS6 o6 = {};
             p.device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS6, &o6, sizeof(o6));
-            if (o6.VariableShadingRateTier < D3D12_VARIABLE_SHADING_RATE_TIER_2) { unsupported("VRS tier 2"); return; }
+            if (o6.VariableShadingRateTier < D3D12_VARIABLE_SHADING_RATE_TIER_2) unsupported("VRS tier 2");
             PsoDesc d; d.ps = "ps_heavy"; pso_a = create_pso(d);
             UINT tile = o6.ShadingRateImageTileSize;
             aux = create_texture((W + tile - 1) / tile, (H + tile - 1) / tile, DXGI_FORMAT_R8_UINT, D3D12_RESOURCE_FLAG_NONE,
                                  D3D12_RESOURCE_STATE_SHADING_RATE_SOURCE);
         }, [bind](UINT f) {
-            if (!pso_a) return;
             ID3D12GraphicsCommandList5 *l5 = nullptr;
             CHECK(p.list->QueryInterface(IID_PPV_ARGS(&l5)));
             D3D12_SHADING_RATE_COMBINER comb[2] = { D3D12_SHADING_RATE_COMBINER_MAX, D3D12_SHADING_RATE_COMBINER_MAX };
@@ -3030,7 +3110,7 @@ static std::vector<Scene> feature_scenes()
             std::vector<char> vs = shader_code(viewid_src, "vs_view", "vs_6_1"), ps = shader_code(viewid_src, "ps_flat", "ps_6_1");
             D3D12_FEATURE_DATA_D3D12_OPTIONS3 o3 = {};
             p.device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS3, &o3, sizeof(o3));
-            if (o3.ViewInstancingTier < D3D12_VIEW_INSTANCING_TIER_1) { unsupported("view instancing"); return; }
+            if (o3.ViewInstancingTier < D3D12_VIEW_INSTANCING_TIER_1) unsupported("view instancing");
             D3D12_HEAP_PROPERTIES hp = { D3D12_HEAP_TYPE_DEFAULT };
             D3D12_RESOURCE_DESC rd = {};
             rd.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
@@ -3048,7 +3128,6 @@ static std::vector<Scene> feature_scenes()
             D3D12_VIEW_INSTANCING_DESC vid = { 2, loc, D3D12_VIEW_INSTANCING_FLAG_NONE };
             pso_a = stream_pso(p.root_signature, vs, ps, BACKBUFFER_FORMAT, false, &vid);
         }, [bind, quads](UINT f) {
-            if (!pso_a) return;
             auto h = rtv(RTV_FEATURE);
             p.list->OMSetRenderTargets(1, &h, FALSE, nullptr);
             ID3D12GraphicsCommandList1 *l1 = nullptr;
@@ -3132,7 +3211,6 @@ static std::vector<Scene> feature_scenes()
         { "robust_oob", "1M loads, half of them out of bounds, from structured and typed views (robust access)", buffers_init(false), buffers_frame("cs_robust", 2) },
         { "null_descriptors", "the same reading through a null typed descriptor", buffers_init(true), buffers_frame("cs_robust", 2) },
         { "tiled_update", "UpdateTileMappings of 256 tiles per frame on a 4096x4096 reserved texture (streaming)", tiled_init(false), [](UINT f) {
-            if (!reserved) return;
             std::vector<D3D12_TILED_RESOURCE_COORDINATE> coords(256);
             std::vector<D3D12_TILE_REGION_SIZE> sizes(256, { 1, FALSE, 0, 0, 0 });
             std::vector<UINT> starts(256), counts(256, 1);
@@ -3231,6 +3309,7 @@ static std::vector<Scene> engine_scenes()
     static ID3D12QueryHeap *occlusion;
     static std::vector<char> library_blob;
     static std::string eng_src;
+    constexpr UINT cbv_draws = 3000;
     enum { RTV_MRT = FRAMES_IN_FLIGHT + 10, SRV_MRT = 12000, SRV_CUBE3D = 12010, UAV_ENGINE = 12020, CPU_UAV = 15200 };
     eng_src = std::string(common_hlsl) + engine_hlsl_tail;
 
@@ -3269,7 +3348,8 @@ static std::vector<Scene> engine_scenes()
         if (other_fence->GetCompletedValue() + FRAMES_IN_FLIGHT < other_value)
         {
             CHECK(other_fence->SetEventOnCompletion(other_value - FRAMES_IN_FLIGHT, p.event));
-            WaitForSingleObject(p.event, INFINITE);
+            if (WaitForSingleObject(p.event, INFINITE) != WAIT_OBJECT_0)
+                CHECK(HRESULT_FROM_WIN32(GetLastError()));
         }
         CHECK(a->Reset());
         CHECK(other_list->Reset(a, nullptr));
@@ -3500,7 +3580,9 @@ static std::vector<Scene> engine_scenes()
             ID3D12Device1 *dev1 = nullptr;
             CHECK(p.device->QueryInterface(IID_PPV_ARGS(&dev1)));
             ID3D12PipelineLibrary *lib = nullptr;
-            if (FAILED(dev1->CreatePipelineLibrary(nullptr, 0, IID_PPV_ARGS(&lib)))) { unsupported("pipeline libraries"); dev1->Release(); return; }
+            HRESULT hr = dev1->CreatePipelineLibrary(nullptr, 0, IID_PPV_ARGS(&lib));
+            if (hr == DXGI_ERROR_UNSUPPORTED) unsupported("pipeline libraries");
+            CHECK(hr);
             for (int i = 0; i < 20; i++)
             {
                 PsoDesc d; d.ps = (i & 1) ? "ps_heavy" : "ps_tex"; d.salt = 500 + i;
@@ -3514,7 +3596,6 @@ static std::vector<Scene> engine_scenes()
             lib->Release();
             dev1->Release();
         }, [](UINT) {
-            if (library_blob.empty()) return;
             ID3D12Device1 *dev1 = nullptr;
             CHECK(p.device->QueryInterface(IID_PPV_ARGS(&dev1)));
             double t = qpc_ms();
@@ -3571,23 +3652,20 @@ static std::vector<Scene> engine_scenes()
             p.list->SetPipelineState(pso_a);
             p.list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
             p.list->SetGraphicsRootDescriptorTable(2, srv_gpu(0));
-            constexpr UINT draws = 3000;
-            constexpr UINT ring = HEAP_SIZE - FRAMES_IN_FLIGHT * draws;
-            static_assert(FRAMES_IN_FLIGHT * draws + std::size(p.textures) <= HEAP_SIZE);
-            UINT base = ring + p.frame_index * draws;
+            constexpr UINT ring = HEAP_SIZE - FRAMES_IN_FLIGHT * cbv_draws;
+            static_assert(FRAMES_IN_FLIGHT * cbv_draws + std::size(p.textures) <= HEAP_SIZE);
+            UINT base = ring + p.frame_index * cbv_draws;
             double t = qpc_ms();
-            for (UINT i = 0; i < draws; i++)
+            for (UINT i = 0; i < cbv_draws; i++)
             {
-                void *cpu;
-                D3D12_GPU_VIRTUAL_ADDRESS cb = upload_alloc(256, &cpu);
-                ((float *)cpu)[4] = (float)i;
+                auto cb = upload_constants(i);
                 D3D12_CONSTANT_BUFFER_VIEW_DESC cv = { cb, 256 };
                 p.device->CreateConstantBufferView(&cv, srv_cpu(base + i));
                 p.list->SetGraphicsRootDescriptorTable(1, srv_gpu(base + i));
                 small_quad(p.list, i, f * 0.01f);
             }
-            extras.add("record_us_per_draw", (qpc_ms() - t) * 1000.0 / draws);
-        } },
+            extras.add("record_us_per_draw", (qpc_ms() - t) * 1000.0 / cbv_draws);
+        }, false, 0, false, [] { check_grid(Grid::Flat, cbv_draws); } },
         { "mip_streaming", "4 BC7 2048x2048 textures uploaded per frame, mips 0-9 (texture streaming)", [] {
             for (int i = 0; i < 4; i++)
                 bc7_mips[i] = create_texture(2048, 2048, DXGI_FORMAT_BC7_UNORM, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST, 12);
@@ -3627,25 +3705,28 @@ static std::vector<Scene> submit_scenes()
     static std::mutex lock;
     static std::condition_variable start_cv, done_cv;
     static UINT generation, done, work_frame;
+    static UINT per_thread = MT_DRAWS;
 
     // hdr target 0 stays a render target for these scenes; each thread has its own upload ring.
     auto common_init = [] {
+        texture_copies();
         PsoDesc d; d.rt = HDR_FORMAT; d.ps = "ps_tex"; tex_pso = create_pso(d);
         d = {}; d.rt = HDR_FORMAT; d.ps = "ps_ui"; d.blend = true; tex_pso2 = create_pso(d);
         CHECK(p.allocators[0]->Reset());
         CHECK(p.list->Reset(p.allocators[0], nullptr));
         barrier(p.list, p.hdr_targets[0], D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
+        float clear[4] = {};
+        p.list->ClearRenderTargetView(rtv(FRAMES_IN_FLIGHT), clear, 0, nullptr);
         submit_and_wait(p.list);
     };
     // Draws into hdr target 0 with a fresh root CBV per draw and a new descriptor table every `table_every` draws.
     auto draws = [](ID3D12GraphicsCommandList *l, UINT n, UINT table_every, uint8_t *ring, D3D12_GPU_VIRTUAL_ADDRESS ring_va,
-                    UINT64 &offset, UINT seed, float value) {
+                    UINT64 first, UINT seed, float value) {
         for (UINT i = 0; i < n; i++)
         {
-            if (offset + 256 > (4u << 20)) offset = 0;
-            ((float *)(ring + offset))[4] = (float)(seed + i);
+            UINT64 offset = (first + i) * D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT;
+            write_constants(ring + offset, seed + i);
             l->SetGraphicsRootConstantBufferView(1, ring_va + offset);
-            offset += 256;
             if (i % table_every == 0) l->SetGraphicsRootDescriptorTable(2, srv_gpu(8 + (seed + i) * 8 % 992));
             small_quad(l, seed + i, value);
         }
@@ -3668,17 +3749,25 @@ static std::vector<Scene> submit_scenes()
         { "mt_submit", "8 command lists of 500 draws (root CBV per draw) recorded on 8 threads, executed together each frame",
           [common_init, draws, begin_hdr] {
             common_init();
+            if (const char *n = getenv("PROBE_MT_DRAWS"))
+            {
+                if (!count(n, per_thread) || !per_thread)
+                {
+                    printf("failed: invalid PROBE_MT_DRAWS %s for the upload ring\n", n);
+                    exit(3);
+                }
+            }
             for (UINT t = 0; t < THREADS; t++)
             {
                 for (UINT i = 0; i < FRAMES_IN_FLIGHT; i++)
                     CHECK(p.device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&mt_alloc[t][i])));
                 CHECK(p.device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, mt_alloc[t][0], nullptr, IID_PPV_ARGS(&mt_list[t])));
                 CHECK(mt_list[t]->Close());
-                mt_upload[t] = create_buffer(4u << 20, D3D12_HEAP_TYPE_UPLOAD);
+                UINT64 bytes = UINT64(per_thread) * FRAMES_IN_FLIGHT * D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT;
+                mt_upload[t] = create_buffer(bytes, D3D12_HEAP_TYPE_UPLOAD);
                 CHECK(mt_upload[t]->Map(0, nullptr, (void **)&mt_upload_ptr[t]));
                 workers[t] = std::thread([t, draws, begin_hdr] {
                     UINT seen = 0;
-                    UINT64 offset = 0;
                     for (;;)
                     {
                         UINT f;
@@ -3692,8 +3781,8 @@ static std::vector<Scene> submit_scenes()
                         CHECK(mt_alloc[t][p.frame_index]->Reset());
                         CHECK(l->Reset(mt_alloc[t][p.frame_index], nullptr));
                         begin_hdr(l, tex_pso);
-                        static const UINT n = getenv("PROBE_MT_DRAWS") ? atoi(getenv("PROBE_MT_DRAWS")) : MT_DRAWS;
-                        draws(l, n, 16, mt_upload_ptr[t], mt_upload[t]->GetGPUVirtualAddress(), offset, t * 1000, f * 0.01f);
+                        draws(l, per_thread, 16, mt_upload_ptr[t], mt_upload[t]->GetGPUVirtualAddress(),
+                              UINT64(p.frame_index) * per_thread, t * 1000, f * 0.01f);
                         CHECK(l->Close());
                         std::lock_guard<std::mutex> g(lock);
                         if (++done == THREADS) done_cv.notify_one();
@@ -3717,34 +3806,33 @@ static std::vector<Scene> submit_scenes()
             p.queue->ExecuteCommandLists(THREADS, lists);
             extras.add("record_ms", recorded - t);
             extras.add("execute_ms", qpc_ms() - recorded);
-        } },
+        }, false, 0, false, [] { check_grid(Grid::Textured, per_thread, THREADS); } },
         { "draw_bindings", "4000 draws, each with its own root CBV and descriptor table (per-draw binding cost)",
-          [common_init] { common_init(); }, [draws, begin_hdr](UINT f) {
-            static UINT64 offset;
+          common_init, [draws, begin_hdr](UINT f) {
             double t = qpc_ms();
             begin_hdr(p.list, tex_pso);
-            draws(p.list, BIND_DRAWS, 1, p.upload_ptr, p.upload_ring->GetGPUVirtualAddress(), offset, 0, f * 0.01f);
+            draws(p.list, BIND_DRAWS, 1, p.upload_ptr, p.upload_ring->GetGPUVirtualAddress(), p.frame_index * BIND_DRAWS, 0, f * 0.01f);
             extras.add("record_ms", qpc_ms() - t);
-        } },
+        }, false, 0, false, [] { check_grid(Grid::Textured, BIND_DRAWS); } },
         { "rt_rebind", "64 groups of 6 draws, the same render target rebound each group after an unrelated UAV barrier",
           [common_init] {
             common_init();
             uav_dummy = create_buffer(65536, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
                                       D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         }, [draws, begin_hdr](UINT f) {
-            static UINT64 offset;
             double t = qpc_ms();
             for (UINT g = 0; g < REBIND_GROUPS; g++)
             {
                 begin_hdr(p.list, g & 1 ? tex_pso2 : tex_pso);
-                draws(p.list, 6, 6, p.upload_ptr, p.upload_ring->GetGPUVirtualAddress(), offset, g * 6, f * 0.01f);
+                draws(p.list, 6, 6, p.upload_ptr, p.upload_ring->GetGPUVirtualAddress(),
+                      (p.frame_index * REBIND_GROUPS + g) * 6, g * 6, f * 0.01f);
                 D3D12_RESOURCE_BARRIER b = {};
                 b.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
                 b.UAV.pResource = uav_dummy;
                 p.list->ResourceBarrier(1, &b);
             }
             extras.add("record_ms", qpc_ms() - t);
-        } },
+        }, false, 0, false, [] { check_grid(Grid::AlternatingBlend, REBIND_GROUPS * 6); } },
     };
 }
 
@@ -4486,71 +4574,79 @@ static void report(const char *what, const std::vector<double> &v)
            percentile(v, 0.5), percentile(v, 0.95), mx);
 }
 
-int main(int argc, char **argv)
+static void setup_timestamps(UINT frames)
 {
-    setvbuf(stdout, nullptr, _IONBF, 0);
-    if (argc < 2 || !strcmp(argv[1], "list"))
+    D3D12_QUERY_HEAP_DESC qh = {};
+    qh.Type = D3D12_QUERY_HEAP_TYPE_TIMESTAMP;
+    qh.Count = 2 * FRAMES_IN_FLIGHT;
+    CHECK(p.device->CreateQueryHeap(&qh, IID_PPV_ARGS(&p.timestamps)));
+    // a pair per measured frame and one scratch pair for warm-up and serialized work
+    p.timestamp_readback = create_buffer(2 * sizeof(UINT64) * (frames + 1), D3D12_HEAP_TYPE_READBACK);
+    CHECK(p.queue->GetTimestampFrequency(&p.timestamp_frequency));
+    if (!p.timestamp_frequency)
     {
-        // Listing needs no device: the scenes' functions only run when selected.
-        for (const Scene &s : scenes()) printf("%-18s %s%s\n", s.name, s.dxil ? "[dxil] " : "", s.desc);
-        return argc < 2 ? 1 : 0;
+        printf("failed: zero GPU timestamp frequency\n");
+        exit(3);
     }
-    // prepare SCENE [frames] [warmup] [salt]: setup and scene init only (fills the DXIL cache from the aarch64 probe).
-    if (!strcmp(argv[1], "prepare"))
+}
+
+static std::vector<double> read_timestamps(UINT frames)
+{
+    std::vector<double> gpu_ts;
+    gpu_ts.reserve(frames);
+    // direct3d 12 timing: compare timestamps in the same list, in ticks of the queue that executed it
+    UINT64 *ts;
+    D3D12_RANGE range = { 0, frames * 2 * sizeof(UINT64) };
+    CHECK(p.timestamp_readback->Map(0, &range, (void **)&ts));
+    for (UINT f = 0; f < frames; ++f)
     {
-        g_prepare = true;
-        argv++;
-        argc--;
+        UINT64 begin = ts[2 * f], end = ts[2 * f + 1];
+        if (f < 5 && getenv("PROBE_DEBUG_TS"))
+            printf("ts frame %u: %llu %llu\n", f, begin, end);
+        if (end <= begin)
+        {
+            printf("failed: invalid GPU timestamp range for frame %u (%llu, %llu)\n", f, begin, end);
+            exit(3);
+        }
+        gpu_ts.push_back(1000.0 * (end - begin) / p.timestamp_frequency);
     }
-    UINT frames = argc > 2 ? atoi(argv[2]) : 200, warmup = argc > 3 ? atoi(argv[3]) : 30;
-    p.salt = argc > 4 ? atoi(argv[4]) : GetTickCount();
-    g_frames_total = frames + warmup + 60;   // + the serialized frames
+    D3D12_RANGE none = {};
+    p.timestamp_readback->Unmap(0, &none);
+    return gpu_ts;
+}
 
-    std::vector<Scene> all = scenes();
-    const Scene *scene = nullptr;
-    for (const Scene &s : all) if (!strcmp(s.name, argv[1])) scene = &s;
-    if (!scene) { printf("unknown scene %s\n", argv[1]); return 2; }
+static constexpr UINT serialized = 60;
 
-    setup();
-    double t = qpc_ms();
-    scene->init();
-    printf("extra init_ms=%.3f\n", qpc_ms() - t);
-    if (g_prepare)
-    {
-        printf("D3D12_PERF_PROBE_OK %s\n", scene->name);
-        return 0;
-    }
-
-    std::vector<double> cpu, gpu, gpu_ts, work;
-    double first = 0, last_present = 0;
+static void run_scene(const Scene &scene, UINT frames, UINT warmup, double init_ms)
+{
+    std::vector<double> cpu, api, gpu, work;
+    cpu.reserve(frames);
+    api.reserve(frames);
+    work.reserve(frames);
+    gpu.reserve(serialized);
+    double first = 0, t = qpc_ms(), last_present = t;
     // Timed frames, then serialized frames: each is submitted and waited for, and its
     // submit-to-completion time is the "gpu" figure (independent of timestamp queries).
-    const UINT serialized = 60;
-    for (UINT f = 0; f < warmup + frames + serialized; f++)
+    for (UINT f = 0; f < g_frames_total; f++)
     {
         bool timed = f >= warmup && f < warmup + frames, sync = f >= warmup + frames;
         if (f == warmup + frames)
+        {
             wait_fence(p.fence_value);
+            if (scene.check) scene.check();
+        }
         MSG msg;
         while (PeekMessageA(&msg, nullptr, 0, 0, PM_REMOVE)) { TranslateMessage(&msg); DispatchMessageA(&msg); }
-        if (scene->present)
-            WaitForSingleObjectEx(p.waitable, 1000, TRUE);
+        if (scene.present && WaitForSingleObject(p.waitable, 1000) != WAIT_OBJECT_0)
+        {
+            printf("failed: frame latency wait at frame %u\n", f);
+            exit(3);
+        }
         double frame_start = qpc_ms();
-        p.frame_index = scene->present ? p.swapchain->GetCurrentBackBufferIndex() : f % FRAMES_IN_FLIGHT;
+        p.frame_index = scene.present ? p.swapchain->GetCurrentBackBufferIndex() : f % FRAMES_IN_FLIGHT;
         UINT i = p.frame_index;
         wait_fence(p.frame_fence[i]);
-        if (p.frame_fence[i] && timed && f > warmup + FRAMES_IN_FLIGHT)
-        {
-            uint64_t *ts;
-            D3D12_RANGE r = { i * 16, i * 16 + 16 };
-            CHECK(p.timestamp_readback->Map(0, &r, (void **)&ts));
-            static int dumped;
-            if (getenv("PROBE_DEBUG_TS") && dumped++ < 5)
-                printf("ts slot %u: %llu %llu\n", i, (unsigned long long)ts[i * 2], (unsigned long long)ts[i * 2 + 1]);
-            if (ts[i * 2 + 1] > ts[i * 2])
-                gpu_ts.push_back(1000.0 * (double)(ts[i * 2 + 1] - ts[i * 2]) / (double)p.timestamp_frequency);
-            p.timestamp_readback->Unmap(0, nullptr);
-        }
+        double start = qpc_ms();
         release_completed();
         CHECK(p.allocators[i]->Reset());
         CHECK(p.list->Reset(p.allocators[i], nullptr));
@@ -4563,10 +4659,11 @@ int main(int argc, char **argv)
         p.list->ClearRenderTargetView(h, clear, 0, nullptr);
         p.list->OMSetRenderTargets(1, &h, FALSE, nullptr);
         viewport(p.list);
-        scene->frame(f);
+        scene.frame(f);
         barrier(p.list, p.backbuffers[i], D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PRESENT);
         p.list->EndQuery(p.timestamps, D3D12_QUERY_TYPE_TIMESTAMP, i * 2 + 1);
-        p.list->ResolveQueryData(p.timestamps, D3D12_QUERY_TYPE_TIMESTAMP, i * 2, 2, p.timestamp_readback, i * 16);
+        UINT sample = timed ? f - warmup : frames;
+        p.list->ResolveQueryData(p.timestamps, D3D12_QUERY_TYPE_TIMESTAMP, i * 2, 2, p.timestamp_readback, sample * 2 * sizeof(UINT64));
         CHECK(p.list->Close());
         ID3D12CommandList *lists[] = { p.list };
         double submit = qpc_ms();
@@ -4578,25 +4675,74 @@ int main(int argc, char **argv)
             gpu.push_back(qpc_ms() - submit);
         }
         if (timed)
-            work.push_back(qpc_ms() - frame_start);
-        if (scene->present)
-            CHECK(p.swapchain->Present(scene->sync_interval, scene->sync_interval ? 0 : DXGI_PRESENT_ALLOW_TEARING));
+        {
+            double end = qpc_ms();
+            work.push_back(end - frame_start);
+            api.push_back(end - start);
+        }
+        if (scene.present)
+            CHECK(p.swapchain->Present(scene.sync_interval, scene.sync_interval ? 0 : DXGI_PRESENT_ALLOW_TEARING));
         double now = qpc_ms();
-        if (f == 0) first = now - t;
-        else if (timed) cpu.push_back(now - last_present);
+        if (f == 0) first = init_ms + (now - t);
+        if (timed) cpu.push_back(now - last_present);
         last_present = now;
         if (f + 1 == warmup) extras.values.clear();
         if (f + 1 == warmup + frames) { for (auto &e : extras.values) e.second /= frames; extras.frozen = true; }
     }
     wait_fence(p.fence_value);
+    CHECK(p.device->GetDeviceRemovedReason());
 
     report("cpu", cpu);
+    report("api", api);
     report("work", work);
     report("gpu", gpu);
-    if (!gpu_ts.empty()) report("gputs", gpu_ts);
+    report("gputs", read_timestamps(frames));
     printf("first %.3f ms\n", first);
     // Extras are per frame over the timed frames (accumulation during the serialized frames is dropped).
     for (auto &e : extras.values) printf("extra %s=%.4f\n", e.first.c_str(), e.second);
+}
+
+int main(int argc, char **argv)
+{
+    setvbuf(stdout, nullptr, _IONBF, 0);
+    if (argc < 2 || !strcmp(argv[1], "list"))
+    {
+        // Listing needs no device: the scenes' functions only run when selected.
+        for (const Scene &s : scenes())
+            printf("%-18s %s%s%s\n", s.name, s.dxil ? "[dxil] " : "", s.check ? "[grid] " : "", s.desc);
+        return argc < 2 ? 1 : 0;
+    }
+    // prepare SCENE [frames] [warmup] [salt]: setup and scene init only (fills the DXIL cache from the aarch64 probe).
+    if (!strcmp(argv[1], "prepare"))
+    {
+        g_prepare = true;
+        argv++;
+        argc--;
+    }
+    UINT frames = 200, warmup = 30;
+    p.salt = GetTickCount();
+    // the cold pipeline scenes build four variants for each frame and one more set
+    if (argc < 2 || argc > 5 || (argc > 2 && !count(argv[2], frames)) || (argc > 3 && !count(argv[3], warmup)) ||
+        (argc > 4 && !count(argv[4], p.salt)) || !frames || UINT64(frames) + warmup + serialized + 1 > UINT_MAX / 4)
+    {
+        printf("failed: expected a scene and optional frames, warmup and salt (at least one measured frame)\n");
+        return 2;
+    }
+    g_frames_total = frames + warmup + serialized;
+
+    std::vector<Scene> all = scenes();
+    const Scene *scene = nullptr;
+    for (const Scene &s : all) if (!strcmp(s.name, argv[1])) scene = &s;
+    if (!scene) { printf("unknown scene %s\n", argv[1]); return 2; }
+
+    setup();
+    if (!g_prepare) setup_timestamps(frames);
+
+    double t = qpc_ms();
+    scene->init();
+    double init_ms = qpc_ms() - t;
+    printf("extra init_ms=%.3f\n", init_ms);
+    if (!g_prepare) run_scene(*scene, frames, warmup, init_ms);
     printf("D3D12_PERF_PROBE_OK %s\n", scene->name);
     return 0;
 }

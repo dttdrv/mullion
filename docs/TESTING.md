@@ -244,6 +244,32 @@ on, and last long enough to measure the effect claimed. Every repetition is kept
 total time reported separately, along with the number of runs, their spread and their slowest cases. Shader compilation
 and steady execution are measured separately. A run excluded from the result stays in the report with its reason.
 
+Use one probe executable for both builds. With a matching Wine installation and prefix, run this once per build
+and alternate the order for the next pair. Substitute the Direct3D 11 probe and its own scenes to measure that API.
+
+```sh
+tests/perf/perf_probe.py run --build "$build" --wine "$wine" --prefix "$prefix" \
+    --exe "$probe" --scenes draws,draw_bindings --frames 300 --warmup 60 --label "$name" --out "$name.json"
+tests/perf/perf_probe.py compare before1.json after1.json before2.json after2.json --max-regression 10
+```
+
+`--repeat` launches a fresh process for each repetition. The summary uses the median of each metric across launches.
+`--keep best` shows the launch with the shortest median frame interval. Both save every launch. The comparison
+always uses all launches and shows their ranges. An optional limit, 10% above, fails on an increase beyond it in
+any median or p95. Choose it from repeated measurements of the unchanged build. A threshold alone cannot establish
+a speedup. Older files without individual launches can be displayed but cannot enforce a limit.
+
+On Direct3D 12, `cpu` is the frame interval including presentation. `work` ends at the queue signal and `api` also
+excludes the initial wait for a free frame slot. Both include waits inside the scene. `gputs` measures the main
+list on the GPU. Work submitted separately, such as the worker lists in `mt_submit`, falls outside that interval.
+`gpu` is elapsed time from the final submission to fence completion in a separate pass of 60 serialized frames.
+On Direct3D 11, `frame` is the frame interval and `gpu` comes from timestamps.
+
+Scenes marked `[grid]` in the Direct3D 12 probe's `list` check a pixel in every distinct grid cell drawn in the last
+timed frame, outside the measurement. Check `checked_pixels` before using a result. A tiny scissor can disable the
+check for textured draws. Unsupported hardware features return 77. A failed launch, missing samples or an error
+in the log invalidates the run. Neither an unsupported scene nor a failed run can enter a comparison.
+
 ## 11. What a pull request reports
 
 A pull request reports the evidence [CONTRIBUTING.md 3](../CONTRIBUTING.md#3-showing-that-it-works) asks for, as the
