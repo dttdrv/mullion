@@ -623,12 +623,9 @@ public:
     null_buffer_address_ = null_info.gpu_address;
     RegisterResidency(null_buffer_);
 
-    // the structure of nothing has no instances: their count is the zero its header has for their address, and the
-    // buffer Metal wants them in is one it then reads nothing of. it is built here, on a queue of its own
+    // build the empty scene for null views on its own queue
     D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS no_instances{D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL};
-    auto none = AccelerationStructureInfo(
-        this, no_instances, nullptr, nullptr, atomic_locks_, atomic_locks_, offsetof(AccelerationStructureHeader, instances)
-    );
+    auto none = AccelerationStructureInfo(this, no_instances, nullptr, nullptr);
     GetMTLDevice().accelerationStructureSizes(none);
     null_scene_ = std::make_unique<AccelerationStructure>(this, none.size, 0);
     WMTBufferInfo scratch_info{none.build_scratch_size, WMTResourceStorageModePrivate};
@@ -3664,7 +3661,7 @@ PipelineStateStream::Parse(const D3D12_PIPELINE_STATE_STREAM_DESC *pDesc) {
 AccelerationStructure::AccelerationStructure(MTLD3D12Device *device, uint64_t size, uint32_t instance_count) :
     device(device),
     size(size),
-    instance_count(instance_count) {
+    instance_capacity(instance_count) {
   auto metal = device->GetMTLDevice();
   structure = AllocateHeap(
       [&] { return memory::Admit(metal, [&] { return size; }); },

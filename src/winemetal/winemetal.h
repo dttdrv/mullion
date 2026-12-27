@@ -2577,11 +2577,8 @@ STATIC_ASSERT(sizeof(WMTAccelerationStructureGeometry) == 72);
 struct WMTAccelerationStructureInfo {
   struct WMTMemoryPointer geometries; // WMTAccelerationStructureGeometry, of a primitive structure
   uint32_t geometry_count;
-  uint32_t max_instance_count;
+  uint32_t instance_count;
   obj_handle_t instance_buffer; // MTLIndirectAccelerationStructureInstanceDescriptor, of an instance structure
-  uint64_t instance_offset;
-  obj_handle_t instance_count_buffer; // a uint32
-  uint64_t instance_count_offset;
   uint32_t usage; // WMTAccelerationStructureUsage
   bool instances;
   uint8_t padding[3];
@@ -2591,7 +2588,7 @@ struct WMTAccelerationStructureInfo {
   uint64_t refit_scratch_size;
 };
 
-STATIC_ASSERT(sizeof(WMTAccelerationStructureInfo) == 80);
+STATIC_ASSERT(sizeof(WMTAccelerationStructureInfo) == 56);
 
 WINEMETAL_API void MTLDevice_accelerationStructureSizes(obj_handle_t device, struct WMTAccelerationStructureInfo *info);
 

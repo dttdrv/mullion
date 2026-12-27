@@ -583,7 +583,7 @@ main(int argc, char **argv) {
           const bool rays = std::filesystem::exists(std::filesystem::path(directory) / "rays.txt");
           expect(totals["indirect dispatch"].first == 2 * 2 + (rays ? 2 : 0), "indirect dispatch total differs");
           if (rays)
-            expect(totals["instance count"].first > 0, "no comparisons of the top-level instance count");
+            expect(!totals.count("instance count"), "a direct instance count was tracked as GPU memory");
           for (const char *kind : {"root argument table", "vertex buffer table", "static samplers", "predicate words",
                "predicate zero", "predicate header", "predicated arguments", "occlusion slots", "occlusion sums",
                "geometry inputs", "tessellation inputs",

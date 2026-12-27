@@ -6163,7 +6163,7 @@ public:
   std::shared_ptr<AccelerationStructure>
   AccelerationStructureAt(D3D12_GPU_VIRTUAL_ADDRESS VA, uint64_t Size, uint32_t InstanceCount) {
     auto structure = LookupStructure(VA);
-    bool create = !structure || structure->size < Size || structure->instance_count < InstanceCount ||
+    bool create = !structure || structure->size < Size || structure->instance_capacity < InstanceCount ||
                   !structure->instances != !InstanceCount;
     if (create) {
       structure = std::make_shared<AccelerationStructure>(device_, Size, InstanceCount);
@@ -6300,18 +6300,9 @@ public:
       allocator_->acceleration_structures_.push_back(source);
     bool joined = JoinsStructures();
     StructureBlits(joined);
-    // a top-level structure's instance count is a uint32 the build reads
-    obj_handle_t count = 0;
-    uint64_t count_offset = 0;
-    if (top) {
-      auto [mapped, offset] = allocator_->AllocateGPUHeap(sizeof(uint32_t), sizeof(uint32_t));
-      *(uint32_t *)mapped = inputs.NumDescs;
-      count = allocator_->gpu_heap_buffer_;
-      count_offset = offset;
-    }
     auto geometries =
         allocator_->AllocateCommandData<WMTAccelerationStructureGeometry>(top ? 0 : std::max(inputs.NumDescs, 1u));
-    auto info = AccelerationStructureInfo(device_, inputs, geometries, &allocator_->buffer_aliases_, 0, count, count_offset);
+    auto info = AccelerationStructureInfo(device_, inputs, geometries, &allocator_->buffer_aliases_);
     // elements a stride of zero apart are one element, which Metal reads as many: it is repeated, twice as many with
     // each copy. elements of 16-bit components may lie at any even address ("D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC",
     // VertexBuffer), where Metal does not read them: they are moved
@@ -6379,24 +6370,23 @@ public:
     else
       device_->GetMTLDevice().accelerationStructureSizes(info);
     auto size = source ? source->size : AccelerationStructureSize(info.size);
-    auto structure = AccelerationStructureAt(pDesc->DestAccelerationStructureData, size, top ? inputs.NumDescs : 0);
+    auto structure = AccelerationStructureAt(pDesc->DestAccelerationStructureData, size, info.instance_count);
     if (!structure)
       return;
-    // Metal wants a buffer of instances also when the count it reads is zero
-    info.instance_buffer = structure->instances ? structure->instances.handle : count;
     auto kept = KeepInputs(inputs, same ? structure_run_.kept : nullptr);
     // the pass its header went to, which the instances' conversion follows
     auto header_pass = allocator_->encoder_current;
     ComputeEncoderData *conversion_pass = nullptr;
 
     if (structure->instances) {
+      info.instance_buffer = structure->instances;
       conversion_pass = StructureCompute(joined);
       auto &pso = RecordCommand<wmtcmd_compute_setpso>(*allocator_.ptr(), WMTComputeCommandSetPSO);
       pso.pso = device_->acceleration_structure_instances;
       pso.threadgroup_size = {device_->GetSIMDWidth(), 1, 1};
       SM50_RAY_INSTANCE_CONVERSION conversion{
           inputs.InstanceDescs, kept ? kept->data.address : 0,
-          inputs.DescsLayout == D3D12_ELEMENTS_LAYOUT_ARRAY_OF_POINTERS, inputs.NumDescs
+          inputs.DescsLayout == D3D12_ELEMENTS_LAYOUT_ARRAY_OF_POINTERS, info.instance_count
       };
       auto &bytes = RecordCommand<wmtcmd_compute_setbytes>(*allocator_.ptr(), WMTComputeCommandSetBytes);
       bytes.bytes.set(memcpy(allocator_->AllocateCPUHeap(sizeof(conversion), 16), &conversion, sizeof(conversion)));
@@ -6407,14 +6397,10 @@ public:
       converted.offset = 0;
       converted.index = 1;
       auto &dispatch = RecordCommand<wmtcmd_compute_dispatch>(*allocator_.ptr(), WMTComputeCommandDispatchThreads);
-      dispatch.size = {inputs.NumDescs, 1, 1};
+      dispatch.size = {info.instance_count, 1, 1};
     }
 
     PreAccelerationStructure(joined, header_pass, conversion_pass);
-    if (allocator_->records_ && top)
-      allocator_->RecordGPUHeap(
-          ptr_add(allocator_->gpu_heap_, count_offset), sizeof(inputs.NumDescs), "instance count"
-      );
     auto bytes = source ? info.refit_scratch_size : info.build_scratch_size;
     obj_handle_t scratch = 0;
     uint64_t offset = 0;
@@ -6693,8 +6679,9 @@ public:
     StructureBlits(joined);
     // a compacted copy is as small as the GPU has said by now, if it was asked
     auto compacted = compact && source->compacted_size.value ? *source->compacted_size.value : 0;
-    auto structure =
-        AccelerationStructureAt(DestAccelerationStructureData, compacted ? compacted : source->size, source->instance_count);
+    auto structure = AccelerationStructureAt(
+        DestAccelerationStructureData, compacted ? compacted : source->size, source->instance_capacity
+    );
     if (!structure)
       return;
     if (source->instances) {
@@ -6706,7 +6693,7 @@ public:
       instances.src_offset = 0;
       instances.dst = structure->instances;
       instances.dst_offset = 0;
-      instances.copy_length = source->instance_count * kAccelerationStructureInstanceSize;
+      instances.copy_length = source->instance_capacity * kAccelerationStructureInstanceSize;
     }
     PreAccelerationStructure(joined, allocator_->encoder_current, nullptr);
     structure_run_.built = nullptr;
