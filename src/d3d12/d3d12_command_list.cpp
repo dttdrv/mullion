@@ -2745,6 +2745,11 @@ public:
           recording_error_ = E_FAIL;
         return false;
       }
+      // Metal 3 shader validation inherits the last setBuffer, even after a direct dispatch used setBufferOffset
+      if (icb && !metal4_ && !SkipResourceBinding) {
+        compute_root_buf_ = 0;
+        dirty_state_.set(DirtyState::ComputeRootArguments);
+      }
       if (icb)
         BindComputeRootArguments(SkipResourceBinding);
       auto binding = icb ? allocator_->EncodeIndirectComputeCommand(*icb, pso_compute_.ptr())
