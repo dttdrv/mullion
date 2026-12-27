@@ -104,9 +104,16 @@ CommandQueue::ProfilePass(EncoderData *pass, diag::ProfileBuffer *&profiled) {
     target("exposure", 0, data->exposure, 0, 0);
   }
   const uint32_t count = pass->type == EncoderType::Render ? WMTRenderTimestampSamples : WMTTimestampSamplesPerStage;
-  if (buffer.samples.empty() || count > timestamp_samples.limit - buffer.samples.back().used)
+  // a fresh page only helps if the pass fits an empty one. a failed take leaves an empty
+  // page for the rest of this submission, even when the first capacity probe failed.
+  if (buffer.samples.empty() ||
+      (count <= timestamp_samples.limit && count > timestamp_samples.limit - buffer.samples.back().used))
     buffer.samples.push_back({timestamp_samples.Take(device, false, usesMetal4())});
-  auto &samples = buffer.samples.back();
+  // a failed rollover for a render pass can leave room for a shorter pass on the preceding page
+  auto page = buffer.samples.size() - 1;
+  if (page && !buffer.samples.back().buffer)
+    --page;
+  auto &samples = buffer.samples[page];
   uint32_t first = ~0u;
   WMTSampleBufferAttachmentInfo attachment{};
   if (samples.buffer && count <= timestamp_samples.limit - samples.used) {
@@ -115,7 +122,7 @@ CommandQueue::ProfilePass(EncoderData *pass, diag::ProfileBuffer *&profiled) {
     attachment = {samples.buffer, first, first + count - 1};
   }
   buffer.passes.push_back(
-      {seq, diag::Now(), kind, std::move(runs), std::move(targets), uint32_t(buffer.samples.size() - 1), first, count,
+      {seq, diag::Now(), kind, std::move(runs), std::move(targets), uint32_t(page), first, count,
        pass->event_path ? pass->event_path : ""});
   profiled = &buffer;
   return attachment;
@@ -359,7 +366,7 @@ CommandQueue::WaitForFinishThread(Backend &backend) {
       std::vector<std::vector<uint64_t>> clocks;
       for (auto &samples : buffer.samples) {
         auto &clock = clocks.emplace_back(samples.used, ~uint64_t(0));
-        if (samples.buffer)
+        if (samples.used)
           samples.buffer.resolveCounterRange(0, samples.used, clock.data(), clock.size() * sizeof(uint64_t));
       }
       auto lines = diag::Line("cmdbuf", profile_->id, internal_seq, buffer.committed, completed,
