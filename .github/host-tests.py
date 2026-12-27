@@ -9,10 +9,11 @@ one a built test includes) or a fault patch checked separately by check-faults.p
 build definition runs them all, since nothing says what reads it.
 """
 import argparse
-from functools import cache
 import json
 import os
 import subprocess
+from collections import Counter
+from functools import cache
 
 COMPILED = (".c", ".cc", ".cpp", ".h", ".hpp", ".inc", ".m", ".mm", ".metal")
 
@@ -87,6 +88,35 @@ def selected(build, tests, outputs, changed):
     return chosen
 
 
+def report(build, host, tests, skip):
+    expected = Counter(t["name"] for t in tests)
+    results = []
+    if tests:
+        # meson logs include the full environment. read only the names and outcomes here
+        with open(os.path.join(build, "meson-logs", "testlog.json")) as f:
+            for line in f:
+                row = json.loads(line)
+                results.append((row["name"].rsplit(":", 1)[-1], row["result"]))
+    ran = Counter(name for name, result in results)
+    omitted = sorted(t["name"] for t in host if t["name"] not in expected and t["name"] not in skip)
+    counts = Counter(result for name, result in results)
+    lines = [f"### {os.path.basename(build)}",
+             f"Selected {len(tests)} of {len(host)} host tests. " +
+             (", ".join(f"{n} {result}" for result, n in sorted(counts.items())) or "No results.")]
+    for label, names in (("Excluded by configuration", skip), ("Unaffected by this change", omitted),
+                         ("Missing results", expected - ran), ("Unexpected results", ran - expected)):
+        if names:
+            lines.append(f"* {label} " + ", ".join(sorted(names)))
+    for name, result in results:
+        if result != "OK":
+            lines.append(f"* {result} {name}")
+    if path := os.environ.get("GITHUB_STEP_SUMMARY"):
+        with open(path, "a") as summary:
+            print(*lines, "", sep="\n", file=summary)
+    if ran != expected:
+        raise SystemExit("\n".join(lines))
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("build")
@@ -110,7 +140,7 @@ def main():
     # that call it, so it starts once beside the build
     verifier = subprocess.Popen(["xcrun", "-sdk", "macosx", "metal-opt", "--version"],
                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    status = subprocess.run(["ninja", "-C", build, *every]).returncode
+    status = subprocess.run(["ninja", "-C", build, *every], check=False).returncode if every else 0
     verifier.wait()
     if status:
         raise SystemExit(status)
@@ -120,7 +150,8 @@ def main():
         tests = selected(build, tests, outputs, changed)
     if tests:
         status = subprocess.run(["meson", "test", "-C", build, "--no-rebuild", "--print-errorlogs",
-                                 *(t["name"] for t in tests)]).returncode
+                                 *(t["name"] for t in tests)], check=False).returncode
+    report(build, host, tests, a.skip)
     if status:
         raise SystemExit(status)
 

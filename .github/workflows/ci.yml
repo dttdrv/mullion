@@ -5,7 +5,7 @@ on:
   push:
     branches: [main]
     tags: ['v*']
-    paths-ignore: ['**.md', 'docs/**', '.github/ISSUE_TEMPLATE/**', '.github/DISCUSSION_TEMPLATE/**']
+    paths: ['**', '!**.md', '!docs/**', 'docs/licenses/**', '!.github/ISSUE_TEMPLATE/**', '!.github/DISCUSSION_TEMPLATE/**']
   # every code change builds ARM64X and WoW64, runs the host tests (including ASan+UBSan) and leaves its archive as an
   # artifact: what tells whether a change regresses anything or fits. the GPU tests, conformance, faults and
   # benchmarks run on a developer's Mac (docs/TESTING.md): GitHub's Macs have no GPU Mullion runs on. no path filter
@@ -62,16 +62,21 @@ jobs:
           fetch-depth: 2
           persist-credentials: false
 
-      # a pull request's checkout is its merge commit, whose first parent is the base it merges into
+      # a merge's first parent is the base. a move into docs can remove a build input.
       - name: What the change touches
         id: changes
+        shell: python
         run: |
-          code=true
-          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
-            git diff --name-only HEAD^1 HEAD > "$RUNNER_TEMP/changed"
-            grep -qvE '\.md$|^docs/|^\.github/(ISSUE|DISCUSSION)_TEMPLATE/' "$RUNNER_TEMP/changed" || code=false
-          fi
-          echo "code=$code" | tee -a "$GITHUB_OUTPUT"
+          import os, subprocess
+
+          code = True
+          if os.environ["GITHUB_EVENT_NAME"] == "pull_request":
+              diff = subprocess.check_output(["git", "diff", "--no-renames", "--name-only", "-z", "HEAD^1", "HEAD"])
+              docs = (b"docs/", b".github/ISSUE_TEMPLATE/", b".github/DISCUSSION_TEMPLATE/")
+              code = any(path.startswith(b"docs/licenses/") or not (path.startswith(docs) or path.endswith(b".md"))
+                         for path in diff.split(b"\0") if path)
+          with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+              print(f"code={str(code).lower()}", file=out)
 
       # a rerun keeps its original merge. main can have added exports or fixed warnings since then
       - name: Find the last successful main build in the base's history
@@ -106,10 +111,15 @@ jobs:
 
       - name: Check Python scripts and conformance JSON
         run: |
-          python3 -m py_compile tests/*.py tests/host/*.py tools/*.py .github/*.py
+          python3 -m py_compile tests/*.py tests/*/*.py tests/mullion-test tools/*.py tools/mullion-diag .github/*.py
+          test -s README.md
+          test -s "docs/licenses/$LLVM_VERSION.txt"
           python3 -c '
           import glob, json
-          for p in sorted(glob.glob("tests/conformance/*.json")):
+          reports = sorted(glob.glob("tests/conformance/*.json"))
+          if not reports:
+              raise SystemExit("missing conformance reports")
+          for p in reports:
               json.load(open(p))
           print("conformance JSONs valid")
           '
@@ -129,15 +139,14 @@ jobs:
           persist-credentials: false
       - uses: ./.github/actions/setup
 
-  # three Macs beside each other, each with the toolchains and a compiler cache of its own. together they build and test
-  # what a change can break, and a pull request waits for the longest instead of their sum. the repository variable
-  # MAC_RUNNER names another runner than GitHub's for pull requests and dispatched runs. main and releases stay on GitHub's,
-  # whose caches a fork's pull request reads. a fork's cannot read the variable: its head, pushed to a branch here and
-  # dispatched, builds on that runner, and the check is the commit's. this job makes the archive's ARM64X and WoW64 libraries
+  # three parallel Macs with separate compiler caches. only our own branches and manual runs can use MAC_RUNNER.
   build-arm64ec-windows-cross:
     needs: checks
     if: needs.checks.outputs.code == 'true'
-    runs-on: ${{ (github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch') && vars.MAC_RUNNER || 'macos-26' }}
+    runs-on: &mac >-
+      ${{ (github.event_name == 'workflow_dispatch' ||
+          (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository))
+          && vars.MAC_RUNNER || 'macos-26' }}
     timeout-minutes: 120
     steps:
       - name: Checkout
@@ -184,12 +193,13 @@ jobs:
         with:
           name: clang-release-arm64ec-windows-cross
           path: install-release
+          if-no-files-found: error
 
   # the GPU tests' programs and the libraries with debug information
   build-debugoptimized:
     needs: checks
     if: needs.checks.outputs.code == 'true'
-    runs-on: ${{ (github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch') && vars.MAC_RUNNER || 'macos-26' }}
+    runs-on: *mac
     timeout-minutes: 120
     steps:
       - name: Checkout
@@ -205,9 +215,32 @@ jobs:
       - name: Build debugoptimized with tests
         run: |
           echo "::group::Mullion debugoptimized"
-          meson setup --cross-file build-arm64ec.txt -Denable_tests=true -Dnative_llvm_path=toolchains/llvm-darwin-arm64 -Dwine_build_path=toolchains/wine build --buildtype debugoptimized --prefix "$PWD/install"
+          meson setup --cross-file build-arm64ec.txt -Denable_tests=true -Denable_nvapi=true -Denable_nvngx=true \
+            -Dnative_llvm_path=toolchains/llvm-darwin-arm64 -Dwine_build_path=toolchains/wine \
+            build --buildtype debugoptimized --prefix "$PWD/install"
           meson install -C build
           echo "::endgroup::"
+
+      - name: Check Windows test programs
+        shell: python3 {0}
+        run: |
+          import json, os, sys
+          from pathlib import Path
+
+          info = Path("build/meson-info")
+          tests = json.loads((info / "intro-tests.json").read_text())
+          cases = [Path(t["cmd"][0]) for t in tests if t["cmd"][0].endswith(".exe")]
+          targets = json.loads((info / "intro-targets.json").read_text())
+          root = Path("build/tests").resolve()
+          programs = {Path(f) for t in targets if t["build_by_default"] for f in t["filename"]
+                      if f.endswith(".exe") and Path(f).is_relative_to(root)}
+          missing = set(cases) - programs
+          missing.update(p for p in programs if not p.is_file() or not p.stat().st_size)
+          if not cases or missing:
+              sys.exit(f"{len(cases)} registered Windows tests, missing programs {sorted(p.name for p in missing)}")
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as out:
+              print(f"Built {len(programs)} Windows test programs. Meson registered {len(cases)} Windows tests. "
+                    "These run on a developer Mac with a GPU. CI runs the host suite separately.", file=out)
 
       - name: Compiler cache use
         run: ccache -sv
@@ -224,12 +257,13 @@ jobs:
         with:
           name: clang-debugoptimized-arm64ec-windows-cross
           path: install
+          if-no-files-found: error
 
   # the tests that need no GPU, plain and under the sanitizers
   build-host-tests:
     needs: checks
     if: needs.checks.outputs.code == 'true'
-    runs-on: ${{ (github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch') && vars.MAC_RUNNER || 'macos-26' }}
+    runs-on: *mac
     timeout-minutes: 120
     env:
       SINCE: ${{ github.event_name == 'pull_request' && 'HEAD^1' || '' }}
@@ -319,12 +353,10 @@ jobs:
       - checks
       - build-arm64ec-windows-cross
     permissions:
-      contents: write
-      id-token: write
-      attestations: write
+      contents: read
       actions: read
     env:
-      PACKAGE_TAG: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || github.sha }}
+      PACKAGE_TAG: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && github.ref_name || github.sha }}
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -363,11 +395,16 @@ jobs:
           MULLION_NGX_SIGNING_KEY: ${{ secrets.MULLION_NGX_SIGNING_KEY }}
         run: |
           if [ -z "$MULLION_NGX_SIGNING_KEY" ]; then
+            if [ "$GITHUB_REPOSITORY" = dttdrv/mullion ] && [ "$GITHUB_EVENT_NAME" = push ] && [ "$GITHUB_REF_TYPE" = tag ]; then
+              echo "::error::The release needs MULLION_NGX_SIGNING_KEY. NGX cannot load an unsigned nvngx.dll."
+              exit 1
+            fi
             echo "::warning::MULLION_NGX_SIGNING_KEY is not set: nvngx.dll stays unsigned, and NGX will not load it"
             exit 0
           fi
           sudo apt-get update -qq && sudo apt-get install -y -qq osslsigncode
           key=$(mktemp)
+          trap 'rm -f "$key"' EXIT
           printf '%s\n' "$MULLION_NGX_SIGNING_KEY" > "$key"
           for dll in ./combined/"$PACKAGE_TAG"/*-windows/nvngx.dll; do
             osslsigncode sign -certs src/nvngx/signing/mullion-ngx.pem -key "$key" -n "Mullion NGX" -h sha256 \
@@ -375,7 +412,6 @@ jobs:
             mv "$dll.signed" "$dll"
             osslsigncode verify -CAfile src/nvngx/signing/mullion-ngx.pem -in "$dll"
           done
-          rm -f "$key"
 
       - name: Add Installer and Licences
         run: |
@@ -401,27 +437,48 @@ jobs:
           python3 .github/archive-diff.py "main-archive/mullion-$BASE_SHA.tar.gz" "mullion-$PACKAGE_TAG.tar.gz" |
             tee -a "$GITHUB_STEP_SUMMARY"
 
-      - name: Generate Artifact Attestation
-        if: startsWith(github.ref, 'refs/tags/v')
-        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
-        with:
-          subject-path: mullion-${{ env.PACKAGE_TAG }}.tar.gz
-
       - name: Upload Combined Artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: mullion-${{ env.PACKAGE_TAG }}
           path: mullion-${{ env.PACKAGE_TAG }}.tar.gz
+          if-no-files-found: error
+
+  # a tag drafts the exact archive from this run only after the debug and host builds also passed
+  release:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: [package, build-debugoptimized, build-host-tests]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      contents: write
+      id-token: write
+      attestations: write
+    env:
+      PACKAGE_TAG: ${{ github.ref_name }}
+    steps:
+      - name: Download the checked archive
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: mullion-${{ env.PACKAGE_TAG }}
+
+      - name: Generate Artifact Attestation
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: mullion-${{ env.PACKAGE_TAG }}.tar.gz
 
       - name: Draft Release
-        if: startsWith(github.ref, 'refs/tags/v')
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         run: |
-          if gh release view "$PACKAGE_TAG" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
-            gh release upload "$PACKAGE_TAG" "mullion-$PACKAGE_TAG.tar.gz" --repo "$GITHUB_REPOSITORY" --clobber
+          archive="mullion-$PACKAGE_TAG.tar.gz"
+          if draft=$(gh release view "$PACKAGE_TAG" --json isDraft --jq .isDraft); then
+            test "$draft" = true || { echo "::error::Release is already public"; exit 1; }
+            gh release upload "$PACKAGE_TAG" "$archive" --clobber
           else
-            gh release create "$PACKAGE_TAG" "mullion-$PACKAGE_TAG.tar.gz" --repo "$GITHUB_REPOSITORY" --draft \
+            gh release create "$PACKAGE_TAG" "$archive" --verify-tag --draft \
               --prerelease --title "Mullion $PACKAGE_TAG" --notes ""
           fi
 
@@ -437,6 +494,7 @@ jobs:
     timeout-minutes: 10
     permissions:
       actions: read
+      contents: read
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -452,8 +510,7 @@ jobs:
         run: |
           python3 .github/warnings-diff.py "$GITHUB_RUN_ID" "$BASE_RUN" | tee -a "$GITHUB_STEP_SUMMARY"
 
-  # the one check a pull request must pass. it runs whatever happened above, so that a failed or cancelled job fails
-  # it; a job skipped because the change touches no code counts as passed
+  # a skipped job can count as a successful check. require the jobs for this event by name.
   ci:
     if: always()
     needs:
@@ -464,20 +521,49 @@ jobs:
       - build-host-tests
       - package
       - warnings
+      - release
+      - prune-caches
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    permissions: {}
     steps:
-      # anything but success or skipped fails: a job no runner picked up came back "abandoned", which GitHub's
-      # documentation does not list, and passed the check (run 46426354681)
-      - name: Every job passed or was not needed
+      - name: Check every job
         env:
           NEEDS: ${{ toJSON(needs) }}
+        shell: python
         run: |
-          jq -r 'to_entries[] | "\(.key): \(.value.result)"' <<< "$NEEDS"
-          failed=$(jq -r '
-            (.checks.outputs.code == "true") as $code |
-            [to_entries[] | select(.value.result != "success") |
-              select(.value.result != "skipped" or ($code and (.key | test("^(build-|package$)")))) |
-              .key] | join(" ")
-          ' <<< "$NEEDS")
-          if [ -n "$failed" ]; then echo "::error::did not pass: $failed"; exit 1; fi
+          import json, os, sys
+
+          jobs = json.loads(os.environ["NEEDS"])
+          event, ref = os.environ["GITHUB_EVENT_NAME"], os.environ["GITHUB_REF"]
+          schedule = event == "schedule"
+          pr = event == "pull_request"
+          code = jobs["checks"].get("outputs", {}).get("code")
+          build = not schedule and not (pr and code == "false")
+          expected = {
+              "checks": not schedule,
+              "keep-toolchains": schedule,
+              "build-arm64ec-windows-cross": build,
+              "build-debugoptimized": build,
+              "build-host-tests": build,
+              "package": build,
+              "warnings": pr and build,
+              "release": event == "push" and ref.startswith("refs/tags/v"),
+              "prune-caches": event == "push" and ref == "refs/heads/main",
+          }
+          if jobs.keys() != expected.keys():
+              sys.exit(f"unexpected dependency list: {jobs.keys() ^ expected.keys()}")
+
+          failed = []
+          if not schedule and code != str(build).lower():
+              failed.append("checks.outputs.code")
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as out:
+              print("| Job | Required result | Actual result |\n|---|---|---|", file=out)
+              for job, required in expected.items():
+                  want = "success" if required else "skipped"
+                  got = jobs[job]["result"]
+                  print(f"| {job} | {want} | {got} |", file=out)
+                  if got != want:
+                      failed.append(job)
+          if failed:
+              sys.exit("unexpected result for " + ", ".join(failed))
