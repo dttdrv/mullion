@@ -893,8 +893,9 @@ static std::vector<Scene> base_scenes()
     static ID3D12PipelineState *flat, *heavy, *texd, *input, *flat_depth, *flat_hdr, *flat_msaa, *compute, *psos[16];
     static ID3D12Resource *vb, *ib, *buffers_default, *upload_texture_dst, *readback, *msaa_target, *resolve_target;
     static ID3D12Heap *placed_heap;
-    static ID3D12CommandAllocator *extra_allocs[40 * FRAMES_IN_FLIGHT];
-    static ID3D12GraphicsCommandList *extra_lists[64];
+    constexpr UINT list_count = 40, draws_per_list = 25;
+    static ID3D12CommandAllocator *extra_allocs[FRAMES_IN_FLIGHT * (list_count - 1)];
+    static ID3D12GraphicsCommandList *extra_lists[list_count - 1];
     static ID3D12QueryHeap *ts_heap, *occlusion_heap, *stats_heap;
     static ID3D12CommandAllocator *bundle_allocs[FRAMES_IN_FLIGHT];
     static ID3D12GraphicsCommandList *bundle;
@@ -1195,33 +1196,40 @@ static std::vector<Scene> base_scenes()
         } },
         { "many_lists", "40 command lists per frame, each executed separately", [] {
             flat = create_pso({});
-            for (UINT i = 0; i < 40 * FRAMES_IN_FLIGHT; i++)
-                CHECK(p.device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&extra_allocs[i])));
-            for (int i = 0; i < 40; i++)
+            for (auto &allocator : extra_allocs)
+                CHECK(p.device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&allocator)));
+            for (UINT i = 0; i < std::size(extra_lists); i++)
             {
                 CHECK(p.device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, extra_allocs[i], nullptr, IID_PPV_ARGS(&extra_lists[i])));
                 CHECK(extra_lists[i]->Close());
             }
         }, [](UINT f) {
-            // Allocators are reused only after the frame's fence (the main loop waits for it).
+            // the first list already holds the timestamp, transition and clear for this frame.
             double t = qpc_ms();
-            for (UINT k = 0; k < 40; k++)
+            for (UINT k = 0; k < list_count; k++)
             {
-                ID3D12GraphicsCommandList *l = extra_lists[k];
-                ID3D12CommandAllocator *a = extra_allocs[p.frame_index * 40 + k];
-                CHECK(a->Reset());
-                CHECK(l->Reset(a, nullptr));
-                auto h = rtv(p.frame_index);
-                l->OMSetRenderTargets(1, &h, FALSE, nullptr);
-                viewport(l);
+                auto l = p.list;
+                if (k)
+                {
+                    l = extra_lists[k - 1];
+                    auto a = extra_allocs[p.frame_index * std::size(extra_lists) + k - 1];
+                    CHECK(a->Reset());
+                    CHECK(l->Reset(a, nullptr));
+                    l->SetDescriptorHeaps(1, &p.srv_heap);
+                    auto h = rtv(p.frame_index);
+                    l->OMSetRenderTargets(1, &h, FALSE, nullptr);
+                    viewport(l);
+                }
                 set_quad_state(l, flat);
-                for (UINT i = 0; i < 25; i++) small_quad(l, k * 25 + i, f * 0.01f);
+                for (UINT i = 0; i < draws_per_list; i++) small_quad(l, k * draws_per_list + i, f * 0.01f);
                 CHECK(l->Close());
                 ID3D12CommandList *lists[] = { l };
                 p.queue->ExecuteCommandLists(1, lists);
             }
-            extras.add("us_per_list", (qpc_ms() - t) * 1000.0 / 40);
-        } },
+            extras.add("us_per_list", (qpc_ms() - t) * 1000.0 / list_count);
+            // record the final transition and timestamp without resetting the in-flight allocator.
+            CHECK(p.list->Reset(p.allocators[p.frame_index], nullptr));
+        }, false, 0, false, [] { check_grid(Grid::Flat, list_count * draws_per_list); } },
         { "queries", "1000 timestamp queries and an occlusion query per draw, resolved per frame", [] {
             flat = create_pso({});
             D3D12_QUERY_HEAP_DESC qh = { D3D12_QUERY_HEAP_TYPE_TIMESTAMP, 1000 };

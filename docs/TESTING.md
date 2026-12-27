@@ -266,7 +266,8 @@ and can only be compared to one another.
 
 On Direct3D 12, `cpu` is the frame interval including presentation. `work` ends at the queue signal and `api` also
 excludes the initial wait for a free frame slot. Both include waits inside the scene. `gputs` measures the main
-list on the GPU. Work submitted separately, such as the worker lists in `mt_submit`, falls outside that interval.
+list on the GPU. In `many_lists`, the main list starts the frame and resumes after the last of the 40 submissions,
+so this includes all 1,000 draws. The worker lists submitted before the main list in `mt_submit` fall outside that interval.
 `gpu` is elapsed time from the final submission to fence completion in a separate pass of 60 serialized frames.
 On Direct3D 11, `frame` is the frame interval and `gpu` comes from timestamps.
 
