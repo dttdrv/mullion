@@ -445,13 +445,30 @@ main(int argc, char **argv) {
                                     @"pipelines_320_v1_0.metallib"],
                       *stale = @[@"pipelines_400_v1_0.metallib", @"pipelines_400_v1_1.metallib.new",
                                  @"pipelines_400_0.metallib", @"pipelines_400_7.metallib"];
-  for (NSString *name in [archived arrayByAddingObjectsFromArray:stale])
-    [files createFileAtPath:[folder stringByAppendingPathComponent:name] contents:[NSData data] attributes:nil];
+  for (NSString *name in [archived arrayByAddingObjectsFromArray:stale]) {
+    NSData *contents = [name isEqualToString:archived[1]] ? [NSMutableData dataWithLength:37] : [NSData data];
+    [files createFileAtPath:[folder stringByAppendingPathComponent:name] contents:contents attributes:nil];
+  }
   NSArray<NSString *> *before = [files contentsOfDirectoryAtPath:folder error:nil];
   struct unixcall_remove_other_versions removal = {
       {[folder stringByAppendingPathComponent:@"pipelines_400_"].UTF8String},
       {[folder stringByAppendingPathComponent:@"pipelines_400_v2_"].UTF8String}};
   _WMTRemoveOtherVersions(&removal);
+  const void *bytes;
+  size_t size;
+  dispatch_data_t list = dispatch_data_create_map((dispatch_data_t)removal.ret_archives, &bytes, &size);
+  struct WMTArchiveFile found[2];
+  bool sized = size == sizeof(found);
+  if (sized) {
+    memcpy(found, bytes, size);
+    for (unsigned i = 0; i < 2; i++)
+      sized &= found[i].file != found[1 - i].file && found[i].file <= 1 && found[i].bytes == (found[i].file ? 37 : 0);
+  }
+  if (!sized) {
+    printf("wrong: the archive listed the wrong files or sizes\n");
+    wrong++;
+  }
+  dispatch_release(list);
   dispatch_release((dispatch_data_t)removal.ret_archives);
   now = [files contentsOfDirectoryAtPath:folder error:nil];
   for (NSString *name in before)

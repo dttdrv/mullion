@@ -2,9 +2,9 @@
 # family native
 --- a/src/d3d12/d3d12_device.cpp
 +++ b/src/d3d12/d3d12_device.cpp
-@@ -910,9 +910,6 @@
+@@ -942,9 +942,6 @@
              std::lock_guard lock(open_shards_lock_);
-             archive_files_.insert(file);
+             archive_files_.emplace(file, 0);
            }
 -          for (auto &key : keys)
 -            key = ArchiveKey(key);

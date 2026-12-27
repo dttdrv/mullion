@@ -142,7 +142,7 @@ name_version(NSString *name, NSString *stem) {
 // one: the files beside `stem` whose names start as its does and not as `kept`'s go, those of older versions. a newer
 // version's stay: two runtimes of different Mullions can share a game's cache (MetalSharp's FEX and x86_64 builds),
 // and the older one would otherwise remove the newer one's at every switch between them. `archives`, when given,
-// takes the numbers of `kept`'s archive files
+// takes the numbers and sizes of `kept`'s archive files
 static void
 remove_other_versions(NSString *stem, NSString *kept, NSMutableData *archives) {
   NSString *directory = [stem stringByDeletingLastPathComponent];
@@ -159,8 +159,13 @@ remove_other_versions(NSString *stem, NSString *kept, NSMutableData *archives) {
       char *end;
       errno = 0;
       uint64_t file = strtoull(digits, &end, 10);
-      if (!errno && !strcmp(end, ".metallib"))
-        [archives appendBytes:&file length:sizeof(file)];
+      if (!errno && !strcmp(end, ".metallib")) {
+        struct stat st;
+        struct WMTArchiveFile entry = {file, 0};
+        if (!stat([directory stringByAppendingPathComponent:name].fileSystemRepresentation, &st) && st.st_size > 0)
+          entry.bytes = st.st_size;
+        [archives appendBytes:&entry length:sizeof(entry)];
+      }
     } else if ([name hasPrefix:stem_name] && name_version(name, stem_name) < version) {
       unlink([[directory stringByAppendingPathComponent:name] fileSystemRepresentation]);
     }
