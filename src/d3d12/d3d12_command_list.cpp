@@ -547,8 +547,6 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
       slots_[At(resource)] = {resource, subresource, state, serial, epoch_};
     }
   } named_;
-  // the textures the list resolved into: a pass after that may sample one (Resolve)
-  std::vector<const Texture *> resolved_;
   // ResourceBarrier calls so far, how many there had been when the last render pass began, and at the last barrier that
   // named no resource
   uint64_t barrier_serial_ = 0, render_serial_ = 0, unnamed_serial_ = 0;
@@ -1090,7 +1088,6 @@ public:
     order_serial_ = 0;
     overlap_targets_.clear();
     named_.clear();
-    resolved_.clear();
     hoisted_ = nullptr;
     hoisted_for_ = nullptr;
     structure_run_ = {};
@@ -5708,15 +5705,10 @@ public:
         dst->texture->height(dst_view) == (UINT)whole.bottom) {
       allocator_->InvalidateCurrentPass();
       auto &source = src->texture->view(src_view), &destination = dst->texture->view(dst_view);
-      // the view the render pass just before drew to is resolved as that pass stores it, as D3D11's are
-      // (ArgumentEncodingContext::isResolveSignatureMatched): nothing came between to write it. a pass after an earlier
-      // resolve into the same texture may sample that one's result, so it does not store over it while it draws, unless
-      // no barrier since it began can have taken the texture out of RESOLVE_DEST
-      const bool again = std::ranges::find(resolved_, dst->texture.ptr()) != resolved_.end();
-      if (!again)
-        resolved_.push_back(dst->texture.ptr());
+      // a finished tile must not overwrite pixels another tile still reads, even on this list's first resolve.
+      // a clear alone reads nothing. otherwise the destination had to be in RESOLVE_DEST throughout the pass.
       if (auto last = allocator_->encoder_last;
-          last->type == EncoderType::Render && !(again && NamedInPass(pDstResource))) {
+          last->type == EncoderType::Render && (!last->commands || !NamedInPass(pDstResource))) {
         for (auto &color : static_cast<RenderEncoderData *>(last)->colors) {
           if (!color.attachment || color.store_action != WMTStoreActionStore || color.resolve_attachment ||
               color.attachment->allocation != source.allocation || !(color.attachment->key == source.key))
