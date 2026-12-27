@@ -2143,10 +2143,7 @@ public:
       return;
 
     auto &VertexBuffers = state_.InputAssembler.VertexBuffers;
-    // as Wine's wined3d: a range that starts past the slots is dropped, and one that runs past them keeps what fits
-    if (!VertexBuffers.holds(StartSlot, 1))
-      return;
-    NumBuffers = std::min<UINT>(NumBuffers, D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT - StartSlot);
+    NumBuffers = device->vertex_inputs.BoundCount(StartSlot, NumBuffers);
     for (unsigned slot = StartSlot; slot < StartSlot + NumBuffers; slot++) {
       auto pVertexBuffer = ppVertexBuffers ? GetResourceCommon(ppVertexBuffers[slot - StartSlot]) : nullptr;
       if (pVertexBuffer && (pVertexBuffer->bindFlags() & D3D11_BIND_VERTEX_BUFFER) &&

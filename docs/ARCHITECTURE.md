@@ -176,6 +176,17 @@ The converter builds the shader side of the same layout on its own
 metadata and how addresses are read, so a change to one is followed to the other. Direct3D 11 binds by slot instead,
 and conversion chooses between the two layouts ([`dxbc_converter.cpp`](../src/airconv/dxbc_converter.cpp)).
 
+**Vertex inputs.** [Direct3D 9](../src/d3d9/d3d9_shader.cpp) and [Direct3D 10](../src/d3d10/d3d10_device.cpp)
+create input layouts through Direct3D 11. The [Direct3D 11 cache](../src/d3d11/d3d11_pipeline_cache.cpp) and
+the [Direct3D 12 graphics pipeline](../src/d3d12/d3d12_pipeline_graphics.cpp) call
+[`ExtractInputLayout`](../src/mullion/mullion_input_layout.hpp). It matches elements to the shader signature
+and computes offsets separately for each slot. Even an element the shader never reads affects where the
+next appended element starts.
+
+The [Direct3D 11 device](../src/d3d11/d3d11_device.cpp) picks the slot and element limits from the feature
+level. Elements in one slot must agree on classification and step rate. Direct3D 12 supplies its own slot
+limit and skips the input assembler for a mesh pipeline.
+
 ## 5. Shader conversion and caches
 
 [`airconv_public.h`](../src/airconv/airconv_public.h) is the converter's interface. `SM50Initialize` reads a DirectX

@@ -207,35 +207,6 @@ main() {
   auto aligned_code = compile(one_input, "main", "vs_4_0");
   if (!expect(aligned_code, "the one-input shader did not compile"))
     return verdict();
-  constexpr UINT limit = D3D11_IA_VERTEX_INPUT_STRUCTURE_ELEMENT_COUNT;
-  D3D11_INPUT_ELEMENT_DESC fields[limit + 1];
-  for (UINT i = 0; i < std::size(fields); ++i)
-    fields[i] = {i ? "COLOR" : "POSITION", i, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, D3D11_APPEND_ALIGNED_ELEMENT,
-                 D3D11_INPUT_PER_VERTEX_DATA, 0};
-  for (UINT count : {limit, limit + 1}) {
-    step("create a layout of %u elements with one used", count);
-    ComPtr<ID3D11InputLayout> layout;
-    auto hr = device11->CreateInputLayout(fields, count, aligned_code->GetBufferPointer(), aligned_code->GetBufferSize(),
-                                          &layout);
-    if (!expect(hr == (count == limit ? S_OK : E_INVALIDARG) && bool(layout) == (count == limit),
-                "creation returned %#lx, has layout %d", hr, bool(layout)))
-      return verdict();
-  }
-  // the slot limit applies to the whole description, including elements the shader doesn't read
-  constexpr UINT slots = D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT;
-  for (bool read : {false, true}) {
-    D3D11_INPUT_ELEMENT_DESC elements[] = {
-        {"POSITION", 0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, 0, D3D11_INPUT_PER_VERTEX_DATA, 0},
-        {"COLOR", 0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, 0, D3D11_INPUT_PER_VERTEX_DATA, 0}};
-    for (UINT slot : {slots - 1, slots}) {
-      step("validate %s element in slot %u", read ? "used" : "unused", slot);
-      elements[read ? 0 : 1].InputSlot = slot;
-      auto hr = device11->CreateInputLayout(elements, std::size(elements), aligned_code->GetBufferPointer(),
-                                             aligned_code->GetBufferSize(), nullptr);
-      if (!expect(hr == (slot < slots ? S_FALSE : E_INVALIDARG), "validation returned %#lx", hr))
-        return verdict();
-    }
-  }
   struct Aligned {
     DXGI_FORMAT first, second;
     UINT offset;

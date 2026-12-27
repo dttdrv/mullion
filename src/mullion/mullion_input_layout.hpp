@@ -17,7 +17,7 @@ namespace mullion {
 template <typename Element>
 HRESULT
 ExtractInputLayout(
-    WMT::Device device, const void *bytecode, std::span<const Element> descs,
+    WMT::Device device, const void *bytecode, std::span<const Element> descs, uint32_t slot_count,
     std::vector<SM50_IA_INPUT_ELEMENT> &elements, uint32_t &slot_mask
 ) {
   microsoft::CSignatureParser parser;
@@ -33,7 +33,7 @@ ExtractInputLayout(
   elements.reserve(descs.size());
   for (const auto &desc : descs) {
     auto slot = desc.InputSlot;
-    if (slot >= std::size(append_offset) || (d3d11 && !desc.SemanticName))
+    if (slot >= slot_count || (d3d11 && !desc.SemanticName))
       return E_INVALIDARG;
     MTL_DXGI_FORMAT_DESC format;
     if (FAILED(MTLQueryDXGIFormat(device, desc.Format, format))) {

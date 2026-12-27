@@ -11,6 +11,7 @@
 #include "mullion_memory.hpp"
 #include "mullion_texture.hpp"
 #include "thread.hpp"
+#include <algorithm>
 #include <atomic>
 #include <utility>
 #include <vector>
@@ -108,6 +109,17 @@ private:
 
 class MTLD3D11Device : public ID3D11Device5 {
 public:
+  struct VertexInputLimits {
+    UINT slots, elements;
+
+    UINT
+    BoundCount(UINT first, UINT count) const {
+      return first < slots ? std::min(count, slots - first) : 0;
+    }
+  };
+
+  explicit MTLD3D11Device(VertexInputLimits limits) : vertex_inputs(limits) {}
+  const VertexInputLimits vertex_inputs;
 
   virtual WMT::Device STDMETHODCALLTYPE GetMTLDevice() = 0;
 

@@ -308,7 +308,7 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
     uint32_t slots;
     HRESULT hr = ExtractInputLayout(
         device->GetMTLDevice(), pShaderBytecodeWithInputSignature,
-        std::span(pInputElementDesc, NumElements), elements, slots
+        std::span(pInputElementDesc, NumElements), device->vertex_inputs.slots, elements, slots
     );
     if (FAILED(hr))
       return hr;

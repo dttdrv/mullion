@@ -1737,7 +1737,8 @@ public:
       const auto &input = pDesc->InputLayout;
       hr = ExtractInputLayout(
           device_->GetMTLDevice(), pDesc->VS.pShaderBytecode,
-          std::span(input.pInputElementDescs, input.NumElements), elements, slot_mask
+          std::span(input.pInputElementDescs, input.NumElements), D3D12_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT,
+          elements, slot_mask
       );
       if (FAILED(hr))
         return hr;
