@@ -3,18 +3,12 @@
 // visual.c test_viewport draws D3DFVF_XYZ with lighting off and expects white; before this test existed the
 // position-only vertices were read at the diffuse layout's stride, so the pixel shader interpolated the next vertex's
 // position bytes as the colour and drew a gradient.
-#include <windows.h>
+#include "d3d9_check.hpp"
 #include <d3d9.h>
 #include <wrl/client.h>
 #include <cstdio>
 
 using Microsoft::WRL::ComPtr;
-
-#define CHECK(x)                                                                                                       \
-  if (FAILED(x)) {                                                                                                     \
-    printf("failed: %s (line %d)\n", #x, __LINE__);                                                                    \
-    return 1;                                                                                                          \
-  }
 
 static HWND
 create_window() {

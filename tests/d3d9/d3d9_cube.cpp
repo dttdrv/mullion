@@ -2,7 +2,7 @@
 // IDirect3DDevice9::CreateCubeTexture). LockRect of a face writes that face, SetTexture samples it from a
 // programmable ps_2_0 texCUBE. UpdateTexture copies a managed cube texture's faces and levels into a default-pool one,
 // and each face and level is what the source held. a draw goes to the face SetRenderTarget was given.
-#include <windows.h>
+#include "d3d9_check.hpp"
 #include <d3d9.h>
 #include <d3dcompiler.h>
 #include <wrl/client.h>
@@ -10,12 +10,6 @@
 #include <cstring>
 
 using Microsoft::WRL::ComPtr;
-
-#define CHECK(x)                                                                                                       \
-  if (FAILED(x)) {                                                                                                     \
-    printf("failed: %s (line %d)\n", #x, __LINE__);                                                                    \
-    return 1;                                                                                                          \
-  }
 
 static const UINT kClient = 64;
 static const D3DCOLOR kClear = D3DCOLOR_XRGB(0, 0, 255);

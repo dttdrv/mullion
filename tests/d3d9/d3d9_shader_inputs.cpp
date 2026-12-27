@@ -10,18 +10,12 @@
 // - ps_3_0's vPos is the pixel's position with D3D9's whole-number centres (pixel 10 reads 10.0).
 // These are what Portal 2's own shaders use: its vertex shaders compare with slt/sge and skin through a0.x to a0.w,
 // and most of its ps_3_0 programs read vPos.
-#include <windows.h>
+#include "d3d9_check.hpp"
 #include <d3d9.h>
 #include <wrl/client.h>
 #include <cstdio>
 
 using Microsoft::WRL::ComPtr;
-
-#define CHECK(x)                                                                                                       \
-  if (FAILED(x)) {                                                                                                     \
-    printf("failed: %s (line %d)\n", #x, __LINE__);                                                                    \
-    return 1;                                                                                                          \
-  }
 
 namespace {
 

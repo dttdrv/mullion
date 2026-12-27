@@ -4,19 +4,10 @@
 // "Shadow maps and depth buffers"; Wine visual.c shadow_test, whose texld + texldp program reads a D16/D24S8 depth
 // texture bound after the depth pass). the compare's filter follows the sampler, so a point-filtered stage compares
 // the one texel the coordinate names.
-#include <windows.h>
-#include <d3d9.h>
-#include <wrl/client.h>
-#include <cstdio>
+#include "d3d9_frame.hpp"
 #include <initializer_list>
 
 using Microsoft::WRL::ComPtr;
-
-#define CHECK(x)                                                                                                       \
-  if (FAILED(x)) {                                                                                                     \
-    printf("failed: %s (line %d)\n", #x, __LINE__);                                                                    \
-    return 1;                                                                                                          \
-  }
 
 static const UINT kSize = 64;
 static const D3DCOLOR kClear = D3DCOLOR_XRGB(0, 0, 255);
@@ -113,16 +104,7 @@ main() {
 
   ComPtr<IDirect3DSurface9> readback;
   CHECK(device->CreateOffscreenPlainSurface(kSize, kSize, D3DFMT_A8R8G8B8, D3DPOOL_SYSTEMMEM, &readback, nullptr));
-  auto pixel = [&](UINT x, UINT y) -> D3DCOLOR {
-    D3DLOCKED_RECT locked{};
-    if (FAILED(device->GetRenderTargetData(rt.Get(), readback.Get())) ||
-        FAILED(readback->LockRect(&locked, nullptr, D3DLOCK_READONLY)))
-      return 0;
-    const DWORD *row = (const DWORD *)((const char *)locked.pBits + (size_t)y * locked.Pitch);
-    const D3DCOLOR got = row[x] & 0x00FFFFFF;
-    readback->UnlockRect();
-    return got;
-  };
+  auto pixel = d3d9_test::pixel_reader(device, rt, readback, expect);
 
   // D3D9 pixel centres are integers (Microsoft Learn, Rasterization Rules). Texel i stores i/64.
   // At (24,40) texldp compares 24/40 against texel floor(64*24/40) = 38. A half-pixel

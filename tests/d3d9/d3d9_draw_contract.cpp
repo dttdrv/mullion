@@ -22,21 +22,11 @@
 // - D3DRS_SCISSORTESTENABLE clips every draw to SetScissorRect's rectangle, intersected with the viewport; the
 //   rectangle cannot name a pixel outside the target, GetScissorRect gives back what was set, and with the test off
 //   the scissor clips nothing (Microsoft Learn, SetScissorRect, D3DRS_SCISSORTESTENABLE).
-#include <windows.h>
-#include <d3d9.h>
+#include "d3d9_frame.hpp"
 #include <d3d11.h>
 #include <dxgi1_2.h>
-#include <wrl/client.h>
-#include <cstdio>
-#include <cstring>
 
 using Microsoft::WRL::ComPtr;
-
-#define CHECK(x)                                                                                                       \
-  if (FAILED(x)) {                                                                                                     \
-    printf("failed: %s (line %d)\n", #x, __LINE__);                                                                    \
-    return 1;                                                                                                          \
-  }
 
 struct PreTransformedVertex {
   float x, y, z, rhw;
@@ -92,18 +82,9 @@ main() {
   CHECK(device->CreateOffscreenPlainSurface(client, client, D3DFMT_X8R8G8B8, D3DPOOL_SYSTEMMEM, &readback, nullptr));
 
   // the pixel at `x, y` of the back buffer, read back into the system-memory surface
-  auto pixel = [&](UINT x, UINT y) -> D3DCOLOR {
-    ComPtr<IDirect3DSurface9> back_buffer;
-    D3DLOCKED_RECT locked{};
-    if (FAILED(device->GetBackBuffer(0, 0, D3DBACKBUFFER_TYPE_MONO, &back_buffer)) ||
-        FAILED(device->GetRenderTargetData(back_buffer.Get(), readback.Get())) ||
-        FAILED(readback->LockRect(&locked, nullptr, D3DLOCK_READONLY)))
-      return 0;
-    const DWORD *row = (const DWORD *)((const char *)locked.pBits + (size_t)y * locked.Pitch);
-    const D3DCOLOR got = row[x] & 0x00FFFFFF;
-    readback->UnlockRect();
-    return got;
-  };
+  ComPtr<IDirect3DSurface9> back_buffer;
+  CHECK(device->GetBackBuffer(0, 0, D3DBACKBUFFER_TYPE_MONO, &back_buffer));
+  auto pixel = d3d9_test::pixel_reader(device, back_buffer, readback, expect);
 
   // a triangle this device draws under its default states, and the frame it is checked in: clockwise on the screen,
   // which is the way round the device's default cull mode (D3DCULL_CCW) draws a face
@@ -397,7 +378,9 @@ main() {
   // source; the draw after the stream is bound again is drawn
   {
     D3DPRESENT_PARAMETERS reset = present;
+    back_buffer.Reset();
     CHECK(device->Reset(&reset));
+    CHECK(device->GetBackBuffer(0, 0, D3DBACKBUFFER_TYPE_MONO, &back_buffer));
     ComPtr<IDirect3DVertexBuffer9> bound;
     UINT offset = 1, stride = 1;
     CHECK(device->GetStreamSource(0, &bound, &offset, &stride));
@@ -439,6 +422,7 @@ main() {
   expect(device->DrawIndexedPrimitive(D3DPT_TRIANGLELIST, 0, 0, 3, 0, 1) == S_OK,
          "an indexed draw with no index buffer was refused (Wine device.c test_draw_primitive)");
 
+  back_buffer.Reset();
   device.Reset();
   d3d9.Reset();
   DestroyWindow(window);

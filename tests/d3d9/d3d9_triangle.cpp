@@ -12,7 +12,7 @@
 //   frames are clears alone), and the fourth is drawn from a vertex buffer the application released.
 // the window's pixels are read through GDI, which has them when frames get to the window through GDI: the test asks
 // for that (dxgi.presentThroughGDI), since nothing reads a Metal view's pixels back.
-#include <windows.h>
+#include "d3d9_check.hpp"
 #include <d3d9.h>
 #include <d3d11.h>
 #include <dxgi1_2.h>
@@ -22,12 +22,6 @@
 #include <cstring>
 
 using Microsoft::WRL::ComPtr;
-
-#define CHECK(x)                                                                                                       \
-  if (FAILED(x)) {                                                                                                     \
-    printf("failed: %s (line %d)\n", #x, __LINE__);                                                                    \
-    return 1;                                                                                                          \
-  }
 
 // a vertex of the one format this milestone transforms: screen-space position, reciprocal w, and a colour
 struct PreTransformedVertex {

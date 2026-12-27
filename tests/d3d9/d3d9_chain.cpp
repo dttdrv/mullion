@@ -10,19 +10,13 @@
 // - CreateRenderTarget with Lockable TRUE makes a render target whose bytes LockRect reads (the pixels drawn) and writes
 //   (the pixels drawn from then on); a lockable multisampled target is refused, and so is a lock of a target that is
 //   not lockable.
-#include <windows.h>
+#include "d3d9_check.hpp"
 #include <d3d9.h>
 #include <wrl/client.h>
 #include <cstdio>
 #include <cstring>
 
 using Microsoft::WRL::ComPtr;
-
-#define CHECK(x)                                                                                                       \
-  if (FAILED(x)) {                                                                                                     \
-    printf("failed: %s (line %d)\n", #x, __LINE__);                                                                    \
-    return 1;                                                                                                          \
-  }
 
 namespace {
 

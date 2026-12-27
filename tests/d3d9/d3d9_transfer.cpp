@@ -7,19 +7,13 @@
 // - UpdateTexture copies a SYSTEMMEM texture's levels into a default-pool texture of the same format, size and level
 //   count, each level as the application authored it; a level count that differs, a default-pool source, a managed
 //   destination and one texture named as both are refused.
-#include <windows.h>
+#include "d3d9_check.hpp"
 #include <d3d9.h>
 #include <wrl/client.h>
 #include <cstdio>
 #include <cstring>
 
 using Microsoft::WRL::ComPtr;
-
-#define CHECK(x)                                                                                                       \
-  if (FAILED(x)) {                                                                                                     \
-    printf("failed: %s (line %d)\n", #x, __LINE__);                                                                    \
-    return 1;                                                                                                          \
-  }
 
 // one pixel of a surface, read back through a system-memory surface of the surface's own size and format: B, G, R, A
 static bool read_pixel(IDirect3DDevice9 *device, IDirect3DSurface9 *surface, UINT x, UINT y, BYTE pixel[4]) {
