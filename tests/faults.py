@@ -3,11 +3,10 @@
 
 a fault is tests/breaks/<test>[.<n>].patch: a change to the source that the test must notice. its `# family <f>` lines
 name the families it runs as, the GPU's own when it has none; a `# validate` line runs it, faulted and not, under
-Metal's validation, for a fault that only Metal's own checks see (an access past a buffer's end gives back what was
-written there). the source is copied beside the first build, the patch
-applied, and built with that build's options; run.py then runs the test, every front end of it, on that build. a fault
-is caught when the test reports a wrong result it did not report on the unfaulted build. a skip, crash or incomplete
-run on either build gives no answer.
+Metal's validation. a diagnostic after `# validate` names the exact Metal assertion the fault must provoke.
+the source is copied beside the first build, the patch applied, and built with that build's options. run.py runs
+every front end of the test on that build. a fault is caught when the test reports a new wrong result or the
+specified assertion. a skip, unexpected crash or incomplete run on either build gives no answer.
 
   faults.py --build <library build> --build <tests build> --wine <wine> [--prefix <prefix>] <test or patch> ...
 """
@@ -44,7 +43,7 @@ class NoAnswer(Exception):
     pass
 
 
-def wrong_answers(build, record, options):
+def wrong_answers(build, record, options, validation=None):
     """run.py records only a complete run. its console also lists skips and setup failures as new."""
     if not record.exists():
         out = subprocess.run([sys.executable, RUN, "--build", build, "--fresh", "--record", record, *options],
@@ -60,7 +59,9 @@ def wrong_answers(build, record, options):
     for line in record.read_text().splitlines():
         answer = line.rsplit(" -- ", 1)[0]
         fields = re.fullmatch(r"(?:native\(.*?\)|native-metal3) \S+ (.+)", answer)
-        if not fields or not run.wrong_result(fields[1]):
+        said = fields[1] if fields else ""
+        caught = said == f"exit status 3 after: Metal validation: {validation}" if validation else run.wrong_result(said)
+        if not caught:
             raise NoAnswer(f"no answer on {build.name}: {answer}")
         answers.add(answer)
     return answers
@@ -103,8 +104,11 @@ def main(argv=None):
     missed = 0
     for number, patch in enumerate(selected):
         test = re.sub(r"(\.\d+)?\.patch$", "", patch.name)
-        families = ",".join(re.findall(r"^# family (\S+)", patch.read_text(), re.M) or ["native"])
-        validate = ["--validate"] if re.search(r"^# validate$", patch.read_text(), re.M) and not args.validate else []
+        body = patch.read_text()
+        families = ",".join(re.findall(r"^# family (\S+)", body, re.M) or ["native"])
+        check = re.search(r"^# validate(?: (.+))?$", body, re.M)
+        validate = ["--validate"] if check and not args.validate else []
+        expected = check[1] if check else None
         names = sorted(declared & {test, test + "_dxil", test + "_dxbc"})
         before = answers / f"{test}-{families}{'-validated' if validate else ''}.txt"
         # by content, not times: a file the last fault changed comes back newer than its objects, so it is rebuilt
@@ -122,7 +126,7 @@ def main(argv=None):
             options = [*common, *validate, "--family", families, "--exact", *names]
             try:
                 clean = wrong_answers(library, before, options)
-                changed = wrong_answers(faulted, answers / f"{number}.txt", options) - clean
+                changed = wrong_answers(faulted, answers / f"{number}.txt", options, expected) - clean
                 if changed:
                     print(f"{patch.name}: caught, {min(changed)}", flush=True)
                     continue

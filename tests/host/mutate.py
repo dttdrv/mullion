@@ -458,10 +458,14 @@ void i() { if (use([](int x) { return x + 1; })) { restore(); } }
         self.assertEqual(tool.verdict("native skipped test 0.1 s skipped: unsupported\n", 0), "skipped")
         self.assertEqual(tool.verdict("native skipped test 0.1 s skipped: unsupported\n", 1), "skipped")
         self.assertEqual(tool.verdict("native failed test 0.1 s failed: wrong bytes\n", 1), "failed")
-        for answer in ["failed: 5 checks, 2 wrong", "failed: 1 wrong results [face0001]", "failed: 4 wrong of 5 checks"]:
+        for answer in ["failed: 5 checks, 2 wrong", "failed: 1 wrong results [face0001]", "failed: 4 wrong of 5 checks",
+                       "failed: 2 mismatches over 12 triangles", "failed: 2 mismatching components of 16",
+                       "failed: 2 of 12 checks wrong", "failed: 3 of 8 reads through pipelines are wrong"]:
             self.assertEqual(tool.verdict(f"native-metal3 failed test 0.1 s {answer}\n", 1), "failed")
         for answer in ["failed: HLSL did not compile", "exit status -15 after: failed: 1 wrong results",
-                       "failed: 0 wrong results", "still running after 12 s: wrong: 15", "failed: exception 00000005"]:
+                       "failed: 0 wrong results", "still running after 12 s: wrong: 15", "failed: exception 00000005",
+                       "failed: 0 mismatches", "failed: 1 of 3 shaders did not compile", "failed: 2 failure(s)",
+                       "failed: 1 of 2 conversions wrong", "failed: 0 of 0 checks wrong"]:
             self.assertEqual(tool.verdict(f"native failed test 0.1 s {answer}\n", 1), "inconclusive")
         self.assertEqual(tool.verdict("native failed test 0.1 s failed: 1 wrong results\n", -15), "error")
         self.assertEqual(tool.verdict("no such test\n", 1), "error")
@@ -734,6 +738,36 @@ void i() { if (use([](int x) { return x + 1; })) { restore(); } }
             with self.assertRaises(SystemExit), redirect_stderr(StringIO()) as errors:
                 faults.main(["--build", str(root / "lib"), "--wine", str(root), "--no-install", "t"])
             self.assertIn("--no-install", errors.getvalue())
+
+    def test_validation_fault(self):
+        import faults
+        import run
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            log, record = root / "log", root / "answers"
+            usage = "texture usage (0x07) doesn't specify MTLTextureUsagePixelFormatView (0x10)"
+            expected = "Texture View Validation: " + usage
+            assertion = r'Assertion failed: !status && "unix call failed", file src\winemetal\winemetal_thunks.c, line 535'
+            block = "_validateTextureView:748: failed assertion `Texture View Validation\n" + usage + "\n'\n" + assertion
+
+            def answer(lines, status=3):
+                log.write_text(lines)
+                with patch.object(run, "finish", return_value=(status, 1)):
+                    verdict, said, _ = run.run([], {}, 10, log)
+                self.assertEqual(verdict, "failed")
+                self.assertIn(f"exit status {status}", said)
+                record.write_text(f"native(Apple M1) t {run.signature(said, log)} -- what lib said\n")
+
+            answer(block)
+            self.assertIn(expected, record.read_text())
+            with self.assertRaises(faults.NoAnswer):
+                faults.wrong_answers(root, record, [])
+            self.assertTrue(faults.wrong_answers(root, record, [], expected))
+            for lines, status in [(assertion, 3), (block, -15), ("Device error\n" + block, 3),
+                                  (block.replace("0x07", "0x04"), 3), (block.replace("Texture View", "Other"), 3)]:
+                answer(lines, status)
+                with self.assertRaises(faults.NoAnswer):
+                    faults.wrong_answers(root, record, [], expected)
 
     def test_incomplete_fault_run(self):
         # an interrupted writer can leave a plausible record, and a completed run can skip just one front end

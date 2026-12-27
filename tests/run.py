@@ -601,6 +601,12 @@ def run(command, env, seconds, log, cwd=None, host=False):
             return "failed", f"said '{said}' after: {errors[0]}", elapsed
         return word, said, elapsed
     last = said or (lines[-1] if lines else "nothing")
+    # an assertion in a Metal call ends at the Wine thunk. keep the diagnostic that preceded the thunk's own assertion.
+    if status == 3 and not said and len(lines) >= 4 and last.startswith('Assertion failed: !status && "unix call failed"'):
+        header, detail, end = lines[-4:-1]
+        title = re.fullmatch(r"\w+:\d+: failed assertion `(.+)", header)
+        if title and end == "'" and faults(lines) == [header]:
+            last = f"Metal validation: {title[1]}: {detail}"
     return "failed", f"exit status {status} after: {last}", elapsed
 
 
@@ -974,7 +980,8 @@ def signature(said, log):
 
 def wrong_result(said):
     """a test that reached a wrong result, as opposed to a compiler, setup or process failure"""
-    return bool(re.match(r"failed: (?:(?:\d+ checks, )?[1-9]\d* )?wrong\b", said))
+    return bool(re.match(r"failed: (?:wrong\b|(?:[1-9]\d* checks, )?[1-9]\d* "
+                         r"(?:wrong\b|mismatch(?:es|ing)\b|of [1-9]\d* (?:reads|checks|pipelines)\b.* wrong\b))", said))
 
 
 def known(path=None):
