@@ -105,11 +105,16 @@ fault patches. For code changes it builds the ARM64X and i386 DLLs and the nativ
 packages the archive and runs the [affected host tests](.github/host-tests.py) with assertions. A second run
 checks a subset under AddressSanitizer and UndefinedBehaviorSanitizer. A warning
 that marks undefined behaviour, or a call into an API newer than macOS 15 without an availability check, fails the
-build. CI compares compiler warnings, packaged files and exported names against main. The archive comparison
-lists retired Intel libraries separately. The `ci` check has to pass before a change can merge. GitHub's Macs have
-no GPU Mullion runs on, so the author runs the GPU checks in sections 3.2 to 3.4.
+build. CI compares compiler and linker warnings, packaged files and exported names against main. A new
+warning fails the check. The archive comparison lists retired Intel libraries separately.
 
-A change to documentation alone needs none of this, only a reader's check that it is correct.
+The host summary lists exclusions separately. A selected test that skips or returns no result fails the
+check. GitHub's Macs build the Windows test programs but have no GPU Mullion runs on. Run the GPU checks
+in sections 3.2 to 3.4 locally.
+
+The `ci` check has to pass before a change can merge. Changes confined to documentation and issue or
+discussion templates still run the workflow, script and fault checks. They skip the builds unless they
+touch the [licences](docs/licenses) included in the archive.
 
 ## 4. Pull requests
 

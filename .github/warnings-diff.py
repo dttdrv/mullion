@@ -1,8 +1,7 @@
 #!/usr/bin/env python3
-"""Sets the compiler warnings of a run's jobs against those of main's run, job by job, and fails on one main's jobs
-do not give: a flag and a message in a file. A header's warning comes once for each file that includes it and moves
-with the lines above it, so warnings are told apart by file, flag and message, not by line or count. Reads the jobs'
-logs through gh (GH_REPO names the repository) and prints Markdown.
+"""Compare compiler and linker warnings for the same builds on a pull request and its base.
+A warning can move with the lines above it or repeat for every file that includes a header.
+Count every occurrence, but fail only for new diagnostics, by file, flag and message.
 
   warnings-diff.py <run id> <main's run id>
 """
@@ -10,62 +9,93 @@ import posixpath
 import re
 import subprocess
 import sys
+from collections import Counter
 
-# "<time> ../src/x.cpp:12:5: warning: message [-Wflag]": GCC leaves out the column, paths are from a build directory
-WARNING = re.compile(r"^\S+ (?:\.\./)*(?:\S*?/mullion/mullion/)?(\S+?):(\d+)(?::\d+)?: warning: (.*) \[(-W[^\]]+)\]$")
+# GCC leaves out the column. some diagnostics have no controlling warning flag.
+WARNING = re.compile(r"^\S+ (?:\.\./)*(?:\S*?/mullion/mullion/)?(.+?):(\d+)(?::\d+)?: warning: (.*?)(?: \[(-W[^\]]+)\])?$")
+TOOL = re.compile(r"^\S+ (\S+): warning: (.+)$")
+RELEASE = "build-arm64ec-windows-cross"
 
 
 def gh(*args):
     return subprocess.check_output(["gh", "api", *args], text=True)
 
 
-def warnings(run, log_flags):
-    """each build's warnings, by name, with a line each was given at"""
-    jobs = gh(f"repos/{{owner}}/{{repo}}/actions/runs/{run}/jobs", "--paginate",
-              "--jq", '.jobs[] | select(.conclusion == "success") | "\\(.id)\\t\\(.name)"').splitlines()
-    out = {}
-    for job, name in (j.split("\t", 1) for j in jobs):
-        stage = name
-        out.setdefault(name, {})
+def warnings(run, log_flags, *, split):
+    jobs = gh(f"repos/{{owner}}/{{repo}}/actions/runs/{run}/jobs", "--paginate", "--jq",
+              '.jobs[] | select(.conclusion == "success" and (.name | startswith("build-"))) | "\\(.id)\\t\\(.name)"')
+    # release builds ARM64X and WoW64 separately. older runs also built debug in this job.
+    required = {"build-release", "build-win32", "test-host", "test-host-sanitizers"}
+    required.add("debugoptimized" if split or "\tbuild-debugoptimized" in jobs else "build")
+    out, counts = {}, Counter()
+    for entry in jobs.splitlines():
+        job, name = entry.split("\t", 1)
         log = gh(f"repos/{{owner}}/{{repo}}/actions/jobs/{job}/logs", *log_flags)
+        if not log.strip():
+            sys.exit(f"missing log for {name} in run {run}")
+        stage = name
+        release_dir = None
         for line in re.sub(r"\x1b\[[0-9;]*m", "", log).splitlines():
-            # a job can run several builds. compare each with its own log on older main runs.
             if m := re.match(r"^\S+ ##\[group\]Mullion (\S+)$", line):
                 stage = m.group(1)
-                out.setdefault(stage, {})
             elif re.match(r"^\S+ ##\[endgroup\]$", line):
                 stage = name
+            elif stage == RELEASE and (m := re.match(r"^\S+ Build dir: (.+)$", line)):
+                release_dir = posixpath.basename(m.group(1))
+            # a group header alone cannot distinguish a clean build from a missing log
+            elif re.match(r"^\S+ (?:\[(\d+)/\1\] |ninja: no work to do\.$)", line):
+                required.discard(release_dir if stage == RELEASE else stage)
+                out.setdefault(stage, {})
             elif m := WARNING.match(line):
                 path, number, message, flag = m.groups()
-                out[stage].setdefault((posixpath.normpath(path), flag, message), number)
-    return out
+                out.setdefault(stage, {}).setdefault((posixpath.normpath(path), flag or "", message), number)
+                counts[stage] += 1
+            elif m := TOOL.match(line):
+                tool, message = m.groups()
+                # ld repeats a deployment target mismatch for thousands of objects in the same archive
+                message = re.sub(r"^object file \(.+/([^/]+\.a)\[\d+\]\(.+\)\) was built for newer ",
+                                 r"\1 was built for newer ", message)
+                out.setdefault(stage, {}).setdefault((posixpath.basename(tool), "", message), None)
+                counts[stage] += 1
+    if required:
+        sys.exit(f"missing builds in run {run}: {', '.join(sorted(required))}")
+    return out, counts
 
 
 def main():
     if len(sys.argv) != 3:
         raise SystemExit(__doc__)
-    # recent gh refuses the runner's colored logs even when stdout is a pipe
     flag = "--allow-escape-sequences"
     log_flags = [flag] if flag in gh("--help") else []
-    new, base = warnings(sys.argv[1], log_flags), warnings(sys.argv[2], log_flags)
-    # a build main's run did not name is compared with everything that run gave. the toolchains are not Mullion's code
-    everything = {w: line for found in base.values() for w, line in found.items()}
-    for job in new.keys() - base.keys():
-        if not job.startswith("setup-"):
-            base[job] = everything
-    shared = sorted(new.keys() & base.keys())
-    added = {job: sorted(new[job].keys() - base[job].keys()) for job in shared}
-    print("### Compiler warnings against main\n")
-    for job in shared:
-        print(f"- {job}: {len(new[job])} ({len(base[job])} on main), {len(added[job])} new, "
-              f"{len(base[job].keys() - new[job].keys())} gone")
-    print()
-    for job in shared:
-        for path, flag, message in added[job]:
-            line = new[job][(path, flag, message)]
-            print(f"::error file={path},line={line}::{job}: {message} [{flag}]", file=sys.stderr)
-            print(f"`{path}:{line}` ({job}): {message} [{flag}]  ")
-    if any(added.values()):
+    new, counts = warnings(sys.argv[1], log_flags, split=True)
+    base, _ = warnings(sys.argv[2], log_flags, split=False)
+
+    print("### Build warnings against main\n")
+    print("| Build | Occurrences | Distinct | On main | New | Gone |\n|---|---:|---:|---:|---:|---:|")
+    added = []
+    for stage in sorted(new):
+        now = new[stage]
+        # older runs built release and debug together. no individual removal can be inferred from that log.
+        combined = stage in (RELEASE, "debugoptimized") and "debugoptimized" not in base
+        previous = base.get(RELEASE if combined else stage)
+        row = f"| {stage} | {counts[stage]} | {len(now)} |"
+        if previous is None and stage.startswith("setup-"):
+            print(f"{row} no rebuild | | |")
+            continue
+        if previous is None:
+            sys.exit(f"no matching build on main for {stage}")
+        diff = now.keys() - previous.keys()
+        gone = "combined" if combined else len(previous.keys() - now.keys())
+        print(f"{row} {len(previous)} | {len(diff)} | {gone} |")
+        added.extend((stage, key, now[key]) for key in sorted(diff))
+
+    for stage, (path, flag, message), line in added:
+        where = f" file={path},line={line}" if line else ""
+        label = f"{path}:{line}" if line else path
+        detail = f"{message} [{flag}]" if flag else message
+        print(f"::error{where}::{stage}: {detail}", file=sys.stderr)
+        print(f"\n`{label}` ({stage}): {detail}")
+    if added:
         sys.exit(1)
 
 
