@@ -132,25 +132,29 @@ checks(Device *device, auto *context, HWND window, bool warp) {
     if (!ok(chain->ResizeBuffers(0, 32, 32, DXGI_FORMAT_UNKNOWN, 0), "resize after ClearState"))
       return;
     if constexpr (eleven) {
-      ComPtr<ID3D11DeviceContext> deferred;
-      ComPtr<ID3D11CommandList> recorded;
-      if (!ok(device->CreateDeferredContext(0, &deferred), "CreateDeferredContext") ||
-          !ok(chain->GetBuffer(0, IID_PPV_ARGS(&back)), "GetBuffer") || !make_view())
-        return;
-      bind(context);
-      bind(deferred.Get());
-      srv.Reset();
-      rtv.Reset();
-      resize("same view on both contexts", DXGI_ERROR_INVALID_CALL);
-      expect(!bound(), "kept the immediate %s with a deferred reference", kind);
-      context->ClearState();
-      if (!ok(deferred->FinishCommandList(FALSE, &recorded), "FinishCommandList"))
-        return;
-      resize("held command list", DXGI_ERROR_INVALID_CALL);
-      recorded.Reset();
-      resize("released command list", S_OK);
-      if (!ok(chain->ResizeBuffers(0, 32, 32, DXGI_FORMAT_UNKNOWN, 0), "resize after releasing the command list"))
-        return;
+      for (bool execute : {false, true}) {
+        ComPtr<ID3D11DeviceContext> deferred;
+        ComPtr<ID3D11CommandList> recorded;
+        if (!ok(device->CreateDeferredContext(0, &deferred), "CreateDeferredContext") ||
+            !ok(chain->GetBuffer(0, IID_PPV_ARGS(&back)), "GetBuffer") || !make_view())
+          return;
+        bind(context);
+        bind(deferred.Get());
+        srv.Reset();
+        rtv.Reset();
+        resize("same view on both contexts", DXGI_ERROR_INVALID_CALL);
+        expect(!bound(), "kept the immediate %s with a deferred reference", kind);
+        context->ClearState();
+        if (!ok(deferred->FinishCommandList(FALSE, &recorded), "FinishCommandList"))
+          return;
+        resize("held command list", DXGI_ERROR_INVALID_CALL);
+        if (execute)
+          context->ExecuteCommandList(recorded.Get(), FALSE);
+        recorded.Reset();
+        resize(execute ? "released after execution" : "released command list", S_OK);
+        if (!ok(chain->ResizeBuffers(0, 32, 32, DXGI_FORMAT_UNKNOWN, 0), "resize after releasing the command list"))
+          return;
+      }
     }
   }
 }
