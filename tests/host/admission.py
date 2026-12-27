@@ -4,6 +4,7 @@
 # it started and ended, so the overlaps are what ran at once.
 import importlib.util
 import json
+import os
 import sys
 import tempfile
 import threading
@@ -61,4 +62,6 @@ def main():
 
 
 if __name__ == '__main__':
+    # these children only sleep. a direct run through Meson can inherit the machine's GPU lock.
+    os.environ.pop('MULLION_TEST_LOCK', None)
     sys.exit(main())
