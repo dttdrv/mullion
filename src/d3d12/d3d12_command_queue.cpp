@@ -28,6 +28,7 @@
 #include "d3d12_device.hpp"
 #include "mullion_async_presenter.hpp"
 #include "mullion_scaler.hpp"
+#include "mullion_submission.hpp"
 #include "d3d12_pageable.hpp"
 #include "dxgi_interfaces.h"
 #include "dxgi_frame_latency.hpp"
@@ -897,7 +898,7 @@ public:
   void
   Outlast(const std::shared_ptr<void> &kept) {
     std::lock_guard<mullion::mutex> lock(held_mutex_);
-    if (held_.empty() && !gate_->closed && !inflight_cmdbuf_count_.load())
+    if (held_.empty() && !gate_->closed && !InFlight())
       return;
     // consecutive releases follow the same work and need only one wait
     if (held_.empty() || !std::holds_alternative<Releases>(held_.back()))
@@ -914,7 +915,7 @@ private:
     for (auto queue : queues_)
       if (queue->device_ == device_)
         text += str::format(text.empty() ? "" : ", ", queue == this ? "this " : "", queue, " ",
-                            queue->inflight_cmdbuf_count_.load(), " in flight");
+                            queue->InFlight(), " in flight");
     return text;
   }
 
@@ -1061,7 +1062,6 @@ private:
   }
 
   std::atomic_uint64_t inflight_cmdbuf_seq_ = 1;
-  std::atomic_uint64_t inflight_cmdbuf_count_ = 0;
   std::atomic_uint64_t inflight_cmdbuf_stop_ = 0;
 
   std::shared_ptr<GPURecordTotals> record_totals_;
@@ -1125,7 +1125,15 @@ private:
   // the path of the queue's open events, which only its held work changes and reads (BeginEvent)
   std::string queue_events_;
 
-  std::array<InflightCommandBuffer, kCommandQueueSize> inflight_cmdbuf_pool_;
+  SubmissionRing<InflightCommandBuffer, kCommandQueueSize> submissions_;
+  // Outlast includes the slot the producer has reserved but not yet published.
+  std::atomic_uint64_t reserved_{0};
+
+  uint64_t
+  InFlight() const {
+    auto completed = submissions_.retired.signaledValue();
+    return reserved_.load() - completed;
+  }
   mullion::thread inflight_cmdbuf_wait_thread_;
 
   // a command buffer that does not complete stops the queue with no error from Metal: a thread reports the one the
@@ -1163,7 +1171,7 @@ private:
         continue;
       }
       watched_seq_ = 0;
-      auto &inflight = inflight_cmdbuf_pool_[seq % kCommandQueueSize];
+      auto &inflight = submissions_[seq];
       std::string encoders;
       for (auto count : inflight.encoders)
         encoders += std::to_string(count) + " ";
@@ -1198,7 +1206,7 @@ private:
       wait_while(inflight_cmdbuf_seq_, internal_seq, std::memory_order_acquire);
       if (inflight_cmdbuf_stop_.load() == internal_seq)
         break;
-      auto &inflight = inflight_cmdbuf_pool_[internal_seq % kCommandQueueSize];
+      auto &inflight = submissions_[internal_seq];
 
       for (auto *gate = inflight.gate.get(); gate; gate = gate->before.get())
         gate->Retire();
@@ -1208,8 +1216,7 @@ private:
           inflight.latency->release();
         inflight = {};
         retired_->Reach(internal_seq);
-        inflight_cmdbuf_count_.fetch_sub(1, std::memory_order_release);
-        inflight_cmdbuf_count_.notify_one();
+        submissions_.retired.advance();
         internal_seq++;
         continue;
       }
@@ -1385,8 +1392,7 @@ private:
       SettleFeedback(false);
       retired_->Reach(internal_seq);
 
-      inflight_cmdbuf_count_.fetch_sub(1, std::memory_order_release);
-      inflight_cmdbuf_count_.notify_one();
+      submissions_.retired.advance();
 
       internal_seq++;
     }
@@ -1409,10 +1415,10 @@ private:
     // command buffer of the queue's encoded already (Metal 3), which the slot then has
     void
     Start(WMT::Reference<MetalCommandBuffer> encoded = {}) {
-      wait_while(queue->inflight_cmdbuf_count_, kCommandQueueSize, std::memory_order_acquire);
-      queue->inflight_cmdbuf_count_.fetch_add(1, std::memory_order_relaxed);
       auto seq = queue->inflight_cmdbuf_seq_.load(std::memory_order_relaxed);
-      inflight = &queue->inflight_cmdbuf_pool_[seq % kCommandQueueSize];
+      queue->submissions_.waitForSlot(seq);
+      queue->reserved_.store(seq);
+      inflight = &queue->submissions_[seq];
       pool = WMT::MakeAutoreleasePool();
       if constexpr (Metal4) {
         const bool needs_alias_ordering = !encoded && queue->order_aliases_;
