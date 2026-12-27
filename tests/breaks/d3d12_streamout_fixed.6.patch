@@ -1,13 +1,13 @@
 # one-pass stream output leaves the filled sizes out of its scratch
 --- a/src/d3d12/d3d12_command_list.cpp
 +++ b/src/d3d12/d3d12_command_list.cpp
-@@ -1715,12 +1715,6 @@ public:
+@@ -2497,12 +2497,6 @@
        cmd.stages_before = before;
      };
      if (single) {
 -      set_pso(device_->GetLib().StreamOutputSnapshot());
--      auto &cmd = allocator_->EncodeRenderCommand<wmtcmd_render_draw>();
--      cmd = {WMTRenderCommandDraw};
+-      auto &cmd = RecordCommand<wmtcmd_render_draw>(*allocator_.ptr(), WMTRenderCommandDraw);
+-      cmd.vertex_start = cmd.base_instance = 0;
 -      cmd.primitive_type = WMTPrimitiveTypePoint;
 -      cmd.vertex_count = std::size(so_views_);
 -      cmd.instance_count = 1;

@@ -1,8 +1,8 @@
 # rounds source byte offsets down to DWORDs
 --- a/src/d3d12/d3d12_command_list.cpp
 +++ b/src/d3d12/d3d12_command_list.cpp
-@@ -2174,7 +2174,7 @@ public:
-     cmd_cp.type = WMTBlitCommandCopyFromBufferToBuffer;
+@@ -3065,7 +3065,7 @@
+         RecordCommand<wmtcmd_blit_copy_from_buffer_to_buffer>(*allocator_.ptr(), WMTBlitCommandCopyFromBufferToBuffer);
      cmd_cp.src = src;
      cmd_cp.dst = dst;
 -    cmd_cp.src_offset = SrcOffset;
