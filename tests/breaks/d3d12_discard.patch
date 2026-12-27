@@ -1,8 +1,8 @@
 # a discard stops the last pass storing every target it draws, not the discarded one alone
 # family native
---- a/src/mullion/mullion_context.hpp
-+++ b/src/mullion/mullion_context.hpp
-@@ -294,7 +294,7 @@
+--- a/src/mullion/mullion_pass.hpp
++++ b/src/mullion/mullion_pass.hpp
+@@ -197,7 +197,7 @@
    }
  
    void discard(const TextureAllocation *allocation) {

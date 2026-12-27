@@ -66,6 +66,29 @@ and emulator separately from Wine's architecture.
 Recording, submission to Metal, completion on the GPU and the moment the CPU can see the result are four separate
 events, and a change keeps them apart.
 
+**Recording a command.** Follow an ordinary indexed draw from
+[Direct3D 11](../src/d3d11/d3d11_context_impl.cpp) or [Direct3D 12](../src/d3d12/d3d12_command_list.cpp).
+Both call [`RecordCommand<wmtcmd_render_draw_indexed>`](../src/mullion/mullion_pass.hpp). The command's
+type selects the render, compute or blit list at compile time. `AppendCommand` allocates the record from
+the caller's storage and links it at the tail. The caller fills in the draw arguments.
+
+The [Direct3D 11 encoding context](../src/mullion/mullion_context.hpp) consumes the pass once. The
+[Direct3D 12 allocator](../src/d3d12/d3d12_command_allocator.hpp) holds a recording that can run again.
+Only the latter counts commands for the queue's scheduling decisions. A non-indexed draw can extend a
+buffer offset record (`AppendDirectDraw`). Compute work that prepares an indirect draw goes on the
+render pass's separate list of commands to run first (`EncodeBeforeRender`).
+
+[`PassRecorder`](../src/mullion/mullion_command_context.hpp) records operations such as
+[clears](../src/mullion/mullion_command_clear.hpp) for both APIs. Binding a texture on Direct3D 11 tracks its
+access on the encoding thread. Direct3D 12 records the view in the list and keeps its own barrier rules.
+
+**Describing the pass.** [`BuildRenderPassInfo`](../src/mullion/mullion_render_pass.hpp) copies the
+attachments, load and store actions, clear values, resolve targets, sample count and dimensions into the
+bridge description. [Direct3D 11](../src/mullion/mullion_context.cpp) selects a visibility window for
+readback. [Direct3D 12](../src/d3d12/d3d12_command_queue.cpp) takes the visibility buffer and sample
+positions from the recorded pass. Both use the same overload for a standalone resolve. It keeps the
+multisample source unless the pass marks it for discard.
+
 **Direct3D 11.** A context call validates the state it needs and records an operation, which captures that state
 ([`d3d11_context_impl.cpp`](../src/d3d11/d3d11_context_impl.cpp)). Draws with geometry shaders or tessellation choose
 their own paths here. The immediate context appends operations to its current command chunk

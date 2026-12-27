@@ -181,7 +181,10 @@ void ReportGPURecords(const std::shared_ptr<GPURecordTotals> &Totals);
 
 class MTLD3D12CommandAllocatorImpl : public MTLD3D12Pageable<MTLD3D12CommandAllocator> {
   friend class MTLD3D12GraphicsCommandListImpl;
-  friend struct SimpleCommandContext<MTLD3D12CommandAllocatorImpl>;
+  friend struct PassRecorder<MTLD3D12CommandAllocatorImpl>;
+  template <typename Command, typename Context>
+  friend Command &RecordCommand(Context &ctx, decltype(Command::type) type);
+  static constexpr CommandModel command_model = CommandModel::Explicit;
 
   D3D12_COMMAND_LIST_TYPE type_;
   GPURecording *records_ = nullptr;
@@ -316,7 +319,7 @@ public:
   ) {
     auto texel = Rc(new Buffer(sizeof(color), device_->GetMTLDevice()));
     texel->rename(texel->allocate({}));
-    SimpleCommandContext<MTLD3D12CommandAllocatorImpl> ctx{*this};
+    PassRecorder<MTLD3D12CommandAllocatorImpl> ctx{*this};
     if (!sparse_clear_pso_)
       sparse_clear_pso_ = ctx.getComputePipeline("cs_clear_sparse_tbuffer");
     if (!texel->current()->buffer() || !sparse_clear_pso_) {
@@ -490,40 +493,10 @@ public:
 
   template <typename cmd_struct>
   cmd_struct &
-  EncodeRenderCommand() {
-    assert(encoder_current->type == EncoderType::Render);
-    auto encoder = static_cast<RenderEncoderData *>(encoder_current);
-    auto &command = AppendCommand<cmd_struct>(encoder->cmd_tail, *this);
-    encoder->commands++;
-    return command;
-  }
-
-  template <typename cmd_struct>
-  cmd_struct &
   EncodeBeforeRender() {
     assert(encoder_current->type == EncoderType::Render);
     auto encoder = static_cast<RenderEncoderData *>(encoder_current);
     auto &command = AppendCommand<cmd_struct>(encoder->before_tail, *this);
-    encoder->commands++;
-    return command;
-  }
-
-  template <typename cmd_struct>
-  cmd_struct &
-  EncodeBlitCommand() {
-    assert(encoder_current->type == EncoderType::Blit);
-    auto encoder = static_cast<BlitEncoderData *>(encoder_current);
-    auto &command = AppendCommand<cmd_struct>(encoder->cmd_tail, *this);
-    encoder->commands++;
-    return command;
-  }
-
-  template <typename cmd_struct>
-  cmd_struct &
-  EncodeComputeCommand() {
-    assert(encoder_current->type == EncoderType::Compute);
-    auto encoder = static_cast<ComputeEncoderData *>(encoder_current);
-    auto &command = AppendCommand<cmd_struct>(encoder->cmd_tail, *this);
     encoder->commands++;
     return command;
   }
@@ -534,8 +507,7 @@ public:
     // a second barrier with nothing between the two orders nothing
     if (static_cast<ComputeEncoderData *>(encoder_current)->cmd_tail->type == WMTComputeCommandMemoryBarrier)
       return;
-    auto &barrier = EncodeComputeCommand<wmtcmd_compute_memory_barrier>();
-    barrier.type = WMTComputeCommandMemoryBarrier;
+    auto &barrier = RecordCommand<wmtcmd_compute_memory_barrier>(*this, WMTComputeCommandMemoryBarrier);
     barrier.scope = WMTBarrierScopeBuffers | WMTBarrierScopeTextures;
   }
 

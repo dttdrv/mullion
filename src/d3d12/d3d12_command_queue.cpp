@@ -27,6 +27,7 @@
 #include "d3d12_command_allocator.hpp"
 #include "d3d12_device.hpp"
 #include "mullion_async_presenter.hpp"
+#include "mullion_render_pass.hpp"
 #include "mullion_scaler.hpp"
 #include "mullion_submission.hpp"
 #include "d3d12_pageable.hpp"
@@ -2412,58 +2413,12 @@ public:
         draw(open.encoder, open.depth_bounds ? reinterpret_cast<const wmtcmd_render_nop *>(&full) : &data->cmd_head);
         break;
       }
-      WMTRenderPassInfo render_pass_info;
-      WMT::InitializeRenderPassInfo(render_pass_info);
-      {
-        for (unsigned i = 0; i < std::size(render_pass_info.colors); i++) {
-          auto &color_data = data->colors[i];
-          if (!color_data.attachment)
-            continue;
-          auto &color_info = render_pass_info.colors[i];
-          color_info.texture = color_data.attachment.texture();
-          color_info.load_action = color_data.load_action;
-          color_info.store_action = color_data.store_action;
-          color_info.level = color_data.level;
-          color_info.slice = color_data.slice;
-          color_info.depth_plane = color_data.depth_plane;
-          color_info.clear_color = color_data.clear_color;
-          color_info.resolve_texture = color_data.resolve_attachment.texture();
-          color_info.resolve_level = color_data.resolve_level;
-          color_info.resolve_slice = color_data.resolve_slice;
-          color_info.resolve_depth_plane = color_data.resolve_depth_plane;
-        }
-        if (data->depth.attachment) {
-          auto &depth_info = render_pass_info.depth;
-          auto &depth_data = data->depth;
-          depth_info.texture = depth_data.attachment.texture();
-          depth_info.load_action = depth_data.load_action;
-          depth_info.store_action = depth_data.store_action;
-          depth_info.level = depth_data.level;
-          depth_info.slice = depth_data.slice;
-          depth_info.depth_plane = depth_data.depth_plane;
-          depth_info.clear_depth = depth_data.clear_depth;
-        }
-        if (data->stencil.attachment) {
-          auto &stencil_info = render_pass_info.stencil;
-          auto &stencil_data = data->stencil;
-          stencil_info.texture = stencil_data.attachment.texture();
-          stencil_info.load_action = stencil_data.load_action;
-          stencil_info.store_action = stencil_data.store_action;
-          stencil_info.level = stencil_data.level;
-          stencil_info.slice = stencil_data.slice;
-          stencil_info.depth_plane = stencil_data.depth_plane;
-          stencil_info.clear_stencil = stencil_data.clear_stencil;
-        }
-        render_pass_info.default_raster_sample_count = data->default_raster_sample_count;
-        render_pass_info.programmed_samples = data->programmed_samples;
-        std::ranges::copy(data->sample_positions, render_pass_info.sample_positions);
-        render_pass_info.render_target_array_length = data->render_target_array_length;
-        render_pass_info.render_target_width = data->render_target_width;
-        render_pass_info.render_target_height = data->render_target_height;
-        render_pass_info.visibility_buffer = data->visibility_buffer;
-        // a slot is zero until the one pass that counts in it does (VisibilitySlot)
-        render_pass_info.visibility_accumulate = true;
-      }
+      auto render_pass_info = BuildRenderPassInfo(*data);
+      render_pass_info.programmed_samples = data->programmed_samples;
+      std::ranges::copy(data->sample_positions, render_pass_info.sample_positions);
+      render_pass_info.visibility_buffer = data->visibility_buffer;
+      // a slot is zero until the one pass that counts in it does (VisibilitySlot)
+      render_pass_info.visibility_accumulate = true;
       // its work before it, and that of the passes that go on in it
       auto befores = [&](auto &&each) {
         auto pass = data;
@@ -2711,12 +2666,7 @@ public:
     case EncoderType::Resolve: {
       auto data = static_cast<ResolveEncoderData *>(current);
 
-      WMTRenderPassInfo info;
-      WMT::InitializeRenderPassInfo(info);
-      info.colors[0].texture = data->src.texture();
-      info.colors[0].load_action = WMTLoadActionLoad;
-      info.colors[0].store_action = WMTStoreActionStoreAndMultisampleResolve;
-      info.colors[0].resolve_texture = data->dst.texture();
+      auto info = BuildRenderPassInfo(*data);
 
       if (diag::trace_encoders)
         inflight.physical[WMTMetal4Render]++;
