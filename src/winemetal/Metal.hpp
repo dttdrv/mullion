@@ -459,39 +459,6 @@ public:
   }
 
   void
-  setFragmentBuffer(Buffer buffer, uint64_t offset, uint8_t index) {
-    struct wmtcmd_render_setbuffer cmd;
-    cmd.type = WMTRenderCommandSetFragmentBuffer;
-    cmd.next.set(nullptr);
-    cmd.buffer = buffer;
-    cmd.offset = offset;
-    cmd.index = index;
-    encodeCommands(reinterpret_cast<const wmtcmd_render_nop *>(&cmd));
-  }
-
-  void
-  setMeshBuffer(Buffer buffer, uint64_t offset, uint8_t index) {
-    struct wmtcmd_render_setbuffer cmd;
-    cmd.type = WMTRenderCommandSetMeshBuffer;
-    cmd.next.set(nullptr);
-    cmd.buffer = buffer;
-    cmd.offset = offset;
-    cmd.index = index;
-    encodeCommands(reinterpret_cast<const wmtcmd_render_nop *>(&cmd));
-  }
-
-  void
-  setObjectBuffer(Buffer buffer, uint64_t offset, uint8_t index) {
-    struct wmtcmd_render_setbuffer cmd;
-    cmd.type = WMTRenderCommandSetObjectBuffer;
-    cmd.next.set(nullptr);
-    cmd.buffer = buffer;
-    cmd.offset = offset;
-    cmd.index = index;
-    encodeCommands(reinterpret_cast<const wmtcmd_render_nop *>(&cmd));
-  }
-
-  void
   memoryBarrier(WMTBarrierScope scope, WMTRenderStages stages_after, WMTRenderStages stages_before) {
     struct wmtcmd_render_memory_barrier cmd;
     cmd.type = WMTRenderCommandMemoryBarrier;

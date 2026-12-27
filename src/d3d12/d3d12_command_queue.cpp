@@ -2491,43 +2491,31 @@ public:
       std::array<wmtcmd_render_fence_op, std::tuple_size_v<decltype(sync.waits)> + 1 +
                                              std::tuple_size_v<decltype(sync.pixels)>>
           waits;
-      wmtcmd_render_nop head{WMTRenderCommandNop};
-      auto *tail = &head.next;
-      unsigned waited = 0;
-      auto wait_for = [&](WMT::Fence fence, WMTRenderStages stages) {
-        auto &op = waits[waited++];
-        op = {WMTRenderCommandWaitForFence, {}, {}, fence.handle, stages};
-        tail->set(&op);
-        tail = &op.next;
-      };
-      for (unsigned i = 0; i < sync.wait_count; i++)
-        wait_for(sync.waits[i], WMTRenderStagePreRaster);
-      if (before_any && sync.update.handle)
-        wait_for(sync.update, WMTRenderStagePreRaster);
-      for (unsigned i = 0; i < sync.pixel_count; i++)
-        wait_for(sync.pixels[i], WMTRenderStageFragment);
       static constexpr WMTRenderCommandType stages[] = {
           WMTRenderCommandSetVertexBuffer, WMTRenderCommandSetFragmentBuffer, WMTRenderCommandSetObjectBuffer,
           WMTRenderCommandSetMeshBuffer
       };
       wmtcmd_render_setbuffer bindings[std::size(stages)];
+      RenderPassCommands<CommandModel::Explicit> batch(waits, bindings);
+      for (unsigned i = 0; i < sync.wait_count; i++)
+        batch.Wait(sync.waits[i], WMTRenderStagePreRaster);
+      if (before_any && sync.update.handle)
+        batch.Wait(sync.update, WMTRenderStagePreRaster);
+      for (unsigned i = 0; i < sync.pixel_count; i++)
+        batch.Wait(sync.pixels[i], WMTRenderStageFragment);
       if (sparse_mappings) {
         inflight.sparse_mappings = sparse_mappings;
-        // Metal 4 binds the vertex and fragment stages' buffers together
-        for (unsigned i = Metal4; i < std::size(stages); i++) {
-          auto &op = bindings[i];
-          op = {.type = stages[i], .buffer = sparse_mappings, .index = kSparseBufferArgumentIndex};
-          tail->set(&op);
-          tail = &op.next;
-        }
+        // the D12 Metal 4 layout shares the vertex and fragment table
+        for (unsigned i = Metal4; i < std::size(stages); i++)
+          batch.Bind(stages[i], sparse_mappings, kSparseBufferArgumentIndex);
       }
-      tail->set(&data->cmd_head);
+      auto commands = batch.Before(&data->cmd_head);
 
       const bool labelled = current->type == EncoderType::Clear || record_totals_ || trace::Heavy(trace::Pass);
       if constexpr (Metal4)
         if (!keep && !labelled) {
           MTL4CommandBuffer_encodeRenderPass(
-              cmdbuf, &render_pass_info, attachment.sample_buffer ? &attachment : nullptr, &head, sync.update
+              cmdbuf, &render_pass_info, attachment.sample_buffer ? &attachment : nullptr, commands, sync.update
           );
           break;
         }
@@ -2549,7 +2537,7 @@ public:
       open.update = sync.update;
       if (keep)
         open.encoder = encoder;
-      draw(encoder, &head);
+      draw(encoder, commands);
       break;
     }
     case EncoderType::Blit: {
