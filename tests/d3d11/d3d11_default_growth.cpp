@@ -4,14 +4,17 @@
 // the mapped resource, the pointer must be 16-byte aligned." (5.6.1). words at both ends give independent pixels;
 // a staging copy checks every byte of the last name. a profile buffer record (time, handle, length) counts one
 // successful BufferAllocation construction. shaders are compiled before any device is made.
-// the storage contract is a page (MULLION_PAGE_SIZE from the build) below a page, otherwise one name, followed by
-// twice the names when the preceding allocation filled with all names pending, capped at the queue's block.
+// the storage contract is a page (MULLION_PAGE_SIZE from the build) below a page, otherwise one name in whole 16-byte
+// rows, followed by twice the names when the preceding allocation filled with all names pending, capped at the queue's
+// block.
 // stride s rounds a name to Map's alignment. a page holds c = floor(page / s) names, or one above a page;
 // a deferred list starts with c;
 // the immediate context has c - 1 unused names initially, then another c before its queue can justify growth.
 // sum these capacities until n fits, doubling c up to floor(block / s), then adding that many each time. this
 // derives the allocation count and lengths at every first and last name, without using allocator headers.
 // an unexecuted list gives exact counts; immediate counts are upper bounds because names may finish meanwhile.
+// every workload has a device of its own: after the application has waited for the GPU, a pass may be submitted as it
+// ends. an allocation may then return between two larger ones, the next doubles from its names, and a length repeats.
 // the geometric sum is below twice its final term: total created bytes <= twice peak name bytes + page + name.
 // n unexecuted draws make n names pending; the extra page and name cover initial storage and page rounding.
 // one rewrite per resource uses the original page or name;
@@ -107,23 +110,21 @@ main(int argc, char **argv) {
     expect(!error, "temporary directory removal failed");
     return verdict();
   }
-  ComPtr<ID3D11Device> device;
-  ComPtr<ID3D11DeviceContext> immediate, deferred;
-  CHECK(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, nullptr, 0, D3D11_SDK_VERSION, &device,
-                          nullptr, &immediate));
-  CHECK(device->CreateDeferredContext(0, &deferred));
-  ComPtr<ID3D11VertexShader> vs;
-  ComPtr<ID3D11PixelShader> ps;
-  CHECK(device->CreateVertexShader(vs_code->GetBufferPointer(), vs_code->GetBufferSize(), nullptr, &vs));
-  CHECK(device->CreatePixelShader(ps_code->GetBufferPointer(), ps_code->GetBufferSize(), nullptr, &ps));
   const UINT page = MULLION_PAGE_SIZE, map_alignment = 16, word = sizeof(UINT);
   UINT64 block = 0;
   auto exercise = [&](UINT bytes, UINT rewrites, bool dynamic, bool recorded, bool many, bool completed,
                       bool calibration) -> int {
     step("%s %s: %u bytes, %u %s%s", recorded ? "deferred" : "immediate", dynamic ? "dynamic" : "default",
          bytes, rewrites, many ? "buffers rewritten once" : "rewrites", completed ? " with completion" : "");
-    immediate->ClearState();
-    deferred->ClearState();
+    ComPtr<ID3D11Device> device;
+    ComPtr<ID3D11DeviceContext> immediate, deferred;
+    CHECK(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, nullptr, 0, D3D11_SDK_VERSION, &device,
+                            nullptr, &immediate));
+    CHECK(device->CreateDeferredContext(0, &deferred));
+    ComPtr<ID3D11VertexShader> vs;
+    ComPtr<ID3D11PixelShader> ps;
+    CHECK(device->CreateVertexShader(vs_code->GetBufferPointer(), vs_code->GetBufferSize(), nullptr, &vs));
+    CHECK(device->CreatePixelShader(ps_code->GetBufferPointer(), ps_code->GetBufferSize(), nullptr, &ps));
     auto context = recorded ? deferred.Get() : immediate.Get();
     const UINT width = std::min(rewrites, UINT(D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION));
     D3D11_TEXTURE2D_DESC td{width, (rewrites + width - 1) / width, 1, 1, DXGI_FORMAT_R32G32B32A32_UINT, {1, 0},
@@ -146,7 +147,7 @@ main(int argc, char **argv) {
     std::vector<ComPtr<ID3D11Buffer>> inputs;
     ComPtr<ID3D11ShaderResourceView> srv;
     const UINT64 stride = (UINT64(bytes) + map_alignment - 1) / map_alignment * map_alignment;
-    const UINT64 first_length = std::max(page, bytes), first_names = bytes > page ? 1 : page / stride;
+    const UINT64 first_length = std::max<UINT64>(page, stride), first_names = bytes > page ? 1 : page / stride;
     const UINT64 cap = calibration ? UINT64(rewrites) : std::max<UINT64>(1, block / stride);
     UINT64 covered = recorded ? 0 : first_names - 1, names = first_names, length = first_length;
     std::vector<UINT64> expected;
