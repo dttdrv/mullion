@@ -2,8 +2,8 @@
 // argv: scene [frames] [warmup]; "list" prints the scenes. Drawing scenes check pixels after timing.
 //
 // Each frame records the scene on the immediate context, flushes and keeps three frames in flight (an event query of
-// each). Printed: the median and 95th percentile of the scene's recording time on the CPU (api), of the whole frame
-// (frame, including the wait for the GPU three frames back), and the GPU time of the frame (timestamp queries).
+// each). api measures CPU recording, frame includes waiting for the frame three back, gpu uses timestamps.
+// completed is wall time for the measured block, after draining warmup and through its own final event.
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <d3d11.h>
@@ -875,16 +875,26 @@ main(int argc, char **argv) {
     CHECK(hr);
   };
   std::vector<double> api, frame, gpu;
-  double first = 0;
+  api.reserve(frames);
+  frame.reserve(frames);
+  auto wait_for_frame = [&](UINT slot) {
+    BOOL finished = FALSE;
+    read(done[slot].Get(), finished);
+    if (!finished) {
+      printf("failed: frame event did not signal\n");
+      exit(1);
+    }
+  };
+  double first = 0, measured_start = 0;
   for (UINT f = 0; f < frames + warmup; f++) {
     UINT slot = f % inflight;
+    if (f == warmup && warmup)
+      wait_for_frame((f - 1) % inflight);
     double start = now_ms();
-    if (f >= inflight) {
-      BOOL finished = FALSE;
-      read(done[slot].Get(), finished);
-      if (!finished)
-        return printf("failed: frame event did not signal\n"), 1;
-    }
+    if (f == warmup)
+      measured_start = start;
+    if ((f < warmup ? f : f - warmup) >= inflight)
+      wait_for_frame(slot);
     auto &t = timings[f];
     p.context->Begin(t.disjoint.Get());
     p.context->End(t.begin.Get());
@@ -904,7 +914,8 @@ main(int argc, char **argv) {
       frame.push_back(ended - start);
     }
   }
-  p.context->Flush();
+  wait_for_frame((frames + warmup - 1) % inflight);
+  double completed = now_ms() - measured_start;
   for (UINT f = warmup; f < timings.size(); f++) {
     auto &t = timings[f];
     D3D11_QUERY_DATA_TIMESTAMP_DISJOINT range{};
@@ -924,6 +935,7 @@ main(int argc, char **argv) {
   printf("frame median %.3f p95 %.3f ms\n", percentile(frame, 0.5), percentile(frame, 0.95));
   printf("gpu median %.3f p95 %.3f ms\n", percentile(gpu, 0.5), percentile(gpu, 0.95));
   printf("first %.3f ms\n", first);
+  printf("completed %.3f ms\n", completed);
   printf("D3D11_PERF_PROBE_OK %s\n", scene->name);
   return 0;
 }
