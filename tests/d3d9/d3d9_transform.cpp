@@ -637,7 +637,8 @@ main() {
     D3DCAPS9 caps{};
     CHECK(device->GetDeviceCaps(&caps));
     expect(caps.MaxVertexBlendMatrices == 4, "MaxVertexBlendMatrices is not 4");
-    expect(caps.MaxVertexBlendMatrixIndex == 0, "MaxVertexBlendMatrixIndex is not 0");
+    expect(caps.MaxVertexBlendMatrixIndex >= 7 && caps.MaxVertexBlendMatrixIndex <= 255,
+           "the indexed palette cannot address the tested world matrices");
     D3DMATRIX got{};
     const D3DMATRIX shifted = translation(2.0f, 0.0f, 0.0f);
     expect(SUCCEEDED(device->SetTransform(D3DTS_WORLD1, &shifted)), "SetTransform(D3DTS_WORLD1) was refused");
