@@ -3280,7 +3280,8 @@ Converter::SamplingResidency(
   if (!Tex.Range || !Residency)
     return Sample;
   bool Explicit = Level != nullptr, Implicit = !Explicit && !DDX;
-  bool Planar = Tex.Logical == Texture::texture2d || Tex.Logical == Texture::texture2d_array;
+  bool Planar = Tex.Logical == Texture::texture2d || Tex.Logical == Texture::texture2d_array ||
+                Tex.Logical == Texture::depth2d || Tex.Logical == Texture::depth2d_array;
   if (Implicit) {
     // derivatives must precede the lane-dependent residency branch (D3D11.3 16.8).
     if (Planar) {
