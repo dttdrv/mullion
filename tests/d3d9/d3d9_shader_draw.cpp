@@ -12,6 +12,7 @@
 // - a volume-sampling program is tests/d3d9/d3d9_volume.cpp; this file no longer refuses dcl_volume.
 // https://learn.microsoft.com/en-us/windows/win32/direct3d9/dx9-graphics-reference-asm-vs-instructions
 // https://learn.microsoft.com/en-us/windows/win32/direct3d9/dx9-graphics-reference-asm-ps-instructions
+#include "d3d9_frame.hpp"
 #include <windows.h>
 #include <d3d9.h>
 #include <d3d11.h>
@@ -25,12 +26,6 @@
 #include <vector>
 
 using Microsoft::WRL::ComPtr;
-
-#define CHECK(x)                                                                                                       \
-  if (FAILED(x)) {                                                                                                     \
-    printf("failed: %s (line %d)\n", #x, __LINE__);                                                                    \
-    return 1;                                                                                                          \
-  }
 
 namespace {
 
@@ -190,17 +185,11 @@ main() {
 
   // the frame's back buffer, taken once a draw has ended, as the triangle test takes its frames'
   ComPtr<IDirect3DSurface9> back_buffer;
-  auto pixel = [&](UINT x, UINT y) -> D3DCOLOR {
-    if (!back_buffer)
-      return 0;
-    D3DLOCKED_RECT locked{};
-    if (FAILED(device->GetRenderTargetData(back_buffer.Get(), readback.Get())) ||
-        FAILED(readback->LockRect(&locked, nullptr, D3DLOCK_READONLY)))
-      return 0;
-    const DWORD *row = (const DWORD *)((const char *)locked.pBits + (size_t)y * locked.Pitch);
-    const D3DCOLOR got = row[x] & 0x00FFFFFF;
-    readback->UnlockRect();
-    return got;
+  auto pixel = [&](UINT x, UINT y) {
+    DWORD rgb = 0;
+    if (FAILED(d3d9_test::read_rgb(device.Get(), back_buffer.Get(), readback.Get(), x, y, rgb)))
+      expect(false, "back buffer read failed");
+    return rgb;
   };
 
   // a triangle in clip space whose colour is the vertex colour, and the constants the shaders multiply by
@@ -355,10 +344,15 @@ main() {
     expect(pixel(32, 32) == 0x00000000, "an unwritten specular varying did not read transparent black");
     expect(SUCCEEDED(draw_once(partial.Get(), diffuse.Get())),
            "the draw with a partially written diffuse varying was refused");
-    expect(pixel(32, 32) == 0x007FFFFF, "a partially written diffuse varying lost its unwritten components");
+    // 0.5 maps halfway between 127 and 128. only the written red channel may round either way.
+    const DWORD partial_colour = pixel(32, 32);
+    expect(partial_colour == 0x007FFFFF || partial_colour == 0x0080FFFF,
+           "a partially written diffuse varying lost its unwritten components");
     expect(SUCCEEDED(draw_once(partial_texcoord.Get(), texcoord.Get())),
            "the draw with a partially written texcoord varying was refused");
-    expect(pixel(32, 32) == 0x007F0000, "a partially written texcoord varying did not read (0.5, 0, 0, 1)");
+    const DWORD partial_coord = pixel(32, 32);
+    expect(partial_coord == 0x007F0000 || partial_coord == 0x00800000,
+           "a partially written texcoord varying did not read (0.5, 0, 0, 1)");
     expect(SUCCEEDED(draw_once(vs3.Get(), ps3.Get())), "the vs_3_0/ps_3_0 texcoord draw was refused");
     expect(pixel(32, 32) == 0x00000000, "a missing vs_3_0 texcoord varying did not read transparent black");
     // the same programs over the declaration SetFVF(D3DFVF_XYZ) implies, which is the format Wine's test draws

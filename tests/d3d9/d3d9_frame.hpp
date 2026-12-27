@@ -10,15 +10,26 @@
 #include <cstring>
 #include <vector>
 
-// a call a test cannot go on without: it says which and where, and ends the test as a failure. this is the frame's too
-// because both tests that use it are written around a sequence of these
+// also used inside HRESULT helpers. returning 1 there would mean S_FALSE, a successful call.
 #define CHECK(x)                                                                                                       \
-  if (FAILED(x)) {                                                                                                     \
-    printf("failed: %s (line %d)\n", #x, __LINE__);                                                                    \
-    return 1;                                                                                                          \
+  if (const HRESULT result_ = (x); FAILED(result_)) {                                                                  \
+    printf("failed: %s (line %d, hr %#lx)\n", #x, __LINE__, (unsigned long)result_);                                   \
+    return E_FAIL;                                                                                                     \
   }
 
 namespace d3d9_test {
+
+inline HRESULT
+read_rgb(IDirect3DDevice9 *device, IDirect3DSurface9 *source, IDirect3DSurface9 *staging, UINT x, UINT y, DWORD &rgb) {
+  if (!source)
+    return E_POINTER;
+  D3DLOCKED_RECT locked{};
+  CHECK(device->GetRenderTargetData(source, staging));
+  CHECK(staging->LockRect(&locked, nullptr, D3DLOCK_READONLY));
+  const auto *row = static_cast<const BYTE *>(locked.pBits) + (size_t)y * locked.Pitch;
+  rgb = reinterpret_cast<const DWORD *>(row)[x] & 0x00FFFFFF;
+  return staging->UnlockRect();
+}
 
 // the frame's size in pixels, and the space the device's matrices take a vertex to: the NDC of a pixel is
 // (px - viewport.x) * 2 / viewport.width - 1 for x, and the other way round for y, since Direct3D's viewport maps

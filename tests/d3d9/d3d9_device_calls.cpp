@@ -13,6 +13,7 @@
 // https://learn.microsoft.com/en-us/windows/win32/api/d3d9helper/nf-d3d9helper-idirect3ddevice9-drawindexedprimitiveup
 // https://learn.microsoft.com/en-us/windows/win32/api/d3d9/nf-d3d9-idirect3dquery9-getdata
 // https://learn.microsoft.com/en-us/windows/win32/api/d3d9/nf-d3d9-idirect3dstateblock9-capture
+#include "d3d9_frame.hpp"
 #include <windows.h>
 #include <d3d9.h>
 #include <wrl/client.h>
@@ -20,12 +21,6 @@
 #include <cstring>
 
 using Microsoft::WRL::ComPtr;
-
-#define CHECK(x)                                                                                                       \
-  if (FAILED(x)) {                                                                                                     \
-    printf("failed: %s (line %d)\n", #x, __LINE__);                                                                    \
-    return 1;                                                                                                          \
-  }
 
 namespace {
 
@@ -97,17 +92,11 @@ main() {
   ComPtr<IDirect3DSurface9> readback;
   CHECK(device->CreateOffscreenPlainSurface(kClient, kClient, D3DFMT_X8R8G8B8, D3DPOOL_SYSTEMMEM, &readback, nullptr));
   ComPtr<IDirect3DSurface9> back_buffer;
-  auto pixel = [&](UINT x, UINT y) -> DWORD {
-    if (!back_buffer)
-      return 0;
-    D3DLOCKED_RECT locked{};
-    if (FAILED(device->GetRenderTargetData(back_buffer.Get(), readback.Get())) ||
-        FAILED(readback->LockRect(&locked, nullptr, D3DLOCK_READONLY)))
-      return 0;
-    const DWORD *row = (const DWORD *)((const char *)locked.pBits + (size_t)y * locked.Pitch);
-    const DWORD got = row[x] & 0x00FFFFFF;
-    readback->UnlockRect();
-    return got;
+  auto pixel = [&](UINT x, UINT y) {
+    DWORD rgb = 0;
+    if (FAILED(d3d9_test::read_rgb(device.Get(), back_buffer.Get(), readback.Get(), x, y, rgb)))
+      expect(false, "back buffer read failed");
+    return rgb;
   };
   // ---- DrawIndexedPrimitiveUP: the arrays the call is given, through both index formats ----------------------------
   {
@@ -161,8 +150,14 @@ main() {
              "DrawIndexedPrimitiveUP did not clear stream 0");
       expect(SUCCEEDED(device->GetIndices(&indices_now)) && !indices_now,
              "DrawIndexedPrimitiveUP did not clear the index buffer");
-      expect(device->DrawIndexedPrimitive(D3DPT_TRIANGLELIST, 0, 0, 4, 0, 2) == D3DERR_INVALIDCALL,
-             "a draw after DrawIndexedPrimitiveUP used the buffers it should have cleared");
+      // with a declaration but neither buffer, Windows accepts the call (Wine device.c test_draw_primitive).
+      const DWORD untouched = D3DCOLOR_XRGB(4, 5, 6);
+      CHECK(device->Clear(0, nullptr, D3DCLEAR_TARGET, untouched, 1.0f, 0));
+      CHECK(device->BeginScene());
+      const HRESULT empty = device->DrawIndexedPrimitive(D3DPT_TRIANGLELIST, 0, 0, 4, 0, 2);
+      CHECK(device->EndScene());
+      expect(empty == D3D_OK, "an indexed draw with a declaration and two cleared bindings was refused");
+      expect(pixel(32, 32) == (untouched & 0x00FFFFFF), "the draw reused the cleared buffers");
     }
     // the vertices are the array's from vertex 0 whatever MinVertexIndex says, which is what the indices address
     Vertex offset_vertices[6] = {};

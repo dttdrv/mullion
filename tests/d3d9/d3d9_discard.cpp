@@ -7,6 +7,7 @@
 // - a fixed-function draw under the alpha test discards the pixels that fail it, as a game's own pixel shader does.
 // https://learn.microsoft.com/en-us/windows/win32/direct3dhlsl/texkill---ps
 // https://learn.microsoft.com/en-us/windows/win32/direct3d9/d3drs-alphatestenable
+#include "d3d9_frame.hpp"
 #include <windows.h>
 #include <d3d9.h>
 #include <d3d11.h>
@@ -17,12 +18,6 @@
 #include <cstring>
 
 using Microsoft::WRL::ComPtr;
-
-#define CHECK(x)                                                                                                       \
-  if (FAILED(x)) {                                                                                                     \
-    printf("failed: %s (line %d)\n", #x, __LINE__);                                                                    \
-    return 1;                                                                                                          \
-  }
 
 namespace {
 
@@ -164,17 +159,11 @@ main() {
   ComPtr<IDirect3DSurface9> readback;
   CHECK(device->CreateOffscreenPlainSurface(kClient, kClient, D3DFMT_X8R8G8B8, D3DPOOL_SYSTEMMEM, &readback, nullptr));
   ComPtr<IDirect3DSurface9> back_buffer;
-  auto pixel = [&](UINT x, UINT y) -> DWORD {
-    if (!back_buffer)
-      return 0;
-    D3DLOCKED_RECT locked{};
-    if (FAILED(device->GetRenderTargetData(back_buffer.Get(), readback.Get())) ||
-        FAILED(readback->LockRect(&locked, nullptr, D3DLOCK_READONLY)))
-      return 0;
-    const DWORD *row = (const DWORD *)((const char *)locked.pBits + (size_t)y * locked.Pitch);
-    const DWORD got = row[x] & 0x00FFFFFF;
-    readback->UnlockRect();
-    return got;
+  auto pixel = [&](UINT x, UINT y) {
+    DWORD rgb = 0;
+    if (FAILED(d3d9_test::read_rgb(device.Get(), back_buffer.Get(), readback.Get(), x, y, rgb)))
+      expect(false, "back buffer read failed");
+    return rgb;
   };
   auto draw_quad = [&](float u0, float v0, float u1, float v1) -> HRESULT {
     Vertex vertices[4];
