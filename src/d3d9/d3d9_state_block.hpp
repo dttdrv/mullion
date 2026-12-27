@@ -1,12 +1,5 @@
-// a Direct3D 9 state block: the device state a game saves and restores around its own drawing, which every title's UI
-// and its effects use. a block carries the states of the kind it was made for -- all device state, the pixel pipeline's,
-// or the vertex pipeline's (Microsoft Learn, "Saving All Device States with a StateBlock", "Saving Pixel State ...",
-// "Saving Vertex State ...") -- with the values they had when the block was made, when Capture re-read them, or when
-// BeginStateBlock/EndStateBlock recorded them. what this build's device holds is what a block carries: the render,
-// texture stage and sampler states it honours, the eight stages' textures, the shaders and their constant tables, the
-// world, view and projection transforms, the eight lights with their enables and the material, the six user clip planes,
-// the FVF or declaration, the stream source, the indices and the viewport. the scissor rectangle is neither saved nor
-// restored, and Apply leaves it alone.
+// a created block selects its keys by type. a recorded block selects them through the setters called between
+// BeginStateBlock and EndStateBlock. in either case Capture refreshes only the selected states.
 #pragma once
 #include "d3d9_common.hpp"
 #include <array>
