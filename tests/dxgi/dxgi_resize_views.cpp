@@ -1,5 +1,5 @@
 // https://learn.microsoft.com/windows/win32/api/dxgi/nf-dxgi-idxgiswapchain-resizebuffers
-// the last application release unbinds a D3D10 view. the D3D11 context keeps it until resize.
+// distinguish the last application release, a refused resize and a reference in a command list.
 #define WIN32_LEAN_AND_MEAN
 #include "../trace.hpp"
 #include <d3d10_1.h>
@@ -68,17 +68,21 @@ checks(Device *device, auto *context, HWND window, bool warp) {
                "resize with %s left %ux%u", held, got.BufferDesc.Width, got.BufferDesc.Height);
     };
     resize("held buffer", DXGI_ERROR_INVALID_CALL);
-    if (input) {
-      if (!ok(device->CreateShaderResourceView(back.Get(), nullptr, &srv), "CreateShaderResourceView"))
-        return;
-    } else if (!ok(device->CreateRenderTargetView(back.Get(), nullptr, &rtv), "CreateRenderTargetView"))
+    auto make_view = [&] {
+      bool made = input ? ok(device->CreateShaderResourceView(back.Get(), nullptr, &srv), "CreateShaderResourceView")
+                        : ok(device->CreateRenderTargetView(back.Get(), nullptr, &rtv), "CreateRenderTargetView");
+      back.Reset();
+      return made;
+    };
+    if (!make_view())
       return;
-    back.Reset();
     resize("held view", DXGI_ERROR_INVALID_CALL);
-    if (input)
-      context->PSSetShaderResources(0, 1, srv.GetAddressOf());
-    else
-      context->OMSetRenderTargets(1, rtv.GetAddressOf(), nullptr);
+    auto bind = [&](auto *where) {
+      if (input)
+        where->PSSetShaderResources(0, 1, srv.GetAddressOf());
+      else
+        where->OMSetRenderTargets(1, rtv.GetAddressOf(), nullptr);
+    };
     auto bound = [&] {
       ComPtr<Input> in;
       ComPtr<Target> out;
@@ -89,8 +93,12 @@ checks(Device *device, auto *context, HWND window, bool warp) {
       return in || out;
     };
     const char *kind = input ? "SRV" : "RTV";
+    bind(context);
     expect(bound(), "the %s never bound", kind);
     resize("bound and held", DXGI_ERROR_INVALID_CALL);
+    printf("%s bound after a refused resize: %u\n", kind, unsigned(bound()));
+    bind(context);
+    expect(bound(), "the %s never rebound", kind);
     srv.Reset();
     rtv.Reset();
     expect(bound() == eleven, "unexpected %s binding after release", kind);
@@ -100,6 +108,26 @@ checks(Device *device, auto *context, HWND window, bool warp) {
     context->Flush();
     if (!ok(chain->ResizeBuffers(0, 32, 32, DXGI_FORMAT_UNKNOWN, 0), "resize after ClearState"))
       return;
+    if constexpr (eleven) {
+      ComPtr<ID3D11DeviceContext> deferred;
+      ComPtr<ID3D11CommandList> recorded;
+      if (!ok(device->CreateDeferredContext(0, &deferred), "CreateDeferredContext") ||
+          !ok(chain->GetBuffer(0, IID_PPV_ARGS(&back)), "GetBuffer") || !make_view())
+        return;
+      bind(context);
+      bind(deferred.Get());
+      srv.Reset();
+      rtv.Reset();
+      resize("same view on both contexts", DXGI_ERROR_INVALID_CALL);
+      context->ClearState();
+      if (!ok(deferred->FinishCommandList(FALSE, &recorded), "FinishCommandList"))
+        return;
+      resize("held command list", DXGI_ERROR_INVALID_CALL);
+      recorded.Reset();
+      resize("released command list", S_OK);
+      if (!ok(chain->ResizeBuffers(0, 32, 32, DXGI_FORMAT_UNKNOWN, 0), "resize after releasing the command list"))
+        return;
+    }
   }
 }
 
