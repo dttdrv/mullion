@@ -1,0 +1,13 @@
+# resizes without dropping the released views of the old back buffer
+# family native
+--- a/src/d3d11/d3d11_swapchain.cpp
++++ b/src/d3d11/d3d11_swapchain.cpp
+@@ -248,7 +248,7 @@
+     desc_ = desc;
+     backbuffer_desc_ = backbuffer_desc;
+     for (const auto &buffer : backbuffers_)
+-      device_context_->ReleasedViews(buffer.ptr(), true);
++      device_context_->ReleasedViews(buffer.ptr(), false);
+     backbuffers_ = std::move(backbuffers);
+     settings_.Resized();
+     screen_.reread();

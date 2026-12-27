@@ -1,0 +1,13 @@
+# counts every released context binding as a reference to the back buffer
+# family native
+--- a/src/d3d11/d3d11_swapchain.cpp
++++ b/src/d3d11/d3d11_swapchain.cpp
+@@ -138,7 +138,7 @@
+     // a view still bound that the application has released is not its reference: Dead Cells and other games of Heaps
+     // release the back buffer's view and resize without unbinding it
+     for (const auto &buffer : backbuffers_)
+-      if (buffer->GetPrivateRefCount() > 1 + device_context_->ReleasedViews(buffer.ptr(), false))
++      if (buffer->GetPrivateRefCount() > 1)
+         return DXGI_ERROR_INVALID_CALL;
+     if (!backbuffers_.empty()) {
+       // queued commands can release their textures; retained command lists cannot (IDXGISwapChain::ResizeBuffers)
