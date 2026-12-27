@@ -308,29 +308,36 @@ inline std::vector<Job> uav_jobs() {
       out.push_back({i, ~0u, UavInterior, geometry[i].shape == Triangle});
   return out;
 }
+inline std::array<std::array<Screen, 3>, 4> line_triangles(const Case &c) {
+  auto r = rectangle(project(c.vertices[0], c.viewport), project(c.vertices[1], c.viewport));
+  return {{{r[0], r[1], r[2]}, {r[2], r[1], r[3]}, {r[0], r[1], r[3]}, {r[0], r[3], r[2]}}};
+}
+inline unsigned triangle_mask(const std::array<Screen, 3> &t, unsigned x, unsigned y,
+                              const std::vector<std::array<int, 2>> &positions, unsigned pair = 1) {
+  unsigned bits = 0;
+  for (unsigned sid = 0; sid < positions.size(); sid++) {
+    Color unused;
+    if (triangle(t, x + 0.5 + double(positions[sid][0]) / sample_grid,
+                 y + 0.5 + double(positions[sid][1]) / sample_grid, unused, true))
+      bits |= (pair == 1 ? 1u : 3u) << (pair * sid);
+  }
+  return bits;
+}
 // the coverages a pixel of a quadrilateral line sees from one of its two triangles, split along either diagonal: of
 // the count's standard pattern, or of pairs of the half count's, as a GPU without the count rasterizes them
 inline std::set<unsigned> halves(const Case &c, unsigned x, unsigned y, unsigned count) {
-  auto r = rectangle(project(c.vertices[0], c.viewport), project(c.vertices[1], c.viewport));
-  const std::array<std::array<Screen, 3>, 4> triangles = {
-      {{r[0], r[1], r[2]}, {r[2], r[1], r[3]}, {r[0], r[1], r[3]}, {r[0], r[3], r[2]}}};
+  auto triangles = line_triangles(c);
   std::set<unsigned> out;
-  for (unsigned pair : {1u, 2u})
-    for (auto &t : triangles) {
-      auto positions = pattern(count / pair);
-      unsigned bits = 0;
-      for (unsigned sid = 0; sid < positions.size(); sid++) {
-        Color unused;
-        if (triangle(t, x + 0.5 + double(positions[sid][0]) / sample_grid,
-                     y + 0.5 + double(positions[sid][1]) / sample_grid, unused, true))
-          bits |= (pair == 1 ? 1u : 3u) << pair * sid;
-      }
-      if (bits)
+  for (unsigned pair : {1u, 2u}) {
+    auto positions = pattern(count / pair);
+    for (auto &t : triangles)
+      if (unsigned bits = triangle_mask(t, x, y, positions, pair))
         out.insert(bits);
-    }
+  }
   return out;
 }
-inline void compare(const Color *got, const Case &c, unsigned count, unsigned mask, Pass pass, bool centered = false) {
+inline bool match_samples(const Color *got, const Case &c, unsigned count, unsigned mask, Pass pass, bool centered,
+                          const std::array<Screen, 3> *half) {
   // a wireframe writes its edges' lines (the reference's wire) and nothing else
   if (pass == Wireframe) {
     auto wire = c;
@@ -348,7 +355,7 @@ inline void compare(const Color *got, const Case &c, unsigned count, unsigned ma
         if (want != written && wrong++ < 4)
           expect(false, "wireframe pixel %u,%u written %d, want %d", x, y, written, want);
       }
-    return;
+    return wrong == 0;
   }
   auto positions = pattern(pass == ForcedMsaa ? 1 : count);
   if (centered)
@@ -367,16 +374,20 @@ inline void compare(const Color *got, const Case &c, unsigned count, unsigned ma
   unsigned wrong = 0;
   for (unsigned y = 0; y < height; y++)
     for (unsigned x = 0; x < width; x++) {
-      unsigned pixel = y * width + x, bits = 0;
+      unsigned pixel = y * width + x, covered = 0;
       for (unsigned sid = 0; sid < positions.size(); sid++)
         if (coverage[sid][pixel][0])
-          bits |= 1u << sid;
+          covered |= 1u << sid;
       if (pass != ForcedMsaa && !single)
-        bits &= mask;
+        covered &= mask;
       if (interior && !std::all_of(inside.begin(), inside.end(), [&](auto &v) { return v[pixel][0] != 0; }))
         continue;
+      unsigned first = half && covered ? triangle_mask(*half, x, y, positions) : 0;
       unsigned storage = single ? 1 : count;
       for (unsigned sid = 0; sid < storage; sid++) {
+        unsigned bits = covered;
+        if (half)
+          bits &= (first & (1u << sid)) ? first : ~first;
         Color want{};
         bool written = pass == Uav || pass == UavInterior          ? bits != 0
                        : pass == Forced || pass == ForcedMemory    ? bits && (mask & 1)
@@ -464,10 +475,27 @@ inline void compare(const Color *got, const Case &c, unsigned count, unsigned ma
         for (unsigned lane = 0; lane < lanes; lane++)
           if (std::abs(actual[lane] - want[lane]) >
                   (2 * Triangle + 1) * std::numeric_limits<float>::epsilon() * std::max(1.0f, std::abs(want[lane])) ||
-              !std::isfinite(actual[lane]))
+              !std::isfinite(actual[lane])) {
+            if (half)
+              return false;
             if (wrong++ < 4)
               expect(false, "sample %u pixel %u,%u lane %u = %g, want %g", sid, x, y, lane, actual[lane], want[lane]);
+          }
       }
     }
+  return wrong == 0;
+}
+inline void compare(const Color *got, const Case &c, unsigned count, unsigned mask, Pass pass, bool centered = false) {
+  // D3D11.3 3.4.5 draws a quadrilateral line with triangles. At the diagonal the shader can see just the
+  // triangle owning this sample, both for SV_Coverage and for centroid selection (3.5.5). Require one split
+  // to explain the entire draw. Otherwise check and report against the unsplit rectangle as before.
+  if (c.shape == Line && (pass == Shading || pass == IndexOnly || pass == ModifierOnly ||
+                          pass == Centroid || pass == PerspectiveCentroid)) {
+    auto triangles = line_triangles(c);
+    for (unsigned diagonal : {0u, 2u})
+      if (match_samples(got, c, count, mask, pass, centered, &triangles[diagonal]))
+        return;
+  }
+  match_samples(got, c, count, mask, pass, centered, nullptr);
 }
 } // namespace raster_samples
