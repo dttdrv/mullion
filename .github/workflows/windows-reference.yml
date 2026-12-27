@@ -1,0 +1,31 @@
+name: Windows reference
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - .github/workflows/windows-reference.yml
+      - tests/dxgi/dxgi_resize_views.cpp
+      - tests/trace.hpp
+
+permissions:
+  contents: read
+
+jobs:
+  resize-views:
+    runs-on: windows-2025
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Run the back buffer reference cases with WARP
+        shell: pwsh
+        run: |
+          $where = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vs = & $where -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (!$vs) { throw 'Visual C++ tools missing' }
+          & "$vs\Common7\Tools\Launch-VsDevShell.ps1" -Arch amd64 -HostArch amd64 -SkipAutomaticLocation
+          cl.exe /std:c++20 /EHsc /O2 /W4 /nologo tests\dxgi\dxgi_resize_views.cpp d3d10.lib d3d11.lib dxgi.lib user32.lib
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          .\dxgi_resize_views.exe --warp

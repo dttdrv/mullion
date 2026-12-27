@@ -27,7 +27,6 @@
 #include <optional>
 #include <span>
 #include <unordered_map>
-#include <unordered_set>
 #include "d3d11_annotation.hpp"
 #include "mullion_geometry.hpp"
 #include "d3d11_context.hpp"
@@ -2718,6 +2717,8 @@ public:
       constexpr unsigned RTVSlotCount = D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT;
       for (unsigned i = 0; i < RTVSlotCount; i++) {
         auto rtv = i < NumRTVs ? static_cast<D3D11RenderTargetView *>(ppRenderTargetViews[i]) : nullptr;
+        if (rtv)
+          RecordBackBuffer(rtv->resource_.ptr());
         if (BoundRTVs[i].ptr() == rtv)
           continue;
         BoundRTVs[i] = rtv;
@@ -2842,40 +2843,39 @@ public:
     }
   }
 
-  // the views of `pResource` bound as render targets or shader resources that the application no longer holds
-  UINT
-  ReleasedViews(ID3D11Resource *pResource, bool unbind) override {
-    std::lock_guard<mutex_t> lock(mutex);
-    std::unordered_set<const void *> views;
-    auto released = [&](const auto &view) {
-      return view && !view->HasPublicRef() && view->resource_.ptr() == pResource && (views.insert(view.ptr()), true);
-    };
-    bool drawn = false;
-    for (auto &rtv : state_.OutputMerger.RTVs)
-      if (released(rtv) && unbind) {
-        rtv = nullptr;
-        drawn = true;
+  void
+  RecordBackBuffer(D3D11ResourceCommon *resource) {
+    if constexpr (!immediate) {
+      // a recorded binding blocks ResizeBuffers even when the list never draws.
+      if (resource->dxgi_usage_ & DXGI_USAGE_BACK_BUFFER) {
+        auto &buffers = ctx_state.current_cmdlist->back_buffers;
+        const auto &texture = resource->texture();
+        if (std::ranges::find(buffers, texture) == buffers.end())
+          buffers.push_back(texture);
       }
-    for (unsigned stage = 0; stage < state_.ShaderStages.size(); stage++) {
-      auto &srvs = state_.ShaderStages[PipelineStage(stage)].SRVs;
-      for (const auto &[slot, bound] : srvs)
-        if (released(bound.SRV) && unbind)
-          srvs.unbind(slot);
     }
-    if (drawn)
-      InvalidateCurrentPass();
-    return views.size();
   }
 
   void
-  UnbindResource(ID3D11Resource *pResource) override {
+  UnbindBackBuffer(ID3D11Resource *buffer, BackBufferUse use) override {
     std::lock_guard<mutex_t> lock(mutex);
+    bool target = false;
     for (auto &rtv : state_.OutputMerger.RTVs)
-      if (rtv && rtv->resource_.ptr() == pResource)
+      if (rtv && rtv->resource_.ptr() == buffer) {
         rtv = nullptr;
+        target = true;
+      }
+    if (use == BackBufferUse::Resize) {
+      for (auto &stage : state_.ShaderStages)
+        for (const auto &[slot, bound] : stage.SRVs)
+          if (bound.SRV->resource_.ptr() == buffer)
+            stage.SRVs.unbind(slot);
+      if (target)
+        InvalidateCurrentPass();
+    }
     auto unbind = [&]<PipelineStage Stage>(auto &uavs) {
       for (const auto &[slot, bound] : uavs) {
-        if (bound.View->resource_.ptr() == pResource && uavs.unbind(slot))
+        if (bound.View->resource_.ptr() == buffer && uavs.unbind(slot))
           BindUAV<Stage>(slot, nullptr);
       }
     };
@@ -4246,9 +4246,10 @@ public:
     auto &views = state_.ShaderStages[Stage].SRVs;
     for (unsigned slot = StartSlot; slot < StartSlot + NumViews; slot++) {
       auto view = static_cast<D3D11ShaderResourceView *>(ppShaderResourceViews[slot - StartSlot]);
-      if (view && CanBindInput<Stage == PipelineStage::Compute>(view))
+      if (view && CanBindInput<Stage == PipelineStage::Compute>(view)) {
+        RecordBackBuffer(view->resource_.ptr());
         views.bind(slot, view, view->bindFlags() & OutputBindings);
-      else
+      } else
         views.unbind(slot);
     }
   }
@@ -7052,6 +7053,7 @@ public:
     }
     buffer_names.clear();
     texture_names.clear();
+    back_buffers.clear();
     issued_visibility_query.clear();
     regions.clear();
     regions.emplace_back();
@@ -7146,6 +7148,7 @@ public:
     // copies and draws before this boundary share the same completion signal
     std::vector<Com<MTLD3D11EventQuery, false>> ended_events;
   };
+  std::vector<Rc<Texture>> back_buffers;
   std::deque<Region> regions = std::deque<Region>(1);
 
 private:

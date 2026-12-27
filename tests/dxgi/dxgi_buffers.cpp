@@ -233,7 +233,14 @@ main() {
           refuses();
           device.d10->OMSetRenderTargets(1, view.GetAddressOf(), nullptr);
           view.Reset();
-          refuses();
+          device.d10->OMGetRenderTargets(1, &view, nullptr);
+          expect(!view, "D3D10 kept the released render target bound");
+          view.Reset();
+          CHECK(chain->ResizeBuffers(0, width + 1, height + 1, DXGI_FORMAT_UNKNOWN, 0));
+          DXGI_SWAP_CHAIN_DESC resized{};
+          CHECK(chain->GetDesc(&resized));
+          expect(resized.BufferDesc.Width == width + 1 && resized.BufferDesc.Height == height + 1 &&
+                     resized.BufferCount == count, "resize after release left the wrong buffers");
           device.d10->ClearState();
           CHECK(device.idle());
           CHECK(chain->ResizeBuffers(0, width, height, DXGI_FORMAT_UNKNOWN, 0));
