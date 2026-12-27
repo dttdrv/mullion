@@ -1,5 +1,5 @@
 # contract: run.py starts a test only where the free memory holds its peak beside what the tests running may still grow
-# by, and a test never measured runs alone; a test alone starts whatever its peak, and a run records each test's peak
+# by. an unmeasured test runs alone. a measured test must fit even alone. a run records each test's peak
 # (finish, admitted). the free memory and the footprints are stubbed, the tests are real processes, and each says when
 # it started and ended, so the overlaps are what ran at once.
 import importlib.util
@@ -48,7 +48,26 @@ def main():
         together('fits', [FREE // 3, FREE // 3], {(0, 1): True})
         together('too much', [FREE // 3 * 2, FREE // 3 * 2], {(0, 1): False})
         together('never measured', [None, 1], {(0, 1): False})
-        together('alone past the free memory', [FREE * 2], {})
+        together('fits exactly', [FREE], {})
+        log = Path(temporary, 'too large')
+        started = Path(temporary, 'started')
+        command = [sys.executable, '-c', f"from pathlib import Path; Path({str(started)!r}).touch(); {TEST} #0"]
+        run.PEAKS.write_text(json.dumps({run.measured(command, {}): FREE + 1}))
+        verdict, detail, _ = run.run(command, {}, 30, log)
+        if (started.exists() or verdict != 'failed' or 'not started' not in detail or
+                str(FREE + 1) not in detail or str(FREE) not in detail):
+            failures.append(f"too large alone: {verdict} {detail}")
+        try:
+            run.finish(command, {}, 30, log)
+        except SystemExit as error:
+            if started.exists() or "not started" not in str(error):
+                failures.append(f"unexpected refusal: {error}")
+        else:
+            failures.append("a caller reading the exit status could report a crash for a test that never ran")
+        run.available = lambda: FREE + 1
+        if run.finish(command, {}, 30, log)[0] or not started.exists() or len(log.read_text().split()) != 2:
+            failures.append("did not run after memory became available")
+        run.available = lambda: FREE
         held_by = FREE // 4
         run.footprint = lambda group: held_by
         recorded = together('recorded', [None], {})

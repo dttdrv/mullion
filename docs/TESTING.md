@@ -142,6 +142,12 @@ has the family it ran as, its verdict, its time and what it said, and the last l
 them the list of known failures has. The run's exit status is zero only when nothing differs from that list. A required
 test that did not run leaves the run incomplete.
 
+The runner records peak memory by test command and Metal validation setting on this Mac. A new command runs
+alone. A measured one waits while other tests might grow into the space it needs. If its recorded peak exceeds
+the memory available above the kernel's pressure threshold even by itself, the runner reports
+`failed: not started` with both sizes in bytes. Free that much headroom before rerunning it. The conformance
+runner stops on that refusal so it cannot record a crash for a process it never started.
+
 The suite's own failure handling is tested too: missing inputs, unknown tests, contradictory results, interrupted
 processes, stale builds, a changed failure report and a failure followed by a passing retry: `tests/host` has the tests
 of the runner's own parts, its lock, its memory admission and its installer among them.
