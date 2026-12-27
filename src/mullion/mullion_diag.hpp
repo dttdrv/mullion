@@ -50,7 +50,7 @@ struct TimestampSamples {
   Nanoseconds(uint64_t sample, uint64_t frequency) {
     if (sample == UINT64_MAX || !frequency || frequency == 1'000'000'000)
       return sample;
-    return uint64_t(static_cast<unsigned __int128>(sample) * 1'000'000'000 / frequency);
+    return uint64_t(static_cast<unsigned _BitInt(128)>(sample) * 1'000'000'000 / frequency);
   }
 
   mullion::mutex mutex;

@@ -11,6 +11,7 @@
 // event-only chunks have no GPU encoder; their clocks may be zero, but every chunk with GPU work must be timed.
 #include "d3d11_test.hpp"
 #include "../../src/winemetal/winemetal.h"
+#include <d3d11_4.h>
 #include <algorithm>
 #include <array>
 #include <charconv>
@@ -255,6 +256,55 @@ static int child(const char *directory, ComPtr<ID3DBlob> vs_code, const ComPtr<I
   context->Unmap(staging.Get(), 0);
   context->ClearState();
   deferred->ClearState();
+  // taking the bridge totals consumes them. use the child with profiling off, after the last readback.
+  if (!GetEnvironmentVariableA("MULLION_DIAG", nullptr, 0)) {
+    step("two draws in one render pass, then Flush1 on the submitted work");
+    ComPtr<ID3D11DeviceContext3> flush;
+    CHECK(context.As(&flush));
+    auto library = GetModuleHandleA("winemetal.dll");
+    auto enable = (decltype(&WMTDiagTimeCalls))GetProcAddress(library, "WMTDiagTimeCalls");
+    auto take = (decltype(&WMTDiagTakeCalls))GetProcAddress(library, "WMTDiagTakeCalls");
+    if (!expect(enable && take, "bridge call counters unavailable"))
+      return verdict();
+    auto completed = CreateEventA(nullptr, FALSE, FALSE, nullptr);
+    if (!expect(completed != nullptr, "completion event creation failed"))
+      return verdict();
+    WMTDiagCall calls[WMTUnixCallCount]{};
+    enable();
+    take(calls, std::size(calls));
+    context->VSSetShader(vs.Get(), nullptr, 0);
+    context->PSSetShader(ps[0].Get(), nullptr, 0);
+    context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    context->RSSetState(raster.Get());
+    context->OMSetRenderTargets(1, views[0].GetAddressOf(), nullptr);
+    auto half = viewport;
+    half.Width /= 2;
+    context->RSSetViewports(1, &half);
+    context->Draw(3, 0);
+    half.TopLeftX = half.Width;
+    context->RSSetViewports(1, &half);
+    context->PSSetShader(ps[1].Get(), nullptr, 0);
+    context->Draw(3, 0);
+    context->Flush();
+    flush->Flush1(D3D11_CONTEXT_TYPE_ALL, completed);
+    auto waited = WaitForSingleObject(completed, 5000);
+    CloseHandle(completed);
+    if (!expect(waited == WAIT_OBJECT_0, "Flush1 after submission returned %#lx", waited))
+      return verdict();
+    take(calls, std::size(calls));
+    auto batches = calls[WMTUnix_MTLRenderCommandEncoder_encodeCommands].count +
+                   calls[WMTUnix_MTL4CommandBuffer_encodeRenderPass].count +
+                   calls[WMTUnix_MTL4CommandEncoder_encodeCommands].count;
+    expect(batches == 1, "two draws in one pass made %llu bridge calls", (unsigned long long)batches);
+    context->CopyResource(staging.Get(), targets[0].Get());
+    CHECK(context->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &mapped));
+    for (UINT y = 0; y < height; y++) {
+      auto row = (const UINT *)((const char *)mapped.pData + y * mapped.RowPitch);
+      for (UINT x = 0; x < width; x++)
+        expect(row[x] == (x < width / 2 ? 1u : 2u), "batched draw missed pixel %u/%u", x, y);
+    }
+    context->Unmap(staging.Get(), 0);
+  }
   DestroyWindow(window);
   return verdict();
 }
