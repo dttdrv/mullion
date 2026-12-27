@@ -29,6 +29,7 @@
 #include <string>
 #include <vector>
 #include <algorithm>
+#include <array>
 #include <charconv>
 #include <functional>
 #include <thread>
@@ -88,7 +89,11 @@ struct Probe
     UINT frame_index = 0;
 };
 static Probe p;
+static constexpr UINT serialized = 60;
 static UINT g_frames_total;   // warm-up, timed and serialized frames for scenes that pre-build per-frame variants
+
+static constexpr UINT texture_side = 512;
+static uint32_t texel(UINT i) { return 0xff000000u | (i * 2654435761u >> 8); }
 
 static D3D12_CPU_DESCRIPTOR_HANDLE rtv(UINT i) { auto h = p.rtv_heap->GetCPUDescriptorHandleForHeapStart(); h.ptr += (SIZE_T)i * p.rtv_size; return h; }
 static D3D12_CPU_DESCRIPTOR_HANDLE dsv(UINT i = 0) { auto h = p.dsv_heap->GetCPUDescriptorHandleForHeapStart(); h.ptr += (SIZE_T)i * p.device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_DSV); return h; }
@@ -669,23 +674,24 @@ static void setup()
                              D3D12_RESOURCE_STATE_DEPTH_WRITE, 1, 1, &dv);
     p.device->CreateDepthStencilView(p.depth, nullptr, dsv());
 
-    // Eight 512x512 RGBA8 textures with mips, filled once, SRVs in heap slots 0-7.
-    std::vector<uint32_t> texels(512 * 512);
+    // eight identical, single-level RGBA8 textures, SRVs in heap slots 0-7
+    std::vector<uint32_t> texels(texture_side * texture_side);
     for (UINT i = 0; i < texels.size(); i++)
-        texels[i] = 0xff000000u | (i * 2654435761u >> 8);
+        texels[i] = texel(i);
     ID3D12CommandAllocator *a = p.allocators[0];
     CHECK(a->Reset());
     CHECK(p.list->Reset(a, nullptr));
     for (int t = 0; t < 8; t++)
     {
-        p.textures[t] = create_texture(512, 512, DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST, 1);
+        p.textures[t] = create_texture(texture_side, texture_side, DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST, 1);
         void *cpu;
-        D3D12_GPU_VIRTUAL_ADDRESS va = upload_alloc(512 * 512 * 4, &cpu);
-        memcpy(cpu, texels.data(), 512 * 512 * 4);
+        const auto bytes = texels.size() * sizeof(texels[0]);
+        D3D12_GPU_VIRTUAL_ADDRESS va = upload_alloc(bytes, &cpu);
+        memcpy(cpu, texels.data(), bytes);
         D3D12_TEXTURE_COPY_LOCATION dst = { p.textures[t], D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX };
         D3D12_TEXTURE_COPY_LOCATION src = { p.upload_ring, D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT };
         src.PlacedFootprint.Offset = va - p.upload_ring->GetGPUVirtualAddress();
-        src.PlacedFootprint.Footprint = { DXGI_FORMAT_R8G8B8A8_UNORM, 512, 512, 1, 512 * 4 };
+        src.PlacedFootprint.Footprint = { DXGI_FORMAT_R8G8B8A8_UNORM, texture_side, texture_side, 1, texture_side * 4 };
         p.list->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
         barrier(p.list, p.textures[t], D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
         p.device->CreateShaderResourceView(p.textures[t], nullptr, srv_cpu(t));
@@ -746,9 +752,11 @@ static void viewport(ID3D12GraphicsCommandList *l, UINT w = W, UINT h = H)
     l->RSSetScissorRects(1, &sc);
 }
 
+static constexpr float quad_scale = 0.01f;
+
 static void small_quad(ID3D12GraphicsCommandList *l, UINT i, float value)
 {
-    float rc[4] = { (float)(i % 64) / 32.0f - 1.0f, (float)(i / 64 % 64) / 32.0f - 1.0f, 0.01f, value };
+    float rc[4] = { (float)(i % 64) / 32.0f - 1.0f, (float)(i / 64 % 64) / 32.0f - 1.0f, quad_scale, value };
     l->SetGraphicsRoot32BitConstants(0, 4, rc, 0);
     l->DrawInstanced(3, 1, 0, 0);
 }
@@ -762,6 +770,41 @@ static void submit_and_wait(ID3D12GraphicsCommandList *l)
 }
 
 enum class Grid { Flat, Textured, AlternatingBlend };
+
+// vs_quad interpolates 0 to 2 across the triangle's snapped vertices (D3D11.3 3.4.1, 15.16).
+static std::array<double, 4> grid_color(double dx, double dy, bool ui)
+{
+    auto uv = [](double delta, UINT extent) {
+        constexpr UINT subpixels = 1u << D3D12_SUBPIXEL_FRACTIONAL_BIT_COUNT;
+        double radius = quad_scale * extent * 0.5 * subpixels;
+        return 2 * (delta * subpixels + round(radius)) / (round(radius) + round(3 * radius));
+    };
+    double u = uv(dx, W), v = uv(dy, H);
+    UINT samples = ui ? 1 : 8;
+    std::array<double, 4> color{};
+    for (UINT k = 0; k < samples; ++k)
+    {
+        // ps_tex and ps_ui use the same wrapping bilinear sampler.
+        double scale = texture_side * (1 + k * 0.13);
+        double x = u * scale - 0.5, y = v * scale - 0.5;
+        UINT ix = (UINT)x, iy = (UINT)y;
+        double fx = x - ix, fy = y - iy;
+        for (UINT j = 0; j < 2; ++j)
+            for (UINT i = 0; i < 2; ++i)
+            {
+                uint32_t t = texel((iy + j) % texture_side * texture_side + (ix + i) % texture_side);
+                double weight = (i ? fx : 1 - fx) * (j ? fy : 1 - fy);
+                for (UINT c = 0; c < 3; ++c)
+                    color[c] += weight * ((t >> (8 * c)) & 255);
+            }
+    }
+    // rt_rebind clears once, then blends the same half-alpha UI over black once per frame.
+    double opacity = ui ? 1 - exp2(-double(g_frames_total - serialized)) : 1;
+    for (UINT c = 0; c < 3; ++c)
+        color[c] *= opacity / (samples * 255);
+    color[3] = ui ? 0.5 : 1;
+    return color;
+}
 
 // sample each visible cell of small_quad after the timed work. overlapping draws share one cell.
 static void check_grid(Grid grid, UINT draws, UINT threads = 1)
@@ -803,28 +846,37 @@ static void check_grid(Grid grid, UINT draws, UINT threads = 1)
     {
         if (!covered[i]) continue;
         ++checked;
-        UINT x = W * (i % 64) / 64;
+        double horizontal = W * (i % 64) / 64.0;
+        UINT x = (UINT)horizontal;
         double center = H * (1.0 - (i / 64) / 64.0);
         UINT y = std::min((UINT)center, H - 1);
         auto pixel = pixels + y * dst.PlacedFootprint.Footprint.RowPitch + (flat ? 4 : 8) * x;
-        // ps_flat writes interpolated UVs in green and blue. allow one UNORM step for rasterization and rounding.
-        double g = 255 * (0.5 + 0.5 / (0.01 * W));
-        double b = 255 * (0.5 + (center - y - 0.5) / (0.01 * H));
-        // ps_tex averages eight opaque samples. ps_ui writes 0.5 alpha to alternating groups of six.
-        uint16_t alpha = grid == Grid::AlternatingBlend && i / 6 % 2 ? 0x3800 : 0x3c00;
-        bool ok = flat ? fabs(pixel[1] - g) <= 1 && fabs(pixel[2] - b) <= 1 && pixel[3] == 255
-                       : ((const uint16_t *)pixel)[3] == alpha;
-        if (!ok)
+        double dx = x + 0.5 - horizontal, dy = center - y - 0.5;
+        if (flat)
         {
+            // ps_flat writes interpolated UVs in green and blue. allow one UNORM step for rasterization and rounding.
+            double g = 255 * (0.5 + dx / (quad_scale * W));
+            double b = 255 * (0.5 + dy / (quad_scale * H));
+            if (fabs(pixel[1] - g) <= 1 && fabs(pixel[2] - b) <= 1 && pixel[3] == 255) continue;
             if (!wrong)
-            {
-                if (flat)
-                    printf("wrong: grid %u,%u GBA %u %u %u, expected %.2f %.2f 255\n", x, y, pixel[1], pixel[2], pixel[3], g, b);
-                else
-                    printf("wrong: grid %u,%u alpha %04x, expected %04x\n", x, y, ((const uint16_t *)pixel)[3], alpha);
-            }
-            ++wrong;
+                printf("wrong: grid %u,%u GBA %u %u %u, expected %.2f %.2f 255\n", x, y, pixel[1], pixel[2], pixel[3], g, b);
         }
+        else
+        {
+            auto want = grid_color(dx, dy, grid == Grid::AlternatingBlend && i / 6 % 2);
+            _Float16 rgba[4];
+            memcpy(rgba, pixel, sizeof(rgba));
+            // a subtexel on each axis, plus filtering and blend rounding (D3D11.3 7.18.16)
+            constexpr double tolerance = 2.0 / (1u << D3D12_SUBTEXEL_FRACTIONAL_BIT_COUNT) + 2.0 / 255;
+            bool ok = rgba[3] == want[3];
+            for (UINT c = 0; c < 3; ++c)
+                ok &= fabs(rgba[c] - want[c]) <= tolerance;
+            if (ok) continue;
+            if (!wrong)
+                printf("wrong: grid %u,%u RGBA %.4f %.4f %.4f %.4f, expected %.4f %.4f %.4f %.4f\n", x, y,
+                       double(rgba[0]), double(rgba[1]), double(rgba[2]), double(rgba[3]), want[0], want[1], want[2], want[3]);
+        }
+        ++wrong;
     }
     dst.pResource->Unmap(0, &none);
     dst.pResource->Release();
@@ -4614,8 +4666,6 @@ static std::vector<double> read_timestamps(UINT frames)
     p.timestamp_readback->Unmap(0, &none);
     return gpu_ts;
 }
-
-static constexpr UINT serialized = 60;
 
 static void drain(const Scene &scene)
 {

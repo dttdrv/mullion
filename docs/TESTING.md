@@ -271,8 +271,9 @@ list on the GPU. Work submitted separately, such as the worker lists in `mt_subm
 On Direct3D 11, `frame` is the frame interval and `gpu` comes from timestamps.
 
 Scenes marked `[grid]` in the Direct3D 12 probe's `list` check a pixel in every distinct grid cell drawn in the last
-timed frame, outside the measurement. Check `checked_pixels` before using a result. A tiny scissor can disable the
-check for textured draws. Unsupported hardware features return 77. A failed launch, missing samples or an error
+timed frame, outside the measurement. The textured grids check sampled RGB and alpha. In `rt_rebind` this includes
+the blend over all warm-up and timed frames. Check `checked_pixels` before using a result. A tiny scissor can disable
+the check for textured draws. Unsupported hardware features return 77. A failed launch, missing samples or an error
 in the log invalidates the run. Neither an unsupported scene nor a failed run can enter a comparison.
 
 ## 11. What a pull request reports
