@@ -1290,7 +1290,7 @@ struct wmtcmd_render_setbytes {
   enum WMTRenderCommandType type;
   uint16_t reserved[3];
   struct WMTMemoryPointer next;
-  struct WMTMemoryPointer bytes;
+  struct WMTConstMemoryPointer bytes;
   uint64_t length;
   uint8_t index;
 };

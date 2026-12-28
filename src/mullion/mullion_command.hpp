@@ -365,6 +365,7 @@ private:
 
 class EmulatedCommandContext {
   friend class CommandQueue;
+  friend class ArgumentEncodingContext;
 public:
   EmulatedCommandContext(WMT::Device device, InternalCommandLibrary &lib, ArgumentEncodingContext &ctx);
 
@@ -473,33 +474,6 @@ public:
     setComputeBytes(value.data(), 16, 1);
     setComputeBytes(&firstSlice, sizeof(firstSlice), 2);
     dispatchThreads({texture.width(), texture.height(), sliceCount});
-  }
-
-  template <typename Encoder>
-  void
-  MarshalGSDispatchArguments(Encoder encoder, WMT::Buffer commands, uint32_t commands_offset) {
-    encoder.setRenderPipelineState(gs_draw_arguments_marshal);
-    encoder.setVertexBuffer(commands, commands_offset, kCustomBufferArgumentIndex0);
-    encoder.drawPrimitives(WMTPrimitiveTypePoint, 0, 1);
-    encoder.setVertexBuffer({}, 0, kCustomBufferArgumentIndex0);
-  }
-
-  template <typename Encoder>
-  void
-  MarshalDrawAutoArguments(Encoder encoder, WMT::Buffer commands, uint32_t commands_offset) {
-    encoder.setRenderPipelineState(draw_auto_arguments_marshal);
-    encoder.setVertexBuffer(commands, commands_offset, kCustomBufferArgumentIndex0);
-    encoder.drawPrimitives(WMTPrimitiveTypePoint, 0, 1);
-    encoder.setVertexBuffer({}, 0, kCustomBufferArgumentIndex0);
-  }
-
-  template <typename Encoder>
-  void
-  MarshalTSDispatchArguments(Encoder encoder, WMT::Buffer commands, uint32_t commands_offset) {
-    encoder.setRenderPipelineState(ts_draw_arguments_marshal);
-    encoder.setVertexBuffer(commands, commands_offset, kCustomBufferArgumentIndex0);
-    encoder.drawPrimitives(WMTPrimitiveTypePoint, 0, 1);
-    encoder.setVertexBuffer({}, 0, kCustomBufferArgumentIndex0);
   }
 
   uint32_t SIMDWidth() const { return clear_buffer_uint_pipeline.threadExecutionWidth(); }

@@ -1369,6 +1369,19 @@ ArgumentEncodingContext::flushCommands(CommandBuffer cmdbuf, uint64_t seqId) {
         if (diag::trace_encoders)
           Logger::info("encoder " + label);
       }
+      auto marshal_arguments = [&](WMT::RenderPipelineState pipeline, WMT::Buffer tasks, uint64_t offset) {
+        wmtcmd_render_setbuffer unbind{.type = WMTRenderCommandSetVertexBuffer, .index = kCustomBufferArgumentIndex0};
+        wmtcmd_render_draw draw{
+            .type = WMTRenderCommandDraw, .next = {&unbind}, .primitive_type = WMTPrimitiveTypePoint,
+            .vertex_count = 1, .instance_count = 1
+        };
+        wmtcmd_render_setbuffer bind{
+            .type = WMTRenderCommandSetVertexBuffer, .next = {&draw}, .buffer = tasks,
+            .offset = offset, .index = kCustomBufferArgumentIndex0
+        };
+        wmtcmd_render_setpso pso{.type = WMTRenderCommandSetPSO, .next = {&bind}, .pso = pipeline};
+        encoder.encodeCommands(reinterpret_cast<const wmtcmd_render_nop *>(&pso));
+      };
       if (marshal)
         encoder.encodeCommands(commands);
       if (data->draw_auto_marshal_tasks.size()) {
@@ -1393,7 +1406,7 @@ ArgumentEncodingContext::flushCommands(CommandBuffer cmdbuf, uint64_t seqId) {
           encoder.useResource(task.draw_arguments_buffer, WMTResourceUsageWrite, WMTRenderStageVertex);
           encoder.useResource(task.warps_buffer, WMTResourceUsageWrite, WMTRenderStageVertex);
         }
-        emulated_cmd.MarshalDrawAutoArguments(encoder, task_data_buffer, task_data_buffer_offset);
+        marshal_arguments(emulated_cmd.draw_auto_arguments_marshal, task_data_buffer, task_data_buffer_offset);
         // the other marshals read these draw arguments
         encoder.memoryBarrier(WMTBarrierScopeBuffers, WMTRenderStageVertex, WMTRenderStageVertex);
       }
@@ -1456,7 +1469,7 @@ ArgumentEncodingContext::flushCommands(CommandBuffer cmdbuf, uint64_t seqId) {
             encoder.useResource(task.so_targets_buffer, WMTResourceUsageWrite, WMTRenderStageVertex);
         }
         tasks_data[task_count - 1].end_of_command = 1;
-        emulated_cmd.MarshalGSDispatchArguments(encoder, task_data_buffer, task_data_buffer_offset);
+        marshal_arguments(emulated_cmd.gs_draw_arguments_marshal, task_data_buffer, task_data_buffer_offset);
       }
       if (data->ts_arg_marshal_tasks.size()) {
         auto task_count = data->ts_arg_marshal_tasks.size();
@@ -1485,7 +1498,7 @@ ArgumentEncodingContext::flushCommands(CommandBuffer cmdbuf, uint64_t seqId) {
           encoder.useResource(task.dispatch_arguments_buffer, WMTResourceUsageWrite, WMTRenderStageVertex);
         }
         tasks_data[task_count - 1].end_of_command = 1;
-        emulated_cmd.MarshalTSDispatchArguments(encoder, task_data_buffer, task_data_buffer_offset);
+        marshal_arguments(emulated_cmd.ts_draw_arguments_marshal, task_data_buffer, task_data_buffer_offset);
       }
       if (marshal) {
         encoder.memoryBarrier(
