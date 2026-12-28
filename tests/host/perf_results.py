@@ -147,6 +147,12 @@ else:
         self.assertEqual((scene["frame_median"], scene["gpu_median"]), (1, 0.4))
         self.assertNotEqual(self.measure((D11.replace("samples 2", "samples 1"), "", 0), menu=menu), 0)
 
+    def test_interrupted_report(self):
+        self.assertEqual(self.measure((d12(), "", 0)), 0)
+        with patch.object(probe, "cmd_run", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+            self.measure((d12(), "", 0))
+        self.assertNotEqual(self.command("compare", self.report, self.report), 0)
+
     def test_refused_replaces_previous_report(self):
         for rows, menu in ((D11, "draws: quads"), (d12(), "draws  quads")):
             with self.subTest(menu=menu):

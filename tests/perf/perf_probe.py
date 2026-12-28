@@ -383,14 +383,15 @@ def main():
         if min(args.frames, args.repeat, args.timeout) < 1 or args.warmup < 0:
             run.error("positive frames, repeat and timeout required, warmup cannot be negative")
         out = args.out or args.build[0].resolve() / "perf" / f"{args.label}.json"
+        out.parent.mkdir(parents=True, exist_ok=True)
+        # a killed process must never leave the last measurement looking current
+        out.write_text(json.dumps({"label": args.label, "scenes": {}, "error": "measurement incomplete"}) + "\n")
         try:
             with tests.session(args) as runtime:
                 status, data = cmd_run(args, *runtime)
         except (SystemExit, OSError) as error:
-            # a setup failure must not leave the previous run's verdict in place
             status = str(error) or "probe setup failed"
             data = {"label": args.label, "scenes": {}, "error": status}
-        out.parent.mkdir(parents=True, exist_ok=True)
         out.write_text(json.dumps(data, indent=1, allow_nan=False) + "\n")
         print("wrote", out)
         return status
