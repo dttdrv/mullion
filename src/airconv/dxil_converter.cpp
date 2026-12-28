@@ -2055,12 +2055,23 @@ convert_dxil(
   std::vector<RayQuery> ray_queries;
   auto ray_query_ty = PointerType::get(ctx.llvm, 0);
   auto ray_query_call = [&](const std::string &name, Type *ret, ArrayRef<Value *> args) {
+    // AIR query intrinsics use a thread pointer for the query and a device pointer for its scene.
+    auto signature_type = [&](Type *type) {
+      if (!type->isPointerTy())
+        return type;
+      auto space = type->getPointerAddressSpace();
+      auto object = air::getOrCreateStructType(
+          space ? "struct._instance_acceleration_structure_t" : "struct._intersection_query_t", ctx.llvm
+      );
+      return air::typed::Pointer(object, space);
+    };
     std::vector<Type *> tys;
     for (auto v : args)
-      tys.push_back(v->getType());
+      tys.push_back(signature_type(v->getType()));
     return ctx.builder.CreateCall(
-        ctx.module.getOrInsertFunction(
-            "air." + name + "_intersection_query.instancing.triangle_data", FunctionType::get(ret, tys, false)
+        air::typed::GetOrInsertFunction(
+            ctx.module, "air." + name + "_intersection_query.instancing.triangle_data",
+            FunctionType::get(signature_type(ret), tys, false)
         ),
         args
     );

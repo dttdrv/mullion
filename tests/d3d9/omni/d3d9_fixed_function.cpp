@@ -4,6 +4,7 @@
 #include <cstdio>
 #include <cstring>
 #include <initializer_list>
+#include <vector>
 
 // type-punning through a pointer cast is undefined, and the optimizer did drop the float stores
 static DWORD
@@ -111,6 +112,69 @@ static void
 default_stages() {
   stage(0, D3DTOP_MODULATE, D3DTA_TEXTURE, D3DTA_CURRENT, D3DTOP_SELECTARG1, D3DTA_TEXTURE);
   stage(1, D3DTOP_DISABLE, D3DTA_TEXTURE, D3DTA_CURRENT, D3DTOP_DISABLE, D3DTA_TEXTURE);
+}
+
+// one triangle per world matrix. each successive triangle takes its index from a different byte,
+// including the fourth matrix's implicit weight. the z flip changes only the normal.
+static void
+indexed_palette(const D3DMATRIX &identity, UINT count, bool lit) {
+  struct Vertex {
+    float x, y, z, weights[3];
+    DWORD indices, colour;
+    float nx, ny, nz;
+  };
+  D3DVERTEXELEMENT9 elements[] = {
+      {0, 0, D3DDECLTYPE_FLOAT3, 0, D3DDECLUSAGE_POSITION, 0},
+      {0, 12, D3DDECLTYPE_FLOAT3, 0, D3DDECLUSAGE_BLENDWEIGHT, 0},
+      {0, 24, D3DDECLTYPE_UBYTE4, 0, D3DDECLUSAGE_BLENDINDICES, 0},
+      {0, 28, D3DDECLTYPE_D3DCOLOR, 0, D3DDECLUSAGE_COLOR, 0},
+      {0, 32, D3DDECLTYPE_FLOAT3, 0, D3DDECLUSAGE_NORMAL, 0},
+      D3DDECL_END(),
+  };
+  if (!lit)
+    elements[4] = elements[5];
+  auto x = [](UINT i) { return 4 * (i % 16) + 2; };
+  auto y = [](UINT i) { return 4 * (i / 16) + 2; };
+  std::vector<Vertex> triangles(3 * count);
+  for (UINT i = 0; i < count; ++i) {
+    D3DMATRIX pose = identity;
+    pose.m[3][0] = x(i) / 32.0f - 1;
+    pose.m[3][1] = 1 - y(i) / 32.0f;
+    pose.m[3][2] = 0.5f;
+    pose.m[2][2] = i % 2 ? -1.0f : 1.0f;
+    check("set palette matrix", SUCCEEDED(device->SetTransform(D3DTS_WORLDMATRIX(i), &pose)));
+    const UINT lane = i % 4;
+    Vertex v = {};
+    v.indices = i << (8 * lane);
+    if (lane < 3)
+      v.weights[lane] = 1;
+    v.colour = D3DCOLOR_XRGB(255, i, 255 - i);
+    v.nz = -1;
+    for (UINT k = 0; k < 3; ++k) {
+      v.x = (float(k) - 1) / 24;
+      v.y = (k == 1 ? 1.0f : -1.0f) / 24;
+      triangles[3 * i + k] = v;
+    }
+  }
+  for (const auto type : {D3DDECLTYPE_UBYTE4, D3DDECLTYPE_D3DCOLOR}) {
+    elements[2].Type = type;
+    IDirect3DVertexDeclaration9 *decl = nullptr;
+    if (FAILED(device->CreateVertexDeclaration(elements, &decl))) {
+      check("palette vertex declaration", false);
+      continue;
+    }
+    check("bind palette declaration", SUCCEEDED(device->SetVertexDeclaration(decl)));
+    decl->Release();
+    clear();
+    check("draw palette", SUCCEEDED(device->DrawPrimitiveUP(D3DPT_TRIANGLELIST, count, triangles.data(), sizeof(Vertex))));
+    for (UINT i = 0; i < count; ++i) {
+      char name[96];
+      snprintf(name, sizeof(name), "%s %s matrix %u", type == D3DDECLTYPE_UBYTE4 ? "UBYTE4" : "D3DCOLOR",
+               lit ? "lit" : "position", i);
+      const D3DCOLOR illuminated = i % 2 ? 0xFF0000FF : 0xFFFF00FF;
+      expect(name, x(i), y(i), lit ? illuminated : D3DCOLOR_XRGB(255, i, 255 - i), 0);
+    }
+  }
 }
 
 int WINAPI
@@ -401,9 +465,10 @@ WinMain(HINSTANCE instance, HINSTANCE, LPSTR, int) {
   expect("half weights cancel out", 32, 32, 0xFFFFFFFF);
   expect("half weights leave the left", 16, 32, 0xFF000000);
   // indexed blending picks WORLDMATRIX(3) and (7) through the vertex's blend indices
-  D3DCAPS9 caps;
-  device->GetDeviceCaps(&caps);
-  check("indexed blend matrices advertised", caps.MaxVertexBlendMatrixIndex == 8);
+  D3DCAPS9 caps{};
+  check("vertex blend caps", SUCCEEDED(device->GetDeviceCaps(&caps)));
+  const bool indexed = caps.MaxVertexBlendMatrixIndex >= 7 && caps.MaxVertexBlendMatrixIndex <= 255;
+  check("indexed blend matrices advertised", indexed);
   device->SetTransform(D3DTS_WORLDMATRIX(0), &identity);
   device->SetTransform(D3DTS_WORLDMATRIX(1), &identity);
   device->SetTransform(D3DTS_WORLDMATRIX(3), &left);
@@ -444,6 +509,26 @@ WinMain(HINSTANCE instance, HINSTANCE, LPSTR, int) {
   }
   if (color_index_decl)
     color_index_decl->Release();
+  if (indexed) {
+    const UINT count = caps.MaxVertexBlendMatrixIndex + 1;
+    device->SetRenderState(D3DRS_VERTEXBLEND, D3DVBF_3WEIGHTS);
+    indexed_palette(identity, count, false);
+    light = {};
+    light.Type = D3DLIGHT_DIRECTIONAL;
+    light.Diffuse = {1, 0, 0, 1};
+    light.Direction = {0, 0, 1};
+    device->SetLight(0, &light);
+    device->LightEnable(0, TRUE);
+    material = {};
+    material.Diffuse = material.Ambient = {1, 1, 1, 1};
+    device->SetMaterial(&material);
+    device->SetRenderState(D3DRS_AMBIENT, 0xFF0000FF);
+    device->SetRenderState(D3DRS_LIGHTING, TRUE);
+    // D3DCAPS9 gives half the palette to matrices when lighting also needs their normal transforms.
+    indexed_palette(identity, count / 2, true);
+    device->SetRenderState(D3DRS_LIGHTING, FALSE);
+    device->LightEnable(0, FALSE);
+  }
   device->SetRenderState(D3DRS_INDEXEDVERTEXBLENDENABLE, FALSE);
   device->SetRenderState(D3DRS_VERTEXBLEND, D3DVBF_DISABLE);
   device->SetTransform(D3DTS_WORLDMATRIX(0), &identity);
@@ -479,7 +564,7 @@ WinMain(HINSTANCE instance, HINSTANCE, LPSTR, int) {
   device->SetRenderState(D3DRS_VERTEXBLEND, D3DVBF_DISABLE);
   tween_decl->Release();
 
-  // sphere mapping: a normal facing the eye reflects to the map's center, one tilted toward +x to u = 0.8
+  // sphere mapping reflects the view at each vertex, independently of LOCALVIEWER.
   const DWORD sphere_texels[3] = {0xFFFF0000, 0xFF00FF00, 0xFF0000FF};
   IDirect3DTexture9 *sphere = nullptr;
   device->CreateTexture(3, 1, 1, 0, D3DFMT_A8R8G8B8, D3DPOOL_MANAGED, &sphere, nullptr);
@@ -490,13 +575,20 @@ WinMain(HINSTANCE instance, HINSTANCE, LPSTR, int) {
   device->SetSamplerState(0, D3DSAMP_ADDRESSU, D3DTADDRESS_CLAMP);
   stage(0, D3DTOP_SELECTARG1, D3DTA_TEXTURE, D3DTA_CURRENT, D3DTOP_SELECTARG1, D3DTA_TEXTURE);
   device->SetTextureStageState(0, D3DTSS_TEXCOORDINDEX, D3DTSS_TCI_SPHEREMAP);
-  device->SetRenderState(D3DRS_LOCALVIEWER, FALSE);
-  clear();
-  lit_quad(0, 0, -1);
-  expect("sphere map center", 32, 32, 0xFF00FF00);
-  clear();
-  lit_quad(0.6f, 0, -0.8f);
-  expect("sphere map tilted normal", 32, 32, 0xFF0000FF);
+  for (BOOL local : {FALSE, TRUE}) {
+    device->SetRenderState(D3DRS_LOCALVIEWER, local);
+    clear();
+    lit_quad(0, 0, -1);
+    expect("sphere map center", 32, 32, 0xFF00FF00);
+    clear();
+    // the left and right vertices produce u = .536 and .766. interpolation puts the centre in green.
+    lit_quad(0.6f, 0, -0.8f);
+    expect("sphere map interpolated tilt", 32, 32, 0xFF00FF00);
+    expect("sphere map right edge", 56, 32, 0xFF0000FF);
+    clear();
+    lit_quad(0.6f, 0, -0.8f, 0.05f);
+    expect("sphere map near-axis tilt", 32, 32, 0xFF0000FF);
+  }
   device->SetTextureStageState(0, D3DTSS_TEXCOORDINDEX, 0);
   device->SetRenderState(D3DRS_LOCALVIEWER, TRUE);
   device->SetTexture(0, nullptr);

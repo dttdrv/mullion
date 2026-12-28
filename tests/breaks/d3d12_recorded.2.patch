@@ -19,7 +19,7 @@ diff --git a/src/d3d12/d3d12_command_allocator.cpp b/src/d3d12/d3d12_command_all
 +      if (strcmp(snapshot.record.kind, "indirect draw"))
 +        continue;
 +      Totals->faulted = true;
-+      const size_t offset = offsetof(IndirectRenderCommandData, zero_count);
++      const size_t offset = offsetof(IndirectRenderCommandData, max_count);
 +      uint32_t encoded;
 +      memcpy(&encoded, snapshot.bytes.data() + offset, sizeof(encoded));
 +      const uint32_t value = 0;

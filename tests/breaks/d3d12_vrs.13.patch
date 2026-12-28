@@ -1,12 +1,12 @@
 # the primitive's rate does not reach the pixel shader
 --- a/src/d3d12/d3d12_pipeline_graphics.cpp
 +++ b/src/d3d12/d3d12_pipeline_graphics.cpp
-@@ -1117,7 +1117,7 @@
-       // the primitive's shading rate, from the stage before the rasterizer: a domain or mesh shader has none
-       data_ps.shading_rate_varying = sm50_shader_t(shader_gs)      ? ref_gs.ShadingRateOutput
-                                      : tessellation || mesh_shader ? 0
--                                                                   : ref_vs.ShadingRateOutput;
-+                                                                   : 0;
+@@ -1895,7 +1895,7 @@
+       data_ps.coarse_shading = false;
+       // D24's depth, which Metal keeps as 32-bit float, is the shader's rounded to 24 bits (D3D11.3 17.11)
+       data_ps.unorm24_depth = pDesc->DSVFormat == DXGI_FORMAT_D24_UNORM_S8_UINT && ref_ps.PixelShader.DepthOutput;
+-      data_ps.shading_rate_varying = last.ShadingRateOutput;
++      data_ps.shading_rate_varying = pDesc->GS.pShaderBytecode ? last.ShadingRateOutput : 0;
        coarse_shading = !ref_ps.PixelShader.FineShading;
  
-       std::array<WMTPixelFormat, std::size(data_ps.pixel_formats)> formats{};
+       auto outputs = PixelShaderOutputFormats(ref_ps.PixelShader, {color_formats_, pDesc->NumRenderTargets},

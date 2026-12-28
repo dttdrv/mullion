@@ -128,9 +128,10 @@ test('host_metallib_header',
 # which DXIL operations shaders use, for tests/coverage.py; it reads DXIL with the LLVM the converter is built with
 executable('dxilops', ['dxilops.cpp'], include_directories : llvm_include_path_darwin,
            link_args : [ llvm_ld_flags_darwin, llvm_deps_darwin ], cpp_args : ['-w'], override_options : ['cpp_std=c++20'], native : true)
-# the tests' own container hash against the hashes real shaders carry; it wants directories of them (MULLION_HASHED)
+# the pixel shaders need the other block ending from raster_vs.dxbc50. MULLION_HASHED adds more directories
+# reproduce with tests/compare/compare.exe --compile DIR (compare.cpp raster_vs, main, vs_5_0, SDK 10.0.28000.2705)
 test('host_dxbc_hash', executable('host_dxbc_hash', ['dxbchash.cpp'], override_options : ['cpp_std=c++20'], native : true),
-     suite : 'host')
+     args : [meson.project_source_root() / 'tests/corpus'], suite : 'host')
 # the bridge's shader store, which is Objective-C built as the bridge builds it
 test('host_shader_store',
      executable('host_shader_store', ['shader_store.c', '../../src/winemetal/unix/cache.c'],

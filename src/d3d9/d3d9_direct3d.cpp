@@ -129,7 +129,7 @@ caps_of(UINT adapter, D3D_FEATURE_LEVEL level) {
   caps.MaxActiveLights = Lights::kMax;
   caps.MaxUserClipPlanes = DeviceState::kClipPlanes;
   caps.MaxVertexBlendMatrices = D3DVBF_3WEIGHTS + 1;
-  caps.MaxVertexBlendMatrixIndex = 0;
+  caps.MaxVertexBlendMatrixIndex = FixedVertexRegister::kPaletteMatrices - 1;
   // DXVK reports the Vulkan device's point size range; this device draws a point as one pixel (d3d9_state.cpp), and a
   // larger maximum would be a size it does not draw
   caps.MaxPointSize = 1.0f;

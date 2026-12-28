@@ -1,6 +1,6 @@
 #pragma once
 
-#include "com/com_guid.hpp"
+#include "d3d11_context_interface.hpp"
 #include "com/com_pointer.hpp"
 #include "d3d11_3.h"
 #include "d3d11_multithread.hpp"
@@ -11,6 +11,7 @@
 #include "mullion_memory.hpp"
 #include "mullion_texture.hpp"
 #include "thread.hpp"
+#include <algorithm>
 #include <atomic>
 #include <utility>
 #include <vector>
@@ -18,27 +19,6 @@
 struct MTL_GRAPHICS_PIPELINE_DESC;
 struct MTL_COMPUTE_PIPELINE_DESC;
 struct IMTLD3D11RasterizerState;
-
-namespace mullion {
-enum class D3D10UnbindKind { Sampler, ShaderResourceView, RenderTargetView, Predicate };
-}
-
-DEFINE_COM_INTERFACE("3a3f085a-d0fe-4324-b0ae-fe04de18571c",
-                     IMTLD3D11DeviceContext)
-    : public ID3D11DeviceContext4 {
-  virtual void WaitUntilGPUIdle() = 0;
-  virtual void PrepareFlush() = 0;
-  virtual void UnbindResource(ID3D11Resource *pResource) = 0;
-  virtual UINT ReleasedViews(ID3D11Resource *pResource, bool unbind) = 0;
-  virtual void UnbindReleasedD3D10(mullion::D3D10UnbindKind kind) = 0;
-  virtual void Commit() = 0;
-  virtual HRESULT WaitEvent(WMT::SharedEvent event, UINT64 value, ID3D12Fence *fence) = 0;
-  virtual HRESULT SignalFence(ID3D12Fence *fence, UINT64 value) = 0;
-  virtual HRESULT ReturnResource(ID3D11Resource *resource, std::function<void(mullion::ArgumentEncodingContext &)> &&before) = 0;
-  virtual void SOGetTargetsWithOffsets(UINT NumBuffers, REFIID riid, void ** ppSOTargets, UINT *pOffsets) = 0;
-  virtual HRESULT AcquireSync(ID3D11Resource *pResource, UINT64 Key, DWORD dwMilliseconds) = 0;
-  virtual HRESULT ReleaseSync(ID3D11Resource *pResource, UINT64 Key) = 0;
-};
 
 namespace mullion {
 
@@ -108,6 +88,17 @@ private:
 
 class MTLD3D11Device : public ID3D11Device5 {
 public:
+  struct VertexInputLimits {
+    UINT slots, elements;
+
+    UINT
+    BoundCount(UINT first, UINT count) const {
+      return first < slots ? std::min(count, slots - first) : 0;
+    }
+  };
+
+  explicit MTLD3D11Device(VertexInputLimits limits) : vertex_inputs(limits) {}
+  const VertexInputLimits vertex_inputs;
 
   virtual WMT::Device STDMETHODCALLTYPE GetMTLDevice() = 0;
 

@@ -177,10 +177,11 @@ index_from_view(llvm::IRBuilder<> &builder, air::AirType &types, llvm::Value *vi
   auto view_ty = llvm::StructType::get(builder.getContext(), {types._long, types._int, types._int});
   auto ushort_ptr = builder.getPtrTy((uint32_t)air::AddressSpace::device);
   auto wide = builder.CreateICmpEQ(format, builder.getInt32(kFormatR32Uint));
-  auto shorts = builder.CreateSelect(wide, builder.getInt64(2), builder.getInt64(1));
-  auto first = builder.CreateMul(builder.CreateZExt(position, types._long), shorts);
+  // the byte offset wraps at 32 bits. the check that the whole index fits must not (D3D11.3 8.19).
+  auto bytes = builder.CreateSelect(wide, builder.getInt32(4), builder.getInt32(2));
+  auto offset = builder.CreateZExt(builder.CreateMul(position, bytes), types._long);
   auto in_view = builder.CreateICmpULE(
-      builder.CreateShl(builder.CreateAdd(first, shorts), 1),
+      builder.CreateAdd(offset, builder.CreateZExt(bytes, types._long)),
       builder.CreateZExt(builder.CreateLoad(types._int, builder.CreateStructGEP(view_ty, view, 1)), types._long)
   );
   // outside the view both loads read the view itself, and their value is discarded
@@ -190,7 +191,7 @@ index_from_view(llvm::IRBuilder<> &builder, air::AirType &types, llvm::Value *vi
           // an indirect command's view is only 4-byte aligned
           builder.CreateAdd(
               builder.CreateAlignedLoad(types._long, builder.CreateStructGEP(view_ty, view, 0), llvm::Align(4)),
-              builder.CreateShl(first, 1)
+              offset
           ),
           ushort_ptr
       ),
@@ -1601,8 +1602,14 @@ llvm::Error convert_dxbc_vertex_shader(
   }
   uint32_t vertex_idx = func_signature.DefineInput(air::InputVertexID{});
   bool bound_base = shader_flags & SM50_SHADER_FLAG_BOUND_VERTEX_BASE;
-  uint32_t base_vertex_idx;
-  if (bound_base)
+  uint32_t base_vertex_idx, index_buffer_idx = ~0u;
+  bool index_view = ia_layout && ia_layout->index_buffer_format == SM50_INDEX_BUFFER_FORMAT_VIEW;
+  llvm::StructType *view_type = nullptr;
+  if (index_view) {
+    view_type = llvm::StructType::get(context, {types._long, types._int, types._int});
+    index_buffer_idx = DefineIndexBuffer(func_signature, ia_layout->index_buffer_format, view_type);
+    base_vertex_idx = DefineDrawArguments(func_signature, types, true);
+  } else if (bound_base)
     base_vertex_idx = func_signature.DefineInput(
         air::ArgumentBindingBuffer{
             .buffer_size = sizeof(uint32_t),
@@ -1686,7 +1693,31 @@ llvm::Error convert_dxbc_vertex_shader(
 
   resource_map.vertex_id_with_base = function->getArg(vertex_idx);
   resource_map.base_vertex_id = function->getArg(base_vertex_idx);
-  if (bound_base)
+  if (index_view) {
+    auto view = function->getArg(index_buffer_idx);
+    auto format = builder.CreateLoad(types._int, builder.CreateStructGEP(view_type, view, 2));
+    auto arguments = function->getArg(base_vertex_idx);
+    auto argument = [&](unsigned field) {
+      auto member = builder.CreateStructGEP(types._mullion_draw_indexed_arguments, arguments, field);
+      return builder.CreateLoad(types._int, member);
+    };
+    resource_map.base_vertex_id = argument(3);
+    // a contiguous range uses Metal's indexed draw. across a view boundary, fetch every index of the same primitive.
+    auto fetch = llvm::BasicBlock::Create(context, "index", function);
+    auto join = llvm::BasicBlock::Create(context, "vertex", function);
+    auto native = builder.GetInsertBlock();
+    builder.CreateCondBr(builder.CreateICmpNE(format, builder.getInt32(0)), fetch, join);
+    builder.SetInsertPoint(fetch);
+    auto position = builder.CreateAdd(argument(2), function->getArg(vertex_idx));
+    auto index = index_from_view(builder, types, view, format, position);
+    auto vertex = builder.CreateAdd(index, resource_map.base_vertex_id);
+    builder.CreateBr(join);
+    builder.SetInsertPoint(join);
+    auto id = builder.CreatePHI(types._int, 2);
+    id->addIncoming(function->getArg(vertex_idx), native);
+    id->addIncoming(vertex, fetch);
+    resource_map.vertex_id_with_base = id;
+  } else if (bound_base)
     resource_map.base_vertex_id = builder.CreateLoad(types._int, resource_map.base_vertex_id);
   resource_map.instance_id_with_base = function->getArg(instance_idx);
   resource_map.base_instance_id = function->getArg(base_instance_idx);
@@ -2018,11 +2049,15 @@ static int SM50InitializeUncached(
   auto sm50_shader = new SM50ShaderInternal();
   auto shader_info = &(sm50_shader->shader_info);
 
-  if (!library) {
+  bool position_output = false;
+  for (UINT stream = 0; stream < outputParser.NumStreams(); ++stream) {
+    auto signature = outputParser.Signature(stream);
     const D3D11_SIGNATURE_PARAMETER *parameters;
-    outputParser.RastSignature()->GetParameters(&parameters);
-    for (unsigned i = 0; i < outputParser.RastSignature()->GetNumParameters(); i++) {
-      sm50_shader->output_signature.push_back(Signature(parameters[i]));
+    auto count = signature->GetParameters(&parameters);
+    for (UINT i = 0; i < count; ++i) {
+      position_output |= parameters[i].SystemValue == D3D10_SB_NAME_POSITION;
+      if (signature == outputParser.RastSignature())
+        sm50_shader->output_signature.emplace_back(parameters[i]);
     }
   }
 
@@ -2267,6 +2302,7 @@ static int SM50InitializeUncached(
       sm50_shader->args_reflection.size() > 0 ? 30 : ~0u;
     pRefl->ConstantBufferSlotMask = binding_cbuffer_mask;
     pRefl->SamplerSlotMask = binding_sampler_mask;
+    pRefl->PositionOutput = position_output;
     pRefl->SRVSlotMaskHi = binding_srv_hi_mask;
     pRefl->SRVSlotMaskLo = binding_srv_lo_mask;
     pRefl->UAVSlotMask = binding_uav_mask;

@@ -6,20 +6,19 @@
 #include "sha1/sha1_util.hpp"
 #include "util_hash.hpp"
 
-struct MTL_SHADER_INPUT_LAYOUT_ELEMENT_DESC {
-  uint32_t Index = 0xffffffff;
-  uint32_t Slot;
-  uint32_t Offset;
-  uint32_t Format; // the same as WMTAttributeFormat
-  D3D11_INPUT_CLASSIFICATION StepFunction;
-  uint32_t InstanceStepRate = 0;
-};
+#include <algorithm>
+#include <span>
+#include <type_traits>
 
 namespace mullion {
-class InputLayout;
-class Shader;
+struct InputLayout {
+  std::span<const SM50_IA_INPUT_ELEMENT> elements;
+  uint32_t slot_mask;
+  Sha1Digest digest;
 };
-typedef mullion::InputLayout *ManagedInputLayout;
+class Shader;
+} // namespace mullion
+using ManagedInputLayout = const mullion::InputLayout *;
 
 DEFINE_COM_INTERFACE("b56c6a99-80cf-4c7f-a756-9e9ceb38730f",
                      IMTLD3D11InputLayout)
@@ -40,25 +39,8 @@ DEFINE_COM_INTERFACE("fd58f76b-7c22-4605-b43c-28048c8b4a64",
   virtual UINT RasterizedStream() = 0;
 };
 
-namespace mullion {
-
-class InputLayout {
-public:
-  virtual uint32_t input_slot_mask() = 0;
-  virtual uint32_t
-  input_layout_element(MTL_SHADER_INPUT_LAYOUT_ELEMENT_DESC **ppElements) = 0;
-  virtual Sha1Digest &sha1() = 0;
-};
-
-HRESULT ExtractMTLInputLayoutElements(
-    MTLD3D11Device *device, const void *pShaderBytecodeWithInputSignature,
-    const D3D11_INPUT_ELEMENT_DESC *pInputElementDescs, uint32_t NumElements,
-    MTL_SHADER_INPUT_LAYOUT_ELEMENT_DESC *pInputLayoutElementOut,
-    uint32_t *pNumElementsOut);
-
-} // namespace mullion
-
-using MTL_INPUT_LAYOUT_DESC = std::vector<MTL_SHADER_INPUT_LAYOUT_ELEMENT_DESC>;
+using MTL_INPUT_LAYOUT_DESC = std::vector<SM50_IA_INPUT_ELEMENT>;
+static_assert(std::has_unique_object_representations_v<SM50_IA_INPUT_ELEMENT>);
 
 // stream output after `GeometryShader`, or after the stage before it when null
 struct MTL_STREAM_OUTPUT_DESC {
@@ -71,25 +53,14 @@ struct MTL_STREAM_OUTPUT_DESC {
 namespace std {
 template <> struct hash<MTL_INPUT_LAYOUT_DESC> {
   size_t operator()(const MTL_INPUT_LAYOUT_DESC &v) const noexcept {
-    mullion::HashState state;
-    for (auto &element : v) {
-      state.add(std::hash<string_view>{}(
-          {reinterpret_cast<const char *>(&element), sizeof(element)}));
-    }
-    return state;
-  };
+    return v.empty() ? 0 : hash<string_view>{}({reinterpret_cast<const char *>(v.data()), span(v).size_bytes()});
+  }
 };
 
 template <> struct equal_to<MTL_INPUT_LAYOUT_DESC> {
-  bool operator()(const MTL_INPUT_LAYOUT_DESC &x,
-                  const MTL_INPUT_LAYOUT_DESC &y) const {
-    auto binsize = x.size() * sizeof(MTL_INPUT_LAYOUT_DESC::value_type);
-    return x.size() == y.size() &&
-           (std::string_view(
-                {reinterpret_cast<const char *>(x.data()), binsize}) ==
-            std::string_view(
-                {reinterpret_cast<const char *>(y.data()), binsize}));
-  };
+  bool operator()(const MTL_INPUT_LAYOUT_DESC &x, const MTL_INPUT_LAYOUT_DESC &y) const noexcept {
+    return ranges::equal(as_bytes(span(x)), as_bytes(span(y)));
+  }
 };
 
 template <> struct hash<MTL_STREAM_OUTPUT_DESC> {

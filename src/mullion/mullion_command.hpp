@@ -18,77 +18,6 @@
 
 namespace mullion {
 
-// binds a draw's counters, which a kernel zeroed before the pass; the first draw of a block makes the buffer resident.
-// `bind(type, buffer, offset)` sets a buffer at SM50_BINDING_INDEX_PIPELINE_STATISTICS, and the mesh stage gets it only
-// where the pipeline has one (`mesh`): a draw's counters cost a command less without
-template <typename Emit, typename Bind>
-void EncodePipelineStatisticsBinding(Emit emit, Bind bind, obj_handle_t buffer, uint64_t offset, bool first_in_block,
-                                     bool mesh) {
-  if (first_in_block) {
-    auto &resource = emit.template operator()<wmtcmd_render_useresource>();
-    resource.type = WMTRenderCommandUseResource;
-    resource.resource = buffer;
-    resource.usage = WMTResourceUsageRead | WMTResourceUsageWrite;
-    resource.stages = WMTRenderStageVertex | WMTRenderStageMesh | WMTRenderStageFragment;
-  }
-  bind(WMTRenderCommandSetFragmentBuffer, buffer, offset);
-  if (mesh)
-    bind(WMTRenderCommandSetMeshBuffer, buffer, offset);
-}
-
-template <typename Emit>
-void EncodePipelineStatisticsDraw(Emit emit, WMT::RenderPipelineState count, WMT::RenderPipelineState restore,
-                                  WMT::Buffer arguments, uint64_t offset, WMT::Buffer result, uint64_t result_offset,
-                                  WMT::RenderPipelineState scan = {}, uint32_t scanners = 0) {
-  auto &resource = emit.template operator()<wmtcmd_render_useresource>();
-  resource.type = WMTRenderCommandUseResource;
-  resource.resource = result;
-  resource.usage = WMTResourceUsageRead | WMTResourceUsageWrite;
-  resource.stages = WMTRenderStageVertex | WMTRenderStageMesh | WMTRenderStageFragment;
-  auto &pipeline = emit.template operator()<wmtcmd_render_setpso>();
-  pipeline.type = WMTRenderCommandSetPSO;
-  pipeline.pso = count;
-  auto &input = emit.template operator()<wmtcmd_render_setbuffer>();
-  input.type = WMTRenderCommandSetVertexBuffer;
-  input.buffer = arguments;
-  input.offset = offset;
-  input.index = kCustomBufferArgumentIndex0;
-  auto &draw = emit.template operator()<wmtcmd_render_draw>();
-  draw.type = WMTRenderCommandDraw;
-  draw.primitive_type = WMTPrimitiveTypePoint;
-  draw.vertex_start = draw.base_instance = 0;
-  draw.vertex_count = draw.instance_count = 1;
-  auto &zeroed = emit.template operator()<wmtcmd_render_memory_barrier>();
-  zeroed.type = WMTRenderCommandMemoryBarrier;
-  zeroed.scope = WMTBarrierScopeBuffers;
-  zeroed.stages_after = WMTRenderStageVertex;
-  zeroed.stages_before = WMTRenderStageVertex | WMTRenderStageMesh | WMTRenderStageFragment;
-  if (scan) {
-    auto &strip_pipeline = emit.template operator()<wmtcmd_render_setpso>();
-    strip_pipeline.type = WMTRenderCommandSetPSO;
-    strip_pipeline.pso = scan;
-    auto &strips = emit.template operator()<wmtcmd_render_draw>();
-    strips.type = WMTRenderCommandDraw;
-    strips.primitive_type = WMTPrimitiveTypePoint;
-    strips.vertex_start = strips.base_instance = 0;
-    strips.vertex_count = scanners;
-    strips.instance_count = 1;
-  }
-  auto &pixel = emit.template operator()<wmtcmd_render_setbuffer>();
-  pixel.type = WMTRenderCommandSetFragmentBuffer;
-  pixel.buffer = result;
-  pixel.offset = result_offset;
-  pixel.index = SM50_BINDING_INDEX_PIPELINE_STATISTICS;
-  auto &geometry = emit.template operator()<wmtcmd_render_setbuffer>();
-  geometry.type = WMTRenderCommandSetMeshBuffer;
-  geometry.buffer = result;
-  geometry.offset = result_offset;
-  geometry.index = SM50_BINDING_INDEX_PIPELINE_STATISTICS;
-  auto &previous = emit.template operator()<wmtcmd_render_setpso>();
-  previous.type = WMTRenderCommandSetPSO;
-  previous.pso = restore;
-}
-
 // Metal clips a triangle that reaches 1.5 past its viewport's center, in normalized coordinates, into pieces, and on
 // their seams runs a pixel shader once for each piece. D3D allows that (D3D11.3 15.4), but applications draw past the
 // viewport as if it never happened, a full-screen triangle reaches 3. so Metal's viewports are made larger about their
@@ -546,24 +475,27 @@ public:
     dispatchThreads({texture.width(), texture.height(), sliceCount});
   }
 
+  template <typename Encoder>
   void
-  MarshalGSDispatchArguments(WMT::RenderCommandEncoder encoder, WMT::Buffer commands, uint32_t commands_offset) {
+  MarshalGSDispatchArguments(Encoder encoder, WMT::Buffer commands, uint32_t commands_offset) {
     encoder.setRenderPipelineState(gs_draw_arguments_marshal);
     encoder.setVertexBuffer(commands, commands_offset, kCustomBufferArgumentIndex0);
     encoder.drawPrimitives(WMTPrimitiveTypePoint, 0, 1);
     encoder.setVertexBuffer({}, 0, kCustomBufferArgumentIndex0);
   }
 
+  template <typename Encoder>
   void
-  MarshalDrawAutoArguments(WMT::RenderCommandEncoder encoder, WMT::Buffer commands, uint32_t commands_offset) {
+  MarshalDrawAutoArguments(Encoder encoder, WMT::Buffer commands, uint32_t commands_offset) {
     encoder.setRenderPipelineState(draw_auto_arguments_marshal);
     encoder.setVertexBuffer(commands, commands_offset, kCustomBufferArgumentIndex0);
     encoder.drawPrimitives(WMTPrimitiveTypePoint, 0, 1);
     encoder.setVertexBuffer({}, 0, kCustomBufferArgumentIndex0);
   }
 
+  template <typename Encoder>
   void
-  MarshalTSDispatchArguments(WMT::RenderCommandEncoder encoder, WMT::Buffer commands, uint32_t commands_offset) {
+  MarshalTSDispatchArguments(Encoder encoder, WMT::Buffer commands, uint32_t commands_offset) {
     encoder.setRenderPipelineState(ts_draw_arguments_marshal);
     encoder.setVertexBuffer(commands, commands_offset, kCustomBufferArgumentIndex0);
     encoder.drawPrimitives(WMTPrimitiveTypePoint, 0, 1);

@@ -17,6 +17,8 @@
 // and rows are permutations of the elements, so every element has a pixel of its own; every pixel of the target is
 // held to the draw's arguments: nothing else is drawn. draws with and without starts, indexed with a base vertex
 // above and below 0, each direct and through ExecuteIndirect.
+// starting at UINT_MAX fetches zero for the first element outside the view, then the first stored element
+// when the address wraps at 32 bits (D3D11.3 8.19.1, 8.19.2).
 #include "d3d12_test.hpp"
 #include <limits>
 
@@ -54,7 +56,12 @@ main(int argc, char **argv) {
   }
   // what the elements hold: a column or a row that no other element has (the factors share no divisor with the
   // sizes), and for the other slots the slot and the element
+  const UINT elements_of[slots] = {wide, high, high, high, high};
   auto held = [=](UINT slot, UINT element) {
+    const UINT offset = element * word;
+    if (offset >= elements_of[slot] * word)
+      return 0u;
+    element = offset / word;
     return slot == 0 ? (element * 3 + 1) % wide : slot == 1 ? (element * 5 + 2) % high : (slot << 8) + element;
   };
   // the indices: from 1 to WIDE - 3, so that base vertices from -1 to 2 have a vertex for each
@@ -91,7 +98,6 @@ main(int argc, char **argv) {
   }
 
   // one buffer: the slots' elements one after another, then the indices, then room for a draw's arguments
-  const UINT elements_of[slots] = {wide, high, high, high, high};
   UINT begins[slots + 2] = {};
   for (UINT slot = 0; slot < slots; slot++)
     begins[slot + 1] = begins[slot] + elements_of[slot];
@@ -140,7 +146,12 @@ main(int argc, char **argv) {
     UINT start_instance;
     bool indexed;
   };
-  const Draw draws[] = {{3, 5, 0, 0, 0, false}, {3, 5, 2, 0, 3, false}, {3, 5, 0, 0, 0, true}, {3, 5, 1, 2, 3, true}, {3, 5, 2, -1, 6, true}};
+  const UINT last = std::numeric_limits<UINT>::max();
+  const Draw draws[] = {
+      {3, 5, 0, 0, 0, false},    {3, 5, 2, 0, 3, false},    {3, 5, 0, 0, 0, true},
+      {3, 5, 1, 2, 3, true},     {3, 5, 2, -1, 6, true},    {3, 5, last, 0, 0, false},
+      {1, 1, 0, 0, last, false}, {3, 5, 0, 0, last, false}, {3, 5, 1, 2, last, true},
+  };
   ComPtr<ID3D12CommandAllocator> bundle_allocator;
   ComPtr<ID3D12GraphicsCommandList> bundle;
   CHECK(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_BUNDLE, IID_PPV_ARGS(&bundle_allocator)));

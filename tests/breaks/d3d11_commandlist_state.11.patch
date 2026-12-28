@@ -1,10 +1,8 @@
 # an empty range removes existing vertex-buffer bindings
 --- a/src/d3d11/d3d11_context_impl.cpp
 +++ b/src/d3d11/d3d11_context_impl.cpp
-@@ -2063,4 +2063,6 @@
+@@ -2145,2 +2145,4 @@
      auto &VertexBuffers = state_.InputAssembler.VertexBuffers;
 +    if (!NumBuffers)
 +      VertexBuffers = {};
-     // as Wine's wined3d: a range that starts past the slots is dropped, and one that runs past them keeps what fits
-     if (!VertexBuffers.holds(StartSlot, 1))
-       return;
+     NumBuffers = device->vertex_inputs.BoundCount(StartSlot, NumBuffers);

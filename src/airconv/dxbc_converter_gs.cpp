@@ -3460,18 +3460,7 @@ convert_dxbc_vertex_for_geometry_shader(
   }
   // the stage before the rasterizer scales the positions it writes (llvm::air::AIRBuilder::RasterScale)
   uint32_t mesh_raster_scale = mesh_only ? DefineRasterScale(func_signature) : ~0u;
-  uint32_t draw_argument_idx = func_signature.DefineInput(air::ArgumentBindingBuffer{
-      .buffer_size = {},
-      .location_index = SM50_BINDING_INDEX_DRAW_ARGUMENTS,
-      .array_size = 0,
-      .memory_access = air::MemoryAccess::read,
-      .address_space = air::AddressSpace::constant,
-      .type = is_indexed_draw //
-          ? air::MSLWhateverStruct{"draw_indexed_arguments", types._mullion_draw_indexed_arguments}
-          : air::MSLWhateverStruct{"draw_arguments", types._mullion_draw_arguments},
-      .arg_name = "draw_arguments",
-      .raster_order_group = {}
-  });
+  uint32_t draw_argument_idx = DefineDrawArguments(func_signature, types, is_indexed_draw);
   auto origin_type = llvm::StructType::get(context, {types._int, types._int});
   uint32_t draw_origin_idx = func_signature.DefineInput(air::ArgumentBindingBuffer{
       .buffer_size = {},
@@ -3485,22 +3474,9 @@ convert_dxbc_vertex_for_geometry_shader(
   });
 
   auto index_view_type = llvm::StructType::get(context, {types._long, types._int, types._int});
-  uint32_t index_buffer_idx = ~0u;
-  if (is_indexed_draw) {
-    index_buffer_idx = func_signature.DefineInput(air::ArgumentBindingBuffer{
-        .buffer_size = {},
-        .location_index = SM50_BINDING_INDEX_INDEX_BUFFER,
-        .array_size = 0,
-        .memory_access = air::MemoryAccess::read,
-        .address_space = air::AddressSpace::device,
-        .type = index_view ? air::MSLRepresentableType(air::MSLWhateverStruct{
-                                 "index_buffer_view", index_view_type
-                             })
-                : ia_layout->index_buffer_format == 1 ? air::MSLRepresentableType(air::MSLUshort{})
-                                                      : air::MSLRepresentableType(air::MSLUint{}),
-        .raster_order_group = {}
-    });
-  }
+  uint32_t index_buffer_idx = DefineIndexBuffer(
+      func_signature, ia_layout ? ia_layout->index_buffer_format : SM50_INDEX_BUFFER_FORMAT_NONE, index_view_type
+  );
 
   uint32_t so_idx = so_base || (so && !pGeometryStage) ? stream_output_input(func_signature, context, types) : ~0u;
 
@@ -3654,7 +3630,7 @@ convert_dxbc_vertex_for_geometry_shader(
     if (index_buffer_idx == ~0u)
       return {position, builder.getFalse()};
     auto index_buffer = function->getArg(index_buffer_idx);
-    auto type = ia_layout->index_buffer_format == 1 ? builder.getInt16Ty() : types._int;
+    auto type = ia_layout->index_buffer_format == SM50_INDEX_BUFFER_FORMAT_UINT16 ? builder.getInt16Ty() : types._int;
     auto index = builder.CreateLoad(type, builder.CreateGEP(type, index_buffer, {builder.CreateAdd(start_index, position)}));
     return {builder.CreateZExt(index, types._int),
             cuts ? builder.CreateICmpEQ(index, llvm::Constant::getAllOnesValue(type)) : (pvalue)builder.getFalse()};

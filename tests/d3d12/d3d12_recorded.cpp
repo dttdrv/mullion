@@ -579,6 +579,8 @@ main(int argc, char **argv) {
         if (!strcmp(mode, "empty")) {
           expect(totals["vertex buffer table"].first == 0, "no draw recorded a vertex table");
         } else {
+          // the draw without an index buffer records its empty view and arguments once in each recording.
+          expect(totals["indexed draw"].first == 2 * 2, "indexed draw total differs");
           expect(totals["indirect draw"].first == 2 * 2 * (3 + 2), "indirect draw total differs");
           const bool rays = std::filesystem::exists(std::filesystem::path(directory) / "rays.txt");
           expect(totals["indirect dispatch"].first == 2 * 2 + (rays ? 2 : 0), "indirect dispatch total differs");
@@ -587,7 +589,7 @@ main(int argc, char **argv) {
           for (const char *kind : {"root argument table", "vertex buffer table", "static samplers", "predicate words",
                "predicate zero", "predicate header", "predicated arguments", "occlusion slots", "occlusion sums",
                "geometry inputs", "tessellation inputs",
-               "stream output targets", "immediate data", "zero indices"})
+               "stream output targets", "immediate data"})
             expect(totals[kind].first > 0, "no comparisons of %s", kind);
         }
       }

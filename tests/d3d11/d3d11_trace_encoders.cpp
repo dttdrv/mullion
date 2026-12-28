@@ -189,6 +189,7 @@ child(ComPtr<ID3DBlob> vs_code, ComPtr<ID3DBlob> ps_code, ComPtr<ID3DBlob> cs_co
   const float red_clear[] = {1, 0, 0, 1};
   context->ClearRenderTargetView(rtv, red_clear);
   context->ClearRenderTargetView(ms_view.Get(), clear);
+  context->End(event.Get());
   context->ResolveSubresource(target.Get(), 0, multisampled.Get(), 0, desc.Format);
   pixels(target.Get(), green);
 
@@ -263,7 +264,7 @@ main(int argc, char **argv) {
     const Pass expected[] = {{"render", 0, 4}, {"render", 2, 1}, {"render", 0, 1},
                              {"render", 0, 4, 4}, {"render", 0, 4, 0, 4},
                              {"clear", 0, 0}, {"clear", 0, 0}, {"clear", 0, 0}, {"clear", 1, 0}, {"resolve", 2, 0},
-                             {"clear", 0, 0}, {"present", 1, 1}};
+                             {"clear", 0, 0}, {"present", 0, 1}};
     size_t count = 0;
     unsigned long long draw_chunk = 0;
     struct Record {
@@ -299,6 +300,8 @@ main(int argc, char **argv) {
                record.draws);
         expect(record.width == width && record.height == height, "wrong size: %ux%u", record.width, record.height);
         expect(record.seq != 0, "invalid command buffer sequence");
+        if (!strcmp(pass.kind, "present"))
+          expect(record.seq == records[count - 1].seq + 1, "presentation did not follow the back buffer submission");
         if (!count)
           draw_chunk = record.seq;
         if (count < 2)

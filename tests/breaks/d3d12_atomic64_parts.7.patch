@@ -1,13 +1,11 @@
 # a dispatch past the count keeps the dimensions an earlier execution resolved
 --- a/src/d3d12/d3d12_command_signature.cpp
 +++ b/src/d3d12/d3d12_command_signature.cpp
-@@ -420,8 +420,7 @@ public:
-              << offsetof(IndirectRays, threadgroups) << ");\n";
+@@ -439,6 +439,5 @@
        source << "threadgroups = uint3(0);\n";
      } else if (is_compute) {
 -      source << "if (command_data.dispatches) command_data.dispatches[i] = uint3(0);\n"
 -                "else { compute_command cmd(command_data.cmd_buf, i); cmd.reset(); }\n";
 +      source << "if (!command_data.dispatches) { compute_command cmd(command_data.cmd_buf, i); cmd.reset(); }\n";
      } else {
-       // each command's draw is command i of the indirect command buffer (an indexed one's extras are past them, below)
-       source << "render_command cmd(command_data.cmd_buf, i);\n";
+       source << "render_command cmd(command_data.cmd_buf, i);\n"
