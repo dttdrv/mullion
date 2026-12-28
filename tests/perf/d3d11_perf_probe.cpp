@@ -1,9 +1,9 @@
 // D3D11 performance probe: one small scene per CPU cost of a Direct3D 11 frame as games make them, offscreen at 1080p.
-// Not part of the functional tests. argv: scene [frames] [warmup]; "list" prints the scenes.
+// argv: scene [frames] [warmup]; "list" prints the scenes. Drawing scenes check pixels after timing.
 //
-// Each frame records the scene on the immediate context, flushes and keeps two frames in flight (an event query of
-// each). Printed: the median and 95th percentile of the scene's recording time on the CPU (api), of the whole frame
-// (frame, including the wait for the GPU two frames back), and the GPU time of the frame (timestamp queries).
+// Each frame records the scene on the immediate context, flushes and keeps three frames in flight (an event query of
+// each). api measures CPU recording, frame includes waiting for the frame three back, gpu uses timestamps.
+// completed is wall time for the measured block, after draining warmup and through its own final event.
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <d3d11.h>
@@ -38,7 +38,7 @@ SamplerState smp : register(s0);
 struct V { float4 position : SV_Position; float2 uv : TEXCOORD0; };
 V vs(uint id : SV_VertexID) {
   V v;
-  float2 corner = float2(id & 1, id >> 1);
+  float2 corner = float2(id >> 1, id & 1);
   v.uv = corner;
   v.position = float4(offset.xy + corner * offset.zw, 0.5, 1);
   return v;
@@ -52,7 +52,7 @@ V vs_input(In i) {
 }
 V vs_instanced(uint id : SV_VertexID, uint instance : SV_InstanceID) {
   V v;
-  float2 corner = float2(id & 1, id >> 1);
+  float2 corner = float2(id >> 1, id & 1);
   v.uv = corner;
   float2 at = float2(instance % 64, instance / 64) / 32.0 - 1;
   v.position = float4(at + offset.xy * 0.01 + corner * offset.zw, 0.5, 1);
@@ -61,6 +61,8 @@ V vs_instanced(uint id : SV_VertexID, uint instance : SV_InstanceID) {
 float4 ps(V v) : SV_Target { return color * tint + float4(v.uv, 0, 0) * VARIANT; }
 float4 ps_tex(V v) : SV_Target { return tex.Sample(smp, v.uv) * color; }
 )hlsl";
+
+constexpr UINT atlas_side = 1024;
 
 struct Probe {
   ComPtr<ID3D11Device> device;
@@ -97,7 +99,7 @@ static ComPtr<ID3D11DepthStencilView> msaa_dsv;
 
 // msaa_resolve's frame: the 4x target drawn and resolved, then discarded with its depth where `discard`
 static void
-msaa_frame(ID3D11DeviceContext *c, UINT f, bool discard) {
+msaa_frame(ID3D11DeviceContext *c, bool discard) {
   float clear[4] = {0, 0, 0, 0};
   c->OMSetRenderTargets(1, p.rtvs[0].GetAddressOf(), msaa_dsv.Get());
   c->ClearRenderTargetView(p.rtvs[0].Get(), clear);
@@ -109,13 +111,11 @@ msaa_frame(ID3D11DeviceContext *c, UINT f, bool discard) {
   c->ResolveSubresource(p.targets[1].Get(), 0, p.targets[0].Get(), 0, DXGI_FORMAT_R16G16B16A16_FLOAT);
   if (discard) {
     ComPtr<ID3D11DeviceContext1> c1;
-    if (SUCCEEDED(c->QueryInterface(IID_PPV_ARGS(&c1)))) {
-      c1->DiscardResource(p.targets[0].Get());
-      c1->DiscardResource(p.targets[2].Get());
-    }
+    CHECK(c->QueryInterface(IID_PPV_ARGS(&c1)));
+    c1->DiscardResource(p.targets[0].Get());
+    c1->DiscardResource(p.targets[2].Get());
   }
   c->OMSetRenderTargets(1, p.rtv.GetAddressOf(), p.dsv.Get());
-  (void)f;
 }
 
 static ComPtr<ID3DBlob>
@@ -142,10 +142,10 @@ make_buffer(UINT bytes, UINT bind, D3D11_USAGE usage = D3D11_USAGE_DEFAULT, UINT
 static ComPtr<ID3D11Texture2D>
 make_texture(UINT width, UINT height, UINT bind, D3D11_USAGE usage = D3D11_USAGE_DEFAULT, UINT cpu = 0) {
   D3D11_TEXTURE2D_DESC desc{width, height, 1, 1, DXGI_FORMAT_R8G8B8A8_UNORM, {1, 0}, usage, bind, cpu};
-  std::vector<uint32_t> pixels(width * height, 0xff808080);
+  std::vector<uint32_t> pixels(width * height, usage == D3D11_USAGE_STAGING ? 0xff0000ff : 0xff808080);
   D3D11_SUBRESOURCE_DATA init{pixels.data(), width * 4};
   ComPtr<ID3D11Texture2D> out;
-  CHECK(p.device->CreateTexture2D(&desc, usage == D3D11_USAGE_STAGING ? nullptr : &init, &out));
+  CHECK(p.device->CreateTexture2D(&desc, &init, &out));
   return out;
 }
 
@@ -180,14 +180,15 @@ setup() {
   };
   CHECK(p.device->CreateInputLayout(elements, 2, vs_input->GetBufferPointer(), vs_input->GetBufferSize(), &p.layout));
   p.dynamic_cb = make_buffer(256, D3D11_BIND_CONSTANT_BUFFER, D3D11_USAGE_DYNAMIC, D3D11_CPU_ACCESS_WRITE);
-  p.default_cb = make_buffer(256, D3D11_BIND_CONSTANT_BUFFER);
+  float identity[64] = {0, 0, 1, 1};
+  p.default_cb = make_buffer(sizeof(identity), D3D11_BIND_CONSTANT_BUFFER, D3D11_USAGE_DEFAULT, 0, identity);
   float tint[64] = {1, 1, 1, 1};
   p.frame_cb = make_buffer(256, D3D11_BIND_CONSTANT_BUFFER, D3D11_USAGE_DEFAULT, 0, tint);
   for (int i = 0; i < 64; i++) {
     float values[64] = {-1.0f + (i % 8) * 0.25f, -1.0f + (i / 8) * 0.25f, 0.02f, 0.02f, 1, float(i) / 64, 0, 1};
     p.cbs[i] = make_buffer(256, D3D11_BIND_CONSTANT_BUFFER, D3D11_USAGE_IMMUTABLE, 0, values);
   }
-  float quad[16] = {0, 0, 0, 0, 1, 0, 1, 0, 0, 1, 0, 1, 1, 1, 1, 1};
+  float quad[16] = {0, 0, 0, 0, 0, 1, 0, 1, 1, 0, 1, 0, 1, 1, 1, 1};
   uint16_t indices[6] = {0, 1, 2, 2, 1, 3};
   for (int i = 0; i < 8; i++) {
     p.vbs[i] = make_buffer(sizeof(quad), D3D11_BIND_VERTEX_BUFFER, D3D11_USAGE_IMMUTABLE, 0, quad);
@@ -198,7 +199,7 @@ setup() {
     p.textures[i] = make_texture(256, 256, D3D11_BIND_SHADER_RESOURCE);
     CHECK(p.device->CreateShaderResourceView(p.textures[i].Get(), nullptr, &p.srvs[i]));
   }
-  p.atlas = make_texture(1024, 1024, D3D11_BIND_SHADER_RESOURCE);
+  p.atlas = make_texture(atlas_side, atlas_side, D3D11_BIND_SHADER_RESOURCE);
   p.staging = make_texture(256, 256, 0, D3D11_USAGE_STAGING, D3D11_CPU_ACCESS_READ);
   D3D11_SAMPLER_DESC sampler{D3D11_FILTER_MIN_MAG_MIP_LINEAR, D3D11_TEXTURE_ADDRESS_WRAP, D3D11_TEXTURE_ADDRESS_WRAP,
                              D3D11_TEXTURE_ADDRESS_WRAP};
@@ -282,7 +283,8 @@ make_targets(bool typeless) {
     sd.Texture2D.MipLevels = 1;
     CHECK(p.device->CreateShaderResourceView(p.targets[i].Get(), &sd, &target_srvs[i]));
   }
-  float values[8] = {-1, -1, 2, 2, 1, 1, 1, 1};
+  // 0.25 stores as 64. sampling it as UNORM or SNORM, tinted by 0.25, writes 16 or 32.
+  float values[8] = {-1, -1, 2, 2, 0, 0, 0.25f, 1};
   D3D11_BUFFER_DESC bd{sizeof(values), D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER};
   D3D11_SUBRESOURCE_DATA init{values};
   CHECK(p.device->CreateBuffer(&bd, &init, &full_cb));
@@ -311,15 +313,148 @@ targets_frame(ID3D11DeviceContext *c) {
   c->PSSetShaderResources(0, 1, &none);
 }
 
+// D3D11.3 §§15.6, 15.11: a quad with the wrong winding leaves only the clear color.
+// https://microsoft.github.io/DirectX-Specs/d3d/archive/D3D11_3_FunctionalSpec.htm
+static void
+check_pixel(ID3D11Texture2D *source, UINT x, UINT y, uint64_t expected) {
+  D3D11_TEXTURE2D_DESC desc;
+  source->GetDesc(&desc);
+  // a dropped copy must fail even when the previous pixel had the expected color
+  uint64_t poison = ~expected;
+  D3D11_SUBRESOURCE_DATA init{&poison, sizeof(poison)};
+  D3D11_TEXTURE2D_DESC sample{1, 1, 1, 1, desc.Format, {1, 0}, D3D11_USAGE_STAGING, 0, D3D11_CPU_ACCESS_READ};
+  ComPtr<ID3D11Texture2D> staging;
+  CHECK(p.device->CreateTexture2D(&sample, &init, &staging));
+  D3D11_BOX box{x, y, 0, x + 1, y + 1, 1};
+  p.context->CopySubresourceRegion(staging.Get(), 0, 0, 0, 0, source, 0, &box);
+  D3D11_MAPPED_SUBRESOURCE mapped;
+  CHECK(p.context->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &mapped));
+  uint64_t actual = 0;
+  memcpy(&actual, mapped.pData, desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT ? 8 : 4);
+  p.context->Unmap(staging.Get(), 0);
+  if (actual != expected) {
+    printf("failed: pixel (%u, %u) is %#010llx, expected %#010llx\n", x, y, actual, expected);
+    exit(1);
+  }
+}
+
+static void
+check_quad(uint64_t color, ID3D11Texture2D *source = p.target.Get()) {
+  // one pixel inside each triangle of the first quad at the bottom left
+  check_pixel(source, 0, 1079, color);
+  check_pixel(source, 16, 1071, color);
+}
+
 struct Scene {
   const char *name, *description;
   std::function<void()> init;
   std::function<void(UINT)> frame;
+  std::function<void(UINT)> check = [](UINT) { check_quad(0xff0000ff); };
 };
+
+// both routes replace the same image, including a changing texel in every tile, and sample the entire result
+enum class AtlasUpload { Whole, Tiled };
+
+template <AtlasUpload mode>
+static Scene
+atlas_upload() {
+  constexpr UINT side = atlas_side, tile = 16, pitch = side * sizeof(uint32_t);
+  constexpr bool tiled = mode == AtlasUpload::Tiled;
+  static std::vector<uint32_t> image;
+  auto init = [] {
+    image.resize(side * side);
+    for (UINT y = 0; y < side; y++)
+      for (UINT x = 0; x < side; x++)
+        image[y * side + x] = 0xff000000u | (x * side + y);
+    float values[8] = {-1, -1, 2, 2, 1, 1, 1, 1};
+    full_cb = make_buffer(sizeof(values), D3D11_BIND_CONSTANT_BUFFER, D3D11_USAGE_IMMUTABLE, 0, values);
+    CHECK(p.device->CreateShaderResourceView(p.atlas.Get(), nullptr, &p.srvs[15]));
+  };
+  auto frame = [](UINT f) {
+    auto c = p.context.Get();
+    for (UINT y = 0; y < side; y += tile)
+      for (UINT x = 0; x < side; x += tile) {
+        auto origin = &image[y * side + x];
+        *origin = 0xff000000u | (((y * side + x) ^ (f * 1237 + 1)) & 0x00ffffff);
+        if constexpr (tiled) {
+          D3D11_BOX box{x, y, 0, x + tile, y + tile, 1};
+          c->UpdateSubresource(p.atlas.Get(), 0, &box, origin, pitch, 0);
+        }
+      }
+    if constexpr (!tiled)
+      c->UpdateSubresource(p.atlas.Get(), 0, nullptr, image.data(), pitch, 0);
+    D3D11_VIEWPORT viewport{0, 0, side, side, 0, 1};
+    c->RSSetViewports(1, &viewport);
+    c->PSSetShader(p.ps_tex.Get(), nullptr, 0);
+    c->PSSetShaderResources(0, 1, p.srvs[15].GetAddressOf());
+    c->VSSetConstantBuffers(0, 1, full_cb.GetAddressOf());
+    c->PSSetConstantBuffers(0, 1, full_cb.GetAddressOf());
+    c->Draw(4, 0);
+  };
+  auto check = [](UINT f) {
+    auto c = p.context.Get();
+    auto output = make_texture(side, side, 0, D3D11_USAGE_STAGING, D3D11_CPU_ACCESS_READ);
+    D3D11_BOX box{0, 0, 0, side, side, 1};
+    c->CopySubresourceRegion(output.Get(), 0, 0, 0, 0, p.target.Get(), 0, &box);
+    D3D11_MAPPED_SUBRESOURCE mapped;
+    CHECK(c->Map(output.Get(), 0, D3D11_MAP_READ, 0, &mapped));
+    for (UINT y = 0; y < side; y++) {
+      auto row = static_cast<const char *>(mapped.pData) + mapped.RowPitch * (side - 1 - y);
+      for (UINT x = 0; x < side; x++) {
+        auto actual = reinterpret_cast<const uint32_t *>(row)[x], expected = image[y * side + x];
+        if (actual != expected) {
+          printf("failed: frame %u pixel %u,%u got %#010x expected %#010x\n", f, x, y, actual, expected);
+          exit(1);
+        }
+      }
+    }
+    c->Unmap(output.Get(), 0);
+    printf("pixels checked %u\n", side * side);
+  };
+  return {tiled ? "atlas_tiled" : "atlas_whole",
+          tiled ? "4096 padded 16x16 uploads and a 1024x1024 textured draw" : "one 1024x1024 upload and a textured draw",
+          init, frame, check};
+}
 
 static std::vector<Scene>
 scenes() {
   auto c = [] { return p.context.Get(); };
+  auto sampled = [](UINT) { check_quad(0xff000080); };
+  auto resolved = [](UINT) { check_quad(0x3c00000000003c00ull, p.targets[1].Get()); };
+  auto switch_targets = [c](bool clear_targets) {
+    D3D11_VIEWPORT viewport{0, 0, 1280, 720, 0, 1};
+    c()->RSSetViewports(1, &viewport);
+    float clear[4] = {0.1f, 0.2f, 0.3f, 1};
+    for (UINT k = 0; k < 40; k++) {
+      ID3D11ShaderResourceView *none = nullptr;
+      c()->PSSetShaderResources(0, 1, &none);
+      c()->OMSetRenderTargets(1, p.rtvs[k % 4].GetAddressOf(), nullptr);
+      if (clear_targets)
+        c()->ClearRenderTargetView(p.rtvs[k % 4].Get(), clear);
+      for (UINT i = 0; i < 50; i++)
+        c()->Draw(4, 0);
+    }
+    c()->OMSetRenderTargets(1, p.rtv.GetAddressOf(), p.dsv.Get());
+  };
+  auto make_msaa = [] {
+    D3D11_TEXTURE2D_DESC desc{1920, 1080, 1, 1, DXGI_FORMAT_R16G16B16A16_FLOAT, {4, 0}, D3D11_USAGE_DEFAULT,
+                              D3D11_BIND_RENDER_TARGET};
+    CHECK(p.device->CreateTexture2D(&desc, nullptr, &p.targets[0]));
+    CHECK(p.device->CreateRenderTargetView(p.targets[0].Get(), nullptr, &p.rtvs[0]));
+    desc.SampleDesc.Count = 1;
+    CHECK(p.device->CreateTexture2D(&desc, nullptr, &p.targets[1]));
+    desc.SampleDesc.Count = 4;
+    desc.Format = DXGI_FORMAT_D32_FLOAT;
+    desc.BindFlags = D3D11_BIND_DEPTH_STENCIL;
+    CHECK(p.device->CreateTexture2D(&desc, nullptr, &p.targets[2]));
+    CHECK(p.device->CreateDepthStencilView(p.targets[2].Get(), nullptr, &msaa_dsv));
+  };
+  auto switched = [](UINT) {
+    for (auto &target : p.targets) {
+      check_pixel(target.Get(), 0, 719, 0xff0000ff);
+      check_pixel(target.Get(), 10, 714, 0xff0000ff);
+    }
+  };
   return {
       {"draws", "10000 draws of a small quad, nothing changed between them", [] {}, [c](UINT) {
          for (UINT i = 0; i < 10000; i++)
@@ -331,7 +466,7 @@ scenes() {
          c()->PSSetConstantBuffers(0, 1, p.dynamic_cb.GetAddressOf());
          for (UINT i = 0; i < 10000; i++) {
            D3D11_MAPPED_SUBRESOURCE mapped;
-           c()->Map(p.dynamic_cb.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped);
+           CHECK(c()->Map(p.dynamic_cb.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped));
            draw_constants(static_cast<float *>(mapped.pData), i);
            c()->Unmap(p.dynamic_cb.Get(), 0);
            c()->Draw(4, 0);
@@ -342,11 +477,10 @@ scenes() {
        [] {}, [c](UINT) {
          c()->PSSetShader(p.ps[0].Get(), nullptr, 0);
          c()->VSSetConstantBuffers(0, 1, p.cbs[0].GetAddressOf());
-         c()->PSSetConstantBuffers(0, 1, p.cbs[1].GetAddressOf());
-         c()->PSSetConstantBuffers(1, 1, p.dynamic_cb.GetAddressOf());
+         c()->PSSetConstantBuffers(0, 1, p.dynamic_cb.GetAddressOf());
          for (UINT i = 0; i < 10000; i++) {
            D3D11_MAPPED_SUBRESOURCE mapped;
-           c()->Map(p.dynamic_cb.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped);
+           CHECK(c()->Map(p.dynamic_cb.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped));
            draw_constants(static_cast<float *>(mapped.pData), i);
            c()->Unmap(p.dynamic_cb.Get(), 0);
            c()->Draw(4, 0);
@@ -355,8 +489,8 @@ scenes() {
       {"draws_update", "10000 draws, each UpdateSubresource of a default constant buffer", [] {}, [c](UINT) {
          c()->VSSetConstantBuffers(0, 1, p.default_cb.GetAddressOf());
          c()->PSSetConstantBuffers(0, 1, p.default_cb.GetAddressOf());
+         float values[64]{};
          for (UINT i = 0; i < 10000; i++) {
-           float values[64];
            draw_constants(values, i);
            c()->UpdateSubresource(p.default_cb.Get(), 0, nullptr, values, 0, 0);
            c()->Draw(4, 0);
@@ -375,7 +509,7 @@ scenes() {
            c()->PSSetShaderResources(0, 1, p.srvs[i % 16].GetAddressOf());
            c()->Draw(4, 0);
          }
-       }},
+       }, sampled},
       {"draws_states", "10000 draws, each changing blend, depth-stencil and rasterizer states", [] {}, [c](UINT) {
          float factor[4] = {1, 1, 1, 1};
          for (UINT i = 0; i < 10000; i++) {
@@ -446,6 +580,7 @@ scenes() {
       {"sprites", "5000 sprites, each its 4 vertices written with Map NO_OVERWRITE into a ring (UI, particles)", [] {},
        [c](UINT) {
          c()->VSSetShader(p.vs_input.Get(), nullptr, 0);
+         c()->VSSetConstantBuffers(0, 1, p.default_cb.GetAddressOf());
          c()->IASetInputLayout(p.layout.Get());
          UINT stride = 16, offset = 0;
          c()->IASetVertexBuffers(0, 1, p.ring_vb.GetAddressOf(), &stride, &offset);
@@ -454,10 +589,10 @@ scenes() {
            bool wrap = p.ring_at + 64 > (4u << 20);
            if (wrap)
              p.ring_at = 0;
-           c()->Map(p.ring_vb.Get(), 0, wrap ? D3D11_MAP_WRITE_DISCARD : D3D11_MAP_WRITE_NO_OVERWRITE, 0, &mapped);
+           CHECK(c()->Map(p.ring_vb.Get(), 0, wrap ? D3D11_MAP_WRITE_DISCARD : D3D11_MAP_WRITE_NO_OVERWRITE, 0, &mapped));
            float *v = reinterpret_cast<float *>(static_cast<char *>(mapped.pData) + p.ring_at);
            float x = -1.0f + (i % 64) / 32.0f, y = -1.0f + (i / 64 % 64) / 32.0f;
-           float quad[16] = {x, y, 0, 0, x + 0.02f, y, 1, 0, x, y + 0.02f, 0, 1, x + 0.02f, y + 0.02f, 1, 1};
+           float quad[16] = {x, y, 0, 0, x, y + 0.02f, 0, 1, x + 0.02f, y, 1, 0, x + 0.02f, y + 0.02f, 1, 1};
            memcpy(v, quad, sizeof(quad));
            c()->Unmap(p.ring_vb.Get(), 0);
            c()->Draw(4, p.ring_at / 16);
@@ -470,34 +605,18 @@ scenes() {
            c()->VSSetConstantBuffers(0, 1, p.cbs[i % 64].GetAddressOf());
            c()->DrawInstanced(4, 4096, 0, 0);
          }
+       }, [](UINT) {
+         check_pixel(p.target.Get(), 0, 1079, 0xff0000ff);
+         check_pixel(p.target.Get(), 30, 1063, 0xff0000ff);
        }},
-      {"targets", "40 render target switches among 4 720p targets, each cleared and drawn 50 times, then sampled",
-       [] {}, [c](UINT) {
-         float clear[4] = {0.1f, 0.2f, 0.3f, 1};
-         for (UINT k = 0; k < 40; k++) {
-           ID3D11ShaderResourceView *none = nullptr;
-           c()->PSSetShaderResources(0, 1, &none);
-           c()->OMSetRenderTargets(1, p.rtvs[k % 4].GetAddressOf(), nullptr);
-           c()->ClearRenderTargetView(p.rtvs[k % 4].Get(), clear);
-           for (UINT i = 0; i < 50; i++)
-             c()->Draw(4, 0);
-         }
-         c()->OMSetRenderTargets(1, p.rtv.GetAddressOf(), p.dsv.Get());
-       }},
-      {"targets_noclear", "the targets scene without its clears (what the clears cost)", [] {}, [c](UINT) {
-         for (UINT k = 0; k < 40; k++) {
-           ID3D11ShaderResourceView *none = nullptr;
-           c()->PSSetShaderResources(0, 1, &none);
-           c()->OMSetRenderTargets(1, p.rtvs[k % 4].GetAddressOf(), nullptr);
-           for (UINT i = 0; i < 50; i++)
-             c()->Draw(4, 0);
-         }
-         c()->OMSetRenderTargets(1, p.rtv.GetAddressOf(), p.dsv.Get());
-       }},
+      {"targets", "40 render target switches among 4 720p targets, each cleared and drawn 50 times",
+       [] {}, [switch_targets](UINT) { switch_targets(true); }, switched},
+      {"targets_noclear", "the targets scene without its clears (what the clears cost)", [] {},
+       [switch_targets](UINT) { switch_targets(false); }, switched},
       {"typed_targets", "4 RGBA8_UNORM 1080p targets, each cleared and drawn over 8 times, then sampled (baseline for typeless_targets)",
-       [] { make_targets(false); }, [c](UINT) { targets_frame(c()); }},
+       [] { make_targets(false); }, [c](UINT) { targets_frame(c()); }, [](UINT) { check_quad(0xff100000); }},
       {"typeless_targets", "the same of R8G8B8A8_TYPELESS targets, drawn through UNORM views and sampled through SNORM ones",
-       [] { make_targets(true); }, [c](UINT) { targets_frame(c()); }},
+       [] { make_targets(true); }, [c](UINT) { targets_frame(c()); }, [](UINT) { check_quad(0x00200000); }},
       {"big_targets", "4 4096x4096 RGBA8 render targets made, cleared and released each frame (targets remade on a "
                       "resolution change or a level's load)",
        [] {}, [c](UINT) {
@@ -511,37 +630,11 @@ scenes() {
            CHECK(p.device->CreateRenderTargetView(texture.Get(), nullptr, &view));
            c()->ClearRenderTargetView(view.Get(), clear);
          }
-       }},
+       }, nullptr},
       {"msaa_resolve", "a 4x RGBA16F 1080p target and 4x depth: cleared, 50 draws, resolved, each frame (Source 2's MSAA)",
-       [] {
-         D3D11_TEXTURE2D_DESC desc{1920, 1080, 1, 1, DXGI_FORMAT_R16G16B16A16_FLOAT, {4, 0}, D3D11_USAGE_DEFAULT,
-                                   D3D11_BIND_RENDER_TARGET};
-         CHECK(p.device->CreateTexture2D(&desc, nullptr, &p.targets[0]));
-         CHECK(p.device->CreateRenderTargetView(p.targets[0].Get(), nullptr, &p.rtvs[0]));
-         desc.SampleDesc.Count = 1;
-         CHECK(p.device->CreateTexture2D(&desc, nullptr, &p.targets[1]));
-         desc.SampleDesc.Count = 4;
-         desc.Format = DXGI_FORMAT_D32_FLOAT;
-         desc.BindFlags = D3D11_BIND_DEPTH_STENCIL;
-         CHECK(p.device->CreateTexture2D(&desc, nullptr, &p.targets[2]));
-         CHECK(p.device->CreateDepthStencilView(p.targets[2].Get(), nullptr, &msaa_dsv));
-       },
-       [c](UINT f) { msaa_frame(c(), f, false); }},
+       make_msaa, [c](UINT) { msaa_frame(c(), false); }, resolved},
       {"msaa_resolve_discard", "msaa_resolve with the 4x target and depth discarded after the resolve (DiscardResource)",
-       [] {
-         D3D11_TEXTURE2D_DESC desc{1920, 1080, 1, 1, DXGI_FORMAT_R16G16B16A16_FLOAT, {4, 0}, D3D11_USAGE_DEFAULT,
-                                   D3D11_BIND_RENDER_TARGET};
-         CHECK(p.device->CreateTexture2D(&desc, nullptr, &p.targets[0]));
-         CHECK(p.device->CreateRenderTargetView(p.targets[0].Get(), nullptr, &p.rtvs[0]));
-         desc.SampleDesc.Count = 1;
-         CHECK(p.device->CreateTexture2D(&desc, nullptr, &p.targets[1]));
-         desc.SampleDesc.Count = 4;
-         desc.Format = DXGI_FORMAT_D32_FLOAT;
-         desc.BindFlags = D3D11_BIND_DEPTH_STENCIL;
-         CHECK(p.device->CreateTexture2D(&desc, nullptr, &p.targets[2]));
-         CHECK(p.device->CreateDepthStencilView(p.targets[2].Get(), nullptr, &msaa_dsv));
-       },
-       [c](UINT f) { msaa_frame(c(), f, true); }},
+       make_msaa, [c](UINT) { msaa_frame(c(), true); }, resolved},
       {"create_depth_initial", "a 1920x1080 D24_UNORM_S8_UINT texture made with initial data and released, each frame", [] {},
        [](UINT f) {
          static std::vector<uint32_t> texels(1920 * 1080);
@@ -552,7 +645,9 @@ scenes() {
          D3D11_SUBRESOURCE_DATA data{texels.data(), 1920 * 4};
          ComPtr<ID3D11Texture2D> depth;
          CHECK(p.device->CreateTexture2D(&desc, &data, &depth));
-       }},
+       }, nullptr},
+      atlas_upload<AtlasUpload::Whole>(),
+      atlas_upload<AtlasUpload::Tiled>(),
       {"texture_updates", "200 64x64 UpdateSubresource uploads into a 1024x1024 atlas (fonts, UI)", [] {}, [c](UINT f) {
          static std::vector<uint32_t> pixels(64 * 64, 0xff00ff00);
          for (UINT i = 0; i < 200; i++) {
@@ -560,6 +655,9 @@ scenes() {
            pixels[0] = f + i;
            c()->UpdateSubresource(p.atlas.Get(), 0, &box, pixels.data(), 64 * 4, 0);
          }
+       }, [](UINT f) {
+         check_pixel(p.atlas.Get(), 0, 0, f);
+         check_pixel(p.atlas.Get(), 448, 768, f + 199);
        }},
       {"draws_texture_updates", "500 textured draws, each after an UpdateSubresource of a 64x64 region of the atlas "
                                 "it samples (text drawn as its glyphs are added)",
@@ -567,16 +665,22 @@ scenes() {
          CHECK(p.device->CreateShaderResourceView(p.atlas.Get(), nullptr, &p.srvs[15]));
        },
        [c](UINT f) {
-         static std::vector<uint32_t> pixels(64 * 64, 0xff00ff00);
+         static std::vector<uint32_t> first(64 * 64, 0xff0000ff), second(64 * 64, 0xff000040);
          c()->PSSetShader(p.ps_tex.Get(), nullptr, 0);
          c()->PSSetShaderResources(0, 1, p.srvs[15].GetAddressOf());
          for (UINT i = 0; i < 500; i++) {
            D3D11_BOX box{(i % 16) * 64, (i / 16 % 16) * 64, 0, (i % 16) * 64 + 64, (i / 16 % 16) * 64 + 64, 1};
+           auto &pixels = i < 16 * 16 ? first : second;
            pixels[0] = f + i;
            c()->UpdateSubresource(p.atlas.Get(), 0, &box, pixels.data(), 64 * 4, 0);
            c()->VSSetConstantBuffers(0, 1, p.cbs[i % 64].GetAddressOf());
            c()->Draw(4, 0);
          }
+       }, [](UINT f) {
+         // the first draw sees the first tile just written and the far tile still at its previous value
+         check_pixel(p.target.Get(), 0, 1079, 0xff0000ff);
+         check_pixel(p.target.Get(), 16, 1071, f ? 0xff000040 : 0xff000080);
+         check_pixel(p.atlas.Get(), 1, 1, 0xff000040);
        }},
       {"draws_fresh_textures", "256 textured draws, each after an UpdateSubresource of its own 64x64 texture, which "
                                "no draw before it in the pass sampled (per-object dynamic textures, UI images)",
@@ -611,6 +715,7 @@ scenes() {
            d->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
            d->VSSetShader(p.vs.Get(), nullptr, 0);
            d->PSSetShader(p.ps_tex.Get(), nullptr, 0);
+           d->PSSetConstantBuffers(0, 1, p.cbs[0].GetAddressOf());
            d->PSSetSamplers(0, 1, p.sampler.GetAddressOf());
            for (UINT i = 0; i < 500; i++) {
              d->VSSetConstantBuffers(0, 1, p.cbs[i % 64].GetAddressOf());
@@ -621,7 +726,7 @@ scenes() {
            CHECK(d->FinishCommandList(FALSE, &list));
            c()->ExecuteCommandList(list.Get(), TRUE);
          }
-       }},
+       }, sampled},
       {"immediate_4000", "the same 4000 draws recorded on the immediate context (baseline for deferred)", [] {},
        [c](UINT) {
          c()->PSSetShader(p.ps_tex.Get(), nullptr, 0);
@@ -631,7 +736,7 @@ scenes() {
              c()->PSSetShaderResources(0, 1, p.srvs[i % 16].GetAddressOf());
              c()->Draw(4, 0);
            }
-       }},
+       }, sampled},
       {"present", "a 1920x1080 window's flip-model swap chain: the back buffer cleared and Present(0), nothing else",
        [] {
          WNDCLASSA wc{};
@@ -662,8 +767,8 @@ scenes() {
          float color[4] = {(f % 100) / 100.0f, 0.2f, 0.3f, 1};
          c()->OMSetRenderTargets(1, p.back_rtv.GetAddressOf(), nullptr);
          c()->ClearRenderTargetView(p.back_rtv.Get(), color);
-         p.swapchain->Present(0, 0);
-       }},
+         CHECK(p.swapchain->Present(0, 0));
+       }, nullptr},
       {"streaming_copies", "64 textured draws, each after a CopySubresourceRegion from a staging texture into its own "
                            "64x64 texture (texture streaming between draws)",
        [] {
@@ -692,18 +797,18 @@ scenes() {
            c()->Draw(4, 0);
          }
        }},
-      {"occlusion", "500 occlusion queries, one around each draw, read back two frames later", [] {}, [c](UINT f) {
+      {"occlusion", "500 occlusion queries, one around each draw, polled one frame later", [] {}, [c](UINT f) {
          for (UINT i = 0; i < 500; i++) {
            if (f) {
              UINT64 samples;
-             c()->GetData(p.occlusion[i].Get(), &samples, sizeof(samples), D3D11_ASYNC_GETDATA_DONOTFLUSH);
+             CHECK(c()->GetData(p.occlusion[i].Get(), &samples, sizeof(samples), D3D11_ASYNC_GETDATA_DONOTFLUSH));
            }
            c()->Begin(p.occlusion[i].Get());
            c()->Draw(4, 0);
            c()->End(p.occlusion[i].Get());
          }
        }},
-      {"timestamps", "2000 draws with a timestamp query after every 10th, read two frames later (a GPU profiler's "
+      {"timestamps", "2000 draws with a timestamp query after every 10th, polled three frames later (a GPU profiler's "
                      "or a resolution scaler's pattern)",
        [] {
          for (auto &frame : p.timestamps)
@@ -721,7 +826,7 @@ scenes() {
          if (f >= 3)
            for (auto &query : frame) {
              UINT64 t;
-             c()->GetData(query.Get(), &t, sizeof(t), D3D11_ASYNC_GETDATA_DONOTFLUSH);
+             CHECK(c()->GetData(query.Get(), &t, sizeof(t), D3D11_ASYNC_GETDATA_DONOTFLUSH));
            }
          c()->Begin(p.timestamp_disjoint[f % 3].Get());
          for (UINT i = 0; i < 2000; i++) {
@@ -737,7 +842,7 @@ scenes() {
          for (UINT i = 0; i < 2000; i++) {
            if (i % 10 == 0 && f) {
              UINT64 samples;
-             c()->GetData(p.occlusion[i / 10].Get(), &samples, sizeof(samples), 0);
+             CHECK(c()->GetData(p.occlusion[i / 10].Get(), &samples, sizeof(samples), 0));
            }
            if (i % 10 == 0)
              c()->Begin(p.occlusion[i / 10].Get());
@@ -750,9 +855,9 @@ scenes() {
          D3D11_BOX box{0, 0, 0, 256, 256, 1};
          c()->CopySubresourceRegion(p.staging.Get(), 0, 0, 0, 0, p.target.Get(), 0, &box);
          D3D11_MAPPED_SUBRESOURCE mapped;
-         if (SUCCEEDED(c()->Map(p.staging.Get(), 0, D3D11_MAP_READ, 0, &mapped)))
-           c()->Unmap(p.staging.Get(), 0);
-       }},
+         CHECK(c()->Map(p.staging.Get(), 0, D3D11_MAP_READ, 0, &mapped));
+         c()->Unmap(p.staging.Get(), 0);
+       }, [](UINT) { check_pixel(p.staging.Get(), 0, 0, 0xff000000); }},
       {"mixed", "a game-like frame: 3000 draws, each a dynamic constant buffer, a texture of 16, a shader of 8 and "
                 "a state of 4",
        [] {}, [c](UINT) {
@@ -760,7 +865,7 @@ scenes() {
          c()->VSSetConstantBuffers(0, 1, p.dynamic_cb.GetAddressOf());
          for (UINT i = 0; i < 3000; i++) {
            D3D11_MAPPED_SUBRESOURCE mapped;
-           c()->Map(p.dynamic_cb.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped);
+           CHECK(c()->Map(p.dynamic_cb.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped));
            draw_constants(static_cast<float *>(mapped.pData), i);
            c()->Unmap(p.dynamic_cb.Get(), 0);
            c()->PSSetConstantBuffers(0, 1, p.dynamic_cb.GetAddressOf());
@@ -824,6 +929,7 @@ main(int argc, char **argv) {
   // an event can signal before its timestamps are readable. keep them until after the timed loop.
   struct Timing {
     ComPtr<ID3D11Query> disjoint, begin, end;
+    double api, frame;
   };
   std::vector<Timing> timings(frames + warmup);
   for (auto &t : timings) {
@@ -837,54 +943,64 @@ main(int argc, char **argv) {
       ;
     CHECK(hr);
   };
-  std::vector<double> api, frame, gpu;
-  double first = 0;
-  for (UINT f = 0; f < frames + warmup; f++) {
-    UINT slot = f % inflight;
-    double start = now_ms();
-    if (f >= inflight) {
-      BOOL finished = FALSE;
-      read(done[slot].Get(), finished);
-      if (!finished)
-        return printf("failed: frame event did not signal\n"), 1;
+  auto wait_for_frame = [&](UINT slot) {
+    BOOL finished = FALSE;
+    read(done[slot].Get(), finished);
+    if (!finished) {
+      printf("failed: frame event did not signal\n");
+      exit(1);
     }
-    auto &t = timings[f];
-    p.context->Begin(t.disjoint.Get());
-    p.context->End(t.begin.Get());
-    base_state();
-    double recording = now_ms();
-    scene->frame(f);
-    double recorded = now_ms();
-    p.context->End(t.end.Get());
-    p.context->End(t.disjoint.Get());
-    p.context->End(done[slot].Get());
-    p.context->Flush();
-    double ended = now_ms();
-    if (f == 0)
-      first = ended - start;
-    if (f >= warmup) {
-      api.push_back(recorded - recording);
-      frame.push_back(ended - start);
+  };
+  auto submit = [&](UINT start_frame, UINT frame_count) {
+    for (UINT i = 0; i < frame_count; i++) {
+      UINT slot = i % inflight;
+      double start = now_ms();
+      if (i >= inflight)
+        wait_for_frame(slot);
+      auto &t = timings[start_frame + i];
+      p.context->Begin(t.disjoint.Get());
+      p.context->End(t.begin.Get());
+      base_state();
+      double recording = now_ms();
+      scene->frame(start_frame + i);
+      t.api = now_ms() - recording;
+      p.context->End(t.end.Get());
+      p.context->End(t.disjoint.Get());
+      p.context->End(done[slot].Get());
+      p.context->Flush();
+      t.frame = now_ms() - start;
     }
-  }
-  p.context->Flush();
-  for (UINT f = warmup; f < timings.size(); f++) {
-    auto &t = timings[f];
+    wait_for_frame((frame_count - 1) % inflight);
+  };
+  if (warmup)
+    submit(0, warmup);
+  double start = now_ms();
+  submit(warmup, frames);
+  double completed = now_ms() - start;
+
+  std::vector<double> api(frames), frame(frames), gpu(frames);
+  for (UINT i = 0; i < frames; i++) {
+    auto &t = timings[warmup + i];
+    api[i] = t.api;
+    frame[i] = t.frame;
     D3D11_QUERY_DATA_TIMESTAMP_DISJOINT range{};
     UINT64 begin, end;
     read(t.disjoint.Get(), range);
     read(t.begin.Get(), begin);
     read(t.end.Get(), end);
-    if (range.Disjoint || !range.Frequency || end < begin)
-      return printf("failed: invalid GPU timestamp range for frame %u\n", f), 1;
-    gpu.push_back(double(end - begin) * 1000.0 / double(range.Frequency));
+    if (range.Disjoint || !range.Frequency || end <= begin)
+      return printf("failed: invalid GPU timestamp range for frame %u\n", warmup + i), 1;
+    gpu[i] = double(end - begin) * 1000.0 / double(range.Frequency);
   }
+  if (scene->check)
+    scene->check(warmup + frames - 1);
   printf("gpu samples %zu\n", gpu.size());
   printf("scene %s\n", scene->name);
   printf("api median %.3f p95 %.3f ms\n", percentile(api, 0.5), percentile(api, 0.95));
   printf("frame median %.3f p95 %.3f ms\n", percentile(frame, 0.5), percentile(frame, 0.95));
   printf("gpu median %.3f p95 %.3f ms\n", percentile(gpu, 0.5), percentile(gpu, 0.95));
-  printf("first %.3f ms\n", first);
+  printf("first %.3f ms\n", timings.front().frame);
+  printf("completed %.3f ms\n", completed);
   printf("D3D11_PERF_PROBE_OK %s\n", scene->name);
   return 0;
 }
