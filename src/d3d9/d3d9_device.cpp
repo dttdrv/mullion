@@ -130,6 +130,7 @@ MTLD3D9Device::release_device_children() {
   swap_chain_.reset();
   vertex_ring_.reset();
   index_ring_.reset();
+  vertex_readback_ = {};
 }
 
 // The state a Reset loses (Microsoft Learn, IDirect3DDevice9::Reset: "all state information is lost"): the streams and
@@ -144,6 +145,7 @@ MTLD3D9Device::reset_state() {
   release_indices();
   vertex_ring_.reset();
   index_ring_.reset();
+  vertex_readback_ = {};
   // Reset loses the render target set: slot 0 is the new chain's back buffer, taken when the next draw asks for it
   for (UINT at = 0; at < kMaxRenderTargets; at++)
     release_render_target(at);

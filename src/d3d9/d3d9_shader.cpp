@@ -446,7 +446,8 @@ MTLD3D9VertexShader::compiled(
     if (found == variants_.end()) {
       auto key = std::tie(variant.declaration, variant.pixel_inputs, variant.instanced_streams, variant.clip_planes,
                           variant.software);
-      auto program = translate(device, variant, inputs, layout);
+      TranslatedProgram translated;
+      auto program = translate(device, variant, inputs, layout, translated);
       found = variants_.emplace(std::piecewise_construct, key, std::forward_as_tuple(std::move(program))).first;
     }
     recent_ = &*found;
@@ -455,10 +456,44 @@ MTLD3D9VertexShader::compiled(
   return result->shader ? S_OK : D3DERR_INVALIDCALL;
 }
 
+// capture every register written by the vertex shader. destination offsets and formats affect only the final pack.
+HRESULT
+MTLD3D9VertexShader::capture(
+    ID3D11Device *device, IMTLD3D9VertexDeclaration &declaration, bool software, const CapturedVertexProgram *&result
+) {
+  const auto &input = declaration.interned_elements();
+  if (!capture_ || capture_->declaration != input || capture_->software != software) {
+    PixelInputs none;
+    const VertexVariant variant{input, none, {}, false, software};
+    TranslatedProgram translated;
+    auto vertex = translate(device, variant, declaration.inputs(), declaration.layout(), translated);
+    if (!vertex.shader || translated.outputs.empty() || translated.outputs.size() > D3D11_VS_OUTPUT_REGISTER_COUNT)
+      return D3DERR_INVALIDCALL;
+
+    auto program = std::make_unique<CapturedVertexProgram>(input, software, std::move(vertex));
+    std::array<D3D11_SO_DECLARATION_ENTRY, D3D11_VS_OUTPUT_REGISTER_COUNT> entries;
+    program->outputs.reserve(translated.outputs.size());
+    for (const auto &output : translated.outputs) {
+      entries[program->outputs.size()] = {0, output.semantic.c_str(), output.index, 0, 4, 0};
+      program->outputs.emplace_back(output.semantic, output.index);
+    }
+    const UINT stride = program->stride();
+    HRESULT hr = device->CreateGeometryShaderWithStreamOutput(
+        translated.dxbc.data(), translated.dxbc.size() * sizeof(DWORD), entries.data(), UINT(translated.outputs.size()),
+        &stride, 1, D3D11_SO_NO_RASTERIZED_STREAM, nullptr, &program->stream_output
+    );
+    if (FAILED(hr))
+      return hr;
+    capture_ = std::move(program);
+  }
+  result = capture_.get();
+  return S_OK;
+}
+
 VertexProgram
 MTLD3D9VertexShader::translate(
     ID3D11Device *device, const VertexVariant &variant, const std::vector<VertexInput> &inputs,
-    const std::vector<D3D11_INPUT_ELEMENT_DESC> &layout
+    const std::vector<D3D11_INPUT_ELEMENT_DESC> &layout, TranslatedProgram &program
 ) {
   // the pixel shader's inputs, as the registers the two stages link through
   std::vector<dxbc::SignatureElement> slots;
@@ -471,7 +506,6 @@ MTLD3D9VertexShader::translate(
     slots.push_back(element);
   }
 
-  TranslatedProgram program;
   std::string reason;
   if (!translate_shader(
           code_, &inputs, &slots, nullptr, nullptr, nullptr, variant.clip_planes, program, reason, false, 0, false,

@@ -9,6 +9,7 @@
 #include <array>
 #include <compare>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <type_traits>
@@ -251,6 +252,18 @@ struct VertexProgram {
   ShaderBindings bindings;
 };
 
+struct IMTLD3D9VertexDeclaration;
+
+struct CapturedVertexProgram {
+  VertexElements declaration;
+  bool software;
+  VertexProgram vertex;
+  ComPtr<ID3D11GeometryShader> stream_output;
+  std::vector<std::pair<std::string, UINT>> outputs;
+
+  UINT stride() const { return UINT(outputs.size()) * sizeof(float) * 4; }
+};
+
 struct PixelProgram {
   ComPtr<ID3D11PixelShader> shader;
   PixelInputs inputs;
@@ -311,6 +324,10 @@ struct IMTLD3D9VertexShader {
       ID3D11Device *device, const VertexVariant &variant, const std::vector<VertexInput> &inputs,
       const std::vector<D3D11_INPUT_ELEMENT_DESC> &layout, const VertexProgram *&result
   ) = 0;
+  virtual UINT major() const = 0;
+  virtual HRESULT capture(
+      ID3D11Device *device, IMTLD3D9VertexDeclaration &declaration, bool software, const CapturedVertexProgram *&result
+  ) = 0;
   // what fogs the pixels while FOGTABLEMODE is NONE
   virtual FogSource vertex_fog() = 0;
   virtual bool software() = 0;
@@ -336,6 +353,8 @@ struct IMTLD3D9PixelShader {
 
 extern const IID IID_IMTLD3D9VertexShader;
 extern const IID IID_IMTLD3D9PixelShader;
+
+struct TranslatedProgram;
 
 class MTLD3D9VertexShader final : private Object9, public IDirect3DVertexShader9, public IMTLD3D9VertexShader {
 public:
@@ -366,6 +385,10 @@ public:
   HRESULT compiled(
       ID3D11Device *device, const VertexVariant &variant, const std::vector<VertexInput> &inputs,
       const std::vector<D3D11_INPUT_ELEMENT_DESC> &layout, const VertexProgram *&result
+  ) override;
+  UINT major() const override { return code_.major; }
+  HRESULT capture(
+      ID3D11Device *device, IMTLD3D9VertexDeclaration &declaration, bool software, const CapturedVertexProgram *&result
   ) override;
   FogSource vertex_fog() override { return vertex_fog_; }
   bool software() override { return code_.software; }
@@ -424,8 +447,9 @@ private:
   const decltype(variants_)::value_type *recent_ = nullptr;
   VertexProgram translate(
       ID3D11Device *device, const VertexVariant &variant, const std::vector<VertexInput> &inputs,
-      const std::vector<D3D11_INPUT_ELEMENT_DESC> &layout
+      const std::vector<D3D11_INPUT_ELEMENT_DESC> &layout, TranslatedProgram &program
   );
+  std::unique_ptr<CapturedVertexProgram> capture_;
   DeviceResourceRef resources_{counted_device_ ? device_ : nullptr, this};
 
 public:
@@ -433,6 +457,7 @@ public:
   discard_device() {
     recent_ = nullptr;
     variants_.clear();
+    capture_.reset();
   }
   FogSource vertex_fog_ = FogSource::None;
 };
