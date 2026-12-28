@@ -858,6 +858,8 @@ sys.exit(1)
 
 
 if __name__ == "__main__":
+    # the lock tests supply their own. no synthetic job needs the machine's GPU.
+    os.environ.pop("MULLION_TEST_LOCK", None)
     result = unittest.main(exit=False).result
     print("passed: mutation runner" if result.wasSuccessful() else "failed: mutation runner")
     sys.exit(not result.wasSuccessful())
