@@ -2,12 +2,12 @@
 # family native
 --- a/src/d3d12/d3d12_command_list.cpp
 +++ b/src/d3d12/d3d12_command_list.cpp
-@@ -2037,7 +2037,7 @@
+@@ -3178,7 +3178,7 @@
          static_cast<BlitEncoderData *>(allocator_->encoder_current)->cmd_tail
      );
-     if (src != dst && last->type == WMTBlitCommandCopyFromBufferToBuffer && last->src == src && last->dst == dst &&
--        last->src_offset + last->copy_length == SrcOffset && last->dst_offset + last->copy_length == DstOffset) {
-+        last->src_offset + last->copy_length == SrcOffset) {
-       last->copy_length += ByteCount;
-       return;
-     }
+     if (src == dst || last->type != WMTBlitCommandCopyFromBufferToBuffer || last->src != src || last->dst != dst ||
+-        last->src_offset + last->copy_length != src_offset || last->dst_offset + last->copy_length != dst_offset)
++        last->src_offset + last->copy_length != src_offset)
+       return false;
+     last->copy_length += bytes;
+     return true;
