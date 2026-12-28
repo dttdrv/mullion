@@ -353,6 +353,17 @@ def calibrated(directory):
 
 
 def held(directory):
+    # an event splits a D11 submission. the GPU is idle between its two command buffers.
+    split = directory / "split.diag"
+    split.write_text("frame\td3d11:1\t1\t1000\t500\nframe\td3d11:1\t2\t2000\t1500\n"
+                     "cmdbuf\td3d11:1\t1\t1550\t1850\t1100\t1300\t1000\t2\t0\t0\n"
+                     "segment\td3d11:1\t1\t1050\t600\t800\n")
+    assert tool.timeline(tool.Record(split)) == [
+        (1000, 1050, "application"), (1050, 1100, "queued"), (1100, 1300, "gpu"),
+        (1300, 1550, "application"), (1550, 1600, "queued"), (1600, 1800, "gpu"),
+        (1800, 2000, "application"),
+    ]
+
     # contract: a frame is the time of the thread that presents. while it waits, the GPU running, the GPU waiting for
     # a command buffer Mullion was translating, one no thread of Mullion was making (the application), or one
     # committed and not started holds it; its own calls into Mullion are Mullion's; the rest is the application's,

@@ -1,8 +1,62 @@
 #pragma once
 
 #include "mullion_pass.hpp"
+#include <span>
 
 namespace mullion {
+
+// the lists of waits and initial buffer bindings belong to this execution, including on simultaneous replays.
+template <CommandModel Model> class RenderPassCommands {
+  wmtcmd_render_nop head_{WMTRenderCommandNop};
+  WMTMemoryPointer *tail_ = &head_.next;
+  std::span<wmtcmd_render_fence_op> fences_;
+  std::span<wmtcmd_render_setbuffer> bindings_;
+
+  template <typename T>
+  void
+  Append(std::span<T> &slots, T op) {
+    auto &next = slots.front();
+    slots = slots.subspan(1);
+    next = op;
+    tail_->set(&next);
+    tail_ = &next.next;
+  }
+
+public:
+  RenderPassCommands(std::span<wmtcmd_render_fence_op> fences, std::span<wmtcmd_render_setbuffer> bindings) :
+      fences_(fences), bindings_(bindings) {}
+  RenderPassCommands(const RenderPassCommands &) = delete;
+
+  void
+  Wait(WMT::Fence fence, WMTRenderStages stage) {
+    Append(fences_, {WMTRenderCommandWaitForFence, {}, {}, fence.handle, stage});
+  }
+
+  void
+  Bind(WMTRenderCommandType type, WMT::Buffer buffer, uint8_t index) {
+    Append(bindings_, {.type = type, .buffer = buffer, .index = index});
+  }
+
+  const wmtcmd_render_nop *
+  Before(wmtcmd_render_nop *draws) {
+    tail_->set(draws);
+    return &head_;
+  }
+
+  // only the implicit context owns the tail of a single-use pass.
+  void
+  Finish(RenderEncoderData &pass, const auto &pool) requires(Model == CommandModel::Implicit) {
+    tail_ = &pass.cmd_tail->next;
+    assert(!tail_->get());
+    auto update = [&](auto id, WMTRenderStages stage) {
+      Append(fences_, {WMTRenderCommandUpdateFence, {}, {}, pool[id].handle, stage});
+    };
+    pass.fence_update_vertex.forEach(
+        pass.fence_update, [&](auto id) { update(id, WMTRenderStageFragment); },
+        [&](auto id) { update(id, WMTRenderStagePreRaster); }
+    );
+  }
+};
 
 inline WMTRenderPassInfo
 BuildRenderPassInfo(const RenderEncoderData &pass) {

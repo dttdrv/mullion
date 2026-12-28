@@ -2729,8 +2729,14 @@ WINEMETAL_API void MetalDrawable_countPresent(obj_handle_t drawable, obj_handle_
 WINEMETAL_API void WMTPresentStatistics_get(obj_handle_t statistics, struct WMTPresentStatistics *out);
 
 enum WMTMetal4Stream : uint32_t { WMTMetal4Render, WMTMetal4Compute, WMTMetal4Blit, WMTMetal4AccelerationStructure };
-struct WMTMetal4BindingCounts {
+enum WMTMetal4RasterLayout : uint32_t { WMTMetal4SharedRaster, WMTMetal4SeparateRaster };
+struct WMTMetal4BindingLayout {
   uint32_t buffers, textures, samplers;
+  enum WMTMetal4RasterLayout raster;
+};
+struct WMTMetal4Segment {
+  obj_handle_t next;
+  uint64_t committed;
 };
 struct WMTMetal4Feedback {
   uint32_t status, render_passes, compute_passes;
@@ -2745,7 +2751,7 @@ struct WMTMetal4QueueFeedback {
 };
 WINEMETAL_API obj_handle_t MTL4CommandBuffer_new(
     obj_handle_t queue, obj_handle_t fence, obj_handle_t event, uint64_t value,
-    struct WMTMetal4BindingCounts bindings
+    struct WMTMetal4BindingLayout bindings
 );
 // a compute-class `samples` that starts where the previous pass's end was sampled gets that sample as its start
 WINEMETAL_API obj_handle_t MTL4CommandBuffer_encoder(
@@ -2759,6 +2765,7 @@ WINEMETAL_API void MTL4CommandBuffer_commit(obj_handle_t buffer, obj_handle_t ti
 WINEMETAL_API struct WMTMetal4Feedback MTL4CommandBuffer_feedback(obj_handle_t buffer);
 WINEMETAL_API void MTL4CommandQueue_agePools(obj_handle_t queue, bool drain);
 WINEMETAL_API struct WMTMetal4QueueFeedback MTL4CommandQueue_feedback(obj_handle_t queue);
+// includes every segment of this submission, even when the last one was rejected
 WINEMETAL_API void MTL4CommandBuffer_waitUntilCompleted(obj_handle_t buffer);
 // the GPU is done with the buffer's work, or the buffer failed: what it wrote is there. its feedback (status(), the
 // error, its GPU times) may come later, which waitUntilCompleted waits for too

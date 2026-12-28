@@ -11,6 +11,7 @@
 #include <cstring>
 #include <memory>
 #include <optional>
+#include <span>
 #include <utility>
 #include <vector>
 
@@ -274,26 +275,29 @@ using TimestampQueryList = std::vector<std::pair<Rc<TimestampQuery>, uint64_t>>;
 class TimestampReadback {
 public:
   TimestampReadback(
-      WMT::Device device, WMT::CommandBuffer cmdbuf, diag::TimestampSamples &pool, uint64_t num_samples,
+      WMT::Device device, uint64_t metal4_frequency, diag::TimestampSamples &pool, uint64_t num_samples,
       TimestampQueryList &&queries
   ) :
-      queries_(std::move(queries)), pool_(pool), num_samples_(num_samples), cmdbuf_(cmdbuf) {
-    samples_.push_back(pool_.Take(device, false));
+      queries_(std::move(queries)), pool_(pool), num_samples_(num_samples), metal4_frequency_(metal4_frequency) {
+    samples_.push_back(pool_.Take(device, false, metal4_frequency_));
     if (!samples_.front())
       return;
     for (auto remaining = num_samples_; remaining > pool_.limit; remaining -= pool_.limit)
-      samples_.push_back(pool_.Take(device, false));
+      samples_.push_back(pool_.Take(device, false, metal4_frequency_));
   }
 
   ~TimestampReadback() {
     std::vector<uint64_t> results(num_samples_, TimestampQuery::kCounterErrorValue);
     // CPU resolution follows GPU completion (Apple, Converting a GPU's counter data into a readable format).
-    if (cmdbuf_.status() == WMTCommandBufferStatusCompleted)
+    if (completed)
       for (const auto &[index, source] : ranges_) {
         auto count = source.end_of_encoder_sample_index - source.start_of_encoder_sample_index + 1;
         WMT::CounterSampleBuffer{source.sample_buffer}.resolveCounterRange(
             source.start_of_encoder_sample_index, count, results.data() + index, count * sizeof(uint64_t)
         );
+        if (metal4_frequency_)
+          for (auto &time : std::span(results).subspan(index, count))
+            time = diag::TimestampSamples::Nanoseconds(time, metal4_frequency_);
       }
     for (const auto &[query, sample_index] : queries_)
       query->issue(results[sample_index]);
@@ -304,6 +308,9 @@ public:
 
   TimestampReadback(const TimestampReadback &) = delete;
   TimestampReadback(TimestampReadback &&) = delete;
+
+  // the GPU finished the samples' passes
+  bool completed = false;
 
   WMTSampleBufferAttachmentInfo
   sampleBuffer(uint64_t index) {
@@ -328,7 +335,8 @@ private:
   std::vector<WMT::Reference<WMT::CounterSampleBuffer>> samples_;
   std::vector<std::pair<uint64_t, WMTSampleBufferAttachmentInfo>> ranges_;
   uint64_t num_samples_;
-  WMT::CommandBuffer cmdbuf_;
+  // 0 on Metal 3
+  uint64_t metal4_frequency_;
 };
 
 class TimestampQueryState {
@@ -348,11 +356,11 @@ public:
   }
 
   std::unique_ptr<TimestampReadback>
-  flush(WMT::CommandBuffer cmdbuf, diag::TimestampSamples &pool) {
+  flush(uint64_t metal4_frequency, diag::TimestampSamples &pool) {
     if (num_samples_ == 0)
       return {};
 
-    auto ret = std::make_unique<TimestampReadback>(device_, cmdbuf, pool, num_samples_, std::move(queries_));
+    auto ret = std::make_unique<TimestampReadback>(device_, metal4_frequency, pool, num_samples_, std::move(queries_));
     num_samples_ = 0;
     queries_ = {};
     return ret;
@@ -368,6 +376,8 @@ struct QueryReadbacks {
   std::unique_ptr<VisibilityResultReadback> visibility;
   std::unique_ptr<TimestampReadback> timestamp;
   std::vector<const uint64_t *> omitted;
+  // the events of a Metal 4 queue's operations, which it is not documented to keep
+  std::vector<WMT::Reference<WMT::Event>> events;
 };
 
 } // namespace mullion
