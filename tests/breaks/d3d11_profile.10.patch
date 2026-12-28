@@ -1,12 +1,12 @@
 # omit a render stage from sampling
 --- a/src/mullion/mullion_command_queue.cpp
 +++ b/src/mullion/mullion_command_queue.cpp
-@@ -106,7 +106,7 @@
+@@ -103,7 +103,7 @@
      target("motion", 0, data->motion_vector, 0, 0);
      target("exposure", 0, data->exposure, 0, 0);
    }
 -  const uint32_t count = pass->type == EncoderType::Render ? WMTRenderTimestampSamples : WMTTimestampSamplesPerStage;
 +  const uint32_t count = WMTTimestampSamplesPerStage;
-   if (buffer.samples.empty() || count > timestamp_samples.limit - buffer.samples.back().used)
-     buffer.samples.push_back({timestamp_samples.Take(device, false)});
-   auto &samples = buffer.samples.back();
+   // a fresh page only helps if the pass fits an empty one. a failed take leaves an empty
+   // page for the rest of this submission, even when the first capacity probe failed.
+   if (buffer.samples.empty() ||

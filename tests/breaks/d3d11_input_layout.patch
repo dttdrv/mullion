@@ -1,15 +1,12 @@
 # classify missing inputs by signature metadata
-diff --git a/src/d3d11/d3d11_input_layout.cpp b/src/d3d11/d3d11_input_layout.cpp
---- a/src/d3d11/d3d11_input_layout.cpp
-+++ b/src/d3d11/d3d11_input_layout.cpp
-@@ -84,9 +84,7 @@
-   }
-   for (UINT i = 0; i < num_parameters; i++) {
-     auto &inputSig = pParameters[i];
--    // the input assembler makes these two itself. every other input needs an element, whatever stage the signature
--    // is of (Wine's test_create_input_layout has it from Windows)
--    if (!strcasecmp(inputSig.SemanticName, "SV_VertexID") || !strcasecmp(inputSig.SemanticName, "SV_InstanceID"))
-+    if (inputSig.SystemValue != D3D10_SB_NAME_UNDEFINED)
+--- a/src/mullion/mullion_input_layout.hpp
++++ b/src/mullion/mullion_input_layout.hpp
+@@ -75,7 +75,7 @@
+   for (const auto &input : std::span(params, count)) {
+     if constexpr (d3d11) {
+       // D3D11 accepts signatures of other stages but the input assembler supplies only these two values
+-      if (!strcasecmp(input.SemanticName, "SV_VertexID") || !strcasecmp(input.SemanticName, "SV_InstanceID"))
++      if (input.SystemValue != microsoft::D3D10_SB_NAME_UNDEFINED)
+         continue;
+     } else if (input.SystemValue != microsoft::D3D10_SB_NAME_UNDEFINED)
        continue;
-     if (!(register_mask & (1 << inputSig.Register))) {
-       WARN("CreateInputLayout: Vertex shader expects ", inputSig.SemanticName,

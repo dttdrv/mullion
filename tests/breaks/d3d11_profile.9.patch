@@ -1,8 +1,8 @@
 # disable per-pass GPU timestamp attachment
 --- a/src/mullion/mullion_command_queue.cpp
 +++ b/src/mullion/mullion_command_queue.cpp
-@@ -112,7 +112,7 @@
-   auto &samples = buffer.samples.back();
+@@ -116,7 +116,7 @@
+   auto &samples = buffer.samples[page];
    uint32_t first = ~0u;
    WMTSampleBufferAttachmentInfo attachment{};
 -  if (samples.buffer && count <= timestamp_samples.limit - samples.used) {

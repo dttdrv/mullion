@@ -575,7 +575,9 @@ public:
 
   bool
   BindsBuffers() const {
-    return UpdateRootArguments || UpdateVertexBuffers || UpdateIndexBuffer;
+    // even an unchanged index view supplies a vertex shader's bounds and draw arguments.
+    return CommandType == D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED || UpdateRootArguments || UpdateVertexBuffers ||
+           UpdateIndexBuffer;
   }
 
   // what D3D12 resets after ExecuteIndirect: the root argument dwords the signature sets (constants become 0, root
@@ -951,7 +953,7 @@ public:
   // `Pipeline` for the pass's attachments: the render targets of `Mask`, whose views' formats are `Colors`, and the
   // planes `DSVPlanar` of a depth stencil view of `DSVFormat`
   virtual Binding RenderTargets(
-      Binding Pipeline, uint32_t Mask, uint32_t DSVPlanar, bool Statistics, bool Occluded, bool Coarse,
+      Binding Pipeline, uint32_t Mask, uint32_t DSVPlanar, bool Statistics, bool Occluded, bool Coarse, bool Indexed,
       WMTPixelFormat DSVFormat, const ColorFormats &Colors, HRESULT &recording_error
   ) = 0;
   virtual WMT::DepthStencilState GetDepthStencilState(UINT DSVPlanar, UINT DSVReadonlyFlags) = 0;
@@ -1734,8 +1736,6 @@ GetSamplerDescriptor(MTLD3D12SamplerDescriptorHeap *pHeap, UINT Index) {
 
 template <typename VIEW_DESC>
 HRESULT ExtractEntireResourceViewDescription(const D3D12_RESOURCE_DESC &ResourceDesc, VIEW_DESC *pViewDescOut);
-
-constexpr auto kDefaultShader4Component = 0b1'011'010'001'000;
 
 HRESULT ValidateResourceStates(
     D3D12_RESOURCE_STATES State, const D3D12_HEAP_PROPERTIES *pHeapProps, const D3D12_RESOURCE_DESC *pDesc

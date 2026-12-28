@@ -1,0 +1,11 @@
+# join adjacent updates across a staging copy in the same blit pass.
+--- a/src/d3d11/d3d11_context_impl.cpp
++++ b/src/d3d11/d3d11_context_impl.cpp
+@@ -5552,7 +5552,6 @@
+   void
+   SwitchToBlitEncoder(CommandBufferState BlitKind) {
+     if (cmdbuf_state == BlitKind) {
+-      strip_ = nullptr;
+       uploads_.reset();
+       return;
+     }

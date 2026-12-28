@@ -87,6 +87,8 @@ check_encoder_trace(UINT width, UINT height, std::span<const ExpectedEncoder> ex
     expect(record.width == width && record.height == height, "wrong size: %ux%u", record.width, record.height);
     expect(pass.index ? record.seq == previous : record.seq > previous,
            "encoder %zu: buffer %llu after %llu, expected index %u", i, record.seq, previous, pass.index);
+    if (pass.kind == "present")
+      expect(record.seq == previous + 1, "presentation did not follow the back buffer submission");
     previous = record.seq;
   }
 }

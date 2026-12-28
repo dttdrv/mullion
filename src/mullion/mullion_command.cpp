@@ -300,8 +300,7 @@ InternalCommandLibrary::UnboundTexture(WMTTextureType type, SM50_SAMPLE_TYPE sam
 
 void
 EmulatedCommandContext::setComputePipelineState(WMT::ComputePipelineState state, const WMTSize &threadgroup_size) {
-  auto &cmd = ctx.encodeComputeCommand<wmtcmd_compute_setpso>();
-  cmd.type = WMTComputeCommandSetPSO;
+  auto &cmd = RecordCommand<wmtcmd_compute_setpso>(ctx, WMTComputeCommandSetPSO);
   cmd.pso = state;
   cmd.threadgroup_size = threadgroup_size;
 }
@@ -315,15 +314,13 @@ EmulatedCommandContext::CopyUint(WMT::Buffer src, uint64_t src_offset, WMT::Buff
 }
 
 void EmulatedCommandContext::dispatchThreads(const WMTSize &grid_size) {
-  auto &cmd = ctx.encodeComputeCommand<wmtcmd_compute_dispatch>();
-  cmd.type = WMTComputeCommandDispatchThreads;
+  auto &cmd = RecordCommand<wmtcmd_compute_dispatch>(ctx, WMTComputeCommandDispatchThreads);
   cmd.size = grid_size;
 }
 
 void
 EmulatedCommandContext::setComputeBuffer(WMT::Buffer buffer, uint64_t offset, uint8_t index) {
-  auto &cmd = ctx.encodeComputeCommand<wmtcmd_compute_setbuffer>();
-  cmd.type = WMTComputeCommandSetBuffer;
+  auto &cmd = RecordCommand<wmtcmd_compute_setbuffer>(ctx, WMTComputeCommandSetBuffer);
   cmd.buffer = buffer;
   cmd.offset = offset;
   cmd.index = index;
@@ -331,16 +328,14 @@ EmulatedCommandContext::setComputeBuffer(WMT::Buffer buffer, uint64_t offset, ui
 
 void
 EmulatedCommandContext::setComputeTexture(WMT::Texture texture, uint8_t index) {
-  auto &cmd = ctx.encodeComputeCommand<wmtcmd_compute_settexture>();
-  cmd.type = WMTComputeCommandSetTexture;
+  auto &cmd = RecordCommand<wmtcmd_compute_settexture>(ctx, WMTComputeCommandSetTexture);
   cmd.texture = texture;
   cmd.index = index;
 }
 
 void
 EmulatedCommandContext::setComputeBytes(const void *buf, uint64_t length, uint8_t index) {
-  auto &cmd = ctx.encodeComputeCommand<wmtcmd_compute_setbytes>();
-  cmd.type = WMTComputeCommandSetBytes;
+  auto &cmd = RecordCommand<wmtcmd_compute_setbytes>(ctx, WMTComputeCommandSetBytes);
   void *temp = ctx.AllocateCPUHeap(length, 8);
   memcpy(temp, buf, length);
   cmd.bytes.set(temp);
@@ -460,36 +455,30 @@ DepthStencilBlitContext::copyFromBuffer(
   pass_info.render_target_array_length = 0;
   pass_info.default_raster_sample_count = depth_stencil->sampleCount();
 
-  auto &setpso = ctx_.encodeRenderCommand<wmtcmd_render_setpso>();
-  setpso.type = WMTRenderCommandSetPSO;
+  auto &setpso = RecordCommand<wmtcmd_render_setpso>(ctx_, WMTRenderCommandSetPSO);
   setpso.pso = from_d24s8 ? pso_copy_d24s8_: pso_copy_d32s8_;
 
-  auto &setvp = ctx_.encodeRenderCommand<wmtcmd_render_setviewport>();
-  setvp.type = WMTRenderCommandSetViewport;
+  auto &setvp = RecordCommand<wmtcmd_render_setviewport>(ctx_, WMTRenderCommandSetViewport);
   setvp.viewport = {0.0, 0.0, (double)width, (double)height, 0.0, 1.0};
 
-  auto &setdsso = ctx_.encodeRenderCommand<wmtcmd_render_setdsso>();
-  setdsso.type = WMTRenderCommandSetDSSO;
+  auto &setdsso = RecordCommand<wmtcmd_render_setdsso>(ctx_, WMTRenderCommandSetDSSO);
   setdsso.dsso = depth_stencil_state_.handle;
   setdsso.stencil_ref = setdsso.back_stencil_ref = 0;
 
-  auto &setbuf = ctx_.encodeRenderCommand<wmtcmd_render_setbuffer>();
-  setbuf.type = WMTRenderCommandSetFragmentBuffer;
+  auto &setbuf = RecordCommand<wmtcmd_render_setbuffer>(ctx_, WMTRenderCommandSetFragmentBuffer);
   setbuf.buffer = src_->buffer();
   setbuf.index = kCustomBufferArgumentIndex0;
   setbuf.offset = src_offset + src_sub_offset;
 
   linear_texture_desc desc{bytes_per_row, bytes_per_image};
-  auto &setdesc = ctx_.encodeRenderCommand<wmtcmd_render_setbytes>();
-  setdesc.type = WMTRenderCommandSetFragmentBytes;
+  auto &setdesc = RecordCommand<wmtcmd_render_setbytes>(ctx_, WMTRenderCommandSetFragmentBytes);
   void *temp = ctx_.AllocateCPUHeap(sizeof(desc), 16);
   memcpy(temp, &desc, sizeof(desc));
   setdesc.bytes.set(temp);
   setdesc.length = sizeof(desc);
   setdesc.index = kCustomBufferArgumentIndex1;
 
-  auto &draw = ctx_.encodeRenderCommand<wmtcmd_render_draw>();
-  draw.type = WMTRenderCommandDraw;
+  auto &draw = RecordCommand<wmtcmd_render_draw>(ctx_, WMTRenderCommandDraw);
   draw.primitive_type = WMTPrimitiveTypeTriangle;
   draw.vertex_start = 0;
   draw.vertex_count = 3;
@@ -534,8 +523,7 @@ DepthStencilBlitContext::copyFromTexture(
   auto tex_stencil = ctx_.access(depth_stencil, stencil_view, ResourceAccess::Read).texture;
   auto [dst_, dst_sub_offset] = ctx_.access(dst, dst_offset, dst_length, ResourceAccess::Write);
 
-  auto &setpso = ctx_.encodeComputeCommand<wmtcmd_compute_setpso>();
-  setpso.type = WMTComputeCommandSetPSO;
+  auto &setpso = RecordCommand<wmtcmd_compute_setpso>(ctx_, WMTComputeCommandSetPSO);
   setpso.pso = to_d24s8 ? pso_copy_to_buffer_d24s8_ : pso_copy_to_buffer_d32s8_;
   setpso.threadgroup_size = {
       kDepthReadbackThreadgroup[0],
@@ -543,25 +531,21 @@ DepthStencilBlitContext::copyFromTexture(
       kDepthReadbackThreadgroup[2],
   };
 
-  auto &setdepth = ctx_.encodeComputeCommand<wmtcmd_compute_settexture>();
-  setdepth.type = WMTComputeCommandSetTexture;
+  auto &setdepth = RecordCommand<wmtcmd_compute_settexture>(ctx_, WMTComputeCommandSetTexture);
   setdepth.texture = tex_depth;
   setdepth.index = 0;
 
-  auto &setstencil = ctx_.encodeComputeCommand<wmtcmd_compute_settexture>();
-  setstencil.type = WMTComputeCommandSetTexture;
+  auto &setstencil = RecordCommand<wmtcmd_compute_settexture>(ctx_, WMTComputeCommandSetTexture);
   setstencil.texture = tex_stencil;
   setstencil.index = 1;
 
-  auto &setbuf = ctx_.encodeComputeCommand<wmtcmd_compute_setbuffer>();
-  setbuf.type = WMTComputeCommandSetBuffer;
+  auto &setbuf = RecordCommand<wmtcmd_compute_setbuffer>(ctx_, WMTComputeCommandSetBuffer);
   setbuf.buffer = dst_->buffer();
   setbuf.index = 0;
   setbuf.offset = dst_offset + dst_sub_offset;
 
   linear_texture_desc desc{bytes_per_row, bytes_per_image};
-  auto &setdesc = ctx_.encodeComputeCommand<wmtcmd_compute_setbytes>();
-  setdesc.type = WMTComputeCommandSetBytes;
+  auto &setdesc = RecordCommand<wmtcmd_compute_setbytes>(ctx_, WMTComputeCommandSetBytes);
   void *temp = ctx_.AllocateCPUHeap(sizeof(desc), 16);
   memcpy(temp, &desc, sizeof(desc));
   setdesc.bytes.set(temp);
@@ -570,8 +554,7 @@ DepthStencilBlitContext::copyFromTexture(
 
   auto width = depth_stencil->width(depth_view);
   auto height = depth_stencil->height(depth_view);
-  auto &dispatch = ctx_.encodeComputeCommand<wmtcmd_compute_dispatch>();
-  dispatch.type = WMTComputeCommandDispatchThreads;
+  auto &dispatch = RecordCommand<wmtcmd_compute_dispatch>(ctx_, WMTComputeCommandDispatchThreads);
   dispatch.size = {width, height, 1};
 
   ctx_.endPass();
@@ -605,24 +588,20 @@ MTLFXMVScaleContext::dispatch(
   auto tex_dilated = ctx_.access(dilated, view_dilated, ResourceAccess::Read).texture;
   auto tex_downscaled = ctx_.access(downscaled, view_downscaled, ResourceAccess::Write).texture;
 
-  auto &setpso = ctx_.encodeComputeCommand<wmtcmd_compute_setpso>();
-  setpso.type = WMTComputeCommandSetPSO;
+  auto &setpso = RecordCommand<wmtcmd_compute_setpso>(ctx_, WMTComputeCommandSetPSO);
   setpso.pso = pso_downscale_dilated_mv_;
   setpso.threadgroup_size = {8, 4, 1};
 
-  auto &setdepth = ctx_.encodeComputeCommand<wmtcmd_compute_settexture>();
-  setdepth.type = WMTComputeCommandSetTexture;
+  auto &setdepth = RecordCommand<wmtcmd_compute_settexture>(ctx_, WMTComputeCommandSetTexture);
   setdepth.texture = tex_dilated;
   setdepth.index = 0;
 
-  auto &setstencil = ctx_.encodeComputeCommand<wmtcmd_compute_settexture>();
-  setstencil.type = WMTComputeCommandSetTexture;
+  auto &setstencil = RecordCommand<wmtcmd_compute_settexture>(ctx_, WMTComputeCommandSetTexture);
   setstencil.texture = tex_downscaled;
   setstencil.index = 1;
 
   downscale_dilated_mv_desc desc{mv_scale_x, mv_scale_y};
-  auto &setdesc = ctx_.encodeComputeCommand<wmtcmd_compute_setbytes>();
-  setdesc.type = WMTComputeCommandSetBytes;
+  auto &setdesc = RecordCommand<wmtcmd_compute_setbytes>(ctx_, WMTComputeCommandSetBytes);
   void *temp = ctx_.AllocateCPUHeap(sizeof(desc), 16);
   memcpy(temp, &desc, sizeof(desc));
   setdesc.bytes.set(temp);
@@ -631,8 +610,7 @@ MTLFXMVScaleContext::dispatch(
 
   auto width = downscaled->width(view_downscaled);
   auto height = downscaled->height(view_downscaled);
-  auto &dispatch = ctx_.encodeComputeCommand<wmtcmd_compute_dispatch>();
-  dispatch.type = WMTComputeCommandDispatchThreads;
+  auto &dispatch = RecordCommand<wmtcmd_compute_dispatch>(ctx_, WMTComputeCommandDispatchThreads);
   dispatch.size = {width, height, 1};
 
   ctx_.endPass();
@@ -647,19 +625,17 @@ TileBarrierContext::TileBarrierContext(WMT::Device device, InternalCommandLibrar
 void
 TileBarrierContext::dispatch() {
   if (auto tile_pso = getPSO(ctx_.currentRenderEncoder()->tile_barrier_pso_key)) {
-    auto &cmd_pso = ctx_.encodeRenderCommand<wmtcmd_render_setpso>();
-    cmd_pso.type = WMTRenderCommandSetPSO;
+    auto &cmd_pso = RecordCommand<wmtcmd_render_setpso>(ctx_, WMTRenderCommandSetPSO);
     cmd_pso.pso = tile_pso;
 
-    auto &cmd_dispatch = ctx_.encodeRenderCommand<wmtcmd_render_dispatch_threads_per_tile>();
-    cmd_dispatch.type = WMTRenderCommandDispatchThreadsPerTile;
+    auto &cmd_dispatch =
+        RecordCommand<wmtcmd_render_dispatch_threads_per_tile>(ctx_, WMTRenderCommandDispatchThreadsPerTile);
     cmd_dispatch.width = kBarrierTileSize;
     cmd_dispatch.height = kBarrierTileSize;
     ctx_.currentRenderEncoder()->scissors += kScissors;
 
     // the pass's pipeline again, also when it is none
-    auto &cmd_recover = ctx_.encodeRenderCommand<wmtcmd_render_setpso>();
-    cmd_recover.type = WMTRenderCommandSetPSO;
+    auto &cmd_recover = RecordCommand<wmtcmd_render_setpso>(ctx_, WMTRenderCommandSetPSO);
     cmd_recover.pso = ctx_.currentRenderEncoder()->last_pso;
   }
 }

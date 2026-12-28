@@ -1,109 +1,12 @@
 #include "d3d11_input_layout.hpp"
 #include "d3d11_device_child.hpp"
-#include "DXBCParser/DXBCUtils.h"
 #include "d3d11_shader.hpp"
 #include "d3d11_state_object.hpp"
 #include "../d3d10/d3d10_shader.hpp"
-#include "mullion_format.hpp"
 #include "sha1/sha1_util.hpp"
-#include "util_math.hpp"
 #include "log/log.hpp"
 
 namespace mullion {
-
-HRESULT ExtractMTLInputLayoutElements(
-    MTLD3D11Device *device, const void *pShaderBytecodeWithInputSignature,
-    const D3D11_INPUT_ELEMENT_DESC *pInputElementDescs, uint32_t NumElements,
-    MTL_SHADER_INPUT_LAYOUT_ELEMENT_DESC *pInputLayout,
-    uint32_t *pNumElementsOut) {
-
-  using namespace microsoft;
-  uint16_t append_offset[32] = {0};
-  uint32_t register_mask = 0;
-
-  CSignatureParser parser;
-  HRESULT hr =
-      DXBCGetInputSignature(pShaderBytecodeWithInputSignature, &parser);
-  if (FAILED(hr)) {
-    return hr;
-  }
-  const D3D11_SIGNATURE_PARAMETER *pParameters;
-  auto num_parameters = parser.GetParameters(&pParameters);
-
-  UINT attribute_count = 0;
-  for (UINT j = 0; j < NumElements; j++) {
-    auto &desc = pInputElementDescs[j];
-
-    MTL_DXGI_FORMAT_DESC metal_format;
-    if (FAILED(MTLQueryDXGIFormat(device->GetMTLDevice(), desc.Format, metal_format))) {
-      ERR("CreateInputLayout: Unsupported vertex format: ", desc.Format);
-      return E_FAIL;
-    }
-
-    if (!metal_format.AttributeFormat) {
-      ERR("CreateInputLayout: Unsupported vertex format: ", desc.Format);
-      return E_INVALIDARG;
-    }
-    if (!metal_format.BytesPerTexel) {
-      ERR("CreateInputLayout: not an ordinary or packed format: ", desc.Format);
-      return E_INVALIDARG;
-    }
-    // a slot's elements step alike, in class and in rate (D3D11.3 8.1.3, D3D11_INPUT_ELEMENT_DESC), the shader's or not
-    if (std::any_of(pInputElementDescs, &desc, [&](auto &other) {
-          return other.InputSlot == desc.InputSlot && (other.InputSlotClass != desc.InputSlotClass ||
-                                                       other.InstanceDataStepRate != desc.InstanceDataStepRate);
-        }))
-      return E_INVALIDARG;
-    // an element is aligned to its format's size or to 4 bytes, whichever is less (D3D11.3 4.4.6), and Windows refuses
-    // one that is not, whether the shader reads it or not (Wine's test_input_layout_alignment)
-    auto alignment = std::min(4u, metal_format.BytesPerTexel);
-    auto aligned_byte_offset = desc.AlignedByteOffset == D3D11_APPEND_ALIGNED_ELEMENT
-                                   ? align(append_offset[desc.InputSlot], alignment)
-                                   : desc.AlignedByteOffset;
-    if (aligned_byte_offset % alignment)
-      return E_INVALIDARG;
-    append_offset[desc.InputSlot] = aligned_byte_offset + metal_format.BytesPerTexel;
-
-    auto pSig = std::find_if(
-        pParameters, pParameters + num_parameters,
-        [&](const D3D11_SIGNATURE_PARAMETER &inputSig) {
-          return desc.SemanticIndex == inputSig.SemanticIndex &&
-                 strcasecmp(desc.SemanticName, inputSig.SemanticName) == 0;
-        });
-    if (pSig == pParameters + num_parameters)
-      continue; // shader has no such input register, so skip it
-    auto &inputSig = *pSig;
-    auto &attribute = pInputLayout[attribute_count++];
-
-    attribute.Format = metal_format.AttributeFormat;
-
-    attribute.Slot = desc.InputSlot;
-    attribute.Index = inputSig.Register;
-    attribute.Offset = aligned_byte_offset;
-    // the layout stride is provided in IASetVertexBuffer
-    attribute.StepFunction = desc.InputSlotClass;
-    attribute.InstanceStepRate =
-        desc.InputSlotClass == D3D11_INPUT_PER_INSTANCE_DATA
-            ? desc.InstanceDataStepRate
-            : 1;
-    register_mask |= (1 << inputSig.Register);
-  }
-  for (UINT i = 0; i < num_parameters; i++) {
-    auto &inputSig = pParameters[i];
-    // the input assembler makes these two itself. every other input needs an element, whatever stage the signature
-    // is of (Wine's test_create_input_layout has it from Windows)
-    if (!strcasecmp(inputSig.SemanticName, "SV_VertexID") || !strcasecmp(inputSig.SemanticName, "SV_InstanceID"))
-      continue;
-    if (!(register_mask & (1 << inputSig.Register))) {
-      WARN("CreateInputLayout: Vertex shader expects ", inputSig.SemanticName,
-           "_", inputSig.SemanticIndex, " but it's not in input layout element descriptors");
-      return E_INVALIDARG;
-    }
-  }
-  *pNumElementsOut = attribute_count;
-
-  return S_OK;
-}
 
 class MTLD3D11StreamOutputLayout final
     : public ManagedDeviceChild<IMTLD3D11StreamOutputLayout> {

@@ -54,7 +54,7 @@ public:
   }
 
 private:
-  SimpleCommandContext<Context> ctx_;
+  PassRecorder<Context> ctx_;
   WMT::Reference<WMT::ComputePipelineState> pipelines_[2][2];
 };
 

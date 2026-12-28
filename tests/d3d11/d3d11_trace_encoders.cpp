@@ -185,6 +185,7 @@ child(ComPtr<ID3DBlob> vs_code, ComPtr<ID3DBlob> ps_code, ComPtr<ID3DBlob> cs_co
   const float red_clear[] = {1, 0, 0, 1};
   context->ClearRenderTargetView(rtv, red_clear);
   context->ClearRenderTargetView(ms_view.Get(), clear);
+  context->End(event.Get());
   context->ResolveSubresource(target.Get(), 0, multisampled.Get(), 0, desc.Format);
   pixels(target.Get(), green);
 

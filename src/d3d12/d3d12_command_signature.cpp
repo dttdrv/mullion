@@ -124,10 +124,8 @@ struct mullion_render_command_data {
   uint rootsig_qwords_stride;
   uint primitive_type;
   device char * vertex_buffer;
-  device void * index_buffer;
-  uint index_buffer_format;
+  d3d12_index_buffer_view view, native;
   uint vertex_argbuf_stride;
-  device d3d12_index_buffer_view * index_buffer_view;
   uint control_points;
   uint threads_per_patch;
   uint tessellation_parts;
@@ -137,13 +135,10 @@ struct mullion_render_command_data {
   packed_uint3 object_threads;
   packed_uint3 mesh_threads;
   uint vertex_slots;
-  uint index_buffer_size;
+  uint bind_vertex_base;
   device uint * most;
   device uint * omitted;
   device mullion_indirect_mesh_draw * draws;
-  device ushort * zeros;
-  uint zero_count;
-  uint bind_vertex_base;
   device mullion_draw_statistics *pixel_statistics;
   device float *depth_ranges, *raster_scale;
   device uint *view_instance;
@@ -154,8 +149,6 @@ struct mullion_render_command_data {
   uint so_invocations, so_workloads;
   device uint *so_lacked;
   uint statistics_first, statistics_step, statistics_cut, statistics_cuts;
-  packed_uint2 execution_range;
-  uint extras_claimed, extras_done;
   device ulong * rootsig_base;
   device mullion_vertex_buffer * vertex_base;
 };
@@ -416,22 +409,15 @@ public:
     ByteStride = pDesc->ByteStride;
     UpdateIndexBuffer = ib_index != ~0u;
 
-    // an indexed signature's resolver is this, then what it does once all its threads have (below)
-    if (indexed)
-      source << "static void resolve_command(uint x, device mullion_render_command_data &command_data) {\n";
-    else
-      source << "[[kernel]] void resolve_indirect_commands([[thread_position_in_grid]] uint x, device "
+    source << "[[kernel]] void resolve_indirect_commands([[thread_position_in_grid]] uint x, device "
              << (is_compute ? "mullion_compute_command_data" : "mullion_render_command_data")
              << " &command_data [[buffer(30)]]) {\n";
     // each thread resolves one command
     source << "ulong i = x;\n";
     source << "uint count = command_data.max_count_buffer ? "
               "command_data.max_count_buffer[0] : command_data.max_count;\n";
-    if (!rays && !indexed) {
-      source << "if (i == 0) command_data.execution_range = uint2(0, "
-                "min(count, uint(command_data.max_count))";
-      source << ");\n";
-    }
+    if (is_compute && !rays)
+      source << "if (i == 0) command_data.execution_range = uint2(0, min(count, uint(command_data.max_count)));\n";
     source << "if (i >= command_data.max_count) return;\n";
     if (is_compute && !rays)
       source << "if (command_data.statistics) command_data.statistics[i] = 0;\n";
@@ -440,9 +426,8 @@ public:
                 "command_data.statistics[i] = {};\n"
                 "if (!i) *command_data.pixel_statistics = {};\n"
                 "}\n";
-    if (!rays)
-      source << (is_compute ? "if (i >= count && !command_data.dispatches) return;\n"
-                              : "if (i >= count && !command_data.draws) return;\n");
+    if (is_compute && !rays)
+      source << "if (i >= count && !command_data.dispatches) return;\n";
     source << "{\n";
     source << "device d3d12_arguments& arg = reinterpret_cast<device d3d12_arguments *>("
               "command_data.argument_buffer + i * "
@@ -456,12 +441,9 @@ public:
       source << "if (command_data.dispatches) command_data.dispatches[i] = uint3(0);\n"
                 "else { compute_command cmd(command_data.cmd_buf, i); cmd.reset(); }\n";
     } else {
-      // each command's draw is command i of the indirect command buffer (an indexed one's extras are past them, below)
-      source << "render_command cmd(command_data.cmd_buf, i);\n";
-      // no command to write where each command's draw is left in an IndirectMeshDraw, with no threadgroups so far. a
-      // command past the count is not run, and an indexed one's place may hold another's extra by now
-      source << "if (command_data.draws) command_data.draws[i].threadgroups = uint3(0), command_data.draws[i].zero[0] = 0;\n"
-                "else if (i < count) cmd.reset();\n";
+      source << "render_command cmd(command_data.cmd_buf, i);\n"
+                "if (command_data.draws) command_data.draws[i].threadgroups = uint3(0), command_data.draws[i].zero[0] = 0;\n"
+                "else cmd.reset();\n";
       source << "if (command_data.omitted) command_data.omitted[i] = 0;\n";
       source << "if (command_data.so_lacked) command_data.so_lacked[i] = 0;\n";
     }
@@ -484,49 +466,42 @@ public:
           << "if (command_data.vertex_base)\n"
              "for (uint slot = 0; slot < command_data.vertex_argbuf_stride / sizeof(mullion_vertex_buffer); slot++)\n"
              "vertex_buffer[slot] = command_data.vertex_base[slot];\n";
-    // the caller binds what an IndirectMeshDraw's stages read; a command of the indirect command buffer binds its own
-    if (!is_compute)
-      source << "if (!command_data.draws) {\n";
-    auto set = [&](const char *command, const char *stage, uint32_t &count, const char *buffer, uint32_t index) {
-      source << command << ".set_" << stage << "_buffer(" << buffer << "," << index << ");\n";
+    auto set = [&](const char *stage, uint32_t &count, const char *buffer, uint32_t index) {
+      source << "cmd.set_" << stage << "_buffer(" << buffer << "," << index << ");\n";
       count = std::max(count, index + 1);
     };
     // a command that supplies its own vertex base cannot inherit the other buffers
-    auto bind = [&](const char *command) {
-      if (!indexed && CommandType != D3D12_INDIRECT_ARGUMENT_TYPE_DRAW)
-        return;
-      source << "if (command_data.bind_vertex_base)" << (BindsBuffers() ? " " : " {\n");
-      set(command, "vertex", VertexBufferBindCount,
-          indexed ? "&arg.draw_indexed.base_vertex_location" : "&arg.draw.start_vertex_location",
+    if (indexed || CommandType == D3D12_INDIRECT_ARGUMENT_TYPE_DRAW) {
+      source << "if (!command_data.draws) {\n";
+      if (!indexed)
+        source << "if (command_data.bind_vertex_base)" << (BindsBuffers() ? " " : " {\n");
+      set("vertex", VertexBufferBindCount, indexed ? "&arg.draw_indexed" : "&arg.draw.start_vertex_location",
           SM50_BINDING_INDEX_DRAW_ARGUMENTS);
-      set(command, "vertex", VertexBufferBindCount, "vertex_buffer", SM50_BINDING_INDEX_VERTEX_BUFFER);
-      set(command, "vertex", VertexBufferBindCount, "rootsig_qwords", SM50_BINDING_INDEX_ROOT_ARGUMENTS);
-      set(command, "vertex", VertexBufferBindCount, "command_data.static_samplers", SM50_BINDING_INDEX_STATIC_SAMPLERS);
-      set(command, "fragment", FragmentBufferBindCount, "rootsig_qwords", SM50_BINDING_INDEX_ROOT_ARGUMENTS);
-      set(command, "fragment", FragmentBufferBindCount, "command_data.static_samplers",
+      set("vertex", VertexBufferBindCount, "vertex_buffer", SM50_BINDING_INDEX_VERTEX_BUFFER);
+      set("vertex", VertexBufferBindCount, "rootsig_qwords", SM50_BINDING_INDEX_ROOT_ARGUMENTS);
+      set("vertex", VertexBufferBindCount, "command_data.static_samplers", SM50_BINDING_INDEX_STATIC_SAMPLERS);
+      set("fragment", FragmentBufferBindCount, "rootsig_qwords", SM50_BINDING_INDEX_ROOT_ARGUMENTS);
+      set("fragment", FragmentBufferBindCount, "command_data.static_samplers",
           SM50_BINDING_INDEX_STATIC_SAMPLERS);
       source << "if (command_data.pixel_statistics) ";
-      set(command, "fragment", FragmentBufferBindCount, "command_data.pixel_statistics",
+      set("fragment", FragmentBufferBindCount, "command_data.pixel_statistics",
           SM50_BINDING_INDEX_PIPELINE_STATISTICS);
-      set(command, "fragment", FragmentBufferBindCount, "command_data.depth_ranges", SM50_BINDING_INDEX_DEPTH_RANGES);
-      set(command, "vertex", VertexBufferBindCount, "command_data.raster_scale", SM50_BINDING_INDEX_RASTER_SCALE);
+      set("fragment", FragmentBufferBindCount, "command_data.depth_ranges", SM50_BINDING_INDEX_DEPTH_RANGES);
+      set("vertex", VertexBufferBindCount, "command_data.raster_scale", SM50_BINDING_INDEX_RASTER_SCALE);
       // only a view instanced pipeline's commands have room for the view (EncodeIndirectRenderCommand)
       uint32_t views = 0;
       source << "if (command_data.view_instance) {\n";
-      set(command, "vertex", views, "command_data.view_instance", SM50_BINDING_INDEX_VIEW_INSTANCE);
-      set(command, "fragment", views, "command_data.view_instance", SM50_BINDING_INDEX_VIEW_INSTANCE);
+      set("vertex", views, "command_data.view_instance", SM50_BINDING_INDEX_VIEW_INSTANCE);
+      set("fragment", views, "command_data.view_instance", SM50_BINDING_INDEX_VIEW_INSTANCE);
       source << "}\n";
       // the pass reserves just the fragment slots its shader reads (FragmentBindings)
-      source << "bind_fragment_inputs(" << command << ", command_data.fragment_inputs, "
+      source << "bind_fragment_inputs(cmd, command_data.fragment_inputs, "
              << SM50_BINDING_INDEX_DEPTH_BOUNDS << ", " << SM50_BINDING_INDEX_DEPTH_BOUNDS_SAMPLES << ", "
              << SM50_BINDING_INDEX_SHADING_RATE << ", " << SM50_BINDING_INDEX_SHADING_RATE_IMAGE << ");\n";
       if (!BindsBuffers())
         source << "}\n";
-    };
-    if (!is_compute)
-      bind("cmd");
-    if (!is_compute)
       source << "}\n";
+    }
 
     auto statistics = [&](bool indexed) {
       const char *arguments = indexed ? "arg.draw_indexed" : "arg.draw";
@@ -547,7 +522,7 @@ public:
         statistics(false);
         most("draw", "vertex_count_per_instance", "start_vertex_location", "start_vertex_location");
         tessellate(
-            "draw", "vertex_count_per_instance", "command_data.index_buffer_view",
+            "draw", "vertex_count_per_instance", "&command_data.view",
             sizeof(D3D12_DRAW_ARGUMENTS) / sizeof(UINT)
         );
         source << "cmd.draw_primitives((primitive_type)command_data.primitive_type, "
@@ -557,68 +532,30 @@ public:
         break;
       }
       case D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED: {
-        if (ib_index == ~0u) {
-          source << "bool ib32bit = command_data.index_buffer_format == 42;\n";
-          source << "device void* ib = command_data.index_buffer;\n";
-          source << "uint ib_bytes = command_data.index_buffer_size;\n";
-        }
         statistics(true);
         most("draw_indexed", "index_count_per_instance", "start_index_location", "base_vertex_location");
-        tessellate(
-            "draw_indexed", "index_count_per_instance",
-            // a command without an index buffer reads its indices from the list's empty view
-            ib_index == ~0u ? "command_data.index_buffer_view" : "(arg.ib.buffer ? &arg.ib : command_data.index_buffer_view)",
-            sizeof(D3D12_DRAW_INDEXED_ARGUMENTS) / sizeof(UINT)
-        );
-        // Metal does not apply the view bounds or D3D's unsigned byte-address wrap (D3D11.3 8.6.1, 8.19.1, 8.19.2): the
-        // indices run from the start to where the address wraps, then on from the view's first
-        auto draw = [&](const char *command, const char *count, const char *indices) {
-          source << "if (" << count << ") " << command << ".draw_indexed_primitives((primitive_type)command_data.primitive_type, "
-                 << count << ", " << indices << ", arg.draw_indexed.instance_count, arg.draw_indexed.base_vertex_location, "
-                    "arg.draw_indexed.start_instance_location);\n";
-        };
-        source << "{\n";
-        source << "uint ib_size = ib32bit ? sizeof(uint) : sizeof(ushort), ib_there = ib_bytes / ib_size;\n";
-        source << "ulong period = (ulong(1) << 32) / ib_size, count = arg.draw_indexed.index_count_per_instance;\n";
-        source << "uint start = uint(arg.draw_indexed.start_index_location % period);\n";
-        source << "uint before = uint(min(ulong(count), period - start)), after = uint(count - before);\n";
-        source << "uint inside = start < ib_there ? min(before, ib_there - start) : 0, wrapped_inside = min(after, ib_there);\n";
-        source << "if (ib32bit) {\n";
-        draw("cmd", "inside", "reinterpret_cast<device uint *>(ib) + start");
-        source << "} else {\n";
-        draw("cmd", "inside", "reinterpret_cast<device ushort *>(ib) + start");
-        source << "}\n";
-        // the rest are extra commands, past the draws in the order the draws claim them (command_data.extras_claimed):
-        // the indices past the view, which draw zeros (command_data.zeros), and where the byte address wraps, the
-        // view's from its start, then zeros again. a draw rarely has any, so the commands run are the draws and as many
-        // extras as there are, not kIndexedCommands for every draw
-        source << "uint rest = command_data.zeros ? min(before - inside, command_data.zero_count) : 0;\n";
-        source << "uint wrapped_rest = command_data.zeros ? min(after - wrapped_inside, command_data.zero_count) : 0;\n";
-        source << "uint extras = command_data.zeros ? uint(rest != 0) + uint(wrapped_inside != 0) + uint(wrapped_rest != 0) : 0;\n";
-        source << "if (extras) {\n";
-        // past the draws run: the command count, which `count` here is not (the draw's index count is)
-        source << "uint at = min(command_data.max_count_buffer ? command_data.max_count_buffer[0] : "
-                  "uint(command_data.max_count), uint(command_data.max_count)) + atomic_fetch_add_explicit(reinterpret_cast<device atomic_uint *>("
-                  "&command_data.extras_claimed), extras, memory_order_relaxed);\n";
-        auto extra = [&](const char *count, auto indices) {
-          source << "if (" << count << ") {\n";
-          source << "render_command extra(command_data.cmd_buf, at++);\n";
-          source << "extra.reset();\n";
-          bind("extra");
-          indices();
-          source << "}\n";
-        };
-        extra("rest", [&] { draw("extra", "rest", "command_data.zeros"); });
-        extra("wrapped_inside", [&] {
-          source << "if (ib32bit) {\n";
-          draw("extra", "wrapped_inside", "reinterpret_cast<device uint *>(ib)");
-          source << "} else {\n";
-          draw("extra", "wrapped_inside", "reinterpret_cast<device ushort *>(ib)");
-          source << "}\n";
-        });
-        extra("wrapped_rest", [&] { draw("extra", "wrapped_rest", "command_data.zeros"); });
-        source << "}\n";
-        source << "}\n";
+        source << "device d3d12_index_buffer_view *view = "
+               << (UpdateIndexBuffer ? "arg.ib.buffer ? &arg.ib : &command_data.view" : "&command_data.view") << ";\n";
+        tessellate("draw_indexed", "index_count_per_instance", "view", sizeof(D3D12_DRAW_INDEXED_ARGUMENTS) / sizeof(UINT));
+        // one command per draw. an index outside the view may still be part of a triangle or strip.
+        source << "{\n"
+                  "auto draw = arg.draw_indexed;\n"
+                  "uint vertices = draw.index_count_per_instance;\n"
+                  "if (!vertices || !draw.instance_count) return;\n"
+                  "bool wide = view->format == " << DXGI_FORMAT_R32_UINT << ";\n"
+                  "uint stride = wide ? sizeof(uint) : sizeof(ushort);\n"
+                  "uint start = draw.start_index_location * stride;\n"
+                  "bool contiguous = start < view->size_in_bytes && vertices <= (view->size_in_bytes - start) / stride;\n";
+        set("vertex", VertexBufferBindCount, "contiguous ? &command_data.native : view",
+            SM50_BINDING_INDEX_INDEX_BUFFER);
+        source << "auto type = (primitive_type)command_data.primitive_type;\n"
+                  "if (!contiguous) cmd.draw_primitives(type, 0, vertices, draw.instance_count, draw.start_instance_location);\n"
+                  "else {\n"
+                  "auto indices = reinterpret_cast<device char *>(view->buffer) + start;\n"
+                  "if (wide) cmd.draw_indexed_primitives(type, vertices, reinterpret_cast<device uint *>(indices), "
+                  "draw.instance_count, draw.base_vertex_location, draw.start_instance_location);\n"
+                  "else cmd.draw_indexed_primitives(type, vertices, reinterpret_cast<device ushort *>(indices), "
+                  "draw.instance_count, draw.base_vertex_location, draw.start_instance_location);\n}\n}\n";
         break;
       }
       case D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH: {
@@ -628,8 +565,8 @@ public:
                   "else {\n"
                   "compute_command cmd(command_data.cmd_buf, i);\n";
         if (UpdateRootArguments) {
-          set("cmd", "kernel", KernelBufferBindCount, "rootsig_qwords", SM50_BINDING_INDEX_ROOT_ARGUMENTS);
-          set("cmd", "kernel", KernelBufferBindCount, "command_data.static_samplers", SM50_BINDING_INDEX_STATIC_SAMPLERS);
+          set("kernel", KernelBufferBindCount, "rootsig_qwords", SM50_BINDING_INDEX_ROOT_ARGUMENTS);
+          set("kernel", KernelBufferBindCount, "command_data.static_samplers", SM50_BINDING_INDEX_STATIC_SAMPLERS);
         }
         source << "cmd.concurrent_dispatch_threadgroups(arg.dispatch, command_data.tgsize);\n";
         source << "}\n";
@@ -672,9 +609,6 @@ public:
         break;
       }
       case D3D12_INDIRECT_ARGUMENT_TYPE_INDEX_BUFFER_VIEW: {
-        source << "bool ib32bit = arg.ib.format == 42;\n";
-        source << "device void* ib = arg.ib.buffer;\n";
-        source << "uint ib_bytes = arg.ib.size_in_bytes;\n";
         break;
       }
       case D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT: {
@@ -720,24 +654,6 @@ public:
     source << "}\n"
               "};\n";
 
-    // an indexed signature's resolver sets the commands to run once all its threads have claimed their extras: the
-    // draws and the extras after them. the last thread to finish reads the claims, and leaves both counts at zero for
-    // the next execution. a device fence orders each thread's claim before its finishing, and the claims before the
-    // last thread's reading of them. the threads past the count write no command, so none races an extra
-    if (indexed)
-      source << "[[kernel]] void resolve_indirect_commands([[thread_position_in_grid]] uint x, "
-                "[[threads_per_grid]] uint threads, device mullion_render_command_data &command_data [[buffer(30)]]) {\n"
-                "resolve_command(x, command_data);\n"
-                "atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);\n"
-                "if (atomic_fetch_add_explicit(reinterpret_cast<device atomic_uint *>(&command_data.extras_done), 1, "
-                "memory_order_relaxed) != threads - 1) return;\n"
-                "atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);\n"
-                "uint claimed = atomic_exchange_explicit(reinterpret_cast<device atomic_uint *>(&command_data.extras_claimed), "
-                "0, memory_order_relaxed);\n"
-                "atomic_store_explicit(reinterpret_cast<device atomic_uint *>(&command_data.extras_done), 0, "
-                "memory_order_relaxed);\n"
-                "uint count = command_data.max_count_buffer ? command_data.max_count_buffer[0] : command_data.max_count;\n"
-                "command_data.execution_range = uint2(0, min(count, uint(command_data.max_count)) + claimed);\n}\n";
     if (indexed) {
       source << "[[kernel]] void count_indirect_strips(device mullion_render_command_data &data [[buffer(30)]],\n"
                 "uint3 group [[threadgroup_position_in_grid]], uint lane [[thread_index_in_threadgroup]],\n"
@@ -753,7 +669,7 @@ public:
       if (ib_index != ~0u)
         source << "auto ib = arg.ib;\n";
       else
-        source << "d3d12_index_buffer_view ib{data.index_buffer, data.index_buffer_size, data.index_buffer_format};\n";
+        source << "auto ib = data.view;\n";
       source << "ulong vertices = arg.draw_indexed.index_count_per_instance;\n"
                 "ulong instances = arg.draw_indexed.instance_count;\n"
                 "uint first = data.statistics_first, step = data.statistics_step;\n"

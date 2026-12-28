@@ -22,7 +22,7 @@
 #include "mullion_stream_output.hpp"
 #include "mullion_shader_cache.hpp"
 #include "tessellation_limits.hpp"
-#include "util_env.hpp"
+#include "mullion_input_layout.hpp"
 #include "com/com_object.hpp"
 #include "com/com_pointer.hpp"
 #include "sha1/sha1_util.hpp"
@@ -229,103 +229,6 @@ VertexShaderVaryings(const D3D12_SHADER_BYTECODE &VS) {
       break;
     }
   return 4 * std::popcount(registers);
-}
-
-// whether the last stage before the rasterizer gives it a position (SV_Position in its output signature); true when the
-// signature cannot be read. one that does not (a shader that only writes UAVs) rasterizes nothing in Direct3D, and
-// Metal refuses its function with rasterization on
-static bool
-OutputsPosition(const D3D12_SHADER_BYTECODE &Stage) {
-  using namespace microsoft;
-  CSignatureParser5 parser;
-  if (!Stage.pShaderBytecode || FAILED(DXBCGetOutputSignature(Stage.pShaderBytecode, &parser)))
-    return true;
-  for (uint32_t stream = 0; stream < parser.NumStreams(); stream++) {
-    const D3D11_SIGNATURE_PARAMETER *parameters;
-    uint32_t count = parser.Signature(stream)->GetParameters(&parameters);
-    for (uint32_t i = 0; i < count; i++)
-      if (parameters[i].SystemValue == D3D10_SB_NAME_POSITION)
-        return true;
-  }
-  return false;
-}
-
-HRESULT
-ExtractMTLInputLayoutElements(
-    MTLD3D12Device *device, const void *pShaderBytecodeWithInputSignature,
-    const D3D12_INPUT_ELEMENT_DESC *pInputElementDescs, uint32_t NumElements, SM50_IA_INPUT_ELEMENT *pInputLayout,
-    uint32_t *pNumElementsOut
-) {
-
-  using namespace microsoft;
-  uint16_t append_offset[32] = {0};
-  uint32_t register_mask = 0;
-
-  CSignatureParser parser;
-  HRESULT hr = DXBCGetInputSignature(pShaderBytecodeWithInputSignature, &parser);
-  if (FAILED(hr)) {
-    return hr;
-  }
-  const D3D11_SIGNATURE_PARAMETER *pParameters;
-  auto num_parameters = parser.GetParameters(&pParameters);
-
-  UINT attribute_count = 0;
-  for (UINT j = 0; j < NumElements; j++) {
-    auto &desc = pInputElementDescs[j];
-
-    MTL_DXGI_FORMAT_DESC metal_format;
-    if (FAILED(MTLQueryDXGIFormat(device->GetMTLDevice(), desc.Format, metal_format))) {
-      ERR("CreateInputLayout: Unsupported vertex format: ", desc.Format);
-      return E_FAIL;
-    }
-
-    if (!metal_format.AttributeFormat) {
-      ERR("CreateInputLayout: Unsupported vertex format: ", desc.Format);
-      return E_INVALIDARG;
-    }
-    if (!metal_format.BytesPerTexel) {
-      ERR("CreateInputLayout: not an ordinary or packed format: ", desc.Format);
-      return E_INVALIDARG;
-    }
-    auto aligned_byte_offset = desc.AlignedByteOffset == D3D11_APPEND_ALIGNED_ELEMENT
-                                   ? align(append_offset[desc.InputSlot], std::min(4u, metal_format.BytesPerTexel))
-                                   : desc.AlignedByteOffset;
-    append_offset[desc.InputSlot] = aligned_byte_offset + metal_format.BytesPerTexel;
-
-    auto pSig = std::find_if(pParameters, pParameters + num_parameters, [&](const D3D11_SIGNATURE_PARAMETER &inputSig) {
-      return desc.SemanticIndex == inputSig.SemanticIndex && strcasecmp(desc.SemanticName, inputSig.SemanticName) == 0;
-    });
-    if (pSig == pParameters + num_parameters)
-      continue; // shader has no such input register, so skip it
-    auto &inputSig = *pSig;
-    auto &attribute = pInputLayout[attribute_count++];
-
-    attribute.format = metal_format.AttributeFormat;
-
-    attribute.slot = desc.InputSlot;
-    attribute.reg = inputSig.Register;
-    attribute.aligned_byte_offset = aligned_byte_offset;
-    // the layout stride is provided in IASetVertexBuffer
-    attribute.step_function = desc.InputSlotClass;
-    attribute.step_rate =
-        desc.InputSlotClass == D3D12_INPUT_CLASSIFICATION_PER_INSTANCE_DATA ? desc.InstanceDataStepRate : 1;
-    register_mask |= (1 << inputSig.Register);
-  }
-  for (UINT i = 0; i < num_parameters; i++) {
-    auto &inputSig = pParameters[i];
-    if (inputSig.SystemValue != D3D10_SB_NAME_UNDEFINED)
-      continue; // ignore SIV & SGV
-    if (!(register_mask & (1 << inputSig.Register))) {
-      WARN(
-          "CreateInputLayout: Vertex shader expects ", inputSig.SemanticName, "_", inputSig.SemanticIndex,
-          " but it's not in input layout element descriptors"
-      );
-      return E_INVALIDARG;
-    }
-  }
-  *pNumElementsOut = attribute_count;
-
-  return S_OK;
 }
 
 void
@@ -765,7 +668,8 @@ protected:
   CreatePipeline(const Info &info, WMT::Reference<WMT::Error> &error,
                  std::function<WMT::Reference<WMT::Function>()> statistics_geometry_shader = {}) {
     auto pipeline = MetalPipeline(info, error);
-    if (!pipeline || replay::expected || (!rtv_mask && !dsv_mask && !pixel_shader && !statistics_geometry_shader))
+    if (!pipeline || replay::expected ||
+        (!rtv_mask && !dsv_mask && !pixel_shader && !statistics_geometry_shader && !topology_inputs_))
       return pipeline;
     std::lock_guard<mullion::mutex> lock(render_targets_mutex_);
     auto &descriptor = pipeline_descriptors_[pipeline.handle];
@@ -789,8 +693,8 @@ protected:
   DepthStates depth_, depth_stencil_, depth_readonly_stencil_;
 
   // what a geometry pipeline's Metal pipelines are made of. a pipeline without a geometry shader keeps it, for the
-  // topologies with adjacency a draw may bring: Metal has none, D3D12_PRIMITIVE_TOPOLOGY_TYPE does not tell them
-  // from the others, and only a mesh stage can leave the adjacent vertices out (D3D11.3 8.15)
+  // topologies with adjacency a draw may bring and the indexed variant that can fetch through a view. only a
+  // mesh stage can leave the adjacent vertices out (D3D11.3 8.15) or skip a strip cut in a shader fetch.
   struct GeometryInputs {
     // bytecode, the geometry shader's null for none (KeepShader)
     std::shared_ptr<const std::string> vs, gs;
@@ -810,8 +714,8 @@ protected:
     uint32_t primitive; // D3D10_SB_PRIMITIVE of the geometry shader's input, or of the topology type
     // without a geometry shader, the mesh stage passes the vertex shader's primitives on to the rasterizer
     bool pass_through;
-    bool positionless; // no stage gives the rasterizer a position (OutputsPosition)
-    bool clip_distance_varyings, cull_distance_varyings;
+    bool positionless; // no stage gives the rasterizer a position
+    SM50_SHADER_GS_PASS_THROUGH_DATA clip;
     bool quad_lines, diamond_lines, depth_bias, barycentrics;
     // conservative rasterization, of the hull of a triangle's pixels where it can, and how the pixel shader
     // interpolates its inputs
@@ -819,6 +723,7 @@ protected:
     uint32_t flat_inputs, noperspective_inputs;
   };
   std::shared_ptr<GeometryInputs> topology_inputs_;
+  WMT::Reference<WMT::Function> indexed_vs_;
   // kept bytecode as Direct3D 12 describes it, none for none
   static D3D12_SHADER_BYTECODE
   Bytecode(const std::shared_ptr<const std::string> &kept) {
@@ -913,8 +818,8 @@ protected:
     pso_gs.input_primitive = primitive;
     pso_gs.pass_through = pass_through && !counting;
     pso_gs.pipeline_statistics = statistics;
-    pso_gs.clip_distance_varyings = in.clip_distance_varyings;
-    pso_gs.cull_distance_varyings = in.cull_distance_varyings && pso_gs.pass_through;
+    pso_gs.clip_distance_varyings = in.clip.ClipDistanceVaryings;
+    pso_gs.cull_distance_varyings = in.clip.CullDistanceVaryings && pso_gs.pass_through;
     pso_gs.quad_lines = in.quad_lines && pass_through && !counting;
     pso_gs.diamond_lines = in.diamond_lines && !counting && (in.gs || pass_through);
     pso_gs.depth_bias = in.depth_bias && !counting && (in.gs || pass_through);
@@ -1179,10 +1084,14 @@ public:
       auto &in = *topology_inputs_;
       SM50Shader shader_vs, no_gs;
       HRESULT hr;
-      bool strip = topology == D3D_PRIMITIVE_TOPOLOGY_LINESTRIP_ADJ || topology == D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP_ADJ;
-      auto primitive = patch ? D3D_PRIMITIVE_1_CONTROL_POINT_PATCH + (topology - D3D_PRIMITIVE_TOPOLOGY_1_CONTROL_POINT_PATCHLIST)
-                       : in.primitive == D3D_PRIMITIVE_LINE ? D3D_PRIMITIVE_LINE_ADJ
-                                                            : D3D_PRIMITIVE_TRIANGLE_ADJ;
+      bool cuts = topology == D3D_PRIMITIVE_TOPOLOGY_LINESTRIP || topology == D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP;
+      bool strip = cuts || topology == D3D_PRIMITIVE_TOPOLOGY_LINESTRIP_ADJ ||
+                   topology == D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP_ADJ;
+      auto primitive = in.primitive;
+      if (patch)
+        primitive = D3D_PRIMITIVE_1_CONTROL_POINT_PATCH + (topology - D3D_PRIMITIVE_TOPOLOGY_1_CONTROL_POINT_PATCHLIST);
+      else if (!cuts)
+        primitive = in.primitive == D3D_PRIMITIVE_LINE ? D3D_PRIMITIVE_LINE_ADJ : D3D_PRIMITIVE_TRIANGLE_ADJ;
       // patches only stream out: nothing rasterizes them without a tessellator
       variant = GeometryVariant(topology_inputs_, shader_vs, no_gs, {}, strip, counting, primitive, !patch, hr);
       device_->RetainShaderParse(Bytecode(in.vs), shader_vs);
@@ -1596,27 +1505,35 @@ public:
 
     Name({&ids.vs, &ids.hs, &ids.ds, &ids.gs, &ids.ps, &ids.ms, &ids.as});
 
+    struct RasterStage {
+      const void *bytecode;
+      const MTL_SHADER_REFLECTION *reflection;
+      uint32_t primitive;
+    };
+    RasterStage raster_stage{pDesc->VS.pShaderBytecode, &ref_vs, uint32_t(pDesc->PrimitiveTopologyType)};
     if (mesh_shader) {
       if (FAILED(hr = InitializeShader(device_, ids.ms, &shader_ms, &ref_ms)) ||
           (AS.pShaderBytecode && FAILED(hr = InitializeShader(device_, ids.as, &shader_as, &ref_as))))
         return hr;
+      raster_stage = {MS.pShaderBytecode, &ref_ms, ref_ms.OutputPrimitive};
       std::copy_n(ref_ms.ThreadgroupSize, 3, mesh_threads);
       if (AS.pShaderBytecode)
         std::copy_n(ref_as.ThreadgroupSize, 3, object_threads);
     } else if (FAILED(hr = InitializeShader(device_, ids.vs, &shader_vs, &ref_vs)))
       return hr;
-    if (tessellation && (FAILED(hr = InitializeShader(device_, ids.hs, &shader_hs, &ref_hs)) ||
-                         FAILED(hr = InitializeShader(device_, ids.ds, &shader_ds, &ref_ds))))
-      return hr;
-    if (pDesc->GS.pShaderBytecode && FAILED(hr = InitializeShader(device_, ids.gs, &shader_gs, &ref_gs)))
-      return hr;
-    // points and lines take no depth bias (D3D11.3 15.10): those of the last stage that makes primitives. the topology
-    // type's point, line and triangle are D3D_PRIMITIVE's
-    uint32_t made = pDesc->GS.pShaderBytecode ? ref_gs.OutputPrimitive
-                    : tessellation             ? ref_hs.OutputPrimitive
-                    : mesh_shader              ? ref_ms.OutputPrimitive
-                                               : uint32_t(pDesc->PrimitiveTopologyType);
-    unbiased = made == D3D_PRIMITIVE_POINT || made == D3D_PRIMITIVE_LINE;
+    if (tessellation) {
+      if (FAILED(hr = InitializeShader(device_, ids.hs, &shader_hs, &ref_hs)) ||
+          FAILED(hr = InitializeShader(device_, ids.ds, &shader_ds, &ref_ds)))
+        return hr;
+      raster_stage = {pDesc->DS.pShaderBytecode, &ref_ds, ref_hs.OutputPrimitive};
+    }
+    if (pDesc->GS.pShaderBytecode) {
+      if (FAILED(hr = InitializeShader(device_, ids.gs, &shader_gs, &ref_gs)))
+        return hr;
+      raster_stage = {pDesc->GS.pShaderBytecode, &ref_gs, ref_gs.OutputPrimitive};
+    }
+    // points and lines take no depth bias (D3D11.3 15.10). topology types match D3D_PRIMITIVE for these.
+    unbiased = raster_stage.primitive == D3D_PRIMITIVE_POINT || raster_stage.primitive == D3D_PRIMITIVE_LINE;
     // a geometry shader of points, lines or triangles takes what the stage before it makes: the primitives of the
     // topology type, with their adjacency or without, or the tessellator's, which have none. Direct3D 12 refuses
     // another input (vkd3d-proton's test_gs_topology_mismatch, which runs on Windows)
@@ -1639,13 +1556,12 @@ public:
         bool(pDesc->GS.pShaderBytecode) ? ref_gs.GeometryShader.Primitive : uint32_t(pDesc->PrimitiveTopologyType);
     gs_instances = bool(pDesc->GS.pShaderBytecode) ? ref_gs.GeometryShader.InstanceCount : 1;
     // the stage before stream output and the rasterizer: the geometry shader, or the domain or vertex shader
-    auto last_stage = pDesc->GS.pShaderBytecode ? pDesc->GS : tessellation ? pDesc->DS : pDesc->VS;
     std::vector<SM50_STREAM_OUTPUT_ELEMENT2> so_elements;
     SM50_SHADER_COMMON_DATA common;
     SM50_SHADER_STREAM_OUTPUT_DATA so_data{};
     if (stream_output) {
       if (FAILED(hr = ExtractStreamOutputElements(
-              last_stage.pShaderBytecode, std::span(pDesc->StreamOutput.pSODeclaration, pDesc->StreamOutput.NumEntries),
+              raster_stage.bytecode, std::span(pDesc->StreamOutput.pSODeclaration, pDesc->StreamOutput.NumEntries),
               std::span(pDesc->StreamOutput.pBufferStrides, pDesc->StreamOutput.NumStrides), so_elements
           )))
         return hr;
@@ -1741,7 +1657,8 @@ public:
     bias_units = pDesc->RasterizerState.DepthBias, bias_clamp = pDesc->RasterizerState.DepthBiasClamp,
     bias_slope = pDesc->RasterizerState.SlopeScaledDepthBias;
     // stages without a position run for what they write and draw nothing
-    const bool positionless = !pDesc->PS.pShaderBytecode && !OutputsPosition(mesh_shader ? MS : last_stage);
+    const auto &last = *raster_stage.reflection;
+    const bool positionless = !pDesc->PS.pShaderBytecode && !last.PositionOutput;
     // a plain vertex function returns void then (RasterizationDisabled). clip distances keep the old path
     const bool unrasterized = plain && positionless && !stream_output && !ref_vs.ClipDistances;
     bool pass_through = plain && !unrasterized && pDesc->PrimitiveTopologyType != D3D12_PRIMITIVE_TOPOLOGY_TYPE_PATCH &&
@@ -1751,7 +1668,6 @@ public:
     // a mesh stage that runs a shader of the pipeline's reads its root arguments; the vertex shader's primitives passed
     // on alone read none (mesh_only below runs the vertex shader there too)
     mesh_reads_root_arguments = mesh_shader || tessellation || pDesc->GS.pShaderBytecode;
-    mesh_instances = bool(pDesc->GS.pShaderBytecode) ? gs_instances : pass_through;
     // as the geometry stage's arguments have them (GeometryArguments): its invocations share mesh threadgroups where
     // the pipeline rasterizes what it emits as it is
     gs_mesh_invocations = bool(pDesc->GS.pShaderBytecode) && !tessellation
@@ -1762,6 +1678,7 @@ public:
                               : 1;
     adjacency = plain && (pDesc->PrimitiveTopologyType == D3D12_PRIMITIVE_TOPOLOGY_TYPE_LINE ||
                           pDesc->PrimitiveTopologyType == D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE);
+    mesh_instances = pDesc->GS.pShaderBytecode ? gs_instances : (pass_through || adjacency);
     patches = plain && stream_output && pDesc->PrimitiveTopologyType == D3D12_PRIMITIVE_TOPOLOGY_TYPE_PATCH;
     bool mesh = tessellation || geometry_shader || mesh_shader;
     // a vertex shader's triangles at one raster sample, which Metal rasterizes at the pixel's center: the mesh stage
@@ -1785,7 +1702,7 @@ public:
                              (forced || (!conservative && !diamond_lines &&
                                          std::max(pDesc->SampleDesc.Count, pDesc->RasterizerState.ForcedSampleCount) > 1 &&
                                          (ref_ps.UAVSlotMask || ref_ps.PixelShader.HasCoverageInput)))
-                         ? (pDesc->GS.pShaderBytecode ? ref_gs : tessellation ? ref_ds : ref_vs).ClipDistances
+                         ? last.ClipDistances
                          : 0;
     // what the stage before the rasterizer takes of it
     SM50_SHADER_GS_PASS_THROUGH_DATA clip_data{};
@@ -1806,27 +1723,25 @@ public:
                (tessellation && (ref_hs.UAVSlotMask || ref_ds.UAVSlotMask)) ||
                (pDesc->GS.pShaderBytecode && ref_gs.UAVSlotMask) || (pDesc->PS.pShaderBytecode && ref_ps.UAVSlotMask);
 
-    SM50_SHADER_IA_INPUT_LAYOUT_DATA data_ia_layout;
-    data_ia_layout.type = SM50_SHADER_IA_INPUT_LAYOUT;
-    data_ia_layout.index_buffer_format = SM50_INDEX_BUFFER_FORMAT_NONE;
+    static_assert(D3D12_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT == D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT);
+    static_assert(D3D12_APPEND_ALIGNED_ELEMENT == D3D11_APPEND_ALIGNED_ELEMENT);
+    static_assert(unsigned(D3D12_INPUT_CLASSIFICATION_PER_INSTANCE_DATA) == D3D11_INPUT_PER_INSTANCE_DATA);
     std::vector<SM50_IA_INPUT_ELEMENT> elements;
-    // a mesh shader has no input assembler
-    data_ia_layout.num_elements = 0;
+    slot_mask = 0;
     if (!mesh_shader) {
-      elements.resize(pDesc->InputLayout.NumElements);
-      hr = ExtractMTLInputLayoutElements(
-          device_, pDesc->VS.pShaderBytecode, pDesc->InputLayout.pInputElementDescs, pDesc->InputLayout.NumElements,
-          elements.data(), &data_ia_layout.num_elements
+      const auto &input = pDesc->InputLayout;
+      hr = ExtractInputLayout(
+          device_->GetMTLDevice(), pDesc->VS.pShaderBytecode,
+          std::span(input.pInputElementDescs, input.NumElements), D3D12_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT,
+          elements, slot_mask
       );
       if (FAILED(hr))
         return hr;
-      elements.resize(data_ia_layout.num_elements);
     }
-    data_ia_layout.elements = elements.data();
-    slot_mask = 0;
-    for (auto &element : elements)
-      slot_mask |= 1u << element.slot;
-    data_ia_layout.slot_mask = slot_mask;
+    SM50_SHADER_IA_INPUT_LAYOUT_DATA data_ia_layout{
+        nullptr, SM50_SHADER_IA_INPUT_LAYOUT, SM50_INDEX_BUFFER_FORMAT_NONE,
+        slot_mask, UINT(elements.size()), elements.data()
+    };
 
     WMT::Reference<WMT::Function> ps_func;
     WMTRenderPipelineInfo info;
@@ -1906,10 +1821,7 @@ public:
       data_ps.coarse_shading = false;
       // D24's depth, which Metal keeps as 32-bit float, is the shader's rounded to 24 bits (D3D11.3 17.11)
       data_ps.unorm24_depth = pDesc->DSVFormat == DXGI_FORMAT_D24_UNORM_S8_UINT && ref_ps.PixelShader.DepthOutput;
-      // the primitive's shading rate, from the stage before the rasterizer: a domain or mesh shader has none
-      data_ps.shading_rate_varying = bool(pDesc->GS.pShaderBytecode)      ? ref_gs.ShadingRateOutput
-                                     : tessellation || mesh_shader ? 0
-                                                                   : ref_vs.ShadingRateOutput;
+      data_ps.shading_rate_varying = last.ShadingRateOutput;
       coarse_shading = !ref_ps.PixelShader.FineShading;
 
       auto outputs = PixelShaderOutputFormats(ref_ps.PixelShader, {color_formats_, pDesc->NumRenderTargets},
@@ -1955,8 +1867,8 @@ public:
       in->stream_output = stream_output;
       in->common = common;
       in->ps = ps_func;
-      in->clip_distance_varyings = clips;
-      in->cull_distance_varyings = culls;
+      in->clip = clip_data;
+      in->clip.next = &in->common;
       in->quad_lines = quad_lines;
       in->diamond_lines = diamond_lines;
       in->depth_bias = biased_triangles;
@@ -2100,7 +2012,7 @@ public:
       }
       if (!vs_func)
         return FAIL(E_INVALIDARG);
-      if (adjacency && !replay::expected)
+      if (!replay::expected)
         topology_inputs_ = geometry_inputs();
       info.vertex_function = vs_func.handle;
       info.fragment_function = ps_func.handle;
@@ -2288,7 +2200,7 @@ public:
 
   Binding
   RenderTargets(
-      Binding Pipeline, uint32_t Mask, uint32_t DSVPlanar, bool Statistics, bool Occluded, bool Coarse,
+      Binding Pipeline, uint32_t Mask, uint32_t DSVPlanar, bool Statistics, bool Occluded, bool Coarse, bool Indexed,
       WMTPixelFormat DSVFormat, const ColorFormats &Colors, HRESULT &recording_error
   ) override {
     // a pass may have targets this pipeline does not write, as one a pipeline of more targets began (the list's
@@ -2316,7 +2228,7 @@ public:
     // a pixel shader's discard of the depth bounds test takes its samples out of an occlusion query only before the
     // depth and stencil tests
     bool late = Occluded && depth_bounds_emulated && pixel_shader;
-    if (!Statistics && !late && !Coarse && Mask == rtv_mask && !other_encoding && !other_dsv &&
+    if (!Indexed && !Statistics && !late && !Coarse && Mask == rtv_mask && !other_encoding && !other_dsv &&
         !unwritten && !unwritten_planes && (dsv_any_format ? !DSVPlanar : DSVPlanar == dsv_mask))
       return Pipeline;
     if (!Pipeline) {
@@ -2343,6 +2255,7 @@ public:
         (uint32_t(Coarse) << (D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT + 4)) |
         (other_encoding << (D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT + 5)) |
         (unwritten_planes << (2 * D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT + 5)) |
+        (uint32_t(Indexed) << (2 * D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT + 7)) |
         (uint64_t(any_format || other_dsv || unwritten_planes ? DSVFormat : WMTPixelFormatInvalid) << 32)
     };
     for (unsigned i = 0; i < std::size(Colors); i++)
@@ -2356,6 +2269,24 @@ public:
     // Graphics Rendering: Render Command Encoder, Creating and Configuring a Render Pipeline Descriptor)
     auto pipeline = std::visit(
         [&](auto info) {
+          if constexpr (std::is_same_v<decltype(info), WMTRenderPipelineInfo>) {
+            if (Indexed) {
+              if (!indexed_vs_) {
+                auto &in = *topology_inputs_;
+                SM50_SHADER_IA_INPUT_LAYOUT_DATA layout{
+                    &in.clip, SM50_SHADER_IA_INPUT_LAYOUT, SM50_INDEX_BUFFER_FORMAT_VIEW, slot_mask,
+                    UINT(in.elements.size()), in.elements.data()
+                };
+                SM50Shader shader;
+                indexed_vs_ = CompileStage(
+                    in.root_signature.ptr(), shader, {Bytecode(in.vs), in.vs_id}, &layout, "vs_indexed"
+                );
+                if (!indexed_vs_)
+                  return WMT::Reference<WMT::RenderPipelineState>{};
+              }
+              info.vertex_function = indexed_vs_;
+            }
+          }
           // a pipeline without a pixel shader may have the depth bounds test's fragment function, which has no variants
           // a pipeline of any depth stencil format was converted without the depth its shader outputs, which a
           // variant with the view's depth keeps

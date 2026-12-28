@@ -1,14 +1,9 @@
-// a Direct3D 9 state block: the device state a game saves and restores around its own drawing, which every title's UI
-// and its effects use. a block carries the states of the kind it was made for -- all device state, the pixel pipeline's,
-// or the vertex pipeline's (Microsoft Learn, "Saving All Device States with a StateBlock", "Saving Pixel State ...",
-// "Saving Vertex State ...") -- with the values they had when the block was made, when Capture re-read them, or when
-// BeginStateBlock/EndStateBlock recorded them. what this build's device holds is what a block carries: the render,
-// texture stage and sampler states it honours, the eight stages' textures, the shaders and their constant tables, the
-// world, view and projection transforms, the eight lights with their enables and the material, the six user clip planes,
-// the FVF or declaration, the stream source, the indices and the viewport. the scissor rectangle is neither saved nor
-// restored, and Apply leaves it alone.
+// a created block selects its keys by type. a recorded block selects them through the setters called between
+// BeginStateBlock and EndStateBlock. in either case Capture refreshes only the selected states.
 #pragma once
 #include "d3d9_common.hpp"
+#include <array>
+#include <variant>
 #include <vector>
 
 namespace mullion::d3d9 {
@@ -53,27 +48,18 @@ struct StateKey {
   }
 };
 
-// the value a state had: a word for a state, a register's four components for a constant, the object a texture, shader,
-// declaration, stream or index buffer is, and the viewport's own structure
-struct StateValue {
-  DWORD value = 0;
-  float floats[4] = {};
-  int ints[4] = {};
-  WINBOOL flags[4] = {};
-  ComPtr<IUnknown> object;
-  D3DVIEWPORT9 viewport{};
-  RECT scissor{};
-  D3DMATRIX matrix{};
-  D3DLIGHT9 light{};
-  D3DMATERIAL9 material{};
-  WINBOOL enabled = FALSE;
-  UINT offset = 0;
-  UINT stride = 0;
-  // a constant range's data, which is longer than four components when several registers were set at once
-  std::vector<float> float_range;
-  std::vector<int> int_range;
-  std::vector<WINBOOL> flag_range;
+struct CapturedStream {
+  ComPtr<IDirect3DVertexBuffer9> buffer;
+  UINT offset;
+  UINT stride;
 };
+
+// boolean shader constants are WINBOOLs (int), one per register instead of four.
+using StateValue = std::variant<
+    DWORD, UINT, WINBOOL, std::array<float, 4>, std::vector<float>, std::vector<int>,
+    D3DMATRIX, D3DLIGHT9, D3DMATERIAL9, D3DVIEWPORT9, RECT, CapturedStream,
+    ComPtr<IDirect3DBaseTexture9>, ComPtr<IDirect3DVertexShader9>, ComPtr<IDirect3DPixelShader9>,
+    ComPtr<IDirect3DVertexDeclaration9>, ComPtr<IDirect3DIndexBuffer9>>;
 
 class MTLD3D9StateBlock final : private Object9, public IDirect3DStateBlock9 {
 public:

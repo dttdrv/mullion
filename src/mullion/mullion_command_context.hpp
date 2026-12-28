@@ -23,46 +23,210 @@
 #include <cstring>
 #include "mullion_buffer.hpp"
 #include "mullion_command_constants.hpp"
+#include "mullion_pass.hpp"
 #include "mullion_texture.hpp"
 #include "log/log.hpp"
 
 namespace mullion {
 
-template <typename Context> struct SimpleCommandContext {
+template <typename Context> struct PassRecorder {
   Context &ctx;
 
   WMT::Reference<WMT::ComputePipelineState> getComputePipeline(std::string name);
   void startComputePass();
   void endPass();
   void startBlitPass();
-  void setComputeBuffer(uint32_t index, WMT::Buffer buffer, uint64_t offset,
-                        WMTComputeCommandType type = WMTComputeCommandSetBuffer);
-  void setComputePSO(WMT::ComputePipelineState pso, WMTSize tgsize);
-  void dispatch(WMTSize size);
-  void setComputeTexture(uint32_t index, const Rc<Texture> &texture, uint64_t viewId, int flags);
-  // binds the window of the view that holds texel `first`, which becomes that texel's index in it
-  void setComputeTexelBuffer(uint32_t index, const Rc<Buffer> &buffer, uint64_t viewId, int flags, uint64_t &first);
-  void setComputeBuffer(uint32_t index, const Rc<Buffer> &buffer, uint64_t offset, uint32_t length, int flags);
-  void *setComputeBytes(uint32_t index, uint32_t length);
-
   void startRenderPass();
-  /**
-  All attachements (including depth-stencil) must have the same array length and sample count
-  There must be no 'holes' (if index 2 is set, 0 and 1 must be also set)
-  */
-  void setColorAttachment(uint32_t index, const Rc<Texture> &texture, uint64_t viewId, uint32_t depth_plane);
-  void setDepthStencilAttachment(const Rc<Texture> &texture, uint64_t viewId, uint32_t dsv_flag);
-  void setRenderPSO(WMT::RenderPipelineState pso);
-  void setViewport(WMTViewport viewport);
-  void setDepthStencilState(WMT::DepthStencilState dsso);
-  void setScissorRect(WMTScissorRect rect);
-  void setStencilReference(uint8_t stencil_ref);
-  void setFragmentTexture(uint32_t index, const Rc<Texture> &texture, uint64_t viewId);
-  void *setFragmentBytes(uint32_t index, uint32_t length);
-  void draw(
+
+  void
+  setComputeBuffer(
+      uint32_t index, WMT::Buffer buffer, uint64_t offset, WMTComputeCommandType type = WMTComputeCommandSetBuffer
+  ) {
+    if constexpr (Context::command_model == CommandModel::Implicit)
+      ctx.encoder_current->fence_wait.set(ctx.encoder_last->id);
+    auto &cmd = RecordCommand<wmtcmd_compute_setbuffer>(ctx, type);
+    cmd.buffer = buffer;
+    cmd.offset = offset;
+    cmd.index = index;
+  }
+
+  void
+  setComputePSO(WMT::ComputePipelineState pso, WMTSize tgsize) {
+    auto &setpso = RecordCommand<wmtcmd_compute_setpso>(ctx, WMTComputeCommandSetPSO);
+    setpso.pso = pso;
+    setpso.threadgroup_size = tgsize;
+  }
+
+  void
+  dispatch(WMTSize size) {
+    auto &dispatch = RecordCommand<wmtcmd_compute_dispatch>(ctx, WMTComputeCommandDispatchThreads);
+    dispatch.size = size;
+  }
+
+  void
+  setComputeTexture(uint32_t index, const Rc<Texture> &texture, uint64_t viewId, int flags) {
+    auto &view = textureView<PipelineStage::Compute>(texture, viewId, flags);
+    auto &settex = RecordCommand<wmtcmd_compute_settexture>(ctx, WMTComputeCommandSetTexture);
+    settex.texture = view.texture;
+    settex.index = index;
+  }
+
+  // binds the window of the view that holds texel `first`, which becomes that texel's index in it
+  void
+  setComputeTexelBuffer(uint32_t index, const Rc<Buffer> &buffer, uint64_t viewId, int flags, uint64_t &first) {
+    auto [view, texel] = [&] {
+      if constexpr (Context::command_model == CommandModel::Implicit)
+        return ctx.accessView(buffer, viewId, flags, first);
+      else
+        return buffer->view_(viewId, buffer->current(), first);
+    }();
+    first = texel;
+    auto &settexbuf = RecordCommand<wmtcmd_compute_settexture>(ctx, WMTComputeCommandSetTexture);
+    settexbuf.texture = view.texture;
+    settexbuf.index = index;
+  }
+
+  void
+  setComputeBuffer(uint32_t index, const Rc<Buffer> &buffer, uint64_t offset, uint32_t length, int flags) {
+    auto allocation = [&] {
+      if constexpr (Context::command_model == CommandModel::Implicit)
+        return ctx.access(buffer, offset, length, flags).first;
+      else
+        return buffer->current();
+    }();
+    auto &setbuf = RecordCommand<wmtcmd_compute_setbuffer>(ctx, WMTComputeCommandSetBuffer);
+    setbuf.buffer = allocation->buffer();
+    setbuf.index = index;
+    setbuf.offset = 0; // the shader applies the offset. the byte range only tracks hazards.
+  }
+
+  void *
+  setComputeBytes(uint32_t index, uint32_t length) {
+    auto &setmeta = RecordCommand<wmtcmd_compute_setbytes>(ctx, WMTComputeCommandSetBytes);
+    void *temp = ctx.AllocateCPUHeap(length, 16);
+    setmeta.bytes.set(temp);
+    setmeta.length = length;
+    setmeta.index = index;
+    return temp;
+  }
+
+  // attachments have one array length and sample count. color slots are contiguous.
+  void
+  setColorAttachment(uint32_t index, const Rc<Texture> &texture, uint64_t viewId, uint32_t depth_plane) {
+    auto encoder = static_cast<RenderEncoderData *>(ctx.encoder_current);
+
+    encoder->colors[index].attachment =
+        textureView<PipelineStage::Pixel>(texture, viewId, ResourceAccess::Write | ResourceAccess::Attachment);
+    encoder->colors[index].depth_plane = depth_plane;
+    encoder->colors[index].load_action = WMTLoadActionLoad;
+    encoder->colors[index].store_action = WMTStoreActionStore;
+    encoder->render_target_count = std::max<uint32_t>(encoder->render_target_count, index + 1);
+    encoder->render_target_width = std::min<uint32_t>(encoder->render_target_width, texture->width(viewId));
+    encoder->render_target_height = std::min<uint32_t>(encoder->render_target_height, texture->height(viewId));
+    encoder->render_target_array_length = texture->textureType() == WMTTextureType3D
+                                              ? (texture->depth(viewId) - depth_plane)
+                                              : texture->arrayLength(viewId);
+    encoder->default_raster_sample_count = texture->sampleCount();
+  }
+
+  void
+  setDepthStencilAttachment(const Rc<Texture> &texture, uint64_t viewId, uint32_t dsv_flag) {
+    auto encoder = static_cast<RenderEncoderData *>(ctx.encoder_current);
+    if (dsv_flag & 1) {
+      encoder->depth.attachment =
+          textureView<PipelineStage::Pixel>(texture, viewId, ResourceAccess::Write | ResourceAccess::Attachment);
+      encoder->depth.load_action = WMTLoadActionLoad;
+      encoder->depth.store_action = WMTStoreActionStore;
+    }
+    if (dsv_flag & 2) {
+      encoder->stencil.attachment =
+          textureView<PipelineStage::Pixel>(texture, viewId, ResourceAccess::Write | ResourceAccess::Attachment);
+      encoder->stencil.load_action = WMTLoadActionLoad;
+      encoder->stencil.store_action = WMTStoreActionStore;
+    }
+    encoder->dsv_planar_flags = dsv_flag;
+    encoder->render_target_width = std::min<uint32_t>(encoder->render_target_width, texture->width(viewId));
+    encoder->render_target_height = std::min<uint32_t>(encoder->render_target_height, texture->height(viewId));
+    encoder->render_target_array_length = texture->arrayLength(viewId);
+    encoder->default_raster_sample_count = texture->sampleCount();
+  }
+
+  void
+  setRenderPSO(WMT::RenderPipelineState pso) {
+    auto &cmd = RecordCommand<wmtcmd_render_setpso>(ctx, WMTRenderCommandSetPSO);
+    cmd.pso = pso;
+  }
+
+  void
+  setViewport(WMTViewport viewport) {
+    auto &cmd = RecordCommand<wmtcmd_render_setviewport>(ctx, WMTRenderCommandSetViewport);
+    cmd.viewport = viewport;
+  }
+
+  void
+  setDepthStencilState(WMT::DepthStencilState dsso) {
+    auto &cmd = RecordCommand<wmtcmd_render_setdepthstencilstate>(ctx, WMTRenderCommandSetDepthStencilState);
+    cmd.depth_stencil_state = dsso;
+  }
+
+  void
+  setScissorRect(WMTScissorRect rect) {
+    if constexpr (Context::command_model == CommandModel::Explicit) {
+      auto encoder = static_cast<RenderEncoderData *>(ctx.encoder_current);
+      rect.x = std::min<uint64_t>(rect.x, encoder->render_target_width);
+      rect.y = std::min<uint64_t>(rect.y, encoder->render_target_height);
+      rect.width = std::min<uint64_t>(rect.width, encoder->render_target_width - rect.x);
+      rect.height = std::min<uint64_t>(rect.height, encoder->render_target_height - rect.y);
+    }
+    auto &cmd = RecordCommand<wmtcmd_render_setscissorrect>(ctx, WMTRenderCommandSetScissorRect);
+    cmd.scissor_rect = rect;
+  }
+
+  void
+  setStencilReference(uint8_t stencil_ref) {
+    auto &cmd = RecordCommand<wmtcmd_render_setstencilref>(ctx, WMTRenderCommandSetStencilRef);
+    cmd.stencil_ref = cmd.back_stencil_ref = stencil_ref;
+  }
+
+  void
+  setFragmentTexture(uint32_t index, const Rc<Texture> &texture, uint64_t viewId) {
+    auto &settex = RecordCommand<wmtcmd_render_settexture>(ctx, WMTRenderCommandSetFragmentTexture);
+    settex.texture = textureView<PipelineStage::Pixel>(texture, viewId, ResourceAccess::Read).texture;
+    settex.index = index;
+  }
+
+  void *
+  setFragmentBytes(uint32_t index, uint32_t length) {
+    auto &setmeta = RecordCommand<wmtcmd_render_setbytes>(ctx, WMTRenderCommandSetFragmentBytes);
+    void *temp = ctx.AllocateCPUHeap(length, 16);
+    setmeta.bytes.set(temp);
+    setmeta.length = length;
+    setmeta.index = index;
+    return temp;
+  }
+
+  void
+  draw(
       WMTPrimitiveType primitive, uint32_t vertex_start, uint32_t vertex_count, int32_t base_instance,
       uint32_t instance_count
-  );
+  ) {
+    auto &draw = RecordCommand<wmtcmd_render_draw>(ctx, WMTRenderCommandDraw);
+    draw.primitive_type = primitive;
+    draw.vertex_start = vertex_start;
+    draw.vertex_count = vertex_count;
+    draw.base_instance = base_instance;
+    draw.instance_count = instance_count;
+  }
+
+private:
+  template <PipelineStage stage>
+  TextureView &
+  textureView(const Rc<Texture> &texture, uint64_t viewId, int flags) {
+    if constexpr (Context::command_model == CommandModel::Implicit)
+      return ctx.template access<stage>(texture, viewId, flags);
+    else
+      return texture->view(viewId);
+  }
 };
 
 template <typename Context, WMTComputeCommandType Staging = WMTComputeCommandSetBuffer> class RGB32Copy {
@@ -91,7 +255,7 @@ public:
   }
 
 private:
-  SimpleCommandContext<Context> ctx_;
+  PassRecorder<Context> ctx_;
   WMT::Reference<WMT::ComputePipelineState> pipelines_[2];
 };
 

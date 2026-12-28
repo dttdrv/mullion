@@ -6,7 +6,7 @@
 #ifndef __AIRCONV_H
 #define __AIRCONV_H
 
-#define AIRCONV_VERSION 232
+#define AIRCONV_VERSION 242
 
 #ifdef __cplusplus
 #include <string>
@@ -227,6 +227,8 @@ struct MTL_SHADER_REFLECTION {
   };
   uint16_t ConstantBufferSlotMask;
   uint16_t SamplerSlotMask;
+  /* any stream in this stage's output signature declares SV_Position */
+  uint32_t PositionOutput;
   uint64_t UAVSlotMask;
   uint64_t SRVSlotMaskHi;
   uint64_t SRVSlotMaskLo;
@@ -810,7 +812,8 @@ enum SM50_INDEX_BUFFER_FORMAT {
   SM50_INDEX_BUFFER_FORMAT_UINT32 = 2,
   /* the index buffer binding holds the draw's D3D12_INDEX_BUFFER_VIEW, whose format (DXGI_FORMAT_R16_UINT, R32_UINT,
      or UNKNOWN for a draw without indices) is read per draw, as are D3D12_DRAW_ARGUMENTS or
-     D3D12_DRAW_INDEXED_ARGUMENTS to match */
+     D3D12_DRAW_INDEXED_ARGUMENTS to match. a vertex stage always gets D3D12_DRAW_INDEXED_ARGUMENTS;
+     UNKNOWN means Metal fetched the index. */
   SM50_INDEX_BUFFER_FORMAT_VIEW = 3,
 };
 
@@ -820,7 +823,7 @@ struct SM50_SHADER_IA_INPUT_LAYOUT_DATA {
   enum SM50_INDEX_BUFFER_FORMAT index_buffer_format;
   uint32_t slot_mask;
   uint32_t num_elements;
-  struct SM50_IA_INPUT_ELEMENT *elements;
+  const struct SM50_IA_INPUT_ELEMENT *elements;
 };
 
 struct SM50_SHADER_GS_PASS_THROUGH_DATA {

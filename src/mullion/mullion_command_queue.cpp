@@ -104,9 +104,16 @@ CommandQueue::ProfilePass(EncoderData *pass, diag::ProfileBuffer *&profiled) {
     target("exposure", 0, data->exposure, 0, 0);
   }
   const uint32_t count = pass->type == EncoderType::Render ? WMTRenderTimestampSamples : WMTTimestampSamplesPerStage;
-  if (buffer.samples.empty() || count > timestamp_samples.limit - buffer.samples.back().used)
-    buffer.samples.push_back({timestamp_samples.Take(device, false)});
-  auto &samples = buffer.samples.back();
+  // a fresh page only helps if the pass fits an empty one. a failed take leaves an empty
+  // page for the rest of this submission, even when the first capacity probe failed.
+  if (buffer.samples.empty() ||
+      (count <= timestamp_samples.limit && count > timestamp_samples.limit - buffer.samples.back().used))
+    buffer.samples.push_back({timestamp_samples.Take(device, false, usesMetal4())});
+  // a failed rollover for a render pass can leave room for a shorter pass on the preceding page
+  auto page = buffer.samples.size() - 1;
+  if (page && !buffer.samples.back().buffer)
+    --page;
+  auto &samples = buffer.samples[page];
   uint32_t first = ~0u;
   WMTSampleBufferAttachmentInfo attachment{};
   if (samples.buffer && count <= timestamp_samples.limit - samples.used) {
@@ -115,17 +122,14 @@ CommandQueue::ProfilePass(EncoderData *pass, diag::ProfileBuffer *&profiled) {
     attachment = {samples.buffer, first, first + count - 1};
   }
   buffer.passes.push_back(
-      {seq, diag::Now(), kind, std::move(runs), std::move(targets), uint32_t(buffer.samples.size() - 1), first, count,
+      {seq, diag::Now(), kind, std::move(runs), std::move(targets), uint32_t(page), first, count,
        pass->event_path ? pass->event_path : ""});
   profiled = &buffer;
   return attachment;
 }
 
 CommandQueue::CommandQueue(WMT::Device device) :
-    encodeThread([this]() { this->EncodingThread(); }),
-    finishThread([this]() { this->WaitForFinishThread(); }),
     device(device),
-    commandQueue(device.newCommandQueue(kCommandChunkCount)),
     shared_event_listener(SharedEventListener_create()),
     event_listener_thread([this]() { SharedEventListener_start(this->shared_event_listener); }),
     staging_allocator(device),
@@ -142,6 +146,47 @@ CommandQueue::CommandQueue(WMT::Device device) :
     chunk.reset();
   };
   event = device.newSharedEvent();
+  auto frequency = env::getEnvVar("MULLION_D3D11_METAL4") == "1" && device.supportsFamily(WMTGPUFamilyMetal4)
+                       ? MTLDevice_queryTimestampFrequency(device)
+                       : 0;
+  if (frequency) {
+    auto &backend = backend_.emplace<Metal4>();
+    backend.fence = device.newFence();
+    backend.frequency = frequency;
+    // the two texture slots are for the presenter's own passes
+    backend.Create(device, backend.fence, event, {kCustomBufferArgumentIndex0 + 1, 2, 0, WMTMetal4SeparateRaster});
+  } else {
+    std::get<Metal3>(backend_).Create(device, kCommandChunkCount);
+  }
+  std::visit(
+      [this](auto &backend) {
+        encodeThread = mullion::thread([this, &backend] { EncodingThread(backend); });
+        finishThread = mullion::thread([this, &backend] { WaitForFinishThread(backend); });
+      },
+      backend_
+  );
+}
+
+WMT::Metal4CommandBuffer
+CommandQueue::SplitMetal4(uint64_t seq) {
+  auto &backend = std::get<Metal4>(backend_);
+  auto &attached = backend.buffers[seq % kCommandChunkCount];
+  if (profile_) {
+    auto &buffer = profile_->buffers[seq % kCommandChunkCount];
+    if (buffer.earlier.empty())
+      device.sampleTimestamps(buffer.cpu_begin, buffer.gpu_begin);
+    buffer.earlier.push_back({diag::Now(), attached});
+  }
+  backend.SetDeviceResidency(argument_encoding_ctx.uses_residency_set ? heartbeat::Settle(false) : WMT::ResidencySet{});
+  // a rejected segment has no completion feedback, and only the last buffer reaches the finish thread
+  auto segment = MTL4CommandBuffer_commitSegment(attached);
+  if (!segment.committed) {
+    if (device_failed)
+      device_failed();
+    ERR("Device error in chunk ", seq, ": ", attached.error().description().getUTF8String());
+  }
+  attached = WMT::Reference<WMT::Metal4CommandBuffer>(segment.next);
+  return attached;
 }
 
 CommandQueue::~CommandQueue() {
@@ -180,6 +225,7 @@ CommandQueue::Shutdown() {
     auto &chunk = chunks[i];
     chunk.reset();
   };
+  std::visit([](auto &backend) { backend.buffers = {}; }, backend_);
   event_listener_thread.join();
   TRACE("Destructed command queue");
 }
@@ -188,7 +234,7 @@ void
 CommandQueue::CommitCurrentChunk() {
   auto began = profile_ ? diag::Now() : 0;
   auto chunk_id = CurrentSeqId();
-  auto &chunk = chunks[chunk_id % kCommandChunkCount];
+  auto &chunk = chunks[chunk_id];
   chunk.chunk_id = chunk_id;
   chunk.chunk_event_id = GetNextEventSeqId();
   chunk.frame_ = frame_count;
@@ -201,96 +247,91 @@ CommandQueue::CommitCurrentChunk() {
   ready_for_encode.advance();
 
   // the next recording reuses the slot one ring behind it, after the completion thread has reset it.
-  auto completed = retired_.signaledValue();
+  auto completed = chunks.retired.signaledValue();
   if (chunk_id - completed >= kCommandChunkCount) {
 #ifdef MULLION_DEBUG
     auto start = clock::now();
 #endif
-    retired_.wait(chunk_id + 1 - kCommandChunkCount);
+    chunks.waitForSlot(chunk_id + 1);
 #ifdef MULLION_DEBUG
     recording.commit_interval += clock::now() - start;
 #endif
-    completed = retired_.signaledValue();
+    completed = chunks.retired.signaledValue();
   }
   cpu_command_allocator.free_blocks(completed);
   if (profile_)
     diag::Write(diag::Line("span", "execute", chunk_id, GetCurrentThreadId(), began, diag::Now() - began));
 }
 
+template <typename Backend>
 void
-CommandQueue::CommitChunkInternal(CommandChunk &chunk, uint64_t seq) {
-
-  auto pool = WMT::MakeAutoreleasePool();
-
-  capture_state.frame(device, chunk.frame_);
-
-  auto cmdbuf = commandQueue.commandBuffer();
-  chunk.attached_cmdbuf = cmdbuf;
-  if (chunk.resource_initializer_event_id) {
-    cmdbuf.encodeWaitForEvent(initializer.event(), chunk.resource_initializer_event_id);
-  }
-  // the set wires every allocation. past the budget the encoders name what they use, and macOS can page out the rest
-  const bool resident = device.currentAllocatedSize() <= memory::Budget(device);
-  argument_encoding_ctx.uses_residency_set = resident;
-  auto began = profile_ ? diag::Now() : 0;
-  chunk.encode(chunk.attached_cmdbuf, this->argument_encoding_ctx, encoding_cancelled_);
-  if (encoding_cancelled_ || stopped.load(std::memory_order_acquire))
-    return;
-  if (profile_)
-    diag::Write(diag::Line("span", "encode", seq, GetCurrentThreadId(), began, diag::Now() - began));
-  if (profile_) {
-    auto &buffer = profile_->buffers[seq % kCommandChunkCount];
-    device.sampleTimestamps(buffer.cpu_begin, buffer.gpu_begin);
-    buffer.committed = diag::Now();
-  }
-  FLIGHT_HEAVY(Gpu, "context queue %p: chunk %llu of frame %llu commits as %#llx", this, seq, chunk.frame_, cmdbuf.handle);
-  if (resident)
-    if (auto set = heartbeat::Settle(false))
-      cmdbuf.useResidencySet(set);
-  committing_event_.store(chunk.chunk_event_id, std::memory_order_relaxed);
-  cmdbuf.commit();
-  heartbeat::Submitted();
-
-  ready_for_commit.advance();
-}
-
-uint32_t
-CommandQueue::EncodingThread() {
+CommandQueue::EncodingThread(Backend &backend) {
   env::setThreadName("mullion-encode-thread");
   SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
   qos::Render();
-  uint64_t internal_seq = 1;
-  while (!stopped.load()) {
-    ready_for_encode.wait(internal_seq + 1);
-    if (stopped.load() || (draining_.load(std::memory_order_acquire) && internal_seq > drain_last_seq_))
+  for (uint64_t seq = 1; !stopped.load(); ++seq) {
+    ready_for_encode.wait(seq + 1);
+    if (stopped.load() || (draining_.load(std::memory_order_acquire) && seq > drain_last_seq_))
       break;
-    // perform...
-    auto &chunk = chunks[internal_seq % kCommandChunkCount];
-    CommitChunkInternal(chunk, internal_seq);
-    if (encoding_cancelled_)
+    auto pool = WMT::MakeAutoreleasePool();
+    auto &chunk = chunks[seq];
+    capture_state.frame(device, chunk.frame_);
+    auto &cmdbuf = backend.buffers[seq % kCommandChunkCount];
+    if constexpr (std::same_as<Backend, Metal4>)
+      if (chunk.resource_initializer_event_id)
+        backend.queue.waitForEvent(initializer.event(), chunk.resource_initializer_event_id);
+    cmdbuf = backend.Begin(chunk.chunk_event_id);
+    if constexpr (std::same_as<Backend, Metal3>)
+      if (chunk.resource_initializer_event_id)
+        cmdbuf.encodeWaitForEvent(initializer.event(), chunk.resource_initializer_event_id);
+    // past the budget, encoders name what they use so macOS can page out the rest
+    const bool resident = device.currentAllocatedSize() <= memory::Budget(device);
+    argument_encoding_ctx.uses_residency_set = resident;
+    auto began = profile_ ? diag::Now() : 0;
+    chunk.encode(cmdbuf, argument_encoding_ctx, encoding_cancelled_);
+    if (encoding_cancelled_ || stopped.load(std::memory_order_acquire))
       break;
-    internal_seq++;
+    if (profile_) {
+      diag::Write(diag::Line("span", "encode", seq, GetCurrentThreadId(), began, diag::Now() - began));
+      auto &buffer = profile_->buffers[seq % kCommandChunkCount];
+      if (buffer.earlier.empty())
+        device.sampleTimestamps(buffer.cpu_begin, buffer.gpu_begin);
+      buffer.committed = diag::Now();
+    }
+    backend.SetDeviceResidency(resident ? heartbeat::Settle(false) : WMT::ResidencySet{});
+    committing_event_.store(chunk.chunk_event_id, std::memory_order_relaxed);
+    FLIGHT_HEAVY(
+        Gpu, "context queue %p: chunk %llu of frame %llu commits as %#llx", this, seq, chunk.frame_, cmdbuf.handle
+    );
+    if constexpr (std::same_as<Backend, Metal4>)
+      MTL4CommandBuffer_commitAndSignal(cmdbuf);
+    else
+      MTLCommandBuffer_commitAndSignal(cmdbuf, event, chunk.chunk_event_id);
+    heartbeat::Submitted();
+    ready_for_commit.advance();
   }
   TRACE("encoder thread gracefully terminates");
-  return 0;
 }
 
-uint32_t
-CommandQueue::WaitForFinishThread() {
+template <typename Backend>
+void
+CommandQueue::WaitForFinishThread(Backend &backend) {
   env::setThreadName("mullion-finish-thread");
   SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
   qos::Render();
-  uint64_t internal_seq = 1;
-  while (!stopped.load()) {
+  uint64_t errors = 0;
+  for (uint64_t internal_seq = 1; !stopped.load(); ++internal_seq) {
     ready_for_commit.wait(internal_seq + 1);
     if (stopped.load())
       break;
-    auto &chunk = chunks[internal_seq % kCommandChunkCount];
+    auto &chunk = chunks[internal_seq];
     // the chunk's work is done once its event says so, some 10 us before Metal calls the buffer completed, which only
     // the GPU times and the counter samples need
-    auto cmdbuf = std::move(chunk.attached_cmdbuf);
+    auto cmdbuf = std::move(backend.buffers[internal_seq % kCommandChunkCount]);
     if (profile_ || chunk.readback.timestamp)
       cmdbuf.waitUntilCompleted();
+    else if constexpr (std::same_as<Backend, Metal4>)
+      cmdbuf.waitForGPU();
     else
       cmdbuf.waitUntilSignaled(event, chunk.chunk_event_id);
     auto completed = profile_ ? diag::Now() : 0;
@@ -305,15 +346,19 @@ CommandQueue::WaitForFinishThread() {
         if (!dumped.test_and_set(std::memory_order_relaxed))
           WMTFlightDump("a command buffer error");
       }
-      if (auto logs = cmdbuf.logs()) {
-        for (auto &log : logs.elements()) {
-          ERR("Frame ", frame, ": ", log.description().getUTF8String());
+      if constexpr (std::same_as<Backend, Metal3>) {
+        if (auto logs = cmdbuf.logs()) {
+          for (auto &log : logs.elements())
+            ERR("Frame ", frame, ": ", log.description().getUTF8String());
         }
       }
     };
     const auto status = cmdbuf.status();
     if (status > WMTCommandBufferStatusScheduled)
       settle(status);
+
+    if (chunk.readback.timestamp)
+      chunk.readback.timestamp->completed = status != WMTCommandBufferStatusError;
 
     if (profile_) {
       auto &buffer = profile_->buffers[internal_seq % kCommandChunkCount];
@@ -322,18 +367,27 @@ CommandQueue::WaitForFinishThread() {
       std::vector<std::vector<uint64_t>> clocks;
       for (auto &samples : buffer.samples) {
         auto &clock = clocks.emplace_back(samples.used, ~uint64_t(0));
-        if (samples.buffer)
+        if (samples.used)
           samples.buffer.resolveCounterRange(0, samples.used, clock.data(), clock.size() * sizeof(uint64_t));
       }
       auto lines = diag::Line("cmdbuf", profile_->id, internal_seq, buffer.committed, completed,
                               cmdbuf.gpuStartTime(), cmdbuf.gpuEndTime(),
                               buffer.submitted, buffer.passes.size(), buffer.presents, buffer.timestamps);
-      lines += diag::Line("calibration", profile_->id, internal_seq, buffer.cpu_begin, buffer.gpu_begin, cpu_end, gpu_end);
+      for (auto &[committed, commands] : buffer.earlier) {
+        lines += diag::Line(
+            "segment", profile_->id, internal_seq, committed, commands.gpuStartTime(), commands.gpuEndTime()
+        );
+      }
+      lines += diag::Line(
+          "calibration", profile_->id, internal_seq, buffer.cpu_begin, buffer.gpu_begin, cpu_end, gpu_end
+      );
       for (auto &pass : buffer.passes) {
         auto line = diag::Line("pass", profile_->id, internal_seq, pass.id, pass.kind, pass.encoding, pass.runs);
         line.pop_back();
-        for (uint32_t i = 0; i < pass.count; i++)
-          line += str::format('\t', pass.first == ~0u ? ~uint64_t(0) : clocks[pass.buffer][pass.first + i]);
+        for (uint32_t i = 0; i < pass.count; i++) {
+          auto time = pass.first == ~0u ? UINT64_MAX : clocks[pass.buffer][pass.first + i];
+          line += str::format('\t', diag::TimestampSamples::Nanoseconds(time, backend.frequency));
+        }
         lines += line + '\n' + pass.targets;
         if (!pass.event.empty())
           lines += diag::Line("event", profile_->id, internal_seq, pass.id, pass.event);
@@ -365,7 +419,7 @@ CommandQueue::WaitForFinishThread() {
     cpu_coherent.signal(internal_seq);
 
     chunk.reset();
-    retired_.signal(internal_seq);
+    chunks.retired.advance();
 
     staging_allocator.free_blocks(internal_seq);
     copy_temp_allocator.free_blocks(internal_seq);
@@ -375,19 +429,24 @@ CommandQueue::WaitForFinishThread() {
       cmdbuf.waitUntilCompleted();
       settle(cmdbuf.status());
     }
-
-    internal_seq++;
+    if constexpr (std::same_as<Backend, Metal4>) {
+      auto reported = backend.queue.feedbackCounts().errors;
+      if (reported > std::exchange(errors, reported) && cmdbuf.status() != WMTCommandBufferStatusError) {
+        if (device_failed)
+          device_failed();
+        ERR("Device error before chunk ", internal_seq, ", reported late");
+      }
+    }
   }
   TRACE("finishing thread gracefully terminates");
-  return 0;
 }
 
 void CommandQueue::Retain(uint64_t seq, Allocation* allocation) {
-  auto &chunk = chunks[seq % kCommandChunkCount];
+  auto &chunk = chunks[seq];
   auto &tracker = chunk.ref_tracker;
   constexpr size_t block_size = decltype(reftracker_storage_allocator)::block_size;
   while (unlikely(!tracker.track(allocation))) {
-    auto [temp_buffer, _] = reftracker_storage_allocator.allocate(seq, retired_.signaledValue(), block_size, 1);
+    auto [temp_buffer, _] = reftracker_storage_allocator.allocate(seq, chunks.retired.signaledValue(), block_size, 1);
     tracker.addStorage(temp_buffer.get(), block_size);
   }
 };
