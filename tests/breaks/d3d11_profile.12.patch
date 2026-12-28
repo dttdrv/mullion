@@ -1,7 +1,7 @@
 # erase command buffer GPU clocks
 --- a/src/mullion/mullion_command_queue.cpp
 +++ b/src/mullion/mullion_command_queue.cpp
-@@ -368,7 +368,7 @@
+@@ -371,7 +371,7 @@
            samples.buffer.resolveCounterRange(0, samples.used, clock.data(), clock.size() * sizeof(uint64_t));
        }
        auto lines = diag::Line("cmdbuf", profile_->id, internal_seq, buffer.committed, completed,
@@ -9,4 +9,4 @@
 +                              uint64_t(0), uint64_t(0),
                                buffer.submitted, buffer.passes.size(), buffer.presents, buffer.timestamps);
        for (auto &[committed, commands] : buffer.earlier) {
-         commands.waitUntilCompleted();
+         lines += diag::Line(

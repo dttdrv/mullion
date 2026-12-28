@@ -103,9 +103,14 @@ command list that the immediate context later executes ([`d3d11_context_def.cpp`
 
 The [queue](../src/mullion/mullion_command_queue.cpp) selects its Metal version when it starts the two worker threads.
 One runs each chunk's operations against [`ArgumentEncodingContext`](../src/mullion/mullion_context.cpp).
-Metal 4 can split a chunk into several command buffers to put an event between them. The profiler records the
-interval for each buffer. The second thread waits for the chunk's GPU work, runs its readbacks and callbacks,
-resets the chunk and advances the sequence number that permits reuse of its allocations.
+Metal 4 can split a chunk into several command buffers to put an event between them. A queue signal covers
+earlier GPU work. A buffer's feedback covers only its own commit. The [bridge](../src/winemetal/unix/winemetal_unix.c)
+keeps one completion group per chunk. Every accepted segment enters before submission and leaves after writing
+its feedback. The encoder publishes the chunk to the completion thread after the final submission.
+
+The completion thread normally waits for the queue signal. Counters and profiling need feedback from every
+segment. If the last buffer fails before the signal, the thread still waits for the accepted work. It then
+runs readbacks and callbacks, resets the chunk and advances the sequence number that permits allocation reuse.
 
 **Finding the render passes.** An Apple GPU draws in tile memory, and each pass boundary can cost a store to main memory
 and a load back. Direct3D 11 has no passes, so Mullion finds them. While a chunk's operations run, the context keeps a

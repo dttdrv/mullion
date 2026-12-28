@@ -1,12 +1,11 @@
 # mislabel an event-only chunk as having a GPU pass
 --- a/src/mullion/mullion_command_queue.cpp
 +++ b/src/mullion/mullion_command_queue.cpp
-@@ -369,7 +369,7 @@
+@@ -372,6 +372,6 @@
        }
        auto lines = diag::Line("cmdbuf", profile_->id, internal_seq, buffer.committed, completed,
                                cmdbuf.gpuStartTime(), cmdbuf.gpuEndTime(),
 -                              buffer.submitted, buffer.passes.size(), buffer.presents, buffer.timestamps);
 +                              buffer.submitted, buffer.passes.size() + 1, buffer.presents, buffer.timestamps);
        for (auto &[committed, commands] : buffer.earlier) {
-         commands.waitUntilCompleted();
          lines += diag::Line(

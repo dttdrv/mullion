@@ -26,25 +26,11 @@
 // "If a shared texture is updated on one device ID3D10Device::Flush must be called on that device."
 // https://learn.microsoft.com/en-us/windows/win32/api/d3d10/nf-d3d10-id3d10device-opensharedresource
 #include "d3d11_test.hpp"
+#include "../../src/d3d11/d3d11_context_interface.hpp"
+#include "../../src/winemetal/Metal.hpp"
 #include <d3d11_1.h>
 #include <d3d10_1.h>
 #include <limits>
-
-static UINT64(__cdecl *command_buffer)(UINT64);
-static HANDLE encoding_stopped, encoding_resume;
-static volatile LONG stop_encoding;
-static DWORD issuing_thread;
-
-static UINT64 __cdecl
-paused_command_buffer(UINT64 queue) {
-  // uploads create command buffers on the issuing thread; only pause the asynchronous encoder
-  if (GetCurrentThreadId() != issuing_thread && InterlockedCompareExchange(&stop_encoding, 0, 1) == 1) {
-    SetEvent(encoding_stopped);
-    if (WaitForSingleObject(encoding_resume, INFINITE) != WAIT_OBJECT_0)
-      ExitProcess(1);
-  }
-  return command_buffer(queue);
-}
 
 // the key reaches the kernel through D3DKMTAcquireKeyedMutex, whose Key is a UINT64 on Windows; Wine's server keeps
 // 32 bits of it (server/protocol.def, d3dkmt_mutex_acquire and d3dkmt_mutex_release in Wine-cx-26.2 and Rakia).
@@ -307,39 +293,14 @@ main() {
   }
 
   step("stop encoding before the queued keyed event is consumed");
-  issuing_thread = GetCurrentThreadId();
-  encoding_stopped = CreateEventA(nullptr, FALSE, FALSE, nullptr);
-  encoding_resume = CreateEventA(nullptr, FALSE, FALSE, nullptr);
-  if (!expect(encoding_stopped && encoding_resume, "no encoding synchronization events"))
+  auto pool = WMT::MakeAutoreleasePool();
+  auto devices = WMT::CopyAllDevices();
+  if (!expect(devices && devices.count(), "no Metal device"))
     return verdict();
-  auto image = (BYTE *)GetModuleHandleA("d3d11.dll");
-  if (!expect(image != nullptr, "no d3d11 module"))
+  auto gate = devices.object(0).newSharedEvent();
+  if (!expect(bool(gate), "no shared event"))
     return verdict();
-  auto dos = (IMAGE_DOS_HEADER *)image;
-  auto headers = (IMAGE_NT_HEADERS *)(image + dos->e_lfanew);
-  auto imports = (IMAGE_IMPORT_DESCRIPTOR *)(
-      image + headers->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT].VirtualAddress);
-  ULONG_PTR *hook = nullptr;
-  for (; imports->Name; imports++) {
-    auto names = (IMAGE_THUNK_DATA *)(image + imports->OriginalFirstThunk);
-    auto functions = (IMAGE_THUNK_DATA *)(image + imports->FirstThunk);
-    for (; names->u1.AddressOfData; names++, functions++) {
-      if (IMAGE_SNAP_BY_ORDINAL(names->u1.Ordinal))
-        continue;
-      auto name = (IMAGE_IMPORT_BY_NAME *)(image + names->u1.AddressOfData);
-      if (!strcmp((const char *)name->Name, "MTLCommandQueue_commandBuffer"))
-        hook = &functions->u1.Function;
-    }
-  }
-  if (!expect(hook != nullptr, "no command-buffer import to pause"))
-    return verdict();
-  DWORD protection;
-  if (!expect(VirtualProtect(hook, sizeof(*hook), PAGE_READWRITE, &protection), "cannot pause the encoder"))
-    return verdict();
-  command_buffer = reinterpret_cast<decltype(command_buffer)>(*hook);
-  *hook = ULONG_PTR(paused_command_buffer);
-  if (!expect(VirtualProtect(hook, sizeof(*hook), protection, &protection), "cannot restore import protection"))
-    return verdict();
+  UINT64 resume = 0;
   for (bool nt : {false, true})
     for (bool release : {false, true}) {
       step("NT handle %d, queued acquire%s outlives its texture", nt, release ? " and release" : "");
@@ -353,33 +314,27 @@ main() {
       ComPtr<IDXGIKeyedMutex> mutex;
       CHECK(device->CreateTexture2D(&desc, nullptr, &texture));
       CHECK(texture.As(&mutex));
-      InterlockedExchange(&stop_encoding, 1);
-      CHECK(mutex->AcquireSync(0, 0));
-      if (!expect(WaitForSingleObject(encoding_stopped, INFINITE) == WAIT_OBJECT_0, "encoding did not stop"))
-        ExitProcess(1);
-      if (release)
-        CHECK(mutex->ReleaseSync(0));
+      ComPtr<IMTLD3D11DeviceContext> encoder;
+      CHECK(context.As(&encoder));
+      // a GPU fence would let the CPU consume the queued event before the texture goes away
+      CHECK(encoder->WaitEvent(gate, ++resume, nullptr));
+      HRESULT hr = mutex->AcquireSync(0, 0);
+      if (hr == S_OK && release)
+        hr = mutex->ReleaseSync(0);
       mutex.Reset();
       expect(texture.Reset() == 0, "queued mutex work retained the texture");
-      SetEvent(encoding_resume);
+      gate.signalValue(resume);
+      expect(hr == S_OK, "queued mutex operation failed, hr %#lx", hr);
       const D3D11_QUERY_DESC event_desc{D3D11_QUERY_EVENT};
       ComPtr<ID3D11Query> completed;
       CHECK(device->CreateQuery(&event_desc, &completed));
       context->End(completed.Get());
       context->Flush();
       BOOL done = FALSE;
-      HRESULT hr;
       while ((hr = context->GetData(completed.Get(), &done, sizeof(done), D3D11_ASYNC_GETDATA_DONOTFLUSH)) == S_FALSE) {
       }
       expect(hr == S_OK && done, "released texture's queued mutex work did not complete, hr %#lx", hr);
     }
-  if (!expect(VirtualProtect(hook, sizeof(*hook), PAGE_READWRITE, &protection), "cannot restore the encoder"))
-    return verdict();
-  *hook = ULONG_PTR(command_buffer);
-  if (!expect(VirtualProtect(hook, sizeof(*hook), protection, &protection), "cannot restore import protection"))
-    return verdict();
-  CloseHandle(encoding_stopped);
-  CloseHandle(encoding_resume);
 
   auto module = LoadLibraryA("d3d10_1.dll");
   auto create = reinterpret_cast<decltype(&D3D10CreateDevice1)>((void *)GetProcAddress(module, "D3D10CreateDevice1"));
