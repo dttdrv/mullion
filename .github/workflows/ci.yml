@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       smoke:
-        description: "Only build the Mac smoke pair. Enter PR number, head SHA, main SHA and merge tree, separated by spaces."
+        description: "Enter the PR number, head SHA, main SHA and merge tree, then any exact GPU test or performance probe names, separated by spaces."
         type: string
   push:
     branches: [main]

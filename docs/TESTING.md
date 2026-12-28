@@ -53,6 +53,8 @@ head=$(gh pr view "$pr" --repo "$repo" --json headRefOid --jq .headRefOid) || ex
 base=$(gh api "repos/$repo/git/ref/heads/main" --jq .object.sha) || exit 1
 tree=$(git merge-tree --write-tree "$base" "$head") || exit 1
 request="$pr $head $base $tree"
+# optionally append exact GPU test names, separated by spaces
+# request="$request d3d9_omni_misc d3d12_draws_dxbc d3d12_draws_dxil"
 gh workflow run ci.yml --repo "$repo" --ref main -f smoke="$request"
 ```
 
@@ -65,10 +67,19 @@ bash .github/smoke.sh verify "$directory" "$request" "$base $run $attempt"
 ```
 
 Each `source` file lists the commit, tree and parents. The integration commit exists only in this run.
-Use `--build "$directory/head" --build "$programs"` with `tests/run.py`, then repeat with
-`"$directory/integration"` first. The second build supplies separately verified test programs.
-Run the same cases with `--fresh` on both GPU families. Check both tips again before reporting the result.
-This dispatch builds the libraries only. Leave the input empty for normal CI.
+With test names in the request, each build contains its own Windows programs and test definitions.
+Use exact Meson names, including the `_dxbc` or `_dxil` suffix where present. Both revisions must register
+each named test. Run `tests/run.py` from the reviewed checkout with `--build "$directory/head"`, then with
+`--build "$directory/integration"`. Each build supplies its own arguments, environment and timeouts.
+Wine and the shader compilers still come from the test machine.
+
+You can also request `d3d9_perf_probe`, `d3d11_perf_probe` or `d3d12_perf_probe`. These are standalone
+Meson targets. Use their executables under each build's `tests/perf/` with `tests/perf/perf_probe.py`
+([section 10](#10-performance)). They do not appear in the functional test list.
+
+With just the four fields the archive contains the libraries alone. Add `--build "$programs"` after each
+build to supply separately verified programs. Run the same cases with `--fresh` on both GPU families.
+Check both tips again before reporting the result. Leave the whole input empty for normal CI.
 
 ## 3. A clean environment
 

@@ -1042,6 +1042,8 @@ def chosen(args):
     # meson runs a test in its build directory unless it names another
     for t in declared:
         t["workdir"] = t.get("workdir") or str(build)
+        if t["cmd"][0].endswith(".exe"):
+            t["cmd"][0] = str(build / t["cmd"][0])
     # a whole name also names the test's runs per front end, which meson declares as name_dxil and name_dxbc with the
     # front end as their first argument (needs)
     def named(t, name):

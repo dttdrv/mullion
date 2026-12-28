@@ -3,10 +3,10 @@
 set -euo pipefail
 
 if [[ $1 == prepare ]]; then
-  pattern='^[1-9][0-9]*( [0-9a-f]{40}){3}$'
+  pattern='^[1-9][0-9]*( [0-9a-f]{40}){3}( [a-zA-Z0-9_]+)*$'
   [[ $GITHUB_REF_TYPE == branch && $REQUEST =~ $pattern ]] ||
-    { echo 'dispatch on a branch with PR number, head SHA, main SHA and merge tree' >&2; exit 1; }
-  read -r pr head base tree <<< "$REQUEST"
+    { echo 'enter PR number, head SHA, main SHA, merge tree and optional GPU test names on a branch' >&2; exit 1; }
+  read -r pr head base tree _ <<< "$REQUEST"
   gh api "repos/$GITHUB_REPOSITORY/pulls/$pr" |
     jq -e --arg repo "$GITHUB_REPOSITORY" --arg head "$head" '
       .state == "open" and .base.ref == "main" and .base.repo.full_name == $repo
@@ -36,10 +36,14 @@ fi
 
 manifest() {
   shasum -a 256 request source version.h ./*.json src/artifact/*.dll src/artifact/unix/winemetal.so
+  if [[ -n $guests ]]; then
+    shasum -a 256 meson-info/intro-tests.json
+    find tests -type f -print0 | xargs -0 shasum -a 256 | LC_ALL=C sort
+  fi
 }
 
 if [[ $1 == verify ]]; then
-  read -r _ head base tree <<< "$3"
+  read -r _ head base tree guests <<< "$3"
   for role in head integration; do
     (
       cd "$2/$role"
@@ -58,6 +62,7 @@ if [[ $1 == verify ]]; then
 fi
 
 [[ $1 == build ]] || exit 2
+read -r _ _ _ _ guests < request
 for role in head integration; do
   git clone -q --local --no-tags -b "smoke-$role" revisions "$role"
   out="$PWD/smoke/$role"
@@ -71,6 +76,11 @@ for role in head integration; do
       -Denable_nvapi=true -Denable_nvngx=true -Dnative_llvm_path="$GITHUB_WORKSPACE/toolchains/llvm-darwin-arm64" \
       -Dwine_build_path="$GITHUB_WORKSPACE/toolchains/wine" --prefix "$PWD/install" build
     meson install -C build
+    if [[ -n $guests ]]; then
+      # meson install builds every default target. enable tests afterwards to build just the requested ones.
+      meson setup --reconfigure -Denable_tests=true build
+      python3 ../.github/smoke-guests.py "$out" "$guests"
+    fi
     git diff --exit-code HEAD
     git show -s --format='%H %T %P' HEAD | tee "$out/source"
     grep -Fx "#define MULLION_VERSION \"$(git rev-parse HEAD)\"" build/version.h
