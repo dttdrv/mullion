@@ -179,12 +179,13 @@ CommandQueue::SplitMetal4(uint64_t seq) {
   }
   backend.SetDeviceResidency(argument_encoding_ctx.uses_residency_set ? heartbeat::Settle(false) : WMT::ResidencySet{});
   // a rejected segment has no completion feedback, and only the last buffer reaches the finish thread
-  if (!MTL4CommandBuffer_commitSegment(attached)) {
+  auto segment = MTL4CommandBuffer_commitSegment(attached);
+  if (!segment.committed) {
     if (device_failed)
       device_failed();
     ERR("Device error in chunk ", seq, ": ", attached.error().description().getUTF8String());
   }
-  attached = backend.Begin(chunks[seq].chunk_event_id);
+  attached = WMT::Reference<WMT::Metal4CommandBuffer>(segment.next);
   return attached;
 }
 
@@ -373,7 +374,6 @@ CommandQueue::WaitForFinishThread(Backend &backend) {
                               cmdbuf.gpuStartTime(), cmdbuf.gpuEndTime(),
                               buffer.submitted, buffer.passes.size(), buffer.presents, buffer.timestamps);
       for (auto &[committed, commands] : buffer.earlier) {
-        commands.waitUntilCompleted();
         lines += diag::Line(
             "segment", profile_->id, internal_seq, committed, commands.gpuStartTime(), commands.gpuEndTime()
         );

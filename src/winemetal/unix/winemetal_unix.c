@@ -319,7 +319,7 @@ static void metal4_render_pass(const struct unixcall_generic_metal4_render_pass 
 
 static void metal4_age_pools(id queue, bool drain);
 static void metal4_commit_and_signal(obj_handle_t handle);
-static bool metal4_commit(obj_handle_t buffer, obj_handle_t heaps);
+static struct WMTMetal4Segment metal4_commit_segment(obj_handle_t buffer);
 
 #define WMT_UNPACK_GET(name, type, block, parameters, inputs, unix)                                                    \
   static NTSTATUS _##name(void *obj) {                                                                                 \
@@ -6254,8 +6254,7 @@ API_AVAILABLE(macos(26.0)) metal4_texture(
 }
 
 static NTSTATUS
-CREATES(_MTL4CommandBuffer_new)(void *obj) {
-  struct unixcall_metal4_new *p = obj;
+metal4_new(struct unixcall_metal4_new *p, dispatch_group_t group) {
   if (@available(macOS 26.0, *)) {
     MullionMetal4Buffer *state = [[MullionMetal4Buffer alloc] init];
     if (!state)
@@ -6267,7 +6266,9 @@ CREATES(_MTL4CommandBuffer_new)(void *obj) {
     state->value = p->value;
     state->bindings = p->bindings;
     state->vertex_table = p->bindings.raster == WMTMetal4SeparateRaster ? Metal4VertexBinding : Metal4RasterBinding;
-    state->feedback_ready = dispatch_group_create();
+    if (group)
+      dispatch_retain(group);
+    state->feedback_ready = group ? group : dispatch_group_create();
     MullionMetal4Parts *parts = nil;
     @synchronized(state->queue) {
       MullionMetal4QueueState *owner = objc_getAssociatedObject(state->queue, &metal4_queue_key);
@@ -6343,6 +6344,11 @@ CREATES(_MTL4CommandBuffer_new)(void *obj) {
     p->ret = (obj_handle_t)state;
   }
   return STATUS_SUCCESS;
+}
+
+static NTSTATUS
+CREATES(_MTL4CommandBuffer_new)(void *obj) {
+  return metal4_new(obj, NULL);
 }
 
 // a kernel that does nothing, made once per device
@@ -6707,6 +6713,23 @@ metal4_commit(obj_handle_t buffer, obj_handle_t heaps) {
   return false;
 }
 
+static struct WMTMetal4Segment
+metal4_commit_segment(obj_handle_t buffer) {
+  if (@available(macOS 26.0, *)) {
+    MullionMetal4Buffer *state = (MullionMetal4Buffer *)buffer;
+    bool committed = metal4_commit(buffer, 0);
+    @autoreleasepool {
+      struct unixcall_metal4_new next = {
+          .queue = (obj_handle_t)state->queue, .fence = (obj_handle_t)state->fence,
+          .event = (obj_handle_t)state->event, .value = state->value, .bindings = state->bindings
+      };
+      metal4_new(&next, state->feedback_ready);
+      return (struct WMTMetal4Segment){next.ret, committed};
+    }
+  }
+  return (struct WMTMetal4Segment){0};
+}
+
 static NTSTATUS
 _MTL4CommandBuffer_commit(void *obj) {
   struct unixcall_generic_obj_obj_noret *p = obj;
@@ -6771,7 +6794,6 @@ static NTSTATUS
 _MTL4CommandBuffer_waitUntilCompleted(void *obj) {
   if (@available(macOS 26.0, *)) {
     MullionMetal4Buffer *state = (MullionMetal4Buffer *)*(obj_handle_t *)obj;
-    // a failed buffer's comes too
     dispatch_group_wait(state->feedback_ready, DISPATCH_TIME_FOREVER);
   }
   return STATUS_SUCCESS;
@@ -6790,9 +6812,11 @@ _MTL4CommandBuffer_waitForGPU(void *obj) {
       if ([state->event waitUntilSignaledValue:state->value timeoutMS:NSEC_PER_SEC / NSEC_PER_MSEC]) {
         // the next submission can drop this set's old allocations even if feedback still owns the buffer
         [state recycleParts];
-        break;
+        return STATUS_SUCCESS;
       }
     }
+    // a rejected tail has no feedback of its own. earlier segments can still be writing.
+    return _MTL4CommandBuffer_waitUntilCompleted(obj);
   }
   return STATUS_SUCCESS;
 }

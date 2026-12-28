@@ -2734,6 +2734,10 @@ struct WMTMetal4BindingLayout {
   uint32_t buffers, textures, samplers;
   enum WMTMetal4RasterLayout raster;
 };
+struct WMTMetal4Segment {
+  obj_handle_t next;
+  uint64_t committed;
+};
 struct WMTMetal4Feedback {
   uint32_t status, render_passes, compute_passes;
   uint32_t padding;
@@ -2761,6 +2765,7 @@ WINEMETAL_API void MTL4CommandBuffer_commit(obj_handle_t buffer, obj_handle_t ti
 WINEMETAL_API struct WMTMetal4Feedback MTL4CommandBuffer_feedback(obj_handle_t buffer);
 WINEMETAL_API void MTL4CommandQueue_agePools(obj_handle_t queue, bool drain);
 WINEMETAL_API struct WMTMetal4QueueFeedback MTL4CommandQueue_feedback(obj_handle_t queue);
+// includes every segment of this submission, even when the last one was rejected
 WINEMETAL_API void MTL4CommandBuffer_waitUntilCompleted(obj_handle_t buffer);
 // the GPU is done with the buffer's work, or the buffer failed: what it wrote is there. its feedback (status(), the
 // error, its GPU times) may come later, which waitUntilCompleted waits for too

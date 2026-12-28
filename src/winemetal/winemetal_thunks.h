@@ -44,6 +44,12 @@ struct unixcall_generic_obj_uint64_ret {
   uint64_t ret;
 };
 
+struct unixcall_generic_obj_segment_ret {
+  obj_handle_t handle;
+  struct WMTMetal4Segment ret;
+};
+STATIC_ASSERT(sizeof(struct unixcall_generic_obj_segment_ret) == 24);
+
 struct unixcall_sparse_tile_size {
   obj_handle_t device;
   uint32_t type;

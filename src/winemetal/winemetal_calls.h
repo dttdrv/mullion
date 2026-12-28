@@ -335,8 +335,8 @@
       })                                                                                                               \
   D(MTL4CommandBuffer_commitAndSignal, obj_noret, (obj_handle_t buffer), (buffer),                                     \
       metal4_commit_and_signal(params->handle))                                                                        \
-  G(MTL4CommandBuffer_commitSegment, bool, obj_uint64_ret, (obj_handle_t buffer), (buffer),                            \
-      metal4_commit(params->handle, 0))
+  G(MTL4CommandBuffer_commitSegment, struct WMTMetal4Segment, obj_segment_ret, (obj_handle_t buffer), (buffer),       \
+      metal4_commit_segment(params->handle))
 
 #define WMT_UNPAREN(...) __VA_ARGS__
 #define WMT_UNIX_CALL_CODE(name, ...) WMTUnix_##name,
