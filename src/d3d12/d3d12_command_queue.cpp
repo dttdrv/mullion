@@ -2110,9 +2110,6 @@ public:
           break;
         }
         case EncoderType::Upscale: {
-          // MetalFX after all the work before it, and the work after it after MetalFX: an encoder that waits for
-          // the queue's fences updates the scaler's, which MetalFX waits for and updates, and one that waits for that
-          // updates the queue's (as the D3D11 context's scaler boundaries)
           auto data = static_cast<UpscaleEncoderData *>(current);
           WMT::Fence scaler_fence = data->temporal   ? data->temporal->fence()
                                     : data->spatial  ? data->spatial->fence()
@@ -2120,33 +2117,31 @@ public:
                                                      : data->interpolator->fence();
           if (diag::trace_encoders)
             scope.inflight->physical[WMTMetal4Blit] += 2;
-          auto begin = cmdbuf.blitCommandEncoder();
-          WaitAll([&](WMT::Fence fence) { begin.waitForFence(fence); });
-          begin.updateFence(scaler_fence);
-          begin.endEncoding();
-          if (data->temporal) {
-            cmdbuf.encodeTemporalScale(
-                data->temporal->scaler(), data->color, data->output, data->depth, data->motion, data->exposure,
-                data->reactive, scaler_fence, data->props
-            );
-          } else if (data->spatial) {
-            cmdbuf.encodeSpatialScale(
-                data->spatial->scaler(), data->color, data->output, scaler_fence, data->content_width,
-                data->content_height
-            );
-          } else if (data->denoised) {
-            auto args = data->denoise;
-            args.fence = scaler_fence.handle;
-            cmdbuf.encodeDenoisedScale(data->denoised->scaler(), args);
-          } else {
-            auto args = data->interpolate;
-            args.fence = scaler_fence.handle;
-            cmdbuf.encodeFrameInterpolation(data->interpolator->interpolator(), args);
-          }
-          auto end = cmdbuf.blitCommandEncoder();
-          end.waitForFence(scaler_fence);
-          end.updateFence(WMT::Fence(fence_));
-          end.endEncoding();
+          EncodeScaler(
+              scaler_fence, [&](bool) { return cmdbuf.blitCommandEncoder(); },
+              [&](auto add) { WaitAll(add); }, [&](auto add) { add(WMT::Fence(fence_)); },
+              [&] {
+                if (data->temporal) {
+                  cmdbuf.encodeTemporalScale(
+                      data->temporal->scaler(), data->color, data->output, data->depth, data->motion, data->exposure,
+                      data->reactive, scaler_fence, data->props
+                  );
+                } else if (data->spatial) {
+                  cmdbuf.encodeSpatialScale(
+                      data->spatial->scaler(), data->color, data->output, scaler_fence, data->content_width,
+                      data->content_height
+                  );
+                } else if (data->denoised) {
+                  auto args = data->denoise;
+                  args.fence = scaler_fence.handle;
+                  cmdbuf.encodeDenoisedScale(data->denoised->scaler(), args);
+                } else {
+                  auto args = data->interpolate;
+                  args.fence = scaler_fence.handle;
+                  cmdbuf.encodeFrameInterpolation(data->interpolator->interpolator(), args);
+                }
+              }
+          );
           break;
         }
         case EncoderType::ResolveTimestamps: {
@@ -2379,6 +2374,14 @@ public:
         encoder.updateFence(sync.update);
       encoder.endEncoding();
     };
+    auto waits = [&](auto add) {
+      for (unsigned i = 0; i < sync.wait_count; ++i)
+        add(sync.waits[i]);
+    };
+    auto updates = [&](auto add) {
+      if (sync.update.handle)
+        add(sync.update);
+    };
     auto compute_batch = [&]<typename Pass>(
         Pass &pass, std::span<wmtcmd_compute_setbuffer> bindings = {}, WMT::String label = {}
     ) {
@@ -2387,16 +2390,7 @@ public:
       if constexpr (!Metal4 && std::is_same_v<Pass, ComputeEncoderData>)
         concurrent = DispatchesOverlap(reinterpret_cast<const wmtcmd_base *>(&pass.cmd_head));
       EncodeComputePass<CommandModel::Explicit>(
-          cmdbuf, attachment, pass, bindings, ops,
-          [&](auto add) {
-            for (unsigned i = 0; i < sync.wait_count; ++i)
-              add(sync.waits[i]);
-          },
-          [&](auto add) {
-            if (sync.update.handle)
-              add(sync.update);
-          },
-          label, concurrent
+          cmdbuf, attachment, pass, bindings, ops, waits, updates, label, concurrent
       );
     };
     switch (current->type) {
@@ -2631,20 +2625,12 @@ public:
     }
     case EncoderType::Resolve: {
       auto data = static_cast<ResolveEncoderData *>(current);
-
-      auto info = BuildRenderPassInfo(*data);
-
       if (diag::trace_encoders)
         inflight.physical[WMTMetal4Render]++;
-      auto encoder = attachment.sample_buffer ? cmdbuf.renderCommandEncoder(info, attachment)
-                                              : cmdbuf.renderCommandEncoder(info);
-      for (unsigned i = 0; i < sync.wait_count; i++)
-        encoder.waitForFence(sync.waits[i], WMTRenderStageFragment);
-      encoder.setLabel(WMT::String::string("ResolvePass", WMTUTF8StringEncoding));
-      if (sync.update.handle)
-        encoder.updateFence(sync.update, WMTRenderStageFragment);
-      encoder.endEncoding();
-
+      EncodeAttachmentPass(
+          cmdbuf, BuildRenderPassInfo(*data), attachment, WMT::String::string("ResolvePass", WMTUTF8StringEncoding),
+          waits, updates
+      );
       break;
     }
     case EncoderType::Settle:

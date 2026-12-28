@@ -181,4 +181,63 @@ BuildRenderPassInfo(const ResolveEncoderData &pass) {
   return info;
 }
 
+inline WMTRenderPassInfo
+BuildRenderPassInfo(const ClearEncoderData &pass) {
+  WMTRenderPassInfo info;
+  WMT::InitializeRenderPassInfo(info);
+  auto clear = [&](auto &target) {
+    target.texture = pass.attachment.texture();
+    target.load_action = WMTLoadActionClear;
+    target.store_action = WMTStoreActionStore;
+  };
+  if (pass.clear_dsv) {
+    if (pass.clear_dsv & 1) {
+      clear(info.depth);
+      info.depth.clear_depth = pass.depth_stencil.first;
+    }
+    if (pass.clear_dsv & 2) {
+      clear(info.stencil);
+      info.stencil.clear_stencil = pass.depth_stencil.second;
+    }
+    info.render_target_width = pass.width;
+    info.render_target_height = pass.height;
+  } else {
+    clear(info.colors[0]);
+    info.colors[0].clear_color = pass.color;
+    info.colors[0].depth_plane = pass.depth_plane;
+  }
+  info.render_target_array_length = pass.array_length;
+  return info;
+}
+
+// a clear or a resolve: its attachments do all its work, in the fragment stage
+inline void
+EncodeAttachmentPass(
+    auto buffer, WMTRenderPassInfo info, WMTSampleBufferAttachmentInfo &samples, WMT::String label, auto waits,
+    auto updates
+) {
+  auto encoder = samples.sample_buffer ? buffer.renderCommandEncoder(info, samples) : buffer.renderCommandEncoder(info);
+  encoder.setLabel(label);
+  waits([&](WMT::Fence fence) { encoder.waitForFence(fence, WMTRenderStageFragment); });
+  updates([&](WMT::Fence fence) { encoder.updateFence(fence, WMTRenderStageFragment); });
+  encoder.endEncoding();
+}
+
+// MetalFX orders itself by its own fence alone: an encoder before it hands over what it waits for, one after it
+// signals what waits for it
+inline void
+EncodeScaler(WMT::Fence fence, auto boundary, auto waits, auto updates, auto scale) {
+  auto begin = boundary(false);
+  begin.setLabel(WMT::String::string("BeginScaler", WMTUTF8StringEncoding));
+  waits([&](WMT::Fence wait) { begin.waitForFence(wait); });
+  begin.updateFence(fence);
+  begin.endEncoding();
+  scale();
+  auto end = boundary(true);
+  end.setLabel(WMT::String::string("EndScaler", WMTUTF8StringEncoding));
+  end.waitForFence(fence);
+  updates([&](WMT::Fence update) { end.updateFence(update); });
+  end.endEncoding();
+}
+
 } // namespace mullion

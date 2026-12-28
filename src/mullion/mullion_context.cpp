@@ -1262,14 +1262,28 @@ ArgumentEncodingContext::flushCommands(CommandBuffer cmdbuf, uint64_t seqId) {
       }
       return cmdbuf.blitCommandEncoder();
     };
+    auto waits = [&](auto add) { current->fence_wait.forEach([&](auto id) { add(fence_pool_[id]); }); };
+    auto updates = [&](auto add) { current->fence_update.forEach([&](auto id) { add(fence_pool_[id]); }); };
     auto compute_batch = [&](auto *data, auto &storage, std::span<wmtcmd_compute_setbuffer> bindings = {}) {
       auto &ops = *::new (&storage) std::remove_reference_t<decltype(storage)>;
-      EncodeComputePass<command_model>(
-          cmdbuf, samples, *data, bindings, ops,
-          [&](auto add) { data->fence_wait.forEach([&](auto id) { add(fence_pool_[id]); }); },
-          [&](auto add) { data->fence_update.forEach([&](auto id) { add(fence_pool_[id]); }); }
-      );
+      EncodeComputePass<command_model>(cmdbuf, samples, *data, bindings, ops, waits, updates);
       ++metal_encoder_count;
+      std::destroy_at(data);
+    };
+    auto attachment_pass = [&](auto *data, WMT::Texture target, const char *kind, const char *name) {
+      auto label = WMT::String::string(name, WMTUTF8StringEncoding);
+      auto index = metal_encoder_count++;
+      if (diag::errors || diag::trace_encoders) {
+        auto text = str::format(
+            kind, " ", seqId, ".", index, ": ", target.width(), "x", target.height(),
+            ", 0 draws (0 geometry, 0 tessellation)"
+        );
+        if (diag::errors)
+          label = WMT::String::string(text.c_str(), WMTUTF8StringEncoding);
+        if (diag::trace_encoders)
+          Logger::info("encoder " + text);
+      }
+      EncodeAttachmentPass(cmdbuf, BuildRenderPassInfo(*data), samples, label, waits, updates);
       std::destroy_at(data);
     };
     switch (current->type) {
@@ -1577,96 +1591,20 @@ ArgumentEncodingContext::flushCommands(CommandBuffer cmdbuf, uint64_t seqId) {
     }
     case EncoderType::Clear: {
       auto data = static_cast<ClearEncoderData *>(current);
-      {
-        WMTRenderPassInfo info;
-        WMT::InitializeRenderPassInfo(info);
-        if (data->clear_dsv) {
-          if (data->clear_dsv & 1) {
-            info.depth.clear_depth = data->depth_stencil.first;
-            info.depth.texture = data->attachment.texture();
-            info.depth.load_action = WMTLoadActionClear;
-            info.depth.store_action = WMTStoreActionStore;
-          }
-          if (data->clear_dsv & 2) {
-            info.stencil.clear_stencil = data->depth_stencil.second;
-            info.stencil.texture = data->attachment.texture();
-            info.stencil.load_action = WMTLoadActionClear;
-            info.stencil.store_action = WMTStoreActionStore;
-          }
-          info.render_target_width = data->width;
-          info.render_target_height = data->height;
-        } else {
-          info.colors[0].clear_color = data->color;
-          info.colors[0].texture = data->attachment.texture();
-          info.colors[0].depth_plane = data->depth_plane;
-          info.colors[0].load_action = WMTLoadActionClear;
-          info.colors[0].store_action = WMTStoreActionStore;
-        }
-        info.render_target_array_length = data->array_length;
-        auto encoder = samples.sample_buffer ? cmdbuf.renderCommandEncoder(info, samples)
-                                            : cmdbuf.renderCommandEncoder(info);
-        encoder.setLabel(WMT::String::string("ClearPass", WMTUTF8StringEncoding));
-        auto index = metal_encoder_count++;
-        if (diag::errors || diag::trace_encoders) {
-          auto label = str::format(
-              "clear ", seqId, ".", index, ": ", data->attachment.texture().width(), "x",
-              data->attachment.texture().height(), ", 0 draws (0 geometry, 0 tessellation)"
-          );
-          if (diag::errors)
-            encoder.setLabel(WMT::String::string(label.c_str(), WMTUTF8StringEncoding));
-          if (diag::trace_encoders)
-            Logger::info("encoder " + label);
-        }
-        data->fence_wait.forEach([&](auto id) { encoder.waitForFence(fence_pool_[id], WMTRenderStageFragment); });
-        data->fence_update.forEach([&](auto id) { encoder.updateFence(fence_pool_[id], WMTRenderStageFragment); });
-        encoder.endEncoding();
-      }
-      data->~ClearEncoderData();
+      attachment_pass(data, data->attachment.texture(), "clear", "ClearPass");
       break;
     }
     case EncoderType::Resolve: {
       auto data = static_cast<ResolveEncoderData *>(current);
-      {
-        auto info = BuildRenderPassInfo(*data);
-
-        auto encoder = samples.sample_buffer ? cmdbuf.renderCommandEncoder(info, samples)
-                                            : cmdbuf.renderCommandEncoder(info);
-        encoder.setLabel(WMT::String::string("ResolvePass", WMTUTF8StringEncoding));
-        auto index = metal_encoder_count++;
-        if (diag::errors || diag::trace_encoders) {
-          auto label = str::format(
-              "resolve ", seqId, ".", index, ": ", data->src.texture().width(), "x", data->src.texture().height(),
-              ", 0 draws (0 geometry, 0 tessellation)"
-          );
-          if (diag::errors)
-            encoder.setLabel(WMT::String::string(label.c_str(), WMTUTF8StringEncoding));
-          if (diag::trace_encoders)
-            Logger::info("encoder " + label);
-        }
-        data->fence_wait.forEach([&](auto id) { encoder.waitForFence(fence_pool_[id], WMTRenderStageFragment); });
-        data->fence_update.forEach([&](auto id) { encoder.updateFence(fence_pool_[id], WMTRenderStageFragment); });
-        encoder.endEncoding();
-      }
-      data->~ResolveEncoderData();
+      attachment_pass(data, data->src.texture(), "resolve", "ResolvePass");
       break;
     }
     case EncoderType::SpatialUpscale: {
       auto data = static_cast<SpatialUpscaleData *>(current);
-
-      auto begin_scaler = scaler_boundary(false);
-      begin_scaler.setLabel(WMT::String::string("BeginScaler", WMTUTF8StringEncoding));
-      data->fence_wait.forEach([&](auto id) { begin_scaler.waitForFence(fence_pool_[id]); });
-      begin_scaler.updateFence(data->scaler->fence());
-      begin_scaler.endEncoding();
-
-      cmdbuf.encodeSpatialScale(data->scaler->scaler(), data->backbuffer, data->upscaled, data->scaler->fence());
-
-      auto end_scaler = scaler_boundary(true);
-      end_scaler.waitForFence(data->scaler->fence());
-      end_scaler.setLabel(WMT::String::string("EndScaler", WMTUTF8StringEncoding));
-      data->fence_update.forEach([&](auto id) { end_scaler.updateFence(fence_pool_[id]); });
-      end_scaler.endEncoding();
-
+      auto fence = data->scaler->fence();
+      EncodeScaler(fence, scaler_boundary, waits, updates, [&] {
+        cmdbuf.encodeSpatialScale(data->scaler->scaler(), data->backbuffer, data->upscaled, fence);
+      });
       data->~SpatialUpscaleData();
       break;
     }
@@ -1696,23 +1634,13 @@ ArgumentEncodingContext::flushCommands(CommandBuffer cmdbuf, uint64_t seqId) {
     }
     case EncoderType::TemporalUpscale: {
       auto data = static_cast<TemporalUpscaleData *>(current);
-
-      auto begin_scaler = scaler_boundary(false);
-      begin_scaler.setLabel(WMT::String::string("BeginScaler", WMTUTF8StringEncoding));
-      data->fence_wait.forEach([&](auto id) { begin_scaler.waitForFence(fence_pool_[id]); });
-      begin_scaler.updateFence(data->scaler->fence());
-      begin_scaler.endEncoding();
-
-      cmdbuf.encodeTemporalScale(
-          data->scaler->scaler(), data->input, data->output, data->depth, data->motion_vector, data->exposure, {},
-          data->scaler->fence(), data->props
-      );
-
-      auto end_scaler = scaler_boundary(true);
-      end_scaler.waitForFence(data->scaler->fence());
-      end_scaler.setLabel(WMT::String::string("EndScaler", WMTUTF8StringEncoding));
-      data->fence_update.forEach([&](auto id) { end_scaler.updateFence(fence_pool_[id]); });
-      end_scaler.endEncoding();
+      auto fence = data->scaler->fence();
+      EncodeScaler(fence, scaler_boundary, waits, updates, [&] {
+        cmdbuf.encodeTemporalScale(
+            data->scaler->scaler(), data->input, data->output, data->depth, data->motion_vector, data->exposure, {},
+            fence, data->props
+        );
+      });
       data->~TemporalUpscaleData();
       break;
     }
