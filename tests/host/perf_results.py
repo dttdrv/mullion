@@ -113,6 +113,28 @@ else:
         self.assertFalse(result["ok"])
         self.assertIn("timeout", result["error"])
 
+    def test_d9(self):
+        menu = "D3D9\ndraws: edit a vertex buffer"
+        rows = D11.replace("D3D11", "D3D9") + "\ncompleted 3 ms\nchecked 8192 pixels, 4096 per frame"
+        self.assertEqual(self.measure((rows, "", 0), menu=menu), 0)
+        before = self.root / "d9.json"
+        before.write_bytes(self.report.read_bytes())
+        self.assertEqual(self.measure((rows.replace("completed 3", "completed 5"), "", 0), menu=menu), 0)
+        self.assertEqual(self.command("compare", before, self.report, "--max-regression", "5"), 1)
+        data = json.loads(before.read_text())
+        run = data["scenes"]["draws"]["runs"][0]
+        self.assertEqual(run["checked_pixels"], 8192)
+        for invalid in ("D3D11", "unknown", None):
+            before.write_text(json.dumps({**data, "api": invalid}))
+            self.assertNotEqual(self.command("compare", before, before), 0)
+        run["checked_pixels"] -= 1
+        before.write_text(json.dumps(data))
+        self.assertNotEqual(self.command("compare", before, before), 0)
+        for bad in (rows.replace("8192", "8191"), rows.replace("8192", "0").replace("4096", "0"),
+                    rows.replace("samples 2", "samples 1"), rows.replace("completed 3 ms", ""), D11):
+            with self.subTest(bad=bad):
+                self.assertNotEqual(self.measure((bad, "", 0), menu=menu), 0)
+
     def test_d11(self):
         menu = "draws: 10,000 draws"
         self.assertEqual(self.measure((D11, "", 0), menu=menu), 0)
