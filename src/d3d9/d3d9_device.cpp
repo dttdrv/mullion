@@ -755,6 +755,8 @@ MTLD3D9Device::create_backend() {
   d3d11_device_->GetImmediateContext(&context_);
   context_.As(&context1_);
   caps_ = caps_of(adapter_ordinal_, d3d11_device_->GetFeatureLevel());
+  if (behavior_flags_ & D3DCREATE_SOFTWARE_VERTEXPROCESSING)
+    caps_.MaxVertexShaderConst = vertex_constants_.floats.registers();
   if (!supports_samples(d3d11_device_.Get(), to_dxgi_format(present_.BackBufferFormat), present_))
     return D3DERR_NOTAVAILABLE;
 

@@ -502,6 +502,16 @@ MTLD3D9Device::GetFVF(DWORD *fvf) {
   if (!fvf)
     return D3DERR_INVALIDCALL;
   *fvf = fvf_;
+  // Wine device.c test_fvf_decl_conversion reports the format of a position-only declaration.
+  if (!fvf_ && declaration_inputs_ && declaration_inputs_->elements().size() == 1) {
+    const auto &element = declaration_inputs_->elements().front();
+    if (!element.Stream && !element.Offset && !element.UsageIndex && element.Method == D3DDECLMETHOD_DEFAULT) {
+      if (element.Usage == D3DDECLUSAGE_POSITION && element.Type == D3DDECLTYPE_FLOAT3)
+        *fvf = D3DFVF_XYZ;
+      else if (element.Usage == D3DDECLUSAGE_POSITIONT && element.Type == D3DDECLTYPE_FLOAT4)
+        *fvf = D3DFVF_XYZRHW;
+    }
+  }
   return S_OK;
 }
 

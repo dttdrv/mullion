@@ -138,7 +138,7 @@ caps_of(UINT adapter, D3D_FEATURE_LEVEL level) {
   caps.MaxStreams = MTLD3D9Device::kMaxStreams;
   caps.MaxStreamStride = 508;
   caps.VertexShaderVersion = D3DVS_VERSION(3, 0);
-  caps.MaxVertexShaderConst = 256;
+  caps.MaxVertexShaderConst = kFloatConstants;
   caps.PixelShaderVersion = D3DPS_VERSION(3, 0);
   caps.PixelShader1xMaxValue = FLT_MAX;
   caps.DevCaps2 = D3DDEVCAPS2_STREAMOFFSET | D3DDEVCAPS2_CAN_STRETCHRECT_FROM_TEXTURES |
