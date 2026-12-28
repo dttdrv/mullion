@@ -276,6 +276,97 @@ MTLD3D12PipelineState::Name(std::initializer_list<const PipelineShader *> shader
   }
 }
 
+// SM 5.1 and DXIL reflection names sampler *ranges*, not registers. Recover the inclusive bounds of
+// every range, including all possible array indices. Unknown layouts keep the device-wide check.
+static uint64_t
+SamplerRegisters(D3D12_SHADER_BYTECODE code, unsigned ranges) {
+  using namespace microsoft;
+  CDXBCParser parser;
+  if (code.BytecodeLength > UINT_MAX || FAILED(parser.ReadDXBC(code.pShaderBytecode, UINT(code.BytecodeLength))))
+    return ~0ull;
+  uint64_t registers = 0;
+  unsigned seen = 0;
+  auto add = [&](uint32_t space, uint32_t first, uint32_t last) {
+    if (space || first > last || last >= 64)
+      return false;
+    registers |= (~0ull << first) & (~0ull >> (63 - last));
+    return ++seen <= ranges;
+  };
+  bool dxil = parser.FindNextMatchingBlob(DXBC_DXIL) != DXBC_BLOB_NOT_FOUND;
+  auto part = parser.FindNextMatchingBlob(dxil ? DXBCFourCC(MAKEFOURCC('P', 'S', 'V', '0')) : DXBC_GenericShaderEx);
+  if (!dxil && part == DXBC_BLOB_NOT_FOUND)
+    part = parser.FindNextMatchingBlob(DXBC_GenericShader);
+  if (part == DXBC_BLOB_NOT_FOUND || parser.GetBlobSize(part) % 4)
+    return ~0ull;
+  auto bytes = static_cast<const uint8_t *>(parser.GetBlob(part));
+  const size_t words = parser.GetBlobSize(part) / 4;
+  auto word = [&](size_t i) {
+    uint32_t v;
+    memcpy(&v, bytes + 4 * i, 4);
+    return v;
+  };
+  if (words < 2)
+    return ~0ull;
+  if (dxil) {
+    // PSV0: sized RuntimeInfo, number of resources, byte stride and ResourceBindInfo records.
+    size_t at = 1 + word(0) / 4;
+    if (word(0) < 24 || word(0) % 4 || at + 2 > words || word(at + 1) % 4)
+      return ~0ull;
+    auto count = word(at), stride = word(at + 1) / 4;
+    at += 2;
+    if (stride < 4 || count > (words - at) / stride)
+      return ~0ull;
+    for (uint32_t i = 0; i < count; i++, at += stride)
+      if (word(at) == 1 && !add(word(at + 1), word(at + 2), word(at + 3)))
+        return ~0ull;
+  } else {
+    // dcl_sampler sN (SM 5.0 and earlier), or sID[lower:upper], spaceN (SM 5.1).
+    if (word(1) != words)
+      return ~0ull;
+    for (size_t at = 2; at < words && seen < ranges;) {
+      auto token = word(at);
+      auto op = DECODE_D3D10_SB_OPCODE_TYPE(token);
+      auto length = DECODE_D3D10_SB_TOKENIZED_INSTRUCTION_LENGTH(token);
+      if (op == D3D10_SB_OPCODE_CUSTOMDATA && at + 1 < words)
+        length = word(at + 1);
+      if (!length || length > words - at)
+        return ~0ull;
+      if (op == D3D10_SB_OPCODE_DCL_SAMPLER) {
+        if (DECODE_IS_D3D10_SB_OPCODE_EXTENDED(token) || length < 3)
+          return ~0ull;
+        auto operand = word(at + 1);
+        if (DECODE_IS_D3D10_SB_OPERAND_EXTENDED(operand) ||
+            DECODE_D3D10_SB_OPERAND_TYPE(operand) != D3D10_SB_OPERAND_TYPE_SAMPLER)
+          return ~0ull;
+        auto dimension = DECODE_D3D10_SB_OPERAND_INDEX_DIMENSION(operand);
+        for (unsigned d = 0; d < dimension; ++d)
+          if (DECODE_D3D10_SB_OPERAND_INDEX_REPRESENTATION(d, operand) != D3D10_SB_OPERAND_INDEX_IMMEDIATE32)
+            return ~0ull;
+        if (length == 3 && dimension == D3D10_SB_OPERAND_INDEX_1D) {
+          if (!add(0, word(at + 2), word(at + 2)))
+            return ~0ull;
+        } else if (length == 6 && dimension == D3D10_SB_OPERAND_INDEX_3D) {
+          if (!add(word(at + 5), word(at + 3), word(at + 4)))
+            return ~0ull;
+        } else
+          return ~0ull;
+      }
+      at += length;
+    }
+  }
+  return seen == ranges ? registers : ~0ull;
+}
+
+void
+MTLD3D12PipelineState::MapSamplers(const MTLD3D12RootSignature &signature) {
+  auto [slot, first, count, offset] = signature.sampler_table;
+  if (!count || sampler_slots == ~0ull || specialized_on ||
+      (sampler_slots & ~((~0ull >> (64 - count)) << first)))
+    sampler_slots = 0;
+  else
+    sampler_slots = (sampler_slots >> first) << offset;
+}
+
 HRESULT
 MTLD3D12PipelineState::InitializeShader(
     MTLD3D12Device *Device, const PipelineShader &shader, sm50_shader_t *ppShader, struct MTL_SHADER_REFLECTION *pRefl
@@ -285,20 +376,31 @@ MTLD3D12PipelineState::InitializeShader(
       !ShaderFeaturesSupported(Device, Bytecode.pShaderBytecode, Bytecode.BytecodeLength))
     return FAIL(E_INVALIDARG);
 
-  // the reflection of a shader seen before, in this process or an earlier one, leaves its bytecode unparsed
+  // Reuse reflection across runs without initializing the converter. Sampler ranges are recovered
+  // from the container below because cached binding slots can be range IDs.
   auto &cache = ShaderCache::getInstance(WMTMetalVersion(Device->GetMetalVersion()));
   auto &digest = shader.exact;
-  if (ShaderReflection stored; cache.getReflection(digest, stored)) {
+  ShaderReflection stored;
+  if (cache.getReflection(digest, stored)) {
     *pRefl = stored.reflection;
-    return S_OK;
+  } else {
+    SM50Error error;
+    if (SM50Initialize(Bytecode.pShaderBytecode, Bytecode.BytecodeLength, ppShader, pRefl, &error)) {
+      ERR("Failed to initialize shader ", digest.string(), ": ", SM50GetErrorMessageString(error));
+      DumpShaders({Bytecode});
+      return FAIL(E_INVALIDARG);
+    }
+    stored = ReadShaderReflection(*ppShader, *pRefl);
+    cache.setReflection(digest, stored);
   }
-  SM50Error error;
-  if (SM50Initialize(Bytecode.pShaderBytecode, Bytecode.BytecodeLength, ppShader, pRefl, &error)) {
-    ERR("Failed to initialize shader ", digest.string(), ": ", SM50GetErrorMessageString(error));
-    DumpShaders({Bytecode});
-    return FAIL(E_INVALIDARG);
+  // The slot masks can't represent every DXIL range. Use the full binding list, including on a cache hit.
+  unsigned samplers = 0;
+  for (const auto &arg : stored.arguments) {
+    if (arg.Type == SM50BindingType::Sampler)
+      ++samplers;
   }
-  cache.setReflection(digest, ReadShaderReflection(*ppShader, *pRefl));
+  if (samplers)
+    sampler_slots |= SamplerRegisters(Bytecode, samplers);
   return S_OK;
 }
 
@@ -1584,6 +1686,7 @@ public:
     else if (ref_ps.NumConstantBuffers && stream.desc_graphics.pRootSignature && root->PixelConstantsSlot != ~0u)
       specialize_signature = root;
     Lean(*this, ids.pipeline, device_, stream, *root);
+    MapSamplers(*root);
     common.flags = SM50_SHADER_FLAG(device_->GetShaderFlags() | left_out | (view_count ? SM50_SHADER_FLAG_VIEW_INSTANCING : 0));
     common.type = SM50_SHADER_COMMON;
     common.metal_version = device_->GetMetalVersion();

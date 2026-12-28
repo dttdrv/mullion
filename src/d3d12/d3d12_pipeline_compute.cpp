@@ -51,7 +51,8 @@ public:
     auto start = device_->NamesPasses() ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point();
     SM50_SHADER_ROOT_SIGNATURE_DATA rootsig{};
     rootsig.type = SM50_SHADER_ROOT_SIGNATURE;
-    rootsig.bytecode_length = static_cast<MTLD3D12RootSignature *>(pDesc->pRootSignature)->GetBlob(&rootsig.bytecode);
+    auto *rs = static_cast<MTLD3D12RootSignature *>(pDesc->pRootSignature);
+    rootsig.bytecode_length = rs->GetBlob(&rootsig.bytecode);
     rootsig.next = nullptr;
 
     SM50_SHADER_COMMON_DATA common;
@@ -84,6 +85,7 @@ public:
     if (groups_work_together)
       Logger::info(str::format("compute pipeline ", name, ": its threadgroups work together, it is dispatched in parts"));
 
+    MapSamplers(*rs);
     auto metal = device_->GetMTLDevice();
     auto args = (SM50_SHADER_COMPILATION_ARGUMENT_DATA *)&common;
     HRESULT status = E_FAIL;
@@ -112,7 +114,6 @@ public:
       info.tgsize_is_multiple_of_sgwidth = total_threads > 0 && (total_threads % device_->GetSIMDWidth()) == 0;
       if (total_threads > 0 && total_threads <= 1024)
         info.max_total_threads_per_threadgroup = uint32_t(total_threads);
-      auto *rs = static_cast<MTLD3D12RootSignature *>(pDesc->pRootSignature);
       info.immutable_buffers = (1u << SM50_BINDING_INDEX_ROOT_ARGUMENTS) |
                                (!rs->EncodedStaticSamplers.empty() ? (1u << SM50_BINDING_INDEX_STATIC_SAMPLERS) : 0u);
 

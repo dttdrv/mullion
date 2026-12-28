@@ -544,6 +544,10 @@ public:
   // with D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE, a directly indexed sampler heap), later than a draw can
   // check what the device's samplers need (MTLD3D12PipelineState::left_out)
   bool LateSamplers = false;
+  // A single bounded table of descriptors fixed while the list executes. All other layouts have no slot.
+  struct SamplerTable {
+    UINT slot = ~0u, first = 0, count = 0, offset = 0;
+  } sampler_table;
   // the root argument holding the lock table of 64-bit atomics (MTLD3D12Device::GetAtomicLocks), in every one
   uint32_t AtomicLocksQword;
   // the most any root signature uploads: a qword per parameter (a DWORD of root cost at least), then the two heaps and
@@ -753,6 +757,9 @@ public:
   // (MTLD3D12Device::sampler_emulations), and what it is made of, to make it again with them once a draw or dispatch
   // can read a sampler that does
   unsigned left_out = 0;
+  // Sampler registers of every stage until MapSamplers turns them into offsets from the bound table.
+  uint64_t sampler_slots = 0;
+  void MapSamplers(const MTLD3D12RootSignature &signature);
   // what names its Metal pipelines in the program's archive: the description without embedded debug data and
   // the sampler emulations it leaves out (Lean)
   Sha1Digest archive_key;
@@ -781,7 +788,7 @@ public:
   virtual void AddRefPrivate() = 0;
   virtual void ReleasePrivate() = 0;
 
-  static HRESULT
+  HRESULT
   InitializeShader(
       MTLD3D12Device *Device, const PipelineShader &shader, sm50_shader_t *ppShader, struct MTL_SHADER_REFLECTION *pRefl
   );
