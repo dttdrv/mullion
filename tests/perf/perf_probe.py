@@ -29,6 +29,7 @@ import run as tests
 
 # the variables a run is recorded with
 RECORDED = ("MULLION_", "DXMT_", "MTL_", "WINE", "PROBE_", "NSZombie")
+DRAW_SETTINGS = ("PROBE_TINY_SCISSOR", "PROBE_MT_DRAWS")
 
 
 def probe_machine(exe, build):
@@ -49,10 +50,13 @@ FAILURE = re.compile(r"^(?:err(?:or)?|failed|fatal|wrong):|:err:|\b(?:E_|DXGI_ER
                      r"\b[1-9]\d* failed\b|out of memory|GPU execution failed|Shader Validation Error", re.IGNORECASE)
 
 
-def launch(command, env, timeout):
+def launch(command, env, timeout, *, peak_key=None):
     with tempfile.TemporaryDirectory() as directory:
         log = Path(directory) / "probe.log"
-        status, elapsed = tests.finish(command, env, timeout, log, cwd=directory)
+        try:
+            status, elapsed = tests.finish(command, env, timeout, log, cwd=directory, peak_key=peak_key)
+        except tests.NotStarted as error:
+            return {"ok": False, "status": None, "error": str(error)}, ""
         result = {"status": status, "wall_s": round(elapsed, 4)}
         lines = []
         # stop on the first failure. a bad descriptor can print the same diagnostic hundreds of thousands of times.
@@ -171,13 +175,17 @@ def check_metrics(values, api, frames):
 def measure(wine, exe, scene, spec, args, env):
     api, dxil, grid = spec
     # a cold pipeline scene needs a different source on every launch, including repeats
-    salt = time.time_ns() & 0xffffffff
+    salt = time.time_ns() & 0xffffffff if api == "D3D12" else None
     inputs = [scene, str(args.frames), str(args.warmup)]
-    if api == "D3D12":
-        inputs.append(str(salt))
 
     def invoke(program, *prefix):
-        result, text = launch([wine, program, *prefix, *inputs], env, args.timeout)
+        command = [wine, program, *prefix, *inputs]
+        # repeats change the shader salt, not the memory budget of this workload
+        key = tests.measured([*command, api], env)
+        if salt is not None:
+            key += "".join(f" {k}={env[k]}" for k in DRAW_SETTINGS if k in env)
+            command.append(str(salt))
+        result, text = launch(command, env, args.timeout, peak_key=key)
         if "error" not in result and re.findall(r"^D3D\d+_PERF_PROBE_OK .*$", text, re.MULTILINE) != [f"{api}_PERF_PROBE_OK {scene}"]:
             result.update(ok=False, error=f"missing or incorrect success marker for {scene}", log_tail=text[-1000:])
         return result, text
@@ -265,11 +273,8 @@ def cmd_run(args, builds, wine, env):
         else:
             failed += 1
             print(f"{scene:22} FAILED  {result['error']}\n{result.get('log_tail', '')}", flush=True)
-    out = args.out or builds[0] / "perf" / f"{args.label}.json"
-    out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_text(json.dumps(data, indent=1, allow_nan=False) + "\n")
-    print("wrote", out)
-    return 1 if failed else tests.RESULTS["skipped"] if unsupported else 0
+    status = 1 if failed else tests.RESULTS["skipped"] if unsupported else 0
+    return status, data
 
 
 def series(report, scene):
@@ -297,6 +302,9 @@ def series(report, scene):
 
 def cmd_compare(args):
     reports = [json.loads(p.read_text()) for p in args.files]
+    for path, report in zip(args.files, reports):
+        if "error" in report:
+            sys.exit(f"{path}: {report['error']}")
     before, after = reports[:2]
     limit = args.max_regression
     if "repeat" not in before:
@@ -311,7 +319,7 @@ def cmd_compare(args):
             if report.get(field) != before.get(field):
                 sys.exit(f"different {field} in the reports")
         # these variables change what a scene records and draws
-        for key in ("PROBE_TINY_SCISSOR", "PROBE_MT_DRAWS"):
+        for key in DRAW_SETTINGS:
             if report["env"].get(key) != before["env"].get(key):
                 sys.exit(f"different {key} in the reports")
         if limit is not None:
@@ -374,8 +382,18 @@ def main():
     if args.cmd == "run":
         if min(args.frames, args.repeat, args.timeout) < 1 or args.warmup < 0:
             run.error("positive frames, repeat and timeout required, warmup cannot be negative")
-        with tests.session(args) as runtime:
-            return cmd_run(args, *runtime)
+        out = args.out or args.build[0].resolve() / "perf" / f"{args.label}.json"
+        try:
+            with tests.session(args) as runtime:
+                status, data = cmd_run(args, *runtime)
+        except (SystemExit, OSError) as error:
+            # a setup failure must not leave the previous run's verdict in place
+            status = str(error) or "probe setup failed"
+            data = {"label": args.label, "scenes": {}, "error": status}
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(json.dumps(data, indent=1, allow_nan=False) + "\n")
+        print("wrote", out)
+        return status
     if len(args.files) % 2:
         cmp.error("expected BEFORE AFTER pairs")
     if args.max_regression is not None and (not math.isfinite(args.max_regression) or args.max_regression < 0):

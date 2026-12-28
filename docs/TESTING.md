@@ -334,7 +334,7 @@ within that spread is inconclusive. Report a result for the workload measured. F
 the other callers and a scene that leaves the changed path idle.
 
 Use one probe executable for both builds. With a matching Wine installation and prefix, run this once per build
-and alternate the order for the next pair. Substitute the Direct3D 11 probe and its own scenes to measure that API.
+and alternate the order for the next pair. For Direct3D 9 or 11, substitute that API's probe and scenes.
 
 ```sh
 tests/perf/perf_probe.py run --build "$build" --wine "$wine" --prefix "$prefix" \
@@ -342,13 +342,15 @@ tests/perf/perf_probe.py run --build "$build" --wine "$wine" --prefix "$prefix" 
 tests/perf/perf_probe.py compare before1.json after1.json before2.json after2.json --max-regression 10
 ```
 
-`--repeat` launches a fresh process for each repetition. The summary uses the median of each metric across launches.
+`--repeat` requests a fresh process for each repetition. A scene refused for lack of memory keeps the
+refusal in the report and fails the run. Each shader salt shares the same scene's memory budget.
+The summary uses the median of each metric across launches.
 `--keep best` shows the launch with the shortest median frame interval. Both save every launch. The comparison
 always uses all launches and shows their ranges. An optional limit, 10% above, fails on an increase beyond it in
 any median, p95 or completed time. Choose it from repeated measurements of the unchanged build. A threshold cannot establish
 a speedup. Older files without individual launches can be displayed but cannot enforce a limit.
 
-On both APIs, `completed_ms` is the elapsed time for the whole measured block. It starts after warm-up work finishes
+On all three APIs, `completed_ms` is the elapsed time for the whole measured block. It starts after warm-up work finishes
 and ends when the queue completes the last measured frame. This excludes pixel checks, timestamp readback and the
 serialized pass. It does not measure when a monitor displays the result. Probes without this line remain readable
 and can only be compared to one another.
@@ -371,7 +373,8 @@ submission. The `frame` interval includes the wait and `gpu` comes from timestam
 interval covers the measured frames through the last event. Readback follows the last event. Each target adds
 16 KiB of pixel data and the probe checks all 4,096 pixels in every measured frame.
 
-On Direct3D 11, `frame` is the frame interval and `gpu` comes from timestamps.
+On Direct3D 11, `frame` includes waiting for a free slot with three frames in flight. `gpu` comes from
+timestamps. Scenes with a pixel check read the last measured image after the final event.
 
 Scenes marked `[grid]` in the Direct3D 12 probe's `list` check a pixel in every distinct grid cell drawn in the last
 timed frame, outside the measurement. The textured grids check sampled RGB and alpha. In `rt_rebind` this includes

@@ -97,14 +97,19 @@ else:
                 self.assertIn(err, result["runs"][0]["error"])
 
     def test_setup(self):
+        self.assertEqual(self.measure((d12(), "", 0)), 0)
         self.assertNotEqual(self.measure((d12(), "", 0), menu=""), 0)
+        refused = json.loads(self.report.read_text())
+        self.assertFalse(refused["scenes"])
+        self.assertIn("no scenes", refused["error"])
+        self.assertNotEqual(self.command("compare", self.report, self.report), 0)
         self.assertNotEqual(self.measure((d12(), "", 0), prepare=True), 0)
         self.assertNotEqual(self.measure((d12(), "", 0), menu="draws [grid] draw a quad"), 0)
         self.assertEqual(self.measure(("extra unsupported=1\nunsupported: sampler feedback", "", 77)), 77)
         self.assertNotEqual(self.measure(("unsupported: sampler feedback\n" + d12(), "", 0)), 0)
 
     def test_timeout_after_marker(self):
-        def ended(command, env, timeout, log, cwd):
+        def ended(command, env, timeout, log, cwd, *, peak_key):
             log.write_text(d12())
             return None, timeout
 
@@ -141,6 +146,32 @@ else:
         scene = json.loads(self.report.read_text())["scenes"]["draws"]
         self.assertEqual((scene["frame_median"], scene["gpu_median"]), (1, 0.4))
         self.assertNotEqual(self.measure((D11.replace("samples 2", "samples 1"), "", 0), menu=menu), 0)
+
+    def test_refused_replaces_previous_report(self):
+        for rows, menu in ((D11, "draws: quads"), (d12(), "draws  quads")):
+            with self.subTest(menu=menu):
+                probe.tests.PEAKS.write_text("{}")
+                self.assertEqual(self.measure((rows, "", 0), menu=menu), 0)
+                key, = [k for k in json.loads(probe.tests.PEAKS.read_text()) if " draws " in k]
+                probe.tests.PEAKS.write_text(json.dumps({key: 101}))
+                with patch.object(probe.tests, "available", return_value=100):
+                    self.assertEqual(self.measure((rows, "", 0), (rows, "", 0), menu=menu), 1)
+                self.assertEqual(self.exe.with_suffix(".count").read_text(), "0")
+                scene = json.loads(self.report.read_text())["scenes"]["draws"]
+                self.assertFalse(scene["ok"])
+                self.assertEqual(len(scene["runs"]), 2)
+                for run in scene["runs"]:
+                    self.assertIn("not started", run["error"])
+
+    def test_draw_load_changes_the_peak(self):
+        self.assertEqual(self.measure((d12().replace("draws", "mt_submit"), "", 0), menu="mt_submit  quads"), 0)
+        with patch.object(probe.tests, "available", return_value=100):
+            key, = [k for k in json.loads(probe.tests.PEAKS.read_text()) if " mt_submit " in k]
+            probe.tests.PEAKS.write_text(json.dumps({key: 101}))
+            for setting in ("PROBE_MT_DRAWS=256", "PROBE_TINY_SCISSOR=1"):
+                self.exe.with_suffix(".count").write_text("0")
+                self.assertEqual(self.command("run", "--build", self.root, "--wine", self.root, "--exe", self.exe,
+                                              "--frames", 2, "--warmup", 1, "--out", self.report, "--env", setting), 0)
 
     def test_completed_work(self):
         for rows, menu in ((D11, "draws: quads"), (d12(), "draws  quads")):

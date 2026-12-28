@@ -423,7 +423,7 @@ def admitted(peak):
     return available() >= peak + sum(max(0, taken - footprint(group)) for group, taken in reserved.items())
 
 
-def finish(command, env, seconds, log, cwd=None):
+def finish(command, env, seconds, log, cwd=None, *, peak_key=None):
     """return exit status (None on timeout) and seconds from launch, excluding admission and diagnostics. a GPU test on
     a machine short of memory can take the machine down with it, and so can tests that grow together after they
     started: a test starts only where the free memory holds the most it took when it last ran here (PEAKS) beside
@@ -431,7 +431,7 @@ def finish(command, env, seconds, log, cwd=None):
     above normal (the kernel's, 1 when normal), and the test waits for that up to PATIENCE seconds, not while it has
     the machine's lock; once the machine is short of memory all the same, the running test that holds the most ends,
     and fails with that said"""
-    key = measured(command, env)
+    key = peak_key if peak_key is not None else measured(command, env)
     peak = peaks().get(key)
     with ADMITTED:
         ADMITTED.lone += peak is None
