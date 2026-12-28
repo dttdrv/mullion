@@ -668,7 +668,8 @@ protected:
   CreatePipeline(const Info &info, WMT::Reference<WMT::Error> &error,
                  std::function<WMT::Reference<WMT::Function>()> statistics_geometry_shader = {}) {
     auto pipeline = MetalPipeline(info, error);
-    if (!pipeline || replay::expected || (!rtv_mask && !dsv_mask && !pixel_shader && !statistics_geometry_shader))
+    if (!pipeline || replay::expected ||
+        (!rtv_mask && !dsv_mask && !pixel_shader && !statistics_geometry_shader && !topology_inputs_))
       return pipeline;
     std::lock_guard<mullion::mutex> lock(render_targets_mutex_);
     auto &descriptor = pipeline_descriptors_[pipeline.handle];
@@ -692,8 +693,8 @@ protected:
   DepthStates depth_, depth_stencil_, depth_readonly_stencil_;
 
   // what a geometry pipeline's Metal pipelines are made of. a pipeline without a geometry shader keeps it, for the
-  // topologies with adjacency a draw may bring: Metal has none, D3D12_PRIMITIVE_TOPOLOGY_TYPE does not tell them
-  // from the others, and only a mesh stage can leave the adjacent vertices out (D3D11.3 8.15)
+  // topologies with adjacency a draw may bring and the indexed variant that can fetch through a view. only a
+  // mesh stage can leave the adjacent vertices out (D3D11.3 8.15) or skip a strip cut in a shader fetch.
   struct GeometryInputs {
     // bytecode, the geometry shader's null for none (KeepShader)
     std::shared_ptr<const std::string> vs, gs;
@@ -714,7 +715,7 @@ protected:
     // without a geometry shader, the mesh stage passes the vertex shader's primitives on to the rasterizer
     bool pass_through;
     bool positionless; // no stage gives the rasterizer a position
-    bool clip_distance_varyings, cull_distance_varyings;
+    SM50_SHADER_GS_PASS_THROUGH_DATA clip;
     bool quad_lines, diamond_lines, depth_bias, barycentrics;
     // conservative rasterization, of the hull of a triangle's pixels where it can, and how the pixel shader
     // interpolates its inputs
@@ -722,6 +723,7 @@ protected:
     uint32_t flat_inputs, noperspective_inputs;
   };
   std::shared_ptr<GeometryInputs> topology_inputs_;
+  WMT::Reference<WMT::Function> indexed_vs_;
   // kept bytecode as Direct3D 12 describes it, none for none
   static D3D12_SHADER_BYTECODE
   Bytecode(const std::shared_ptr<const std::string> &kept) {
@@ -816,8 +818,8 @@ protected:
     pso_gs.input_primitive = primitive;
     pso_gs.pass_through = pass_through && !counting;
     pso_gs.pipeline_statistics = statistics;
-    pso_gs.clip_distance_varyings = in.clip_distance_varyings;
-    pso_gs.cull_distance_varyings = in.cull_distance_varyings && pso_gs.pass_through;
+    pso_gs.clip_distance_varyings = in.clip.ClipDistanceVaryings;
+    pso_gs.cull_distance_varyings = in.clip.CullDistanceVaryings && pso_gs.pass_through;
     pso_gs.quad_lines = in.quad_lines && pass_through && !counting;
     pso_gs.diamond_lines = in.diamond_lines && !counting && (in.gs || pass_through);
     pso_gs.depth_bias = in.depth_bias && !counting && (in.gs || pass_through);
@@ -1082,10 +1084,14 @@ public:
       auto &in = *topology_inputs_;
       SM50Shader shader_vs, no_gs;
       HRESULT hr;
-      bool strip = topology == D3D_PRIMITIVE_TOPOLOGY_LINESTRIP_ADJ || topology == D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP_ADJ;
-      auto primitive = patch ? D3D_PRIMITIVE_1_CONTROL_POINT_PATCH + (topology - D3D_PRIMITIVE_TOPOLOGY_1_CONTROL_POINT_PATCHLIST)
-                       : in.primitive == D3D_PRIMITIVE_LINE ? D3D_PRIMITIVE_LINE_ADJ
-                                                            : D3D_PRIMITIVE_TRIANGLE_ADJ;
+      bool cuts = topology == D3D_PRIMITIVE_TOPOLOGY_LINESTRIP || topology == D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP;
+      bool strip = cuts || topology == D3D_PRIMITIVE_TOPOLOGY_LINESTRIP_ADJ ||
+                   topology == D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP_ADJ;
+      auto primitive = in.primitive;
+      if (patch)
+        primitive = D3D_PRIMITIVE_1_CONTROL_POINT_PATCH + (topology - D3D_PRIMITIVE_TOPOLOGY_1_CONTROL_POINT_PATCHLIST);
+      else if (!cuts)
+        primitive = in.primitive == D3D_PRIMITIVE_LINE ? D3D_PRIMITIVE_LINE_ADJ : D3D_PRIMITIVE_TRIANGLE_ADJ;
       // patches only stream out: nothing rasterizes them without a tessellator
       variant = GeometryVariant(topology_inputs_, shader_vs, no_gs, {}, strip, counting, primitive, !patch, hr);
       device_->RetainShaderParse(Bytecode(in.vs), shader_vs);
@@ -1662,7 +1668,6 @@ public:
     // a mesh stage that runs a shader of the pipeline's reads its root arguments; the vertex shader's primitives passed
     // on alone read none (mesh_only below runs the vertex shader there too)
     mesh_reads_root_arguments = mesh_shader || tessellation || pDesc->GS.pShaderBytecode;
-    mesh_instances = bool(pDesc->GS.pShaderBytecode) ? gs_instances : pass_through;
     // as the geometry stage's arguments have them (GeometryArguments): its invocations share mesh threadgroups where
     // the pipeline rasterizes what it emits as it is
     gs_mesh_invocations = bool(pDesc->GS.pShaderBytecode) && !tessellation
@@ -1673,6 +1678,7 @@ public:
                               : 1;
     adjacency = plain && (pDesc->PrimitiveTopologyType == D3D12_PRIMITIVE_TOPOLOGY_TYPE_LINE ||
                           pDesc->PrimitiveTopologyType == D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE);
+    mesh_instances = pDesc->GS.pShaderBytecode ? gs_instances : (pass_through || adjacency);
     patches = plain && stream_output && pDesc->PrimitiveTopologyType == D3D12_PRIMITIVE_TOPOLOGY_TYPE_PATCH;
     bool mesh = tessellation || geometry_shader || mesh_shader;
     // a vertex shader's triangles at one raster sample, which Metal rasterizes at the pixel's center: the mesh stage
@@ -1861,8 +1867,8 @@ public:
       in->stream_output = stream_output;
       in->common = common;
       in->ps = ps_func;
-      in->clip_distance_varyings = clips;
-      in->cull_distance_varyings = culls;
+      in->clip = clip_data;
+      in->clip.next = &in->common;
       in->quad_lines = quad_lines;
       in->diamond_lines = diamond_lines;
       in->depth_bias = biased_triangles;
@@ -2006,7 +2012,7 @@ public:
       }
       if (!vs_func)
         return FAIL(E_INVALIDARG);
-      if (adjacency && !replay::expected)
+      if (!replay::expected)
         topology_inputs_ = geometry_inputs();
       info.vertex_function = vs_func.handle;
       info.fragment_function = ps_func.handle;
@@ -2194,7 +2200,7 @@ public:
 
   Binding
   RenderTargets(
-      Binding Pipeline, uint32_t Mask, uint32_t DSVPlanar, bool Statistics, bool Occluded, bool Coarse,
+      Binding Pipeline, uint32_t Mask, uint32_t DSVPlanar, bool Statistics, bool Occluded, bool Coarse, bool Indexed,
       WMTPixelFormat DSVFormat, const ColorFormats &Colors, HRESULT &recording_error
   ) override {
     // a pass may have targets this pipeline does not write, as one a pipeline of more targets began (the list's
@@ -2222,7 +2228,7 @@ public:
     // a pixel shader's discard of the depth bounds test takes its samples out of an occlusion query only before the
     // depth and stencil tests
     bool late = Occluded && depth_bounds_emulated && pixel_shader;
-    if (!Statistics && !late && !Coarse && Mask == rtv_mask && !other_encoding && !other_dsv &&
+    if (!Indexed && !Statistics && !late && !Coarse && Mask == rtv_mask && !other_encoding && !other_dsv &&
         !unwritten && !unwritten_planes && (dsv_any_format ? !DSVPlanar : DSVPlanar == dsv_mask))
       return Pipeline;
     if (!Pipeline) {
@@ -2249,6 +2255,7 @@ public:
         (uint32_t(Coarse) << (D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT + 4)) |
         (other_encoding << (D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT + 5)) |
         (unwritten_planes << (2 * D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT + 5)) |
+        (uint32_t(Indexed) << (2 * D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT + 7)) |
         (uint64_t(any_format || other_dsv || unwritten_planes ? DSVFormat : WMTPixelFormatInvalid) << 32)
     };
     for (unsigned i = 0; i < std::size(Colors); i++)
@@ -2262,6 +2269,24 @@ public:
     // Graphics Rendering: Render Command Encoder, Creating and Configuring a Render Pipeline Descriptor)
     auto pipeline = std::visit(
         [&](auto info) {
+          if constexpr (std::is_same_v<decltype(info), WMTRenderPipelineInfo>) {
+            if (Indexed) {
+              if (!indexed_vs_) {
+                auto &in = *topology_inputs_;
+                SM50_SHADER_IA_INPUT_LAYOUT_DATA layout{
+                    &in.clip, SM50_SHADER_IA_INPUT_LAYOUT, SM50_INDEX_BUFFER_FORMAT_VIEW, slot_mask,
+                    UINT(in.elements.size()), in.elements.data()
+                };
+                SM50Shader shader;
+                indexed_vs_ = CompileStage(
+                    in.root_signature.ptr(), shader, {Bytecode(in.vs), in.vs_id}, &layout, "vs_indexed"
+                );
+                if (!indexed_vs_)
+                  return WMT::Reference<WMT::RenderPipelineState>{};
+              }
+              info.vertex_function = indexed_vs_;
+            }
+          }
           // a pipeline without a pixel shader may have the depth bounds test's fragment function, which has no variants
           // a pipeline of any depth stencil format was converted without the depth its shader outputs, which a
           // variant with the view's depth keeps

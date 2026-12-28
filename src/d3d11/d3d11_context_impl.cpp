@@ -28,6 +28,7 @@
 #include <span>
 #include <unordered_map>
 #include "d3d11_annotation.hpp"
+#include "mullion_draw.hpp"
 #include "mullion_geometry.hpp"
 #include "d3d11_context.hpp"
 #include "d3d11_device_child.hpp"
@@ -446,6 +447,17 @@ struct DirectDraw {
       return {count, instances, start, start_instance};
   }
 };
+
+template <bool Indexed>
+static auto &
+DrawWrapped(ArgumentEncodingContext &enc, WMTPrimitiveType primitive, DirectDraw draw) {
+  auto args = draw.arguments<Indexed>();
+  if constexpr (Indexed)
+    args.StartIndex = 0; // already folded into the byte offset
+  auto [mapped, buffer, offset] = enc.queue().AllocateArgumentBuffer(enc.currentSeqId(), sizeof(args));
+  memcpy(mapped, &args, sizeof(args));
+  return AppendIndirectDraw<Indexed>(enc, primitive, buffer, offset);
+}
 
 struct MULLION_DISPATCH_ARGUMENTS {
   uint32_t X;
@@ -1475,6 +1487,13 @@ public:
             );
           enc.bumpVisibilityResultOffset();
           enc.resolveRenderPassBarrier();
+          if (unlikely(NeedsIndirectInstances(draw.start_instance, draw.instances))) {
+            auto &cmd = DrawWrapped<true>(enc, primitive, draw);
+            cmd.index_type = index_type;
+            cmd.index_buffer = index_buffer;
+            cmd.index_buffer_offset = index_offset + index_sub_offset;
+            return;
+          }
           auto &cmd = RecordCommand<wmtcmd_render_draw_indexed>(enc, WMTRenderCommandDrawIndexed);
           cmd.primitive_type = primitive;
           cmd.index_count = draw.count;
@@ -1491,7 +1510,11 @@ public:
             enc.countPipelineStatistics(draw.count, draw.instances, get_primitive_vertex_count(primitive));
           enc.bumpVisibilityResultOffset();
           enc.resolveRenderPassBarrier();
-          enc.drawPrimitives(primitive, {draw.count, draw.instances, draw.start, draw.start_instance});
+          WMTDirectDraw args{draw.count, draw.instances, draw.start, draw.start_instance};
+          if (unlikely(NeedsIndirectDraw(args)))
+            DrawWrapped<false>(enc, primitive, draw);
+          else
+            enc.drawPrimitives(primitive, args);
         });
       }
     });
@@ -1540,11 +1563,7 @@ public:
                                           : offsetof(MULLION_DRAW_ARGUMENTS, StartVertex);
           BindVertexBase(enc, buffer->buffer(), buffer_offset + args_offset + base);
         }
-        auto &cmd = RecordCommand<
-            std::conditional_t<Indexed, wmtcmd_render_draw_indexed_indirect, wmtcmd_render_draw_indirect>>(enc, Indexed ? WMTRenderCommandDrawIndexedIndirect : WMTRenderCommandDrawIndirect);
-        cmd.primitive_type = primitive;
-        cmd.indirect_args_buffer = buffer->buffer();
-        cmd.indirect_args_offset = args_offset + buffer_offset;
+        auto &cmd = AppendIndirectDraw<Indexed>(enc, primitive, buffer->buffer(), args_offset + buffer_offset);
         if constexpr (Indexed) {
           cmd.index_type = index_type;
           cmd.index_buffer = index_buffer;
@@ -1866,10 +1885,7 @@ public:
       if (enc.pipelineStatisticsActive())
         enc.countPipelineStatistics(0, 0, get_primitive_vertex_count(Primitive), 0, 0, 0,
                                     enc.draw_auto_arguments.gpu_address + enc.draw_auto_arguments.offset);
-      auto &cmd = RecordCommand<wmtcmd_render_draw_indirect>(enc, WMTRenderCommandDrawIndirect);
-      cmd.primitive_type = Primitive;
-      cmd.indirect_args_buffer = enc.draw_auto_arguments.gpu_buffer;
-      cmd.indirect_args_offset = enc.draw_auto_arguments.offset;
+      AppendIndirectDraw<false>(enc, Primitive, enc.draw_auto_arguments.gpu_buffer, enc.draw_auto_arguments.offset);
     };
     EmitOP([=, topo = state_.InputAssembler.Topology, offset = slot.Offset, stride = slot.Stride,
             vertices = slot.Buffer->buffer(),

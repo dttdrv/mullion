@@ -1,11 +1,17 @@
 # drop the final control point from a direct geometry stream-output draw.
 --- a/src/d3d12/d3d12_command_list.cpp
 +++ b/src/d3d12/d3d12_command_list.cpp
-@@ -1123,6 +1123,7 @@
-                                 predication_region_ ? sizeof(uint32_t) : 0);
-     memcpy(Mapped, &View, sizeof(View));
-     memcpy(reinterpret_cast<char *>(Mapped) + sizeof(View), &Args, sizeof(Args));
-+    reinterpret_cast<uint32_t *>(reinterpret_cast<char *>(Mapped) + sizeof(View))[0] -= 1;
-     // the object stage reads the vertex count from the arguments' first word, so a skipped draw has none
-     if (predication_region_)
-       predicated_.push_back({uint32_t((Offset + sizeof(View)) / 4), reinterpret_cast<const uint32_t *>(&Args)[0], 0});
+@@ -2426,7 +2426,12 @@
+     );
+     if (!parts)
+       return;
+-    auto Offset = UploadDrawInputs(View, Args, "geometry inputs", Count);
++    auto shorter = Args;
++    if constexpr (std::is_same_v<Arguments, D3D12_DRAW_ARGUMENTS>)
++      --shorter.VertexCountPerInstance;
++    else
++      --shorter.IndexCountPerInstance;
++    auto Offset = UploadDrawInputs(View, shorter, "geometry inputs", Count);
+     bool mesh_only = MeshOnly();
+     auto stage = mesh_only ? WMTRenderCommandSetMeshBuffer : WMTRenderCommandSetObjectBuffer;
+     EncodeBuffer(stage, Offset, SM50_BINDING_INDEX_INDEX_BUFFER);

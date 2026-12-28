@@ -35,6 +35,13 @@ the draw, later draws still inherit the offsets. A change to the
 [record layout](../src/winemetal/winemetal.h) has to reach both readers and
 [both recording paths](TESTING.md#checking-a-shared-draw).
 
+The [input assembler](https://microsoft.github.io/DirectX-Specs/d3d/archive/D3D11_3_FunctionalSpec.htm)
+wraps addresses at 32 bits (§8.19.1). On Metal 3, direct draw validation checks the last vertex and the
+exclusive instance end. A single vertex at `UINT_MAX` fits, but a single instance there fails validation.
+For a range that exceeds either limit, [both recorders](../src/mullion/mullion_draw.hpp) emit one indirect
+draw. Direct3D 11 uploads the arguments each time the context executes the draw. Direct3D 12 keeps them
+in the command allocator for replay. Indexed draws need only the instance check.
+
 ### Ownership
 
 | Directory | Owns |

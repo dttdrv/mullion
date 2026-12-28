@@ -1,12 +1,12 @@
 # the R32 indexed draw resolver drops the start instance
 --- a/src/d3d12/d3d12_command_signature.cpp
 +++ b/src/d3d12/d3d12_command_signature.cpp
-@@ -367,7 +367,7 @@
-                   "ib_count, "
-                   "reinterpret_cast<device uint *>(ib) + ib_start, "
-                   "arg.draw_indexed.instance_count, arg.draw_indexed.base_vertex_location, "
--                  "arg.draw_indexed.start_instance_location);\n";
-+                  "0);\n";
-         source << "} else {\n";
-         source << "cmd.draw_indexed_primitives((primitive_type)command_data.primitive_type, "
-                   "ib_count, "
+@@ -553,7 +553,7 @@
+                   "else {\n"
+                   "auto indices = reinterpret_cast<device char *>(view->buffer) + start;\n"
+                   "if (wide) cmd.draw_indexed_primitives(type, vertices, reinterpret_cast<device uint *>(indices), "
+-                  "draw.instance_count, draw.base_vertex_location, draw.start_instance_location);\n"
++                  "draw.instance_count, draw.base_vertex_location, 0);\n"
+                   "else cmd.draw_indexed_primitives(type, vertices, reinterpret_cast<device ushort *>(indices), "
+                   "draw.instance_count, draw.base_vertex_location, draw.start_instance_location);\n}\n}\n";
+         break;
