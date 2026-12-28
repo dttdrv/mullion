@@ -209,7 +209,11 @@ the scene and later frames against frame zero. A stable wrong picture fails too.
 These are starting cases. For a change to how offsets and draws share a record, also exercise the last allocation
 in a block and a draw that crosses into the next block. Check the bound data and the pixels in both cases.
 An input test alone can miss this path. [`d3d11_ia_draws`](../tests/d3d11/d3d11_ia_draws.cpp) checks the
-values by stream output and disables rasterization on Direct3D 11.
+values by stream output and disables rasterization on Direct3D 11. For vertex or instance starts near
+`UINT_MAX`, run [`d3d11_primitiveid`](../tests/d3d11/d3d11_primitiveid.cpp) and `d3d12_instances` with
+`--family native-metal3 --validate`. Both check the pixels. A draw can produce the expected pixels
+and still fail Metal's range checks.
+
 Use a [failing control](#7-failing-controls-and-repeats) to show that a wrong offset is detected. Cover the
 [affected ABIs](#2-building-the-tests), [queues](#8-gpu-families) and validation runs separately. The
 `ExecuteIndirect` caveat in 6.1 applies to the Direct3D 12 cases here.

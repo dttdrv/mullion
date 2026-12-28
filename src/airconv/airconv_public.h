@@ -6,7 +6,7 @@
 #ifndef __AIRCONV_H
 #define __AIRCONV_H
 
-#define AIRCONV_VERSION 241
+#define AIRCONV_VERSION 242
 
 #ifdef __cplusplus
 #include <string>
@@ -812,7 +812,8 @@ enum SM50_INDEX_BUFFER_FORMAT {
   SM50_INDEX_BUFFER_FORMAT_UINT32 = 2,
   /* the index buffer binding holds the draw's D3D12_INDEX_BUFFER_VIEW, whose format (DXGI_FORMAT_R16_UINT, R32_UINT,
      or UNKNOWN for a draw without indices) is read per draw, as are D3D12_DRAW_ARGUMENTS or
-     D3D12_DRAW_INDEXED_ARGUMENTS to match */
+     D3D12_DRAW_INDEXED_ARGUMENTS to match. a vertex stage always gets D3D12_DRAW_INDEXED_ARGUMENTS;
+     UNKNOWN means Metal fetched the index. */
   SM50_INDEX_BUFFER_FORMAT_VIEW = 3,
 };
 
