@@ -7,10 +7,6 @@
 
 #include "mullion_command.h"
 
-#define CREATE_PIPELINE(name)                                                                                          \
-  auto name##_function = library.newFunction(#name);           \
-  name##_pipeline = device.newComputePipelineState(name##_function, error);
-
 namespace mullion {
 
 WMT::Reference<WMT::Buffer>
@@ -39,21 +35,6 @@ EmulatedCommandContext::EmulatedCommandContext(WMT::Device device, InternalComma
   auto library = lib.getLibrary();
 
   WMT::Reference<WMT::Error> error;
-
-  CREATE_PIPELINE(clear_texture_1d_uint);
-  CREATE_PIPELINE(clear_texture_1d_array_uint);
-  CREATE_PIPELINE(clear_texture_2d_uint);
-  CREATE_PIPELINE(clear_texture_2d_array_uint);
-  CREATE_PIPELINE(clear_texture_3d_uint);
-  CREATE_PIPELINE(clear_texture_buffer_uint);
-  CREATE_PIPELINE(clear_buffer_uint);
-  CREATE_PIPELINE(clear_texture_1d_float);
-  CREATE_PIPELINE(clear_texture_1d_array_float);
-  CREATE_PIPELINE(clear_texture_2d_float);
-  CREATE_PIPELINE(clear_texture_2d_array_float);
-  CREATE_PIPELINE(clear_texture_3d_float);
-  CREATE_PIPELINE(clear_texture_buffer_float);
-
 
   auto gs_draw_arguments_marshal_vs = library.newFunction("gs_draw_arguments_marshal");
   {
@@ -323,23 +304,6 @@ EmulatedCommandContext::setComputeBuffer(WMT::Buffer buffer, uint64_t offset, ui
   auto &cmd = RecordCommand<wmtcmd_compute_setbuffer>(ctx, WMTComputeCommandSetBuffer);
   cmd.buffer = buffer;
   cmd.offset = offset;
-  cmd.index = index;
-}
-
-void
-EmulatedCommandContext::setComputeTexture(WMT::Texture texture, uint8_t index) {
-  auto &cmd = RecordCommand<wmtcmd_compute_settexture>(ctx, WMTComputeCommandSetTexture);
-  cmd.texture = texture;
-  cmd.index = index;
-}
-
-void
-EmulatedCommandContext::setComputeBytes(const void *buf, uint64_t length, uint8_t index) {
-  auto &cmd = RecordCommand<wmtcmd_compute_setbytes>(ctx, WMTComputeCommandSetBytes);
-  void *temp = ctx.AllocateCPUHeap(length, 8);
-  memcpy(temp, buf, length);
-  cmd.bytes.set(temp);
-  cmd.length = length;
   cmd.index = index;
 }
 

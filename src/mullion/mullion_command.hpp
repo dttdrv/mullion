@@ -369,114 +369,7 @@ class EmulatedCommandContext {
 public:
   EmulatedCommandContext(WMT::Device device, InternalCommandLibrary &lib, ArgumentEncodingContext &ctx);
 
-  void
-  ClearBufferUint(
-      WMT::Buffer buffer, uint64_t byte_offset, uint64_t elements_uint, const std::array<uint32_t, 4> &value
-  ) {
-    setComputePipelineState(clear_buffer_uint_pipeline, {32, 1, 1});
-    setComputeBuffer(buffer, byte_offset, 0);
-    setComputeBytes(value.data(), 16, 1);
-    setComputeBytes(&elements_uint, 4, 2);
-    dispatchThreads({elements_uint, 1, 1});
-  }
-
   void CopyUint(WMT::Buffer src, uint64_t src_offset, WMT::Buffer dst, uint64_t dst_offset);
-
-  void
-  ClearTextureBufferUint(WMT::Texture texture, uint32_t offset, uint32_t size, const std::array<uint32_t, 4> &value) {
-    setComputePipelineState(clear_texture_buffer_uint_pipeline, {32, 1, 1});
-    setComputeTexture(texture, 0);
-    struct CLEAR_UINT_DATA {
-      const std::array<uint32_t, 4> value;
-      uint32_t offset;
-      uint32_t size;
-      uint32_t padding[2];
-    } data {value, offset, size};
-    setComputeBytes(&data, sizeof(data), 1);
-    dispatchThreads({size, 1, 1});
-  }
-
-  void
-  ClearBufferFloat(
-      WMT::Buffer buffer, uint64_t byte_offset, uint64_t elements_uint, const std::array<float, 4> &value
-  ) {
-    // just reinterpret float as uint
-    setComputePipelineState(clear_buffer_uint_pipeline, {32, 1, 1});
-    setComputeBuffer(buffer, byte_offset, 0);
-    setComputeBytes(value.data(), 16, 1);
-    setComputeBytes(&elements_uint, 4, 2);
-    dispatchThreads({elements_uint, 1, 1});
-  }
-
-  void
-  ClearTextureBufferFloat(WMT::Texture texture, uint32_t offset, uint32_t size, const std::array<float, 4> &value) {
-    setComputePipelineState(clear_texture_buffer_float_pipeline, {32, 1, 1});
-    struct CLEAR_FLOAT_DATA {
-      const std::array<float, 4> value;
-      uint32_t offset;
-      uint32_t size;
-      uint32_t padding[2];
-    } data {value, offset, size};
-    setComputeTexture(texture, 0);
-    setComputeBytes(&data, sizeof(data), 1);
-    dispatchThreads({size, 1, 1});
-  }
-
-  void
-  ClearTexture2DUint(WMT::Texture texture, const std::array<uint32_t, 4> &value) {
-    setComputePipelineState(clear_texture_2d_uint_pipeline, {8, 4, 1});
-    setComputeTexture(texture, 0);
-    setComputeBytes(value.data(), 16, 1);
-    dispatchThreads({texture.width(), texture.height(), 1});
-  }
-
-  void
-  ClearTexture2DFloat(WMT::Texture texture, const std::array<float, 4> &value) {
-    setComputePipelineState(clear_texture_2d_float_pipeline, {8, 4, 1});
-    setComputeTexture(texture, 0);
-    setComputeBytes(value.data(), 16, 1);
-    dispatchThreads({texture.width(), texture.height(), 1});
-  }
-
-  void
-  ClearTexture2DArrayUint(WMT::Texture texture, const std::array<uint32_t, 4> &value) {
-    setComputePipelineState(clear_texture_2d_array_uint_pipeline, {8, 4, 1});
-    setComputeTexture(texture, 0);
-    setComputeBytes(value.data(), 16, 1);
-    dispatchThreads({texture.width(), texture.height(), texture.arrayLength()});
-  }
-
-  void
-  ClearTexture2DArrayFloat(WMT::Texture texture, const std::array<float, 4> &value) {
-    setComputePipelineState(clear_texture_2d_array_float_pipeline, {8, 4, 1});
-    setComputeTexture(texture, 0);
-    setComputeBytes(value.data(), 16, 1);
-    dispatchThreads({texture.width(), texture.height(), texture.arrayLength()});
-  }
-
-  void
-  ClearTexture3DFloat(
-      WMT::Texture texture, const std::array<float, 4> &value, uint32_t firstSlice, uint32_t sliceCount
-  ) {
-    setComputePipelineState(clear_texture_3d_float_pipeline, {8, 4, 1});
-    setComputeTexture(texture, 0);
-    setComputeBytes(value.data(), 16, 1);
-    setComputeBytes(&firstSlice, sizeof(firstSlice), 2);
-    dispatchThreads({texture.width(), texture.height(), sliceCount});
-  }
-
-  void
-  ClearTexture3DUint(
-      WMT::Texture texture, const std::array<uint32_t, 4> &value, uint32_t firstSlice, uint32_t sliceCount
-  ) {
-    setComputePipelineState(clear_texture_3d_uint_pipeline, {8, 4, 1});
-    setComputeTexture(texture, 0);
-    setComputeBytes(value.data(), 16, 1);
-    setComputeBytes(&firstSlice, sizeof(firstSlice), 2);
-    dispatchThreads({texture.width(), texture.height(), sliceCount});
-  }
-
-  uint32_t SIMDWidth() const { return clear_buffer_uint_pipeline.threadExecutionWidth(); }
 
 private:
   void setComputePipelineState(WMT::ComputePipelineState state, const WMTSize &threadgroup_size);
@@ -485,25 +378,7 @@ private:
 
   void setComputeBuffer(WMT::Buffer buffer, uint64_t offset, uint8_t index);
 
-  void setComputeTexture(WMT::Texture texture, uint8_t index);
-
-  void setComputeBytes(const void *buf, uint64_t length, uint8_t index);
-
   ArgumentEncodingContext &ctx;
-  WMT::Reference<WMT::ComputePipelineState> clear_texture_1d_uint_pipeline;
-  WMT::Reference<WMT::ComputePipelineState> clear_texture_1d_array_uint_pipeline;
-  WMT::Reference<WMT::ComputePipelineState> clear_texture_2d_uint_pipeline;
-  WMT::Reference<WMT::ComputePipelineState> clear_texture_2d_array_uint_pipeline;
-  WMT::Reference<WMT::ComputePipelineState> clear_texture_3d_uint_pipeline;
-  WMT::Reference<WMT::ComputePipelineState> clear_texture_buffer_uint_pipeline;
-  WMT::Reference<WMT::ComputePipelineState> clear_buffer_uint_pipeline;
-  WMT::Reference<WMT::ComputePipelineState> clear_texture_1d_float_pipeline;
-  WMT::Reference<WMT::ComputePipelineState> clear_texture_1d_array_float_pipeline;
-  WMT::Reference<WMT::ComputePipelineState> clear_texture_2d_float_pipeline;
-  WMT::Reference<WMT::ComputePipelineState> clear_texture_2d_array_float_pipeline;
-  WMT::Reference<WMT::ComputePipelineState> clear_texture_3d_float_pipeline;
-  WMT::Reference<WMT::ComputePipelineState> clear_texture_buffer_float_pipeline;
-
   WMT::Reference<WMT::RenderPipelineState> gs_draw_arguments_marshal;
   WMT::Reference<WMT::RenderPipelineState> ts_draw_arguments_marshal;
   WMT::Reference<WMT::RenderPipelineState> draw_auto_arguments_marshal;

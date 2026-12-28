@@ -19,6 +19,7 @@
 #pragma once
 #include "d3d12.h"
 #include "mullion_buffer.hpp"
+#include "mullion_clear_regions.hpp"
 #include "mullion_texture.hpp"
 #include <bit>
 #include <cstdint>
@@ -113,9 +114,7 @@ struct UAVTexelBufferCPUStorage {
 
 struct UAVBufferCPUStorage {
   Buffer *buffer;
-  uint64_t byteOffset;
-  UINT byteLength;
-  UINT elementCount;
+  BufferClearRange range;
 };
 
 // only UAV clears read CPU metadata. copies of all other views use the shader's own descriptor.
@@ -151,7 +150,7 @@ public:
   virtual HRESULT AddUnorderedAccessView(UINT Index, Buffer *Buffer, BufferViewKey View, BufferSlice Slice) = 0;
 
   virtual HRESULT AddUnorderedAccessView(
-      UINT Index, Buffer *UAVBuffer, BufferSlice Slice, Buffer *Counter, UINT CounterOffsetInBytes
+      UINT Index, Buffer *UAVBuffer, BufferClearRange Range, Buffer *Counter, UINT CounterOffsetInBytes
   ) = 0;
 
   virtual HRESULT AddShaderResourceView(UINT Index, Buffer *Buffer, BufferViewKey View, BufferSlice Slice) = 0;

@@ -85,9 +85,19 @@ Only the latter counts commands for the queue's scheduling decisions. A non-inde
 buffer offset record (`AppendDirectDraw`). Compute work that prepares an indirect draw goes on the
 render pass's separate list of commands to run first (`EncodeBeforeRender`).
 
-[`PassRecorder`](../src/mullion/mullion_command_context.hpp) records operations such as
-[clears](../src/mullion/mullion_command_clear.hpp) for both APIs. Binding a texture on Direct3D 11 tracks its
-access on the encoding thread. Direct3D 12 records the view in the list and keeps its own barrier rules.
+**Clearing an unordered access view.** [Direct3D 11](../src/d3d11/d3d11_context_impl.cpp) records a single
+operation that owns the resource, values and any rectangles until execution. The encoding thread tracks the
+resource when it binds the view. [Direct3D 12](../src/d3d12/d3d12_command_list.cpp) reads the descriptor
+while recording the list and retains its own barriers, sparse writes and blit paths.
+
+[`ClearUAV`](../src/mullion/mullion_command_clear.hpp) handles both the whole view and clipped rectangles.
+[Buffer rectangles](../src/mullion/mullion_clear_regions.hpp) count elements. A structured element spans
+all its words. The Direct3D 12 descriptor keeps the byte stride even when its 32-bit length cannot hold
+the whole view. A typed element is a texel in the bound window. A raw buffer binding includes the
+allocation and view offsets in bytes. An array view selects its own layers. Only a volume needs a first
+depth slice in the [shader](../src/mullion/mullion_command.metal).
+[`PassRecorder`](../src/mullion/mullion_command_context.hpp) asks the device library for a kernel on the first
+clear that uses it and keeps that pipeline for later clears.
 
 **Describing the pass.** [`BuildRenderPassInfo`](../src/mullion/mullion_render_pass.hpp) copies the
 attachments, load and store actions, clear values, resolve targets, sample count and dimensions into the

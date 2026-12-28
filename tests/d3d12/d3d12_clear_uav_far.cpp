@@ -3,11 +3,9 @@
 // first element to be accessed" (D3D12_BUFFER_UAV): a view that starts 2 GiB or more into a buffer is cleared there.
 // https://learn.microsoft.com/en-us/windows/win32/api/d3d12/nf-d3d12-id3d12graphicscommandlist-clearunorderedaccessviewuint
 // https://learn.microsoft.com/en-us/windows/win32/api/d3d12/ns-d3d12-d3d12_buffer_uav
-// a buffer a little over 2 GiB has a raw view and a structured view of a few elements that start just past 2 GiB,
-// where a byte offset no longer fits a signed 32-bit number. the words around each view hold a sentinel, the clear's
-// value has four different bytes, and the words before, in and after the view are read back; the whole view is
-// cleared, then one rectangle of it. the first words of the buffer are read too: a clear at the offset's low bits
-// lands there. a device that cannot make the buffer skips.
+// raw, structured and typed views begin just past 2 GiB, where the byte offset no longer fits a signed 32-bit
+// number. a typed view there also needs a later texture buffer window. the repeated-byte value exercises a fill.
+// read back the cleared rectangle, its guards and the start of the buffer where a truncated offset would land.
 #include "d3d12_test.hpp"
 
 int
@@ -51,11 +49,13 @@ main(int, char **) {
   const struct {
     const char *name;
     DXGI_FORMAT format;
-    UINT stride, elements;
+    UINT stride, elements, clear;
     D3D12_BUFFER_UAV_FLAGS flags;
   } views[] = {
-      {"raw", DXGI_FORMAT_R32_TYPELESS, sizeof(UINT), 16, D3D12_BUFFER_UAV_FLAG_RAW},
-      {"structured", DXGI_FORMAT_UNKNOWN, stride, 4, D3D12_BUFFER_UAV_FLAG_NONE}
+      {"raw", DXGI_FORMAT_R32_TYPELESS, sizeof(UINT), 16, value, D3D12_BUFFER_UAV_FLAG_RAW},
+      {"structured", DXGI_FORMAT_UNKNOWN, stride, 4, value, D3D12_BUFFER_UAV_FLAG_NONE},
+      {"structured fill", DXGI_FORMAT_UNKNOWN, stride, 4, 0x5a5a5a5au, D3D12_BUFFER_UAV_FLAG_NONE},
+      {"typed", DXGI_FORMAT_R32_UINT, sizeof(UINT), 16, value, D3D12_BUFFER_UAV_FLAG_NONE}
   };
   for (auto &view : views)
     for (bool rectangle : {false, true}) {
@@ -79,7 +79,7 @@ main(int, char **) {
       transition(list.Get(), target.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
       ID3D12DescriptorHeap *heaps[] = {gpu.Get()};
       list->SetDescriptorHeaps(1, heaps);
-      const UINT values[4] = {value, value, value, value};
+      const UINT values[4] = {view.clear, view.clear, view.clear, view.clear};
       list->ClearUnorderedAccessViewUint(
           gpu->GetGPUDescriptorHandleForHeapStart(), cpu->GetCPUDescriptorHandleForHeapStart(), target.Get(), values,
           rectangle, rectangle ? &rect : nullptr
@@ -96,7 +96,7 @@ main(int, char **) {
       for (UINT word = 0; word < words; word++)
         expect(got[word] == sentinel, "word %u of the buffer is %08x, expected the sentinel", word, got[word]);
       for (UINT word = 0; word < words; word++) {
-        UINT want = word >= from && word < to ? value : sentinel;
+        UINT want = word >= from && word < to ? view.clear : sentinel;
         expect(got[words + word] == want, "word %u past 2 GiB is %08x, expected %08x", word, got[words + word], want);
       }
       readback->Unmap(0, nullptr);

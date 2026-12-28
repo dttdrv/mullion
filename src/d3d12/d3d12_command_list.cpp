@@ -4520,28 +4520,20 @@ public:
   }
 
   // a UAV clear of a buffer to a value of four equal bytes, when no compute pass is open, is a blit fill: one more
-  // command in an open blit pass, or a pass that needs no pipeline. the elements are D3D12's (element_stride words)
+  // command in an open blit pass, or a pass that needs no pipeline.
   bool
   FillBufferClear(const UAVBufferCPUStorage &View, uint32_t Value, UINT RectCount, const D3D12_RECT *pRects) {
     if (Value != (Value & 0xff) * 0x01010101u || View.buffer->current()->sparse_tile_bytes ||
         (allocator_->encoder_current && allocator_->encoder_current->type == EncoderType::Compute))
       return false;
-    if (!View.elementCount || View.byteLength < sizeof(uint32_t))
-      return true;
-    UINT element_stride = std::max<UINT>(1u, UINT(View.byteLength / (uint64_t(View.elementCount) * sizeof(uint32_t))));
-    int64_t first = View.byteOffset >> 2, words = View.byteLength >> 2;
-    D3D12_RECT whole{0, 0, (LONG)(words / element_stride), 1};
-    for (auto &rect : RectCount ? std::span(pRects, RectCount) : std::span(&whole, 1)) {
-      int64_t left = std::max<int64_t>(rect.left, 0), right = std::min<int64_t>(rect.right, words / element_stride);
-      if (right <= left || rect.bottom <= std::max<LONG>(rect.top, 0) || rect.top >= 1)
-        continue;
+    View.range.forEach(std::span(pRects, RectCount), [&](ClearBytes bytes) {
       PreBlit();
       auto &fill = RecordCommand<wmtcmd_blit_fillbuffer>(*allocator_.ptr(), WMTBlitCommandFillBuffer);
       fill.buffer = View.buffer->current()->buffer();
-      fill.offset = (first + left * element_stride) * sizeof(uint32_t);
-      fill.length = (right - left) * element_stride * sizeof(uint32_t);
+      fill.offset = bytes.offset;
+      fill.length = bytes.length;
       fill.value = Value & 0xff;
-    }
+    });
     return true;
   }
 
@@ -4623,55 +4615,6 @@ public:
     }
   };
 
-  // the rectangles of a UAV clear that ClearUAV has begun, or the whole view with none, and the clear's end. a
-  // rectangle counts a buffer's elements, and the kernel the buffer's words or the view's texels from the start of
-  // the buffer: the view's first is kept in 64 bits, as a view may start 4 GiB or more into a buffer
-  void
-  ClearUAVRectangles(const ShaderVisibleDescriptorCPUStorage &Descriptor, UINT RectCount, const D3D12_RECT *pRects) {
-    uint64_t first = 0;
-    int64_t width = 0, height = 1;
-    UINT element_stride = 1, first_slice = 0, slice_count = 0;
-    switch (Descriptor.type) {
-    case ShaderVisibleDescriptorType::UAVBuffer: {
-      auto &slice = Descriptor.UAVBuffer;
-      if (!slice.elementCount || slice.byteLength < sizeof(uint32_t)) {
-        width = 0;
-        break;
-      }
-      element_stride =
-          std::max<UINT>(1u, UINT(slice.byteLength / (uint64_t(slice.elementCount) * sizeof(uint32_t))));
-      first = slice.byteOffset / sizeof(uint32_t);
-      width = slice.byteLength / sizeof(uint32_t) / element_stride;
-      break;
-    }
-    case ShaderVisibleDescriptorType::UAVTexture:
-      first_slice = Descriptor.UAVTexture.first_slice;
-      slice_count = Descriptor.UAVTexture.slice_count;
-      width = Descriptor.UAVTexture.texture->width(Descriptor.UAVTexture.view);
-      height = Descriptor.UAVTexture.texture->height(Descriptor.UAVTexture.view);
-      break;
-    case ShaderVisibleDescriptorType::UAVTexelBuffer:
-      first = Descriptor.UAVTexelBuffer.firstElement;
-      width = Descriptor.UAVTexelBuffer.elementCount;
-      break;
-    default:
-      break;
-    }
-    for (UINT i = 0; i < std::max(RectCount, 1u); i++) {
-      int64_t left = 0, top = 0, right = width, bottom = height;
-      if (RectCount) {
-        left = std::max<int64_t>(pRects[i].left, 0), top = std::max<int64_t>(pRects[i].top, 0);
-        right = std::min<int64_t>(pRects[i].right, width), bottom = std::min<int64_t>(pRects[i].bottom, height);
-      }
-      if (right <= left || bottom <= top)
-        continue;
-      allocator_->clear_uav_.clear(
-          first + left * element_stride, top, (right - left) * element_stride, bottom - top, first_slice, slice_count
-      );
-    }
-    allocator_->clear_uav_.end();
-  }
-
   template <typename T>
   void
   ClearUAV(
@@ -4698,28 +4641,30 @@ public:
       auto &view = descriptor.UAVTexelBuffer;
       if (view.buffer->current()->sparse_tile_bytes)
         return allocator_->ClearSparseTexelBuffer(
-            color, view.buffer, view.view(), view.firstElement, view.elementCount, count, rects
+            color, view.buffer, view.view(), {view.firstElement, view.elementCount}, {rects, count}
         );
     }
     if (descriptor.type == ShaderVisibleDescriptorType::UAVBuffer &&
         FillBufferClear(descriptor.UAVBuffer, std::bit_cast<uint32_t>(color[0]), count, rects))
       return;
     SharedComputePass shared(this);
+    auto &clear = allocator_->clear_uav_;
     switch (descriptor.type) {
-    case ShaderVisibleDescriptorType::UAVBuffer:
-      allocator_->clear_uav_.begin(color, descriptor.UAVBuffer.buffer);
-      break;
-    case ShaderVisibleDescriptorType::UAVTexture:
-      allocator_->clear_uav_.begin(color, descriptor.UAVTexture.texture, descriptor.UAVTexture.view);
-      break;
-    case ShaderVisibleDescriptorType::UAVTexelBuffer:
-      allocator_->clear_uav_.begin(color, descriptor.UAVTexelBuffer.buffer, descriptor.UAVTexelBuffer.view());
-      break;
+    case ShaderVisibleDescriptorType::UAVBuffer: {
+      auto &view = descriptor.UAVBuffer;
+      return clear.buffer(color, view.buffer, view.range, {rects, count});
+    }
+    case ShaderVisibleDescriptorType::UAVTexture: {
+      auto &view = descriptor.UAVTexture;
+      return clear.texture(color, view.texture, view.view, {view.first_slice, view.slice_count}, {rects, count});
+    }
+    case ShaderVisibleDescriptorType::UAVTexelBuffer: {
+      auto &view = descriptor.UAVTexelBuffer;
+      return clear.texels(color, view.buffer, view.view(), {view.firstElement, view.elementCount}, {rects, count});
+    }
     default:
-      allocator_->clear_uav_.end();
       return;
     }
-    ClearUAVRectangles(descriptor, count, rects);
   }
 
   void STDMETHODCALLTYPE

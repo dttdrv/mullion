@@ -40,7 +40,7 @@ ArgumentEncodingContext::ArgumentEncodingContext(CommandQueue &queue, WMT::Devic
     emulated_cmd(device, lib, *this),
     clear_rt_cmd(lib, *this),
     blit_depth_stencil_cmd(device, lib, *this),
-    clear_uav_cmd(device, *this),
+    clear_uav_cmd(*this),
     mv_scale_cmd(device, lib, *this),
     tile_barrier_cmd(device, lib, *this),
     timestamp_state_(device) {
@@ -1001,7 +1001,7 @@ void ArgumentEncodingContext::countPipelineStatistics(PipelineStatisticsDraw dra
     draw.index_bytes = ibuf_->length();
   }
   if (draw.cut)
-    draw.threads = draw.step == 1 ? emulated_cmd.SIMDWidth() : 1;
+    draw.threads = draw.step == 1 ? statisticsDispatchPipeline().threadExecutionWidth() : 1;
   auto [mapped, buffer, offset] = queue_.AllocateArgumentBuffer(seq_id_, sizeof(draw));
   memcpy(mapped, &draw, sizeof(draw));
   resolveRenderPassBarrier();
@@ -2229,6 +2229,15 @@ PassRecorder<ArgumentEncodingContext>::startRenderPass() {
   render->default_raster_sample_count = 1;
 }
 
+WMT::ComputePipelineState
+ArgumentEncodingContext::statisticsDispatchPipeline() {
+  if (!dispatch_statistics_pso_)
+    dispatch_statistics_pso_ = lib.ComputePipeline("pipeline_statistics_dispatch");
+  if (!dispatch_statistics_pso_)
+    abort();
+  return dispatch_statistics_pso_;
+}
+
 void
 ArgumentEncodingContext::countComputePipelineStatistics(
     WMTSize groups, WMT::Buffer arguments, uint64_t arguments_offset
@@ -2256,11 +2265,7 @@ ArgumentEncodingContext::countComputePipelineStatistics(
   if (!arguments)
     return;
   PassRecorder<ArgumentEncodingContext> ctx{*this};
-  if (!dispatch_statistics_pso_)
-    dispatch_statistics_pso_ = ctx.getComputePipeline("pipeline_statistics_dispatch");
-  if (!dispatch_statistics_pso_)
-    abort();
-  ctx.setComputePSO(dispatch_statistics_pso_, {1, 1, 1});
+  ctx.setComputePSO(statisticsDispatchPipeline(), {1, 1, 1});
   ctx.setComputeBuffer(kCustomBufferArgumentIndex0, allocation->buffer(), offset);
   ctx.setComputeBuffer(kCustomBufferArgumentIndex1, arguments, arguments_offset);
   ctx.dispatch({1, 1, 1});

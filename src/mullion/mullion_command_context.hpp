@@ -29,14 +29,40 @@
 
 namespace mullion {
 
+struct ComputeKernel {
+  const char *name;
+  WMT::Reference<WMT::ComputePipelineState> pipeline{};
+};
+
 template <typename Context> struct PassRecorder {
   Context &ctx;
+  static constexpr CommandModel command_model = Context::command_model;
 
   WMT::Reference<WMT::ComputePipelineState> getComputePipeline(std::string name);
   void startComputePass();
   void endPass();
   void startBlitPass();
   void startRenderPass();
+
+  [[nodiscard]] bool
+  startComputePass(ComputeKernel &kernel, WMTSize group) {
+    if (!kernel.pipeline) {
+      kernel.pipeline = getComputePipeline(kernel.name);
+      if (!kernel.pipeline) {
+        ERR("Failed to create compute pipeline ", kernel.name);
+        if constexpr (Context::command_model == CommandModel::Implicit) {
+          if (auto &failed = ctx.queue().device_failed)
+            failed();
+        } else {
+          ctx.exhausted_ = true;
+        }
+        return false;
+      }
+    }
+    startComputePass();
+    setComputePSO(kernel.pipeline, group);
+    return true;
+  }
 
   void
   setComputeBuffer(
@@ -88,16 +114,16 @@ template <typename Context> struct PassRecorder {
 
   void
   setComputeBuffer(uint32_t index, const Rc<Buffer> &buffer, uint64_t offset, uint32_t length, int flags) {
-    auto allocation = [&] {
+    auto [allocation, base] = [&] {
       if constexpr (Context::command_model == CommandModel::Implicit)
-        return ctx.access(buffer, offset, length, flags).first;
+        return ctx.access(buffer, offset, length, flags);
       else
-        return buffer->current();
+        return std::pair{buffer->current(), uint64_t(0)};
     }();
     auto &setbuf = RecordCommand<wmtcmd_compute_setbuffer>(ctx, WMTComputeCommandSetBuffer);
     setbuf.buffer = allocation->buffer();
     setbuf.index = index;
-    setbuf.offset = 0; // the shader applies the offset. the byte range only tracks hazards.
+    setbuf.offset = base + offset;
   }
 
   void *

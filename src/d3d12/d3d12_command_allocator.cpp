@@ -415,7 +415,7 @@ MTLD3D12CommandAllocatorImpl::MTLD3D12CommandAllocatorImpl(MTLD3D12Device *pDevi
     MTLD3D12Pageable<MTLD3D12CommandAllocator>(pDevice),
     type_(Type),
     records_(diag::errors ? new GPURecording : nullptr),
-    clear_uav_(device_->GetMTLDevice(), *this),
+    clear_uav_(*this),
     transcode_feedback_(*this),
     clear_rtv_(device_->GetLib(), *this) {}
 

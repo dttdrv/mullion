@@ -32,6 +32,8 @@ test('host_budget', executable('host_budget', 'budget.cpp', override_options : [
      suite : 'host')
 test('host_compute_groups', executable('host_compute_groups', 'compute_groups.cpp',
                                       override_options : ['cpp_std=c++20'], native : true), suite : 'host')
+test('host_clear_regions', executable('host_clear_regions', 'clear_regions.cpp',
+                                     override_options : ['cpp_std=c++20'], native : true), suite : 'host')
 test('host_heap_retry', executable('host_heap_retry', 'heap_retry.cpp',
                                   override_options : ['cpp_std=c++20'], native : true), suite : 'host')
 test('host_recording_arena',
