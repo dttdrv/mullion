@@ -1623,6 +1623,11 @@ MTL4CommandBuffer_orderAliases(obj_handle_t buffer, bool inside) {
 }
 
 WINEMETAL_API void
+MTLCommandBuffer_encodeComputePass(struct WMTComputePassInfo *pass) {
+  UNIX_CALL(WMTUnix_MTLCommandBuffer_encodeComputePass, pass);
+}
+
+WINEMETAL_API void
 MTL4CommandBuffer_encodeComputePass(
     obj_handle_t buffer, struct WMTSampleBufferAttachmentInfo *samples, const struct WMTConstMemoryPointer *heads,
     const uint32_t *kinds, uint32_t count, bool segment

@@ -509,14 +509,6 @@ public:
     MTLBlitCommandEncoder_encodeCommands(handle, (const wmtcmd_base *)&cmd);
   }
 
-  template <size_t N>
-  void
-  waitForFences(const std::array<Fence, N> &fences, unsigned count) {
-    auto ops = fenceWaits<wmtcmd_blit_fence_op>(WMTBlitCommandWaitForFence, fences, count);
-    if (count)
-      encodeCommands(reinterpret_cast<const wmtcmd_blit_nop *>(ops.data()));
-  }
-
   void
   updateFence(Fence fence) {
     struct wmtcmd_blit_fence_op cmd;

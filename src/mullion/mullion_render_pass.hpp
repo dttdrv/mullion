@@ -59,18 +59,40 @@ public:
 };
 
 // Metal 4 blits wait and signal across all compute encoder stages.
-template <CommandModel Model, typename Buffer, typename Pass, typename Op, size_t N>
+template <typename Buffer, typename Pass>
+using ComputeFenceOp = std::conditional_t<
+    std::is_same_v<Buffer, WMT::CommandBuffer> && std::is_same_v<Pass, BlitEncoderData>, wmtcmd_blit_fence_op,
+    wmtcmd_compute_fence_op>;
+
+template <CommandModel Model, typename Buffer, typename Pass, size_t N>
 inline void
 EncodeComputePass(
     Buffer buffer, WMTSampleBufferAttachmentInfo &sample, Pass &pass, std::span<wmtcmd_compute_setbuffer> bindings,
-    std::array<Op, N> &ops, auto waits, auto updates
+    std::array<ComputeFenceOp<Buffer, Pass>, N> &ops, auto waits, auto updates,
+    WMT::String label = {}, bool concurrent = true
 ) {
   constexpr bool copy = std::is_same_v<Pass, BlitEncoderData>;
   constexpr bool metal4 = std::is_same_v<Buffer, WMT::Metal4CommandBuffer>;
   static_assert(copy || std::is_same_v<Pass, ComputeEncoderData>);
+  // a label, waits, bindings, the recorded body and signals
+  WMTConstMemoryPointer heads[5];
+  uint32_t kinds[std::size(heads)], count = 0;
+  auto add = [&](const void *head, WMTMetal4Stream kind = WMTMetal4Compute) {
+    heads[count].set(head);
+    if constexpr (metal4)
+      kinds[count] = kind;
+    ++count;
+  };
+  wmtcmd_compute_setlabel name;
+  if constexpr (!copy) {
+    if (label) {
+      name = {.type = WMTComputeCommandSetLabel, .label = label};
+      add(&name);
+    }
+  }
   unsigned used = 0;
-  auto fences = [&](auto type, auto each) {
-    unsigned first = used;
+  auto fences = [&](auto each, auto type) {
+    auto first = used;
     each([&](WMT::Fence fence) {
       assert(used < N);
       auto &op = ops[used];
@@ -79,53 +101,32 @@ EncodeComputePass(
         ops[used - 1].next.set(&op);
       ++used;
     });
-    return std::span(ops).subspan(first, used - first);
+    if (used != first)
+      add(&ops[first]);
   };
+  if constexpr (copy && !metal4)
+    fences(waits, WMTBlitCommandWaitForFence);
+  else
+    fences(waits, WMTComputeCommandWaitForFence);
+  if (!bindings.empty())
+    add(bindings.data());
+  add(&pass.cmd_head, copy ? WMTMetal4Blit : WMTMetal4Compute);
+  auto body = count;
+  if constexpr (copy && !metal4)
+    fences(updates, WMTBlitCommandUpdateFence);
+  else
+    fences(updates, WMTComputeCommandUpdateFence);
+
+  auto samples = sample.sample_buffer ? &sample : nullptr;
   if constexpr (metal4) {
-    WMTConstMemoryPointer heads[4];
-    uint32_t kinds[4], count = 0;
-    auto add = [&](auto list) {
-      if (!list.empty()) {
-        heads[count].set(list.data());
-        kinds[count++] = WMTMetal4Compute;
-      }
-    };
-    add(fences(WMTComputeCommandWaitForFence, waits));
-    add(bindings);
-    heads[count].set(&pass.cmd_head);
-    kinds[count++] = copy ? WMTMetal4Blit : WMTMetal4Compute;
-    auto signals = fences(WMTComputeCommandUpdateFence, updates);
-    add(signals);
-    MTL4CommandBuffer_encodeComputePass(
-        buffer, sample.sample_buffer ? &sample : nullptr, heads, kinds, count,
-        Model == CommandModel::Explicit && signals.empty()
-    );
+    bool segment = Model == CommandModel::Explicit && count == body;
+    MTL4CommandBuffer_encodeComputePass(buffer, samples, heads, kinds, count, segment);
   } else {
-    static_assert(Model == CommandModel::Implicit);
-    auto encode = [&](auto encoder, auto wait, auto signal) {
-      decltype(pass.cmd_head) head{};
-      auto tail = &head.next;
-      auto link = [&](auto list) {
-        if (!list.empty()) {
-          tail->set(list.data());
-          tail = &list.back().next;
-        }
-      };
-      link(fences(wait, waits));
-      link(bindings);
-      tail->set(&pass.cmd_head);
-      tail = &pass.cmd_tail->next;
-      assert(!tail->get());
-      link(fences(signal, updates));
-      encoder.encodeCommands(&head);
-      encoder.endEncoding();
+    WMTComputePassInfo info{
+        .buffer = buffer, .samples = {.ptr = samples}, .heads = {.ptr = heads},
+        .type = copy ? WMTBlitPass : concurrent ? WMTConcurrentCompute : WMTSerialCompute, .count = count
     };
-    if constexpr (copy)
-      encode(sample.sample_buffer ? buffer.blitCommandEncoderWithSampleBuffers(&sample, 1) : buffer.blitCommandEncoder(),
-             WMTBlitCommandWaitForFence, WMTBlitCommandUpdateFence);
-    else
-      encode(sample.sample_buffer ? buffer.computeCommandEncoder(sample, true) : buffer.computeCommandEncoder(true),
-             WMTComputeCommandWaitForFence, WMTComputeCommandUpdateFence);
+    MTLCommandBuffer_encodeComputePass(&info);
   }
 }
 

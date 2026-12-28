@@ -1048,6 +1048,14 @@ enum WMTComputeCommandType : uint16_t {
   WMTComputeCommandDispatchPart,
   WMTComputeCommandExecuteCommandsInBufferIndirect,
   WMTComputeCommandSetScratch,
+  WMTComputeCommandSetLabel,
+};
+
+struct wmtcmd_compute_setlabel {
+  enum WMTComputeCommandType type;
+  uint16_t reserved[3];
+  struct WMTMemoryPointer next;
+  obj_handle_t label;
 };
 
 struct wmtcmd_compute_setvisiblefunctiontable {
@@ -2670,6 +2678,19 @@ WINEMETAL_API obj_handle_t MTLComputePipelineState_newVisibleFunctionTable(
 
 // Metal, Sampling GPU data into counter sample buffers: two bounds per stage, vertex then fragment for render
 enum { WMTTimestampSamplesPerStage = 2, WMTRenderTimestampSamples = 2 * WMTTimestampSamplesPerStage };
+enum WMTComputePassType : uint32_t { WMTSerialCompute, WMTConcurrentCompute, WMTBlitPass };
+
+// the command lists and samples are borrowed until the call returns.
+struct WMTComputePassInfo {
+  obj_handle_t buffer;
+  struct WMTMemoryPointer samples;
+  struct WMTConstMemoryPointer heads;
+  enum WMTComputePassType type;
+  uint32_t count;
+};
+STATIC_ASSERT(sizeof(struct WMTComputePassInfo) == 32);
+WINEMETAL_API void MTLCommandBuffer_encodeComputePass(struct WMTComputePassInfo *pass);
+
 enum WMTSampledEncoder {
   WMTSampledCompute, WMTSampledAccelerationStructure, WMTSampledRender, WMTSampledConcurrentCompute
 };

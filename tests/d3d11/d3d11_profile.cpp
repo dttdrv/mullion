@@ -318,7 +318,8 @@ static int child(const char *directory, ComPtr<ID3DBlob> vs_code, const ComPtr<I
     auto result = read(device.Get(), context.Get(), output.Get());
     take(calls, std::size(calls));
     expect(result == std::vector<uint32_t>{3}, "dispatch or staging copy lost its result");
-    auto lists = calls[WMTUnix_MTLComputeCommandEncoder_encodeCommands].count +
+    auto lists = calls[WMTUnix_MTLCommandBuffer_encodeComputePass].count +
+                 calls[WMTUnix_MTLComputeCommandEncoder_encodeCommands].count +
                  calls[WMTUnix_MTLBlitCommandEncoder_encodeCommands].count +
                  calls[WMTUnix_MTL4CommandBuffer_encodeComputePass].count +
                  calls[WMTUnix_MTL4CommandEncoder_encodeCommands].count;
