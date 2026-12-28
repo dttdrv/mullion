@@ -827,7 +827,11 @@ private:
   
   uint64_t encoder_id_ = kParityLane; // actually important to not start from 0
   std::array<WMT::Reference<WMT::Fence>, kParityLane> fence_pool_;
-  std::array<wmtcmd_render_fence_op, 2 * kParityLane> render_fences_;
+  union {
+    std::array<wmtcmd_render_fence_op, 2 * kParityLane> render_fences_;
+    std::array<wmtcmd_compute_fence_op, 2 * kParityLane> compute_fences_;
+    std::array<wmtcmd_blit_fence_op, 2 * kParityLane> blit_fences_;
+  };
   FenceLocalityCheck fence_locality_;
 
   uint64_t seq_id_;

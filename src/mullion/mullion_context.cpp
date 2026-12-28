@@ -1262,6 +1262,16 @@ ArgumentEncodingContext::flushCommands(CommandBuffer cmdbuf, uint64_t seqId) {
       }
       return cmdbuf.blitCommandEncoder();
     };
+    auto compute_batch = [&](auto *data, auto &storage, std::span<wmtcmd_compute_setbuffer> bindings = {}) {
+      auto &ops = *::new (&storage) std::remove_reference_t<decltype(storage)>;
+      EncodeComputePass<command_model>(
+          cmdbuf, samples, *data, bindings, ops,
+          [&](auto add) { data->fence_wait.forEach([&](auto id) { add(fence_pool_[id]); }); },
+          [&](auto add) { data->fence_update.forEach([&](auto id) { add(fence_pool_[id]); }); }
+      );
+      ++metal_encoder_count;
+      std::destroy_at(data);
+    };
     switch (current->type) {
     case EncoderType::Render: {
       auto data = static_cast<RenderEncoderData *>(current);
@@ -1309,7 +1319,8 @@ ArgumentEncodingContext::flushCommands(CommandBuffer cmdbuf, uint64_t seqId) {
           {WMTRenderCommandSetMeshBuffer, SM50_BINDING_INDEX_ARGUMENT_TABLE},
       };
       wmtcmd_render_setbuffer bindings[std::size(raster) + std::size(object) + std::size(patches) + std::size(mesh)];
-      RenderPassCommands<command_model> batch(render_fences_, bindings);
+      auto &ops = *::new (&render_fences_) decltype(render_fences_);
+      RenderPassCommands<command_model> batch(ops, bindings);
       data->fence_wait.forEach(
           data->fence_wait_vertex, [&](auto id) { batch.Wait(fence_pool_[id], WMTRenderStagePreRaster); },
           [&](auto id) { batch.Wait(fence_pool_[id], WMTRenderStageFragment); }
@@ -1490,37 +1501,20 @@ ArgumentEncodingContext::flushCommands(CommandBuffer cmdbuf, uint64_t seqId) {
     }
     case EncoderType::Compute: {
       auto data = static_cast<ComputeEncoderData *>(current);
-      auto encoder = samples.sample_buffer ? cmdbuf.computeCommandEncoder(samples, true)
-                                          : cmdbuf.computeCommandEncoder(true);
-      metal_encoder_count++;
-      data->fence_wait.forEach([&](auto id) { encoder.waitForFence(fence_pool_[id]); });
-      struct wmtcmd_compute_setbuffer setcmd;
-      setcmd.type = WMTComputeCommandSetBuffer;
-      setcmd.next.set(nullptr);
-      setcmd.buffer = data->allocated_argbuf;
-      setcmd.offset = 0;
-      setcmd.index = SM50_BINDING_INDEX_CONSTANT_BUFFER;
-      encoder.encodeCommands((const wmtcmd_compute_nop *)&setcmd);
-      setcmd.index = SM50_BINDING_INDEX_ARGUMENT_TABLE;
-      encoder.encodeCommands((const wmtcmd_compute_nop *)&setcmd);
-      encoder.encodeCommands(&data->cmd_head);
-      data->fence_update.forEach([&](auto id) { encoder.updateFence(fence_pool_[id]); });
-      encoder.endEncoding();
-      data->~ComputeEncoderData();
+      wmtcmd_compute_setbuffer slots[] = {
+          {.type = WMTComputeCommandSetBuffer, .buffer = data->allocated_argbuf, .index = SM50_BINDING_INDEX_CONSTANT_BUFFER},
+          {.type = WMTComputeCommandSetBuffer, .buffer = data->allocated_argbuf, .index = SM50_BINDING_INDEX_ARGUMENT_TABLE}
+      };
+      slots[0].next.set(&slots[1]);
+      compute_batch(data, compute_fences_, slots);
       break;
     }
-    case EncoderType::Blit: {
-      auto data = static_cast<BlitEncoderData *>(current);
-      auto encoder = samples.sample_buffer ? cmdbuf.blitCommandEncoderWithSampleBuffers(&samples, 1)
-                                          : cmdbuf.blitCommandEncoder();
-      metal_encoder_count++;
-      data->fence_wait.forEach([&](auto id) { encoder.waitForFence(fence_pool_[id]); });
-      encoder.encodeCommands(&data->cmd_head);
-      data->fence_update.forEach([&](auto id) { encoder.updateFence(fence_pool_[id]); });
-      encoder.endEncoding();
-      data->~BlitEncoderData();
+    case EncoderType::Blit:
+      if constexpr (metal4)
+        compute_batch(static_cast<BlitEncoderData *>(current), compute_fences_);
+      else
+        compute_batch(static_cast<BlitEncoderData *>(current), blit_fences_);
       break;
-    }
     case EncoderType::Present: {
       auto data = static_cast<PresentData *>(current);
       data->state.layer_props.display_sync_enabled = data->after > 0;

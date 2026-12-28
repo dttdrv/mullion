@@ -2379,6 +2379,20 @@ public:
         encoder.updateFence(sync.update);
       encoder.endEncoding();
     };
+    auto compute_batch = [&](auto &pass, std::span<wmtcmd_compute_setbuffer> bindings = {}) {
+      std::array<wmtcmd_compute_fence_op, std::tuple_size_v<decltype(sync.waits)> + 1> ops;
+      EncodeComputePass<CommandModel::Explicit>(
+          cmdbuf, attachment, pass, bindings, ops,
+          [&](auto add) {
+            for (unsigned i = 0; i < sync.wait_count; ++i)
+              add(sync.waits[i]);
+          },
+          [&](auto add) {
+            if (sync.update.handle)
+              add(sync.update);
+          }
+      );
+    };
     switch (current->type) {
     case EncoderType::Clear:
     case EncoderType::Render: {
@@ -2537,10 +2551,7 @@ public:
       if (diag::trace_encoders)
         inflight.physical[WMTMetal4Blit]++;
       if constexpr (Metal4) {
-        cmdbuf.encodeComputePass(
-            attachment.sample_buffer ? &attachment : nullptr, sync.waits, sync.wait_count,
-            std::array{std::pair<const void *, uint32_t>(&data->cmd_head, WMTMetal4Blit)}, sync.update
-        );
+        compute_batch(*data);
         break;
       }
       auto encoder = attachment.sample_buffer ? cmdbuf.blitCommandEncoderWithSampleBuffers(&attachment, 1)
@@ -2554,23 +2565,16 @@ public:
       auto data = static_cast<ComputeEncoderData *>(current);
       if (diag::trace_encoders)
         inflight.physical[WMTMetal4Compute]++;
-      // Metal 4: a pass with no label is one call of the bridge's (encodeComputePass)
+      wmtcmd_compute_setbuffer binding{};
+      if (sparse_mappings || data->rays) {
+        inflight.sparse_mappings = sparse_mappings;
+        binding.type = WMTComputeCommandSetBuffer;
+        binding.buffer = sparse_mappings ? sparse_mappings.handle : device_->GetNullBufferHandle();
+        binding.index = kSparseBufferArgumentIndex;
+      }
       if constexpr (Metal4)
         if (!record_totals_ && !trace::Heavy(trace::Pass)) {
-          wmtcmd_compute_setbuffer binding{};
-          bool bind = sparse_mappings || data->rays;
-          if (bind) {
-            inflight.sparse_mappings = sparse_mappings;
-            binding.type = WMTComputeCommandSetBuffer;
-            binding.buffer = sparse_mappings ? sparse_mappings.handle : device_->GetNullBufferHandle();
-            binding.index = kSparseBufferArgumentIndex;
-          }
-          cmdbuf.encodeComputePass(
-              attachment.sample_buffer ? &attachment : nullptr, sync.waits, sync.wait_count,
-              std::array{std::pair<const void *, uint32_t>(bind ? &binding : nullptr, WMTMetal4Compute),
-                         std::pair<const void *, uint32_t>(&data->cmd_head, WMTMetal4Compute)},
-              sync.update
-          );
+          compute_batch(*data, {&binding, binding.buffer ? 1u : 0u});
           break;
         }
       bool concurrent = DispatchesOverlap(reinterpret_cast<const wmtcmd_base *>(&data->cmd_head));
@@ -2585,14 +2589,8 @@ public:
         encoder.setLabel(WMT::String::string(label.c_str(), WMTUTF8StringEncoding));
       }
       wait(encoder);
-      if (sparse_mappings || data->rays) {
-        inflight.sparse_mappings = sparse_mappings;
-        wmtcmd_compute_setbuffer binding{};
-        binding.type = WMTComputeCommandSetBuffer;
-        binding.buffer = sparse_mappings ? sparse_mappings.handle : device_->GetNullBufferHandle();
-        binding.index = kSparseBufferArgumentIndex;
+      if (binding.buffer)
         encoder.encodeCommands(reinterpret_cast<const wmtcmd_compute_nop *>(&binding));
-      }
       encoder.encodeCommands(&data->cmd_head);
       end(encoder);
       break;

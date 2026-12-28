@@ -7977,11 +7977,11 @@ _MTL4CommandBuffer_encodeComputePass(void *obj) {
   struct unixcall_metal4_compute_pass *p = obj;
   struct unixcall_metal4_encoder encoder = {.buffer = p->buffer, .samples = p->samples, .kind = WMTMetal4Compute};
   _MTL4CommandBuffer_encoder(&encoder);
-  const struct wmtcmd_base *const *heads = p->heads.ptr;
+  const struct WMTConstMemoryPointer *heads = p->heads.ptr;
   const uint32_t *kinds = p->kinds.ptr;
   for (uint32_t i = 0; i < p->count; i++) {
     struct unixcall_metal4_commands commands = {.encoder = encoder.ret, .kind = kinds[i]};
-    commands.head.ptr = heads[i];
+    commands.head = heads[i];
     _MTL4CommandEncoder_encodeCommands(&commands);
   }
   struct unixcall_generic_obj_uint64_noret end = {.handle = encoder.ret, .arg = p->segment};

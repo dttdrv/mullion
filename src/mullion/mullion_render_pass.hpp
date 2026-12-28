@@ -58,6 +58,77 @@ public:
   }
 };
 
+// Metal 4 blits wait and signal across all compute encoder stages.
+template <CommandModel Model, typename Buffer, typename Pass, typename Op, size_t N>
+inline void
+EncodeComputePass(
+    Buffer buffer, WMTSampleBufferAttachmentInfo &sample, Pass &pass, std::span<wmtcmd_compute_setbuffer> bindings,
+    std::array<Op, N> &ops, auto waits, auto updates
+) {
+  constexpr bool copy = std::is_same_v<Pass, BlitEncoderData>;
+  constexpr bool metal4 = std::is_same_v<Buffer, WMT::Metal4CommandBuffer>;
+  static_assert(copy || std::is_same_v<Pass, ComputeEncoderData>);
+  unsigned used = 0;
+  auto fences = [&](auto type, auto each) {
+    unsigned first = used;
+    each([&](WMT::Fence fence) {
+      assert(used < N);
+      auto &op = ops[used];
+      op = {.type = type, .fence = fence.handle};
+      if (used > first)
+        ops[used - 1].next.set(&op);
+      ++used;
+    });
+    return std::span(ops).subspan(first, used - first);
+  };
+  if constexpr (metal4) {
+    WMTConstMemoryPointer heads[4];
+    uint32_t kinds[4], count = 0;
+    auto add = [&](auto list) {
+      if (!list.empty()) {
+        heads[count].set(list.data());
+        kinds[count++] = WMTMetal4Compute;
+      }
+    };
+    add(fences(WMTComputeCommandWaitForFence, waits));
+    add(bindings);
+    heads[count].set(&pass.cmd_head);
+    kinds[count++] = copy ? WMTMetal4Blit : WMTMetal4Compute;
+    auto signals = fences(WMTComputeCommandUpdateFence, updates);
+    add(signals);
+    MTL4CommandBuffer_encodeComputePass(
+        buffer, sample.sample_buffer ? &sample : nullptr, heads, kinds, count,
+        Model == CommandModel::Explicit && signals.empty()
+    );
+  } else {
+    static_assert(Model == CommandModel::Implicit);
+    auto encode = [&](auto encoder, auto wait, auto signal) {
+      decltype(pass.cmd_head) head{};
+      auto tail = &head.next;
+      auto link = [&](auto list) {
+        if (!list.empty()) {
+          tail->set(list.data());
+          tail = &list.back().next;
+        }
+      };
+      link(fences(wait, waits));
+      link(bindings);
+      tail->set(&pass.cmd_head);
+      tail = &pass.cmd_tail->next;
+      assert(!tail->get());
+      link(fences(signal, updates));
+      encoder.encodeCommands(&head);
+      encoder.endEncoding();
+    };
+    if constexpr (copy)
+      encode(sample.sample_buffer ? buffer.blitCommandEncoderWithSampleBuffers(&sample, 1) : buffer.blitCommandEncoder(),
+             WMTBlitCommandWaitForFence, WMTBlitCommandUpdateFence);
+    else
+      encode(sample.sample_buffer ? buffer.computeCommandEncoder(sample, true) : buffer.computeCommandEncoder(true),
+             WMTComputeCommandWaitForFence, WMTComputeCommandUpdateFence);
+  }
+}
+
 inline WMTRenderPassInfo
 BuildRenderPassInfo(const RenderEncoderData &pass) {
   WMTRenderPassInfo info;
