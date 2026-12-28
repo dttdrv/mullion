@@ -1,0 +1,12 @@
+# a repeated resolve is encoded again
+--- a/src/d3d12/d3d12_command_queue.cpp
++++ b/src/d3d12/d3d12_command_queue.cpp
+@@ -384,7 +384,7 @@
+           if (last && !pass->stamps && last->src->allocation == resolve->src->allocation &&
+               last->dst->allocation == resolve->dst->allocation && last->src->key == resolve->src->key &&
+               last->dst->key == resolve->dst->key)
+-            repeats_.push_back(pass);
++            ;
+           else {
+             last = resolve->repeatable ? resolve : nullptr;
+             needed.push_back(pass);

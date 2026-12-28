@@ -3650,6 +3650,13 @@ public:
       scope = pixel_only ? Scope::Pixels : Scope::All;
     }
     WriteMarkers();
+    allocator_->unnamed_writes += std::ranges::any_of(std::span(barriers, Count), [](auto &barrier) {
+      auto texture = [&] { return static_cast<MTLD3D12Resource *>(barrier.Transition.pResource)->texture.ptr(); };
+      return barrier.Type == D3D12_RESOURCE_BARRIER_TYPE_ALIASING ||
+             (barrier.Type == D3D12_RESOURCE_BARRIER_TYPE_TRANSITION && barrier.Transition.pResource &&
+              (barrier.Transition.StateAfter & D3D12_RESOURCE_STATE_UNORDERED_ACCESS) && texture() &&
+              (texture()->usage() & WMTTextureUsageRenderTarget));
+    });
     if (scope != Scope::None)
       OrderingPoint(scope >= Scope::All);
     barrier_serial_++;
@@ -5343,6 +5350,14 @@ public:
       resolve->type = EncoderType::Resolve;
       resolve->src = source;
       resolve->dst = destination;
+      // a shared texture may be open as another resource too, whose writes name that one
+      auto alone = [](MTLD3D12Resource *resource) {
+        D3D12_HEAP_FLAGS heap = D3D12_HEAP_FLAG_NONE;
+        return !resource->texture->isSparse() &&
+               !(resource->GetDesc().Flags & D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS) &&
+               SUCCEEDED(resource->GetHeapProperties(nullptr, &heap)) && !(heap & D3D12_HEAP_FLAG_SHARED);
+      };
+      resolve->repeatable = alone(src) && alone(dst);
       allocator_->InvalidateCurrentPass();
       return;
     }
@@ -6583,11 +6598,15 @@ public:
     // Resource Aliasing), after which another may take the addresses. once a reserved buffer exists, an access from
     // NO_ACCESS, which makes a resource the one that uses the memory, is ordered as ResourceBarrier orders an ALIASING
     // barrier; the access to NO_ACCESS before it needs nothing of its own, as that orders all the work before it
-    bool aliasing = false, activates = false;
+    bool aliasing = false, activates = false, unordered = false;
     EachBarrier(groups, [&](const PlainBarrier &barrier) {
       aliasing |= barrier.aliases();
       activates |= barrier.before == D3D12_BARRIER_ACCESS_NO_ACCESS;
+      unordered |= (!barrier.resource || static_cast<MTLD3D12Resource *>(barrier.resource)->texture.ptr()) &&
+                   (barrier.after == D3D12_BARRIER_ACCESS_COMMON ||
+                    (barrier.after & D3D12_BARRIER_ACCESS_UNORDERED_ACCESS));
     });
+    allocator_->unnamed_writes += aliasing || unordered;
     if (aliasing)
       clear_joinable_ = false, va_found_ = nullptr;
     if (activates && (device_->HasSparseBuffers() || device_->ImportedAliases())) {
