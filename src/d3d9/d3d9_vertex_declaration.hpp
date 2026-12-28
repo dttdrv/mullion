@@ -31,6 +31,11 @@ fvf_texcoord_width(DWORD fvf, UINT set = 0) {
   }
 }
 
+struct VertexStreams {
+  UINT mask = 0;
+  std::array<UINT, std::tuple_size_v<StreamFrequencies>> extent{};
+};
+
 // what the device asks a declaration of this build for
 struct IMTLD3D9VertexDeclaration {
   virtual ULONG STDMETHODCALLTYPE AddRef() = 0;
@@ -39,6 +44,7 @@ struct IMTLD3D9VertexDeclaration {
   virtual void decRef() = 0;
   virtual const std::vector<D3DVERTEXELEMENT9> &elements() = 0;
   virtual const VertexElements &interned_elements() = 0;
+  virtual const VertexStreams &streams() const = 0;
   virtual const FixedInputs &fixed_inputs() const = 0;
   // the shader's view of it: the register each element feeds, and what it means in a signature
   virtual const std::vector<VertexInput> &inputs() = 0;
@@ -88,6 +94,7 @@ public:
   interned_elements() override {
     return elements_;
   }
+  const VertexStreams &streams() const override { return streams_; }
   const FixedInputs &
   fixed_inputs() const override {
     return fixed_inputs_;
@@ -103,6 +110,7 @@ private:
   DeviceChildRef device_ref_;
   VertexElements elements_;
   FixedInputs fixed_inputs_;
+  VertexStreams streams_;
   std::vector<VertexInput> inputs_;
   // the semantic names the layout points into, and the layout itself
   std::vector<std::string> names_;

@@ -85,22 +85,25 @@ MTLD3D9Device::release_indices() {
   index_buffer_ = nullptr;
 }
 
-// D3D9 draws from a buffer that is still locked (Wine visual.c test_draw_mapped_buffer)
 HRESULT
-MTLD3D9Device::upload_open_buffers() {
-  if (!Buffer9Storage::open_shadows.load(std::memory_order_relaxed))
-    return S_OK;
-  for (auto &stream : streams_)
-    if (stream.buffer)
-      if (HRESULT hr = stream.buffer->upload_open(); FAILED(hr))
-        return hr;
-  return index_buffer_ ? index_buffer_->upload_open() : S_OK;
-}
-
-void
-MTLD3D9Device::bind_streams() {
+MTLD3D9Device::bind_streams(BufferRead vertices) {
+  const auto &declared = draw_declaration()->streams();
+  for (UINT mask = declared.mask; mask; mask &= mask - 1) {
+    const UINT at = std::countr_zero(mask);
+    const auto &stream = streams_[at];
+    if (!stream.buffer)
+      continue;
+    // a full refresh covers instance data, overlapping vertices and constant streams.
+    BufferRead bytes;
+    if (stream.stride >= declared.extent[at] && !(stream_freq_[at] & D3DSTREAMSOURCE_INSTANCEDATA)) {
+      bytes.first = stream.offset + vertices.first * stream.stride;
+      bytes.end = stream.offset + vertices.end * stream.stride;
+    }
+    if (HRESULT hr = stream.buffer->consume(bytes); FAILED(hr))
+      return hr;
+  }
   if (!dirty_streams_)
-    return;
+    return S_OK;
   const UINT first = std::countr_zero(dirty_streams_);
   const UINT count = std::bit_width(dirty_streams_) - first;
   ID3D11Buffer *buffers[kMaxStreams];
@@ -113,6 +116,7 @@ MTLD3D9Device::bind_streams() {
   }
   context_->IASetVertexBuffers(first, count, buffers, strides, offsets);
   dirty_streams_ = 0;
+  return S_OK;
 }
 
 void
@@ -326,10 +330,6 @@ MTLD3D9Device::prepare_draw() {
   }
   if (generated_textures_)
     generate_levels();
-  if (FAILED(hr = upload_open_buffers()))
-    return hr;
-  // one thread draws at a time, so the count needs no locked add
-  draws_.store(draws_.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
   hr = prepare_shader_draw();
   if (attached_textures_)
     mark_attached_written();
@@ -414,7 +414,7 @@ MTLD3D9Device::CreateVertexBuffer(
 
   ComPtr<MTLD3D9VertexBuffer> result;
   result.Attach(new MTLD3D9VertexBuffer(
-      static_cast<IDirect3DDevice9 *>(this), draws_, buffer, context_, length, usage, pool, fvf
+      static_cast<IDirect3DDevice9 *>(this), buffer, context_, length, usage, pool, fvf
   ));
   *vertex_buffer = result.Detach();
   return S_OK;
@@ -454,7 +454,7 @@ MTLD3D9Device::CreateIndexBuffer(
 
   ComPtr<MTLD3D9IndexBuffer> result;
   result.Attach(new MTLD3D9IndexBuffer(
-      static_cast<IDirect3DDevice9 *>(this), draws_, buffer, context_, length, usage, pool, format
+      static_cast<IDirect3DDevice9 *>(this), buffer, context_, length, usage, pool, format
   ));
   *index_buffer = result.Detach();
   return S_OK;
@@ -634,13 +634,14 @@ MTLD3D9Device::DrawPrimitive(D3DPRIMITIVETYPE type, UINT start_vertex, UINT prim
   // the declaration can read other streams. Windows also accepts a draw after UP cleared stream zero.
   if (!draw_declaration())
     return D3DERR_INVALIDCALL;
-  if (uint64_t(start_vertex) + count > UINT_MAX)
+  const uint64_t end = uint64_t(start_vertex) + count;
+  if (end > UINT_MAX)
     return D3DERR_INVALIDCALL;
 
-  HRESULT hr = prepare_draw();
-  if (FAILED(hr))
+  if (HRESULT hr = prepare_draw(); FAILED(hr))
     return hr;
-  bind_streams();
+  if (HRESULT hr = bind_streams({start_vertex, end}); FAILED(hr))
+    return hr;
   return draw_vertices(type, primitive_count, count, start_vertex);
 }
 
@@ -684,7 +685,9 @@ MTLD3D9Device::DrawIndexedPrimitive(
   if (!index_buffer_)
     return S_OK;
   const UINT index_size = index_buffer_->format() == D3DFMT_INDEX32 ? 4 : 2;
-  if (((uint64_t)start_index + count) * index_size > index_buffer_->size())
+  const uint64_t start = uint64_t(start_index) * index_size;
+  const uint64_t end = start + uint64_t(count) * index_size;
+  if (end > index_buffer_->size())
     return D3DERR_INVALIDCALL;
 
   // MinVertexIndex is relative to the signed base. NumVertices is a length, not an end index.
@@ -692,10 +695,14 @@ MTLD3D9Device::DrawIndexedPrimitive(
   if (streams_[0].buffer && first < 0)
     return D3DERR_INVALIDCALL;
 
+  BufferRead vertices;
+  if (first >= 0 && first + vertex_count <= UINT_MAX)
+    vertices = {uint64_t(first), uint64_t(first) + vertex_count};
   HRESULT hr = prepare_draw();
   if (FAILED(hr))
     return hr;
-  bind_streams();
+  if (FAILED(hr = bind_streams(vertices)))
+    return hr;
   if (state_.render().point_fill())
     type = D3DPT_POINTLIST;
   if (type == D3DPT_TRIANGLEFAN) {
@@ -710,6 +717,8 @@ MTLD3D9Device::DrawIndexedPrimitive(
       return hr;
     start_index = 0;
   } else {
+    if (FAILED(hr = index_buffer_->consume({start, end})))
+      return hr;
     context_->IASetIndexBuffer(index_buffer_->buffer(), index_size == 4 ? DXGI_FORMAT_R32_UINT : DXGI_FORMAT_R16_UINT, 0);
   }
   context_->IASetPrimitiveTopology(topology_of(type));
@@ -724,7 +733,7 @@ MTLD3D9Device::DrawIndexedPrimitive(
 HRESULT
 MTLD3D9Device::upload_up_vertices(const void *data, UINT first, UINT count, UINT stride) {
   // the fixed function reads the whole of each vertex the format describes
-  if (!count || (!drawn_vertex_ && !pixel_shader_ && stride < draw_declaration()->fixed_inputs().stride))
+  if (!count || (!drawn_vertex_ && !pixel_shader_ && stride < draw_declaration()->streams().extent[0]))
     return D3DERR_INVALIDCALL;
   const uint64_t offset = uint64_t(first) * stride;
   const uint64_t bytes = uint64_t(count) * stride;
@@ -1084,10 +1093,8 @@ MTLD3D9Device::ProcessVertices(UINT source_start, UINT destination_index, UINT v
     const UINT bytes = vertex_count * program->stride();
     if (FAILED(hr = vertex_readback_.reserve(device, bytes)) ||
         FAILED(hr = bind_vertex_program(program->vertex, vertex_constants_, nullptr)) ||
-        FAILED(hr = upload_open_buffers()))
+        FAILED(hr = bind_streams({source_start, uint64_t(source_start) + vertex_count})))
       return hr;
-    draws_.store(draws_.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
-    bind_streams();
 
     auto *ctx = context_.Get();
     const UINT offset = 0;

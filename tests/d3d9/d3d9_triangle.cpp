@@ -148,8 +148,7 @@ main() {
       printf("%s: the triangle's pixel %u,%u is %06lx, want %06lx; outside %u,%u is %06lx, want %06lx\n", what,
              inside_x, inside_y, (unsigned long)in, (unsigned long)want, outside_x, outside_y, (unsigned long)out,
              (unsigned long)wants);
-    expect(in == want && out == wants, what);
-    readback->UnlockRect();
+    expect(SUCCEEDED(readback->UnlockRect()) && in == want && out == wants, what);
     return in;
   };
 
@@ -176,7 +175,13 @@ main() {
       CHECK(vertex_buffer->Unlock());
       CHECK(device->SetFVF(kPreTransformedFVF));
       CHECK(device->SetStreamSource(0, vertex_buffer.Get(), 0, sizeof(PreTransformedVertex)));
+      // detaching the second stream leaves the first one reading the original triangle.
+      CHECK(device->SetStreamSource(1, vertex_buffer.Get(), 0, sizeof(PreTransformedVertex)));
+      CHECK(device->SetStreamSource(1, nullptr, 0, 0));
       CHECK(device->DrawPrimitive(D3DPT_TRIANGLELIST, 0, 1));
+      CHECK(vertex_buffer->Lock(0, sizeof(vertices[0]), &data, 0));
+      memcpy(data, &vertices[1], sizeof(vertices[0]));
+      CHECK(vertex_buffer->Unlock());
       break;
     }
     case 1: { // DrawIndexedPrimitive, from an index buffer
@@ -186,7 +191,7 @@ main() {
       CHECK(vertex_buffer->Lock(0, 0, &data, 0));
       memcpy(data, vertices, sizeof(vertices));
       CHECK(vertex_buffer->Unlock());
-      const WORD indices[3] = {0, 1, 2};
+      const WORD indices[3] = {0, 0, 2};
       CHECK(device->CreateIndexBuffer(sizeof(indices), D3DUSAGE_WRITEONLY, D3DFMT_INDEX16, D3DPOOL_DEFAULT,
                                       &index_buffer, nullptr));
       void *index_data = nullptr;
@@ -196,7 +201,19 @@ main() {
       CHECK(device->SetFVF(kPreTransformedFVF));
       CHECK(device->SetStreamSource(0, vertex_buffer.Get(), 0, sizeof(PreTransformedVertex)));
       CHECK(device->SetIndices(index_buffer.Get()));
+      // change the degenerate triangle without rebinding. the direct draw must leave that edit pending.
       CHECK(device->DrawIndexedPrimitive(D3DPT_TRIANGLELIST, 0, 0, 3, 0, 1));
+      CHECK(index_buffer->Lock(sizeof(WORD), sizeof(WORD), &index_data, 0));
+      *static_cast<WORD *>(index_data) = 1;
+      CHECK(index_buffer->Unlock());
+      CHECK(device->DrawPrimitive(D3DPT_TRIANGLELIST, 0, 1));
+      CHECK(device->Clear(0, nullptr, D3DCLEAR_TARGET, clear, 1.0f, 0));
+      CHECK(device->DrawIndexedPrimitive(D3DPT_TRIANGLELIST, 0, 0, 3, 0, 1));
+      // even after detaching, the queued draw must still see three distinct indices.
+      CHECK(device->SetIndices(nullptr));
+      CHECK(index_buffer->Lock(sizeof(WORD), sizeof(WORD), &index_data, 0));
+      *static_cast<WORD *>(index_data) = 0;
+      CHECK(index_buffer->Unlock());
       break;
     }
     case 2: { // DrawPrimitiveUP, from vertices in memory
@@ -226,11 +243,64 @@ main() {
                                     inside_y, colour, outside_x, outside_y);
 
     CHECK(device->Present(nullptr, nullptr, nullptr, nullptr));
-    expect(window_shows(window, inside_x, inside_y, colour), "the window does not show the triangle");
-    expect(window_shows(window, outside_x, outside_y, clear), "the window shows a triangle where there is none");
+    const bool inside = window_shows(window, inside_x, inside_y, colour);
+    const bool outside = window_shows(window, outside_x, outside_y, clear);
+    expect(inside, "the window does not show the triangle");
+    expect(outside, "the window shows a triangle where there is none");
+    printf("frame %u: the back buffer at %u,%u reads %06lx, wanted %06lx, window %s after Present\n", index,
+           inside_x, inside_y, (unsigned long)drawn, (unsigned long)(colour & 0x00FFFFFF),
+           inside && outside ? "matched" : "mismatched");
+  }
 
-    printf("frame %u: the back buffer at %u,%u reads %06lx, wanted %06lx; the window shows it after Present\n", index,
-           inside_x, inside_y, (unsigned long)drawn, (unsigned long)(colour & 0x00FFFFFF));
+  // Pure Pinball writes a full buffer through a four-byte lock. after the first draw only managed
+  // buffers commit just the locked range (Wine visual.c test_map_partial_range).
+  const struct {
+    D3DPOOL pool;
+    DWORD usage, flags;
+  } locks[] = {
+      {D3DPOOL_DEFAULT, 0, 0},
+      {D3DPOOL_DEFAULT, D3DUSAGE_DYNAMIC | D3DUSAGE_WRITEONLY, 0},
+      {D3DPOOL_MANAGED, 0, 0},
+      {D3DPOOL_SYSTEMMEM, 0, 0},
+      {D3DPOOL_SYSTEMMEM, D3DUSAGE_DYNAMIC | D3DUSAGE_WRITEONLY, D3DLOCK_NOOVERWRITE},
+  };
+  for (auto test : locks) {
+    PreTransformedVertex triangle[3];
+    ComPtr<IDirect3DVertexBuffer9> buffer;
+    CHECK(device->CreateVertexBuffer(sizeof(triangle), test.usage, kPreTransformedFVF, test.pool, &buffer, nullptr));
+    CHECK(device->SetStreamSource(0, buffer.Get(), 0, sizeof(triangle[0])));
+    ComPtr<IDirect3DStateBlock9> block;
+    CHECK(device->CreateStateBlock(D3DSBT_ALL, &block));
+    for (unsigned pass = 0; pass < 3; ++pass) {
+      void *data;
+      if (pass == 2) {
+        CHECK(device->SetStreamSource(0, nullptr, 0, 0));
+        CHECK(buffer->Lock(0, 0, &data, 0));
+        triangle_at(16, 16, size, colours[0], triangle);
+        memcpy(data, triangle, sizeof(triangle));
+        CHECK(buffer->Unlock());
+        CHECK(device->BeginScene());
+        CHECK(device->DrawPrimitiveUP(D3DPT_TRIANGLELIST, 1, triangle, sizeof(triangle[0])));
+        CHECK(device->EndScene());
+      }
+      const UINT offset = pass ? sizeof(triangle[0]) : 0;
+      CHECK(buffer->Lock(offset, pass ? sizeof(float) : 0, &data, pass ? test.flags : 0));
+      triangle_at(16, 16, size, colours[pass], triangle);
+      memcpy(static_cast<BYTE *>(data) - offset, triangle, sizeof(triangle));
+      CHECK(buffer->Unlock());
+      if (pass == 2)
+        CHECK(block->Apply());
+      CHECK(device->Clear(0, nullptr, D3DCLEAR_TARGET, clear, 1.0f, 0));
+      CHECK(device->BeginScene());
+      CHECK(device->DrawPrimitive(D3DPT_TRIANGLELIST, 0, 1));
+      CHECK(device->EndScene());
+      ComPtr<IDirect3DSurface9> target;
+      CHECK(device->GetBackBuffer(0, 0, D3DBACKBUFFER_TYPE_MONO, &target));
+      const D3DCOLOR expected = test.pool == D3DPOOL_MANAGED ? colours[0] : colours[pass];
+      char name[96];
+      snprintf(name, sizeof(name), "pool %u, usage %#lx, partial lock pass %u", test.pool, test.usage, pass);
+      frame_is(name, target.Get(), 40, 40, expected, 148, 148);
+    }
   }
 
   // SetFVF stores a format whatever is drawn next: a draw whose stride is below the format's is refused, and leaves the

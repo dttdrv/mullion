@@ -28,8 +28,6 @@ struct FixedInputs {
   Indices indices = Indices::None;
   // the components of each texture coordinate set, 0 for one the declaration leaves out
   uint8_t coordinates[kFixedStages] = {};
-  // what a vertex of stream 0 takes
-  UINT stride = 0;
 
   bool operator==(const FixedInputs &) const = default;
 };

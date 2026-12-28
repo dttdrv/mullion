@@ -90,8 +90,6 @@ fixed_inputs_of(const std::vector<D3DVERTEXELEMENT9> &elements) {
     default:
       break;
     }
-    if (element.Stream == 0)
-      inputs.stride = std::max<UINT>(inputs.stride, element.Offset + declaration_element_size(element.Type));
   }
   return inputs;
 }
@@ -114,6 +112,9 @@ MTLD3D9VertexDeclaration::MTLD3D9VertexDeclaration(
   layout_.reserve(elements_->size());
   for (UINT at = 0; at < elements_->size(); at++) {
     const auto &element = (*elements_)[at];
+    streams_.mask |= 1u << element.Stream;
+    auto &extent = streams_.extent[element.Stream];
+    extent = std::max<UINT>(extent, element.Offset + declaration_element_size(element.Type));
     VertexInput input;
     input.reg = at;
     input.usage = element.Usage;
