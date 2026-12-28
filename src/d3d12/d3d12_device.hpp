@@ -726,6 +726,21 @@ struct SharedFunction {
   WMT::Reference<WMT::DispatchData> data;
 };
 
+// Only the primary Metal state of a description is common to its D3D12 objects. Keep the lock local to
+// one key, and let another creation retry if Metal failed. LiveShaders forgets it with its last owner.
+template <typename State> struct SharedPipeline {
+  mullion::mutex compilation;
+  WMT::Reference<State> state;
+
+  WMT::Reference<State>
+  Get(auto make) {
+    std::lock_guard lock(compilation);
+    if (!state)
+      state = make();
+    return state;
+  }
+};
+
 using PipelineShaderCache = std::unordered_map<Sha1Digest, WMT::Reference<WMT::DispatchData>>;
 struct PipelineStateStream;
 
@@ -1050,6 +1065,8 @@ public:
   // the Metal functions pipelines are made of, with what they were loaded from, by their conversion's key
   // (CompileFunction): made once while any pipeline holds them
   LiveShaders<SharedFunction> functions;
+  LiveShaders<SharedPipeline<WMT::RenderPipelineState>> render_pipelines;
+  LiveShaders<SharedPipeline<WMT::ComputePipelineState>> compute_pipelines;
   LiveShaders<RayFunction> ray_functions;
   // the program's pipelines kept across launches as their GPU binaries (MTLBinaryArchive): a pipeline is looked up
   // there before Metal compiles it, and one that is not there is handed back once it is compiled and added by the

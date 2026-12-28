@@ -32,6 +32,7 @@ namespace mullion {
 class MTLD3D12ComputePipelineStateImpl : public MTLD3D12PipelineObject<MTLD3D12ComputePipelineState> {
 
   MTL_SHADER_REFLECTION ref_cs;
+  std::shared_ptr<SharedPipeline<WMT::ComputePipelineState>> primary_;
 
 public:
   MTLD3D12ComputePipelineStateImpl(MTLD3D12Device *pDevice) :
@@ -84,7 +85,6 @@ public:
     if (groups_work_together)
       Logger::info(str::format("compute pipeline ", name, ": its threadgroups work together, it is dispatched in parts"));
 
-    auto metal = device_->GetMTLDevice();
     auto args = (SM50_SHADER_COMPILATION_ARGUMENT_DATA *)&common;
     HRESULT status = E_FAIL;
     auto cs_func = CompileFunction(
@@ -116,21 +116,24 @@ public:
       info.immutable_buffers = (1u << SM50_BINDING_INDEX_ROOT_ARGUMENTS) |
                                (!rs->EncodedStaticSamplers.empty() ? (1u << SM50_BINDING_INDEX_STATIC_SAMPLERS) : 0u);
 
+      auto make = [this, info](WMT::Reference<WMT::Error> &error) {
+        primary_ = device_->compute_pipelines.Keep(archive_key);
+        return primary_->Get([&] {
+          return device_->Archived(info, error, [&](auto &info, auto &error) {
+            return device_->GetMTLDevice().newComputePipelineState(info, error);
+          }, archive_key);
+        });
+      };
       // a pipeline whose threadgroups work together is measured below (GroupsAtOnce), so it is made here
       if (DeferredPipeline::Enabled() && !groups_work_together) {
         // the pipeline's destructor cancels or finishes the job before releasing its target.
-        deferred = std::make_shared<DeferredPipeline>([self = this, info, cs_func]() {
+        deferred = std::make_shared<DeferredPipeline>([self = this, make, cs_func]() {
           WMT::Reference<WMT::Error> error;
-          auto device = self->device_;
-          if (!(self->pso = device->Archived(info, error, [&](auto &info, auto &error) {
-                  return device->GetMTLDevice().newComputePipelineState(info, error);
-                }, self->archive_key)))
+          if (!(self->pso = make(error)))
             ERR("Failed to create compute PSO of shader ", self->name, ": ", error.description().getUTF8String());
         });
         device_->Defer(deferred, archive_key);
-      } else if (!(pso = device_->Archived(info, err, [&](auto &info, auto &error) {
-                     return metal.newComputePipelineState(info, error);
-                   }, archive_key))) {
+      } else if (!(pso = make(err))) {
         ERR("Failed to create compute PSO of shader ", name, ": ", err.description().getUTF8String());
         DumpShaders({pDesc->CS});
         return E_FAIL;

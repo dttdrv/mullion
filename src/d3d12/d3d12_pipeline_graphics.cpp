@@ -629,6 +629,7 @@ protected:
     WMT::Reference<WMT::Function> statistics_gs;
   };
   std::unordered_map<obj_handle_t, PipelineDescriptor> pipeline_descriptors_;
+  std::shared_ptr<SharedPipeline<WMT::RenderPipelineState>> primary_;
   mullion::mutex render_targets_mutex_;
   // the pixel shader made again when first needed: counting pipeline statistics, with its depth and stencil tests
   // after it (an occlusion query and the depth bounds test of a GPU without one), of coarse pixels (variable rate
@@ -666,8 +667,10 @@ protected:
   template <typename Info>
   WMT::Reference<WMT::RenderPipelineState>
   CreatePipeline(const Info &info, WMT::Reference<WMT::Error> &error,
-                 std::function<WMT::Reference<WMT::Function>()> statistics_geometry_shader = {}) {
-    auto pipeline = MetalPipeline(info, error);
+                 std::function<WMT::Reference<WMT::Function>()> statistics_geometry_shader = {},
+                 SharedPipeline<WMT::RenderPipelineState> *shared = nullptr) {
+    auto make = [&] { return MetalPipeline(info, error); };
+    auto pipeline = shared ? shared->Get(make) : make();
     if (!pipeline || replay::expected ||
         (!rtv_mask && !dsv_mask && !pixel_shader && !statistics_geometry_shader && !topology_inputs_))
       return pipeline;
@@ -683,6 +686,16 @@ protected:
       descriptor.mesh = WMT::Function(info.mesh_function);
     }
     return pipeline;
+  }
+
+  // The archive key includes the sampler variant, but several other Metal states can live under it.
+  // Keep specializations, topology, counting and attachment variants out of this lookup.
+  template <typename Info>
+  WMT::Reference<WMT::RenderPipelineState>
+  CreatePrimaryPipeline(const Info &info, WMT::Reference<WMT::Error> &error) {
+    if (!specialized_on)
+      primary_ = device_->render_pipelines.Keep(archive_key);
+    return CreatePipeline(info, error, {}, primary_.get());
   }
 
   struct DepthStates {
@@ -1940,13 +1953,13 @@ public:
         // Metal's compile of it on a compile thread, with its functions, as a plain pipeline's below
         deferred = std::make_shared<DeferredPipeline>([self = this, mesh_info, as_func, ms_func, ps_func]() {
           WMT::Reference<WMT::Error> error;
-          if (!(self->pso = self->CreatePipeline(mesh_info, error)))
+          if (!(self->pso = self->CreatePrimaryPipeline(mesh_info, error)))
             ERR("Failed to create mesh shader PSO of shaders ", self->name, ": ", error.description().getUTF8String());
           else
             self->mesh_grid_limit = self->pso.maxTotalThreadgroupsPerMeshGrid();
         });
         device_->Defer(deferred, archive_key);
-      } else if (!(pso = CreatePipeline(mesh_info, err))) {
+      } else if (!(pso = CreatePrimaryPipeline(mesh_info, err))) {
         ERR("Failed to create mesh shader PSO of shaders ", name, ": ", err.description().getUTF8String());
         DumpShaders({AS, MS, pDesc->PS});
         return E_FAIL;
@@ -2022,11 +2035,11 @@ public:
         // and the pipeline's destructor cancels or finishes the job before releasing its target.
         deferred = std::make_shared<DeferredPipeline>([self = this, info, vs_func, ps_func]() {
           WMT::Reference<WMT::Error> error;
-          if (!(self->pso = self->CreatePipeline(info, error)))
+          if (!(self->pso = self->CreatePrimaryPipeline(info, error)))
             ERR("Failed to create PSO of shaders ", self->name, ": ", error.description().getUTF8String());
         });
         device_->Defer(deferred, archive_key);
-      } else if (!(pso = CreatePipeline(info, err))) {
+      } else if (!(pso = CreatePrimaryPipeline(info, err))) {
         ERR("Failed to create PSO of shaders ", name, ": ", err.description().getUTF8String());
         DumpShaders({pDesc->VS, pDesc->PS});
         return E_FAIL;
@@ -2150,7 +2163,7 @@ public:
       // every tessellated draw takes the mesh pipeline: its object stage runs the vertex and hull shaders, its mesh
       // stage tessellates and runs the domain shader
       auto make = [self = this, mesh_info, counting_info, drawn, counted](WMT::Reference<WMT::Error> &error) mutable {
-        if (!(self->pso = self->CreatePipeline(mesh_info, error)))
+        if (!(self->pso = self->CreatePrimaryPipeline(mesh_info, error)))
           return false;
         return !self->stream_output || bool(self->tessellation_counting = self->CreatePipeline(counting_info, error));
       };
