@@ -403,16 +403,24 @@ def peaks():
         return {}
 
 
+class NotStarted(SystemExit):
+    """a caller that expects a process exit status must stop before interpreting the log"""
+
+
 def admitted(peak):
     """whether a test that took `peak` may start beside the tests running: the free memory holds it and what those may
     still grow by to their own peaks, with the machine at the normal pressure level after. a test never measured starts
-    alone, and nothing starts beside it or before it; one alone starts whatever it took"""
+    alone, and nothing starts beside it or before it"""
     reserved = ADMITTED.reserved
     if peak is None:
         return not reserved
     if ADMITTED.lone or None in reserved.values():
         return False
-    return not reserved or available() >= peak + sum(max(0, taken - footprint(group)) for group, taken in reserved.items())
+    if not reserved:
+        if peak and peak > (free := available()):
+            raise NotStarted(f"not started, measured peak {peak} bytes, {free} bytes available")
+        return True
+    return available() >= peak + sum(max(0, taken - footprint(group)) for group, taken in reserved.items())
 
 
 def finish(command, env, seconds, log, cwd=None):
@@ -585,7 +593,11 @@ def faults(lines):
 def run(command, env, seconds, log, cwd=None, host=False):
     """the command's verdict, and what it said last. a test of the host's own is meson's, which judges it by its exit
     status: where it says no result, that is its verdict"""
-    status, elapsed = finish(command, env, seconds, log, cwd)
+    try:
+        status, elapsed = finish(command, env, seconds, log, cwd)
+    except NotStarted as error:
+        log.write_text(f"failed: {error}\n")
+        return "failed", f"failed: {error}", 0
     lines = [line for line in log.read_text(errors="replace").splitlines() if line.strip()]
     if status is None:
         return "failed", f"still running after {elapsed:.0f} s: {lines[-1] if lines else 'nothing'}", elapsed
