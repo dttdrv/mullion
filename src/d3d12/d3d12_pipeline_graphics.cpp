@@ -1945,7 +1945,7 @@ public:
           else
             self->mesh_grid_limit = self->pso.maxTotalThreadgroupsPerMeshGrid();
         });
-        device_->Defer(deferred, archive_key);
+        device_->Defer(deferred, *this);
       } else if (!(pso = CreatePipeline(mesh_info, err))) {
         ERR("Failed to create mesh shader PSO of shaders ", name, ": ", err.description().getUTF8String());
         DumpShaders({AS, MS, pDesc->PS});
@@ -2001,7 +2001,7 @@ public:
           for (auto &job : jobs)
             job();
         });
-        device_->Defer(deferred, archive_key);
+        device_->Defer(deferred, *this);
       }
     } else if (!tessellation) {
       if (vs_conversion.job) {
@@ -2025,7 +2025,7 @@ public:
           if (!(self->pso = self->CreatePipeline(info, error)))
             ERR("Failed to create PSO of shaders ", self->name, ": ", error.description().getUTF8String());
         });
-        device_->Defer(deferred, archive_key);
+        device_->Defer(deferred, *this);
       } else if (!(pso = CreatePipeline(info, err))) {
         ERR("Failed to create PSO of shaders ", name, ": ", err.description().getUTF8String());
         DumpShaders({pDesc->VS, pDesc->PS});
@@ -2161,7 +2161,7 @@ public:
           if (!make(error))
             ERR("Failed to create tessellation PSO of shaders ", self->name, ": ", error.description().getUTF8String());
         });
-        device_->Defer(deferred, archive_key);
+        device_->Defer(deferred, *this);
       } else if (!make(err)) {
         ERR("Failed to create tessellation PSO of shaders ", name, ": ", err.description().getUTF8String());
         DumpShaders({pDesc->VS, pDesc->HS, pDesc->DS, pDesc->GS, pDesc->PS});

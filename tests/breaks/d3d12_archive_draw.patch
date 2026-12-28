@@ -2,13 +2,12 @@
 # family native
 --- a/src/d3d12/d3d12_device.hpp
 +++ b/src/d3d12/d3d12_device.hpp
-@@ -1109,8 +1109,7 @@
+@@ -1125,8 +1125,6 @@
      // a replay worker takes its own job after the last archive lookup
      if (replay::expected)
        return;
--    if (!InArchive(key))
--      DeferredPipeline::Queue(std::move(pipeline));
-+    DeferredPipeline::Queue(std::move(pipeline));
+-    if (InArchive(state.archive_key))
+-      return;
+     pipeline->Speculative(sampler_emulations, state.left_out);
+     DeferredPipeline::Queue(std::move(pipeline));
    }
-
-   // ExecuteIndirect's indirect command buffers that no allocator holds: what an allocator's last use left unused, and

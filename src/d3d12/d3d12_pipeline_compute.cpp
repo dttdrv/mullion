@@ -127,7 +127,7 @@ public:
                 }, self->archive_key)))
             ERR("Failed to create compute PSO of shader ", self->name, ": ", error.description().getUTF8String());
         });
-        device_->Defer(deferred, archive_key);
+        device_->Defer(deferred, *this);
       } else if (!(pso = device_->Archived(info, err, [&](auto &info, auto &error) {
                      return metal.newComputePipelineState(info, error);
                    }, archive_key))) {

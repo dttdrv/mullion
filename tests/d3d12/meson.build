@@ -68,6 +68,9 @@ exe = executable('d3d12_xrbias', ['d3d12_xrbias.cpp'], dependencies: d3d12_test_
 foreach front_end : ['dxil', 'dxbc']
   test('d3d12_xrbias_' + front_end, exe, args: [ front_end ], suite: 'window', timeout: 600)
 endforeach
+exe = executable('d3d12_compile_priority', 'd3d12_compile_priority.cpp',
+                 dependencies: d3d12_test_deps + [mullion_dep, util_dep, winemetal_dep])
+test('d3d12_compile_priority', exe, suite: 'timing', is_parallel: false)
 # the bias d3d12.samplerLodBias adds: none, a positive and a negative one
 exe = executable('d3d12_sampler_lod_bias', ['d3d12_sampler_lod_bias.cpp'], dependencies: d3d12_test_deps)
 foreach front_end : ['dxil', 'dxbc']

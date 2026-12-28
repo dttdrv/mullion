@@ -1121,12 +1121,14 @@ public:
   // is never made. a Metal pipeline costs the process its memory from when it is made to the process's end, released
   // or not (macOS 27.3)
   void
-  Defer(std::shared_ptr<DeferredPipeline> pipeline, const Sha1Digest &key) {
+  Defer(std::shared_ptr<DeferredPipeline> pipeline, const MTLD3D12PipelineState &state) {
     // a replay worker takes its own job after the last archive lookup
     if (replay::expected)
       return;
-    if (!InArchive(key))
-      DeferredPipeline::Queue(std::move(pipeline));
+    if (InArchive(state.archive_key))
+      return;
+    pipeline->Speculative(sampler_emulations, state.left_out);
+    DeferredPipeline::Queue(std::move(pipeline));
   }
 
   // ExecuteIndirect's indirect command buffers that no allocator holds: what an allocator's last use left unused, and

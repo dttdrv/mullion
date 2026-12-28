@@ -23,8 +23,8 @@ public:
 
   enum class Use { Immediate, Recording };
 
-  // an archived pipeline joins the queue on its first recorded use. opening its file may take
-  // longer than recording the list, but a pipeline that is never drawn must stay lazy.
+  // Close will need every pipeline the list records. move those ahead of speculative compiles, including
+  // an archived pipeline on its first use. one the application never draws must stay lazy.
   static HRESULT
   Resolve(const std::shared_ptr<DeferredPipeline> &job, Use use) {
     auto state = job->state_.load(std::memory_order_acquire);
@@ -32,7 +32,8 @@ public:
       return S_OK;
     if (state == State::NoMemory)
       return E_OUTOFMEMORY;
-    if (use == Use::Recording && (state != State::Lazy || Queue(job)))
+    if (use == Use::Recording &&
+        ((state != State::Lazy && state != State::Queued) || Queue(job, Priority::Draw)))
       return S_FALSE;
     return job->Wait();
   }
@@ -42,7 +43,10 @@ public:
     auto state = state_.load(std::memory_order_acquire);
     if (state == State::Done)
       return S_OK;
-    pipeline_waits::Time([&] { Finish(state, false); });
+    if (InBackground())
+      Finish(state, false);
+    else
+      pipeline_waits::Time([&] { Finish(state, false); });
     return state_.load(std::memory_order_acquire) == State::NoMemory ? E_OUTOFMEMORY : S_OK;
   }
 
@@ -51,11 +55,26 @@ public:
     Finish(state_.load(std::memory_order_acquire), true);
   }
 
+  // Set before queueing. The pipeline owns its device until Cancel has joined any running job.
+  void
+  Speculative(const std::atomic<unsigned> &needed, unsigned left_out) {
+    needed_ = &needed;
+    left_out_ = left_out;
+  }
+
   void
   Run() {
-    auto state = State::Queued;
-    if (state_.compare_exchange_strong(state, State::Running))
-      Make(false);
+    auto state = state_.load(std::memory_order_acquire);
+    if ((state != State::Queued && state != State::Requested) || !state_.compare_exchange_strong(state, State::Running))
+      return;
+    // TakeFuller will use a different pipeline for future draws. Keep this job for commands already
+    // recorded, but don't spend a compiler on it unless one asks. Read the device only while Running.
+    if (state == State::Queued && needed_ && (needed_->load() & left_out_)) {
+      state_.store(State::Lazy, std::memory_order_release);
+      state_.notify_all();
+      return;
+    }
+    Make(false);
   }
 
   static bool
@@ -80,13 +99,13 @@ public:
       return true;
     auto &pool = Pool::Get();
     std::lock_guard lock(pool.mutex);
-    return !pool.queue.empty() || pool.application_running;
+    return !pool.draws.empty() || !pool.queue.empty() || pool.application_running;
   }
 
   // what a queued pipeline is for: one a draw will wait for (the application's), or one nothing waits for, which the
   // compile threads take only when no other is queued, one at a time, at background priority (a specialized
   // pipeline). What a background compile queues itself is background too
-  enum class Priority { Normal, Background };
+  enum class Priority { Draw, Normal, Background };
 
   // queue it for the compile threads: one fewer than the CPUs, below normal priority, so the threads that create and
   // draw keep theirs
@@ -100,10 +119,17 @@ public:
     std::call_once(pool.start, [&pool] { mullion::thread([&pool] { pool.Work(); }).detach(); });
     {
       std::lock_guard lock(pool.mutex);
-      auto &queue = priority == Priority::Background ? pool.background : pool.queue;
+      auto &queue = priority == Priority::Draw ? pool.draws
+                    : priority == Priority::Background ? pool.background
+                                                       : pool.queue;
       queue.push_back(std::move(pipeline));
-      auto state = State::Lazy;
-      if (!queue.back()->state_.compare_exchange_strong(state, State::Queued)) {
+      auto &job = queue.back();
+      auto state = job->state_.load(std::memory_order_acquire);
+      // At most one promotion per job. The old queue entry can race this one or an immediate Wait.
+      // Only the winner of the transition to Running touches the callable, including on cancellation.
+      const auto desired = priority == Priority::Draw ? State::Requested : State::Queued;
+      const bool promote = desired == State::Requested && state == State::Queued;
+      if ((state != State::Lazy && !promote) || !job->state_.compare_exchange_strong(state, desired)) {
         queue.pop_back();
         return true;
       }
@@ -119,7 +145,7 @@ public:
   }
 
 private:
-  enum class State { Lazy, Queued, Running, Done, NoMemory };
+  enum class State { Lazy, Queued, Requested, Running, Done, NoMemory };
 
   static const std::string &
   Mode() {
@@ -147,14 +173,19 @@ private:
       Counted(bool application) : application(application) { if (application) Waiting()++; }
       ~Counted() { if (application) Waiting()--; }
     } counted(!cancel && state != State::Done && !InBackground());
-    // a recording thread can have queued the lazy job since an immediate use saw it.
-    while (state == State::Lazy || state == State::Queued)
-      if (state_.compare_exchange_strong(state, State::Running)) {
+    // A worker may have left a speculative job lazy while this caller was waiting. Both a wait and a
+    // cancellation must still finish it before returning.
+    for (;;) {
+      if (state == State::Done || state == State::NoMemory)
+        return;
+      if (state == State::Running) {
+        state_.wait(state, std::memory_order_acquire);
+        state = state_.load(std::memory_order_acquire);
+      } else if (state_.compare_exchange_strong(state, State::Running)) {
         Make(cancel);
         return;
       }
-    if (state == State::Running)
-      state_.wait(state, std::memory_order_acquire);
+    }
   }
 
   void
@@ -174,7 +205,7 @@ private:
   struct Pool {
     mullion::mutex mutex;
     mullion::condition_variable queued;
-    std::deque<std::shared_ptr<DeferredPipeline>> queue, background;
+    std::deque<std::shared_ptr<DeferredPipeline>> draws, queue, background;
     bool background_running = false;
     uint32_t application_running = 0;
     std::once_flag start;
@@ -182,16 +213,29 @@ private:
     const uint32_t limit = qos::CompileLimit();
 
     void
-    Work() {
+    Work(bool oldest = true) {
       SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
       qos::Compile();
       std::unique_lock lock(mutex);
       for (;;) {
-        queued.wait(lock, [&] { return !queue.empty() || (!background.empty() && !background_running); });
-        bool low = queue.empty();
-        auto &from = low ? background : queue;
-        auto next = std::move(from.front());
-        from.pop_front();
+        queued.wait(lock, [&] {
+          // Leave room for a recorded draw even if every speculative job is still in Metal.
+          if (!draws.empty())
+            return true;
+          if (!queue.empty())
+            return limit <= 2 || application_running + 1 < limit;
+          return !background.empty() && !background_running;
+        });
+        bool low = draws.empty() && queue.empty();
+        auto &from = !draws.empty() ? draws : low ? background : queue;
+        // Leave one worker advancing the oldest precompiles. New pipelines (and especially their vertex
+        // conversions) often belong to the frame being recorded, behind thousands left from loading.
+        const bool recent = !oldest && &from == &queue;
+        auto next = std::move(recent ? from.back() : from.front());
+        if (recent)
+          from.pop_back();
+        else
+          from.pop_front();
         if (low)
           background_running = true;
         else
@@ -203,7 +247,7 @@ private:
         lock.unlock();
         if (expand) {
           try {
-            mullion::thread([this] { Work(); }).detach();
+            mullion::thread([this] { Work(false); }).detach();
           } catch (const std::exception &error) {
             WARN("Cannot expand the pipeline compiler pool: ", error.what());
           }
@@ -223,7 +267,7 @@ private:
         lock.lock();
         if (low) {
           background_running = false;
-          if (!background.empty() && !queue.empty())
+          if (!background.empty() && (!queue.empty() || !draws.empty()))
             queued.notify_one();
         } else {
           application_running--;
@@ -241,6 +285,8 @@ private:
 
   std::function<void()> make_;
   std::atomic<State> state_ = State::Lazy;
+  const std::atomic<unsigned> *needed_ = nullptr;
+  unsigned left_out_ = 0;
 };
 
 } // namespace mullion
