@@ -442,10 +442,15 @@ def route(funcs, made, index):
 
 
 def verdict(text, code):
-    words = re.findall(r"^\s*(?:native|\d+)\s+(passed|failed|skipped)\s+\S+\s+[\d.]+\s+s\b", text, re.M)
-    if len(words) != 1 or (words[0] != "failed" and code) or (words[0] == "failed" and not code):
+    rows = re.findall(r"^ *native(?:-metal3)? +(passed|failed|skipped) +\S+ +[\d.]+ +s +(.+)$", text, re.M)
+    if len(rows) != 1 or code not in (0, 1):
         return "error"
-    return words[0]
+    word, said = rows[0]
+    if word != "skipped" and (word == "failed") != bool(code):
+        return "error"
+    if word == "failed" and not test_run.wrong_result(said):
+        return "inconclusive"
+    return word
 
 
 def execute(args, test, build, log, control, env=None):
@@ -557,7 +562,7 @@ def collect(args, control, temporary):
                 word, seconds = execute(args, entry, args.coverage_build, args.coverage.parent / "logs" / f"{key}.txt",
                                         control, {"MULLION_COVERAGE": windows(notes),
                                                   "MULLION_TEST_SHADERS": windows(shaders)})
-                if word == "failed" or word == "error":
+                if word not in ("passed", "skipped"):
                     raise RuntimeError(f"baseline {key}: {word}; see {args.coverage.parent / 'logs' / (key + '.txt')}")
                 if word == "skipped":
                     index["skipped"][key] = {"verdict": word}

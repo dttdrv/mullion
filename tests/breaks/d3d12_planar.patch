@@ -1,5 +1,5 @@
 # allocate the NV12 planes for normalized views alone and try to sample them as integers
-# validate
+# validate Texture View Validation: texture usage (0x07) doesn't specify MTLTextureUsagePixelFormatView (0x10)
 --- a/src/d3d12/d3d12_texture.cpp
 +++ b/src/d3d12/d3d12_texture.cpp
 @@ -158,8 +158,7 @@

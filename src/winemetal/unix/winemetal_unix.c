@@ -5168,16 +5168,12 @@ _Static_assert(
 static MTLAccelerationStructureDescriptor *
 acceleration_structure_descriptor(const struct WMTAccelerationStructureInfo *info) {
   if (info->instances) {
-    MTLIndirectInstanceAccelerationStructureDescriptor *desc =
-        [MTLIndirectInstanceAccelerationStructureDescriptor descriptor];
+    MTLInstanceAccelerationStructureDescriptor *desc = [MTLInstanceAccelerationStructureDescriptor descriptor];
     desc.usage = (MTLAccelerationStructureUsage)info->usage;
     desc.instanceDescriptorType = MTLAccelerationStructureInstanceDescriptorTypeIndirect;
     desc.instanceDescriptorBuffer = (id<MTLBuffer>)info->instance_buffer;
-    desc.instanceDescriptorBufferOffset = info->instance_offset;
     desc.instanceDescriptorStride = sizeof(MTLIndirectAccelerationStructureInstanceDescriptor);
-    desc.maxInstanceCount = info->max_instance_count;
-    desc.instanceCountBuffer = (id<MTLBuffer>)info->instance_count_buffer;
-    desc.instanceCountBufferOffset = info->instance_count_offset;
+    desc.instanceCount = info->instance_count;
     return desc;
   }
   const struct WMTAccelerationStructureGeometry *geometries = info->geometries.ptr;
@@ -7810,14 +7806,13 @@ API_AVAILABLE(macos(26.0)) metal4_structure_descriptor(
     MullionMetal4Buffer *state, const struct WMTAccelerationStructureInfo *info
 ) {
   if (info->instances) {
-    MTL4IndirectInstanceAccelerationStructureDescriptor *desc =
-        [[[MTL4IndirectInstanceAccelerationStructureDescriptor alloc] init] autorelease];
+    MTL4InstanceAccelerationStructureDescriptor *desc =
+        [[[MTL4InstanceAccelerationStructureDescriptor alloc] init] autorelease];
     desc.usage = (MTLAccelerationStructureUsage)info->usage;
     desc.instanceDescriptorType = MTLAccelerationStructureInstanceDescriptorTypeIndirect;
-    desc.instanceDescriptorBuffer = metal4_range(state, info->instance_buffer, info->instance_offset);
+    desc.instanceDescriptorBuffer = metal4_range(state, info->instance_buffer, 0);
     desc.instanceDescriptorStride = sizeof(MTLIndirectAccelerationStructureInstanceDescriptor);
-    desc.maxInstanceCount = info->max_instance_count;
-    desc.instanceCountBuffer = metal4_range(state, info->instance_count_buffer, info->instance_count_offset);
+    desc.instanceCount = info->instance_count;
     return desc;
   }
   const struct WMTAccelerationStructureGeometry *geometries = info->geometries.ptr;
