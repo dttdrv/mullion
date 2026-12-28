@@ -2,13 +2,10 @@
 # family 7
 --- a/src/mullion/mullion_format.cpp
 +++ b/src/mullion/mullion_format.cpp
-@@ -200,9 +200,6 @@
-     if (device.supportsPlacementSparse())
-       for (auto format : {WMTPixelFormatDepth16Unorm, WMTPixelFormatDepth32Float, WMTPixelFormatStencil8})
-         APPEND_CAP(format, FormatCapability::Sparse)
--    if (device.supports32BitFloatFiltering())
--      for (auto format : {WMTPixelFormatR32Float, WMTPixelFormatRG32Float, WMTPixelFormatRGBA32Float})
--        APPEND_CAP(format, FormatCapability::Filter | FormatCapability::Resolve)
- 
-     if (!device.supportsFamily(WMTGPUFamilyApple8)) {
-       return;
+@@ -137,5 +137,5 @@
+     for (auto format : {WMTPixelFormatDepth16Unorm, WMTPixelFormatDepth32Float, WMTPixelFormatStencil8})
+       capabilities_[format] |= Sparse;
+-  bool filter32 = device.supports32BitFloatFiltering();
++  bool filter32 = false;
+   if (device.supports32BitMSAA())
+     for (auto format : {WMTPixelFormatRGBA32Uint, WMTPixelFormatRGBA32Sint})

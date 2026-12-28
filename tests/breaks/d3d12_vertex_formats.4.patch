@@ -1,11 +1,10 @@
 # R10G10B10A2_UINT is not offered for vertex input.
 --- a/src/mullion/mullion_format.cpp
 +++ b/src/mullion/mullion_format.cpp
-@@ -686,7 +686,6 @@
-   }
-   case DXGI_FORMAT_R10G10B10A2_UINT: {
-     description.PixelFormat = WMTPixelFormatRGB10A2Uint;
--    description.AttributeFormat = WMTAttributeFormatUInt1010102;
-     description.BytesPerTexel = 4;
-     break;
-   }
+@@ -433,5 +433,5 @@
+   formats[DXGI_FORMAT_R10G10B10A2_UNORM] =
+       texel(WMTPixelFormatRGB10A2Unorm, WMTAttributeFormatUInt1010102Normalized, backbuffer);
+-  formats[DXGI_FORMAT_R10G10B10A2_UINT] = texel(WMTPixelFormatRGB10A2Uint, WMTAttributeFormatUInt1010102);
++  formats[DXGI_FORMAT_R10G10B10A2_UINT] = texel(WMTPixelFormatRGB10A2Uint);
+   formats[DXGI_FORMAT_R11G11B10_FLOAT] = texel(WMTPixelFormatRG11B10Float, WMTAttributeFormatFloatRG11B10);
+   formats[DXGI_FORMAT_R8G8B8A8_TYPELESS] = texel(WMTPixelFormatRGBA8Unorm, WMTAttributeFormatInvalid, typeless);

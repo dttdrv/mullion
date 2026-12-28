@@ -1,12 +1,12 @@
 # BC7 linear texels are decoded with the sRGB transfer function.
 --- a/src/mullion/mullion_format.cpp
 +++ b/src/mullion/mullion_format.cpp
-@@ -1112,7 +1112,7 @@
-     break;
-   }
-   case DXGI_FORMAT_BC7_UNORM: {
--    description.PixelFormat = WMTPixelFormatBC7_RGBAUnorm;
-+    description.PixelFormat = WMTPixelFormatBC7_RGBAUnorm_sRGB;
-     description.Flag = MTL_DXGI_FORMAT_BC;
-     description.BlockSize = 16;
-     break;
+@@ -527,7 +527,7 @@
+   formats[DXGI_FORMAT_BC6H_UF16] = block(WMTPixelFormatBC6H_RGBUfloat);
+   formats[DXGI_FORMAT_BC6H_SF16] = block(WMTPixelFormatBC6H_RGBFloat);
+   formats[DXGI_FORMAT_BC7_TYPELESS] = block(WMTPixelFormatBC7_RGBAUnorm, typeless);
+-  formats[DXGI_FORMAT_BC7_UNORM] = block(WMTPixelFormatBC7_RGBAUnorm);
++  formats[DXGI_FORMAT_BC7_UNORM] = block(WMTPixelFormatBC7_RGBAUnorm_sRGB);
+   formats[DXGI_FORMAT_BC7_UNORM_SRGB] = block(WMTPixelFormatBC7_RGBAUnorm_sRGB);
+
+   // DirectX-Headers GetPlaneCount also describes formats that have no Metal storage.

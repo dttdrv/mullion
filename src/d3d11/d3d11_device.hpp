@@ -126,7 +126,7 @@ public:
 
   virtual void CreateCommandList(ID3D11CommandList** pCommandList) = 0;
 
-  virtual FormatCapability GetMTLPixelFormatCapability(WMTPixelFormat Format) = 0;
+  FormatCapabilities format_caps;
 
   virtual IMTLD3D11DeviceContext *GetImmediateContextPrivate() = 0;
 

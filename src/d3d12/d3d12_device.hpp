@@ -1435,7 +1435,7 @@ public:
   // and for block compressed ones a rule for what copies cannot find
   virtual bool SparseTailHolds(const WMTTextureInfo &Info, DXGI_FORMAT Format, std::pair<uint64_t, uint64_t> &Tail) = 0;
 
-  virtual FormatCapability GetMTLPixelFormatCapability(WMTPixelFormat Format) = 0;
+  FormatCapabilities format_caps;
 
   // sums occlusion queries' visibility counts into their heaps (sum_occlusion)
   WMT::Reference<WMT::ComputePipelineState> occlusion_sum;

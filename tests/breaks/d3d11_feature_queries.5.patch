@@ -1,6 +1,6 @@
---- a/src/d3d11/d3d11_device.cpp
-+++ b/src/d3d11/d3d11_device.cpp
-@@ -704,7 +704,7 @@
+--- a/src/d3d11/d3d11_format.hpp
++++ b/src/d3d11/d3d11_format.hpp
+@@ -95,7 +95,7 @@
        return E_INVALIDARG;
      *pNumQualityLevels = 0;
      if (!SampleCount || SampleCount > D3D11_MAX_MULTISAMPLE_SAMPLE_COUNT)

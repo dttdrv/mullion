@@ -1,12 +1,10 @@
 # Only formats Metal resolves claim a resolve.
 --- a/src/mullion/mullion_format.cpp
 +++ b/src/mullion/mullion_format.cpp
-@@ -1799,7 +1799,7 @@
- 
+@@ -1004,5 +1004,5 @@
    // a color format Metal cannot resolve is resolved by a draw (fs_resolve_float)
-   if (any_bit_set(Capability & FormatCapability::Resolve) ||
--      (any_bit_set(Capability & FormatCapability::Color) && any_bit_set(Capability & FormatCapability::MSAA) &&
-+      (false && any_bit_set(Capability & FormatCapability::MSAA) &&
-        !IsIntegerFormat(metal_format.PixelFormat))) {
-     Support1 |= D3D11_FORMAT_SUPPORT_MULTISAMPLE_RESOLVE;
-   }
+   if (any_bit_set(capability & Resolve) ||
+-      (any_bit_set(capability & Color) && any_bit_set(capability & MSAA) && !integer))
++      (false && any_bit_set(capability & MSAA) && !integer))
+     support1 |= D3D11_FORMAT_SUPPORT_MULTISAMPLE_RESOLVE;
+   if (any_bit_set(capability & MSAA))

@@ -1,15 +1,13 @@
 #include "ftl.hpp"
 #include "mullion_format.hpp"
 #include "mullion_swizzled_format.h"
-#include "util_error.hpp"
 #include "dxgi.h"
 #include "d3d11.h"
 #include <cassert>
 #include <cmath>
 #include <cfloat>
 #include <cstdint>
-
-#define APPEND_CAP(format, caps) textureCapabilities[format] = textureCapabilities[format] | caps;
+#include <initializer_list>
 
 namespace mullion {
 
@@ -50,419 +48,274 @@ IsFlipSwapChainFormat(DXGI_FORMAT format) {
   }
 }
 
-constexpr FormatCapability ALL_CAP = static_cast<FormatCapability>(
-    FormatCapability::Filter | FormatCapability::Write | FormatCapability::Color | FormatCapability::MSAA |
-    FormatCapability::Blend | FormatCapability::Sparse | FormatCapability::Resolve
-);
-constexpr FormatCapability TEXTURE_BUFFER_ALL_CAP = static_cast<FormatCapability>(
-    FormatCapability::TextureBufferRead | FormatCapability::TextureBufferWrite |
-    FormatCapability::TextureBufferReadWrite
-);
-constexpr FormatCapability TEXTURE_BUFFER_READ_OR_WRITE =
-    static_cast<FormatCapability>(FormatCapability::TextureBufferRead | FormatCapability::TextureBufferWrite);
-constexpr FormatCapability NO_ATOMIC_RESOLVE = static_cast<FormatCapability>(
-    FormatCapability::Filter | FormatCapability::Write | FormatCapability::Color | FormatCapability::MSAA |
-    FormatCapability::Blend | FormatCapability::Sparse
-);
-constexpr FormatCapability APPLE_INT_FORMAT_CAP =
-    FormatCapability::Write | FormatCapability::Color | FormatCapability::MSAA | FormatCapability::Sparse;
-constexpr FormatCapability NONAPPLE_INT_FORMAT_CAP =
-    FormatCapability::Write | FormatCapability::Color | FormatCapability::MSAA | FormatCapability::Sparse;
+namespace {
 
-constexpr FormatCapability APPLE_INT_FORMAT_CAP_32 =
-    APPLE_INT_FORMAT_CAP | FormatCapability::Atomic;
+constexpr auto default_capabilities = [] {
+  using enum FormatCapability;
+  constexpr auto read_write = TextureBufferRead | TextureBufferWrite;
+  constexpr auto buffer = read_write | TextureBufferReadWrite;
+  constexpr auto integer = Write | Color | MSAA | Sparse;
+  constexpr auto atomic32 = integer | Atomic | buffer;
+  constexpr auto blended = integer | Blend;
+  constexpr auto filtered = blended | Filter;
+  constexpr auto all = filtered | Resolve;
+  constexpr auto depth = MSAA | Resolve | DepthStencil;
 
-void
-FormatCapabilityInspector::Inspect(WMT::Device device) {
-  if (device.supportsFamily(WMTGPUFamilyApple7)) {
-    // Apple 7: M1
-    APPEND_CAP(WMTPixelFormatA8Unorm, ALL_CAP | TEXTURE_BUFFER_ALL_CAP)
-    APPEND_CAP(WMTPixelFormatR8Unorm, ALL_CAP | TEXTURE_BUFFER_ALL_CAP)
-    APPEND_CAP(WMTPixelFormatR8Unorm_sRGB, ALL_CAP)
-    APPEND_CAP(WMTPixelFormatR8Snorm, ALL_CAP | TEXTURE_BUFFER_READ_OR_WRITE)
-    APPEND_CAP(WMTPixelFormatR8Uint, APPLE_INT_FORMAT_CAP | TEXTURE_BUFFER_ALL_CAP)
-    APPEND_CAP(WMTPixelFormatR8Sint, APPLE_INT_FORMAT_CAP | TEXTURE_BUFFER_ALL_CAP)
-
-    APPEND_CAP(WMTPixelFormatR16Unorm, NO_ATOMIC_RESOLVE | TEXTURE_BUFFER_READ_OR_WRITE)
-    APPEND_CAP(WMTPixelFormatR16Snorm, NO_ATOMIC_RESOLVE | TEXTURE_BUFFER_READ_OR_WRITE)
-    APPEND_CAP(WMTPixelFormatR16Uint, APPLE_INT_FORMAT_CAP | TEXTURE_BUFFER_ALL_CAP)
-    APPEND_CAP(WMTPixelFormatR16Sint, APPLE_INT_FORMAT_CAP | TEXTURE_BUFFER_ALL_CAP)
-    APPEND_CAP(WMTPixelFormatR16Float, ALL_CAP | TEXTURE_BUFFER_ALL_CAP)
-    APPEND_CAP(WMTPixelFormatRG8Unorm, ALL_CAP | TEXTURE_BUFFER_READ_OR_WRITE)
-    APPEND_CAP(WMTPixelFormatRG8Unorm_sRGB, ALL_CAP)
-    APPEND_CAP(WMTPixelFormatRG8Snorm, ALL_CAP | TEXTURE_BUFFER_READ_OR_WRITE)
-    APPEND_CAP(WMTPixelFormatRG8Uint, APPLE_INT_FORMAT_CAP | TEXTURE_BUFFER_READ_OR_WRITE)
-    APPEND_CAP(WMTPixelFormatRG8Sint, APPLE_INT_FORMAT_CAP | TEXTURE_BUFFER_READ_OR_WRITE)
-
-    APPEND_CAP(WMTPixelFormatB5G6R5Unorm, NO_ATOMIC_RESOLVE)
-    APPEND_CAP(WMTPixelFormatA1BGR5Unorm, NO_ATOMIC_RESOLVE)
-    APPEND_CAP(WMTPixelFormatABGR4Unorm, NO_ATOMIC_RESOLVE)
-    APPEND_CAP(WMTPixelFormatBGR5A1Unorm, NO_ATOMIC_RESOLVE)
-
-    APPEND_CAP(WMTPixelFormatR32Uint, APPLE_INT_FORMAT_CAP_32 | TEXTURE_BUFFER_ALL_CAP)
-    APPEND_CAP(WMTPixelFormatR32Sint, APPLE_INT_FORMAT_CAP_32 | TEXTURE_BUFFER_ALL_CAP)
-    APPEND_CAP(
-        WMTPixelFormatR32Float, FormatCapability::Write | FormatCapability::Color | FormatCapability::MSAA |
-                                      FormatCapability::Blend | FormatCapability::Sparse | TEXTURE_BUFFER_ALL_CAP
-    )
-    APPEND_CAP(WMTPixelFormatRG16Unorm, NO_ATOMIC_RESOLVE | TEXTURE_BUFFER_READ_OR_WRITE)
-    APPEND_CAP(WMTPixelFormatRG16Snorm, NO_ATOMIC_RESOLVE | TEXTURE_BUFFER_READ_OR_WRITE)
-    APPEND_CAP(WMTPixelFormatRG16Uint, APPLE_INT_FORMAT_CAP | TEXTURE_BUFFER_READ_OR_WRITE)
-    APPEND_CAP(WMTPixelFormatRG16Sint, APPLE_INT_FORMAT_CAP | TEXTURE_BUFFER_READ_OR_WRITE)
-    APPEND_CAP(WMTPixelFormatRG16Float, ALL_CAP | TEXTURE_BUFFER_READ_OR_WRITE)
-    APPEND_CAP(WMTPixelFormatRGBA8Unorm, ALL_CAP | TEXTURE_BUFFER_ALL_CAP)
-    APPEND_CAP(WMTPixelFormatRGBA8Unorm_sRGB, ALL_CAP)
-    APPEND_CAP(WMTPixelFormatRGBA8Snorm, ALL_CAP | TEXTURE_BUFFER_READ_OR_WRITE)
-    APPEND_CAP(WMTPixelFormatRGBA8Uint, APPLE_INT_FORMAT_CAP | TEXTURE_BUFFER_ALL_CAP)
-    APPEND_CAP(WMTPixelFormatRGBA8Sint, APPLE_INT_FORMAT_CAP | TEXTURE_BUFFER_ALL_CAP)
-    APPEND_CAP(WMTPixelFormatBGRA8Unorm, ALL_CAP | FormatCapability::TextureBufferRead)
-    APPEND_CAP(WMTPixelFormatBGRA8Unorm_sRGB, ALL_CAP)
-
-    // 32-bit packed
-    APPEND_CAP(WMTPixelFormatRGB10A2Unorm, ALL_CAP | TEXTURE_BUFFER_READ_OR_WRITE)
-    APPEND_CAP(WMTPixelFormatBGR10A2Unorm, ALL_CAP)
-    APPEND_CAP(WMTPixelFormatRGB10A2Uint, APPLE_INT_FORMAT_CAP | TEXTURE_BUFFER_READ_OR_WRITE)
-    APPEND_CAP(WMTPixelFormatRG11B10Float, ALL_CAP | TEXTURE_BUFFER_READ_OR_WRITE)
-    APPEND_CAP(WMTPixelFormatRGB9E5Float, ALL_CAP)
-
-    // 64-bit
-    APPEND_CAP(WMTPixelFormatRG32Uint, APPLE_INT_FORMAT_CAP | TEXTURE_BUFFER_READ_OR_WRITE)
-    APPEND_CAP(WMTPixelFormatRG32Sint, APPLE_INT_FORMAT_CAP | TEXTURE_BUFFER_READ_OR_WRITE)
-    APPEND_CAP(
-        WMTPixelFormatRG32Float, FormatCapability::Write | FormatCapability::Color | FormatCapability::MSAA |
-                                       FormatCapability::Blend | FormatCapability::Sparse | TEXTURE_BUFFER_READ_OR_WRITE
-    )
-    APPEND_CAP(WMTPixelFormatRGBA16Unorm, NO_ATOMIC_RESOLVE | TEXTURE_BUFFER_READ_OR_WRITE)
-    APPEND_CAP(WMTPixelFormatRGBA16Snorm, NO_ATOMIC_RESOLVE | TEXTURE_BUFFER_READ_OR_WRITE)
-    APPEND_CAP(WMTPixelFormatRGBA16Uint, APPLE_INT_FORMAT_CAP | TEXTURE_BUFFER_ALL_CAP)
-    APPEND_CAP(WMTPixelFormatRGBA16Sint, APPLE_INT_FORMAT_CAP | TEXTURE_BUFFER_ALL_CAP)
-    APPEND_CAP(WMTPixelFormatRGBA16Float, ALL_CAP | TEXTURE_BUFFER_ALL_CAP)
-
-    // 128-bit
-    APPEND_CAP(
-        WMTPixelFormatRGBA32Uint,
-        FormatCapability::Write | FormatCapability::Color | FormatCapability::Sparse | TEXTURE_BUFFER_ALL_CAP
-    )
-    APPEND_CAP(
-        WMTPixelFormatRGBA32Sint,
-        FormatCapability::Write | FormatCapability::Color | FormatCapability::Sparse | TEXTURE_BUFFER_ALL_CAP
-    )
-    APPEND_CAP(
-        WMTPixelFormatRGBA32Float, FormatCapability::Write | FormatCapability::Color | FormatCapability::MSAA |
-                                         FormatCapability::Sparse | FormatCapability::Blend | TEXTURE_BUFFER_ALL_CAP
-    )
-
-    // compressed
-    if (device.supportsBCTextureCompression()) {
-      // BC
-      APPEND_CAP(WMTPixelFormatBC1_RGBA, FormatCapability::Filter | FormatCapability::Sparse)
-      APPEND_CAP(WMTPixelFormatBC1_RGBA_sRGB, FormatCapability::Filter | FormatCapability::Sparse)
-      APPEND_CAP(WMTPixelFormatBC2_RGBA, FormatCapability::Filter | FormatCapability::Sparse)
-      APPEND_CAP(WMTPixelFormatBC2_RGBA_sRGB, FormatCapability::Filter | FormatCapability::Sparse)
-      APPEND_CAP(WMTPixelFormatBC3_RGBA, FormatCapability::Filter | FormatCapability::Sparse)
-      APPEND_CAP(WMTPixelFormatBC3_RGBA_sRGB, FormatCapability::Filter | FormatCapability::Sparse)
-      APPEND_CAP(WMTPixelFormatBC4_RUnorm, FormatCapability::Filter | FormatCapability::Sparse)
-      APPEND_CAP(WMTPixelFormatBC4_RSnorm, FormatCapability::Filter | FormatCapability::Sparse)
-      APPEND_CAP(WMTPixelFormatBC5_RGSnorm, FormatCapability::Filter | FormatCapability::Sparse)
-      APPEND_CAP(WMTPixelFormatBC5_RGUnorm, FormatCapability::Filter | FormatCapability::Sparse)
-      APPEND_CAP(WMTPixelFormatBC6H_RGBUfloat, FormatCapability::Filter | FormatCapability::Sparse)
-      APPEND_CAP(WMTPixelFormatBC6H_RGBFloat, FormatCapability::Filter | FormatCapability::Sparse)
-      APPEND_CAP(WMTPixelFormatBC7_RGBAUnorm, FormatCapability::Filter | FormatCapability::Sparse)
-      APPEND_CAP(WMTPixelFormatBC7_RGBAUnorm_sRGB, FormatCapability::Filter | FormatCapability::Sparse)
+  struct Caps {
+    FormatCapability apple;
+    FormatCapability mac = apple;
+  };
+  struct Tables {
+    std::array<FormatCapability, kPixelFormatCount> apple{}, mac{};
+  } tables;
+  auto set = [&](Caps caps, std::initializer_list<WMTPixelFormat> formats) {
+    for (auto format : formats) {
+      tables.apple[format] = caps.apple;
+      tables.mac[format] = caps.mac;
     }
+  };
 
-    // YUV
-    APPEND_CAP(WMTPixelFormatGBGR422, FormatCapability::Filter)
-    APPEND_CAP(WMTPixelFormatBGRG422, FormatCapability::Filter)
+  set({all | buffer}, {WMTPixelFormatA8Unorm, WMTPixelFormatR8Unorm, WMTPixelFormatR16Float, WMTPixelFormatRGBA8Unorm,
+                       WMTPixelFormatRGBA16Float});
+  set({all | read_write},
+      {WMTPixelFormatR8Snorm, WMTPixelFormatRG8Unorm, WMTPixelFormatRG8Snorm, WMTPixelFormatRG16Float,
+       WMTPixelFormatRGBA8Snorm, WMTPixelFormatRGB10A2Unorm, WMTPixelFormatRG11B10Float});
+  set({integer | buffer},
+      {WMTPixelFormatR8Uint, WMTPixelFormatR8Sint, WMTPixelFormatR16Uint, WMTPixelFormatR16Sint,
+       WMTPixelFormatRGBA8Uint, WMTPixelFormatRGBA8Sint, WMTPixelFormatRGBA16Uint, WMTPixelFormatRGBA16Sint});
+  set({integer | read_write},
+      {WMTPixelFormatRG8Uint, WMTPixelFormatRG8Sint, WMTPixelFormatRG16Uint, WMTPixelFormatRG16Sint,
+       WMTPixelFormatRGB10A2Uint, WMTPixelFormatRG32Uint, WMTPixelFormatRG32Sint});
+  set({filtered | read_write, all | read_write},
+      {WMTPixelFormatR16Unorm, WMTPixelFormatR16Snorm, WMTPixelFormatRG16Unorm, WMTPixelFormatRG16Snorm,
+       WMTPixelFormatRGBA16Unorm, WMTPixelFormatRGBA16Snorm});
+  set({all, Filter | Color | MSAA | Resolve | Blend}, {WMTPixelFormatRGBA8Unorm_sRGB, WMTPixelFormatBGRA8Unorm_sRGB});
+  set({all | TextureBufferRead}, {WMTPixelFormatBGRA8Unorm});
+  set({all}, {WMTPixelFormatBGR10A2Unorm});
+  set({all, Filter}, {WMTPixelFormatRGB9E5Float});
+  set({atomic32}, {WMTPixelFormatR32Uint});
+  set({atomic32, None}, {WMTPixelFormatR32Sint});
+  set({blended | buffer, all | buffer}, {WMTPixelFormatR32Float, WMTPixelFormatRGBA32Float});
+  set({blended | read_write, all | read_write}, {WMTPixelFormatRG32Float});
+  set({Write | Color | buffer | Sparse, Write | Color | buffer | MSAA},
+      {WMTPixelFormatRGBA32Uint, WMTPixelFormatRGBA32Sint});
+  set({Filter}, {WMTPixelFormatGBGR422, WMTPixelFormatBGRG422});
+  set({MSAA | DepthStencil}, {WMTPixelFormatStencil8, WMTPixelFormatX32_Stencil8});
+  set({depth | Filter}, {WMTPixelFormatDepth16Unorm});
+  set({depth, depth | Filter}, {WMTPixelFormatDepth32Float});
+  set({depth}, {WMTPixelFormatDepth32Float_Stencil8});
+  set({all, None}, {WMTPixelFormatR8Unorm_sRGB, WMTPixelFormatRG8Unorm_sRGB, WMTPixelFormatBGRA10_XR,
+                    WMTPixelFormatBGRA10_XR_sRGB, WMTPixelFormatBGR10_XR, WMTPixelFormatBGR10_XR_sRGB});
+  set({filtered, None},
+      {WMTPixelFormatB5G6R5Unorm, WMTPixelFormatA1BGR5Unorm, WMTPixelFormatABGR4Unorm, WMTPixelFormatBGR5A1Unorm});
+  return tables;
+}();
 
-    // depth & stencil
-    APPEND_CAP(
-        WMTPixelFormatDepth16Unorm,
-        FormatCapability::Filter | FormatCapability::MSAA | FormatCapability::Resolve | FormatCapability::DepthStencil
-    )
-    APPEND_CAP(
-        WMTPixelFormatDepth32Float,
-        FormatCapability::MSAA | FormatCapability::Resolve | FormatCapability::DepthStencil
-    )
-    APPEND_CAP(WMTPixelFormatStencil8, FormatCapability::MSAA | FormatCapability::DepthStencil)
-    // APPEND_CAP(WMTPixelFormatDepth24Unorm_Stencil8, 0); // not available
-    APPEND_CAP(
-        WMTPixelFormatDepth32Float_Stencil8,
-        FormatCapability::MSAA | FormatCapability::Resolve | FormatCapability::DepthStencil
-    )
-    // APPEND_CAP(WMTPixelFormatX24_Stencil8, 0) // not available
-    APPEND_CAP(WMTPixelFormatX32_Stencil8, FormatCapability::MSAA | FormatCapability::DepthStencil)
+} // namespace
 
-    // extended range
-    APPEND_CAP(WMTPixelFormatBGRA10_XR, ALL_CAP)
-    APPEND_CAP(WMTPixelFormatBGRA10_XR_sRGB, ALL_CAP)
-    APPEND_CAP(WMTPixelFormatBGR10_XR, ALL_CAP)
-    APPEND_CAP(WMTPixelFormatBGR10_XR_sRGB, ALL_CAP)
-
-    // depth and stencil textures are sparse where sparse textures have placement heaps (Metal feature set tables,
-    // notes 5 and 10), and below Apple9 the GPU says whether it filters and resolves 32-bit floats (note 6)
-    if (device.supportsPlacementSparse())
-      for (auto format : {WMTPixelFormatDepth16Unorm, WMTPixelFormatDepth32Float, WMTPixelFormatStencil8})
-        APPEND_CAP(format, FormatCapability::Sparse)
-    if (device.supports32BitFloatFiltering())
-      for (auto format : {WMTPixelFormatR32Float, WMTPixelFormatRG32Float, WMTPixelFormatRGBA32Float})
-        APPEND_CAP(format, FormatCapability::Filter | FormatCapability::Resolve)
-    // and whether it multisamples 128-bit integers (MTLDevice.supports32BitMSAA)
-    if (device.supports32BitMSAA())
-      for (auto format : {WMTPixelFormatRGBA32Uint, WMTPixelFormatRGBA32Sint})
-        APPEND_CAP(format, FormatCapability::MSAA)
-
-    if (!device.supportsFamily(WMTGPUFamilyApple8)) {
-      return;
-    }
-    // Apple 8: M2
-
-    APPEND_CAP(WMTPixelFormatRG32Uint, FormatCapability::Atomic)
-
-    if (!device.supportsFamily(WMTGPUFamilyApple9)) {
-      return;
-    }
-    // Apple 9: M3+
-
-    APPEND_CAP(WMTPixelFormatR32Float, ALL_CAP)
-    APPEND_CAP(WMTPixelFormatRG32Float, ALL_CAP)
-    APPEND_CAP(WMTPixelFormatRGBA32Float, ALL_CAP)
-  } else if (device.supportsFamily(WMTGPUFamilyMac2)) {
-
-    APPEND_CAP(WMTPixelFormatA8Unorm, ALL_CAP | TEXTURE_BUFFER_ALL_CAP)
-    APPEND_CAP(WMTPixelFormatR8Unorm, ALL_CAP | TEXTURE_BUFFER_ALL_CAP)
-    APPEND_CAP(WMTPixelFormatR8Snorm, ALL_CAP | TEXTURE_BUFFER_READ_OR_WRITE)
-    APPEND_CAP(WMTPixelFormatR8Uint, NONAPPLE_INT_FORMAT_CAP | TEXTURE_BUFFER_ALL_CAP)
-    APPEND_CAP(WMTPixelFormatR8Sint, NONAPPLE_INT_FORMAT_CAP | TEXTURE_BUFFER_ALL_CAP)
-
-    APPEND_CAP(WMTPixelFormatR16Unorm, ALL_CAP | TEXTURE_BUFFER_READ_OR_WRITE)
-    APPEND_CAP(WMTPixelFormatR16Snorm, ALL_CAP | TEXTURE_BUFFER_READ_OR_WRITE)
-    APPEND_CAP(WMTPixelFormatR16Uint, NONAPPLE_INT_FORMAT_CAP | TEXTURE_BUFFER_ALL_CAP)
-    APPEND_CAP(WMTPixelFormatR16Sint, NONAPPLE_INT_FORMAT_CAP | TEXTURE_BUFFER_ALL_CAP)
-    APPEND_CAP(WMTPixelFormatR16Float, ALL_CAP | TEXTURE_BUFFER_ALL_CAP)
-
-    APPEND_CAP(WMTPixelFormatRG8Unorm, ALL_CAP | TEXTURE_BUFFER_READ_OR_WRITE)
-    APPEND_CAP(WMTPixelFormatRG8Snorm, ALL_CAP | TEXTURE_BUFFER_READ_OR_WRITE)
-    APPEND_CAP(WMTPixelFormatRG8Uint, NONAPPLE_INT_FORMAT_CAP | TEXTURE_BUFFER_READ_OR_WRITE)
-    APPEND_CAP(WMTPixelFormatRG8Sint, NONAPPLE_INT_FORMAT_CAP | TEXTURE_BUFFER_READ_OR_WRITE)
-
-    APPEND_CAP(WMTPixelFormatR32Uint, NONAPPLE_INT_FORMAT_CAP | TEXTURE_BUFFER_ALL_CAP | FormatCapability::Atomic)
-    APPEND_CAP(WMTPixelFormatR32Uint, NONAPPLE_INT_FORMAT_CAP | TEXTURE_BUFFER_ALL_CAP | FormatCapability::Atomic)
-    APPEND_CAP(WMTPixelFormatR32Float, ALL_CAP | TEXTURE_BUFFER_ALL_CAP)
-
-    APPEND_CAP(WMTPixelFormatRG16Unorm, ALL_CAP | TEXTURE_BUFFER_READ_OR_WRITE)
-    APPEND_CAP(WMTPixelFormatRG16Snorm, ALL_CAP | TEXTURE_BUFFER_READ_OR_WRITE)
-    APPEND_CAP(WMTPixelFormatRG16Uint, NONAPPLE_INT_FORMAT_CAP | TEXTURE_BUFFER_READ_OR_WRITE)
-    APPEND_CAP(WMTPixelFormatRG16Sint, NONAPPLE_INT_FORMAT_CAP | TEXTURE_BUFFER_READ_OR_WRITE)
-    APPEND_CAP(WMTPixelFormatRG16Float, ALL_CAP | TEXTURE_BUFFER_READ_OR_WRITE)
-
-    APPEND_CAP(WMTPixelFormatRGBA8Unorm, ALL_CAP | TEXTURE_BUFFER_ALL_CAP)
-    APPEND_CAP(WMTPixelFormatRGBA8Snorm, ALL_CAP | TEXTURE_BUFFER_READ_OR_WRITE)
-    APPEND_CAP(
-        WMTPixelFormatRGBA8Unorm_sRGB, FormatCapability::Filter | FormatCapability::Color | FormatCapability::MSAA |
-                                             FormatCapability::Resolve | FormatCapability::Blend
-    )
-    APPEND_CAP(WMTPixelFormatRGBA8Uint, NONAPPLE_INT_FORMAT_CAP | TEXTURE_BUFFER_ALL_CAP)
-    APPEND_CAP(WMTPixelFormatRGBA8Sint, NONAPPLE_INT_FORMAT_CAP | TEXTURE_BUFFER_ALL_CAP)
-    APPEND_CAP(WMTPixelFormatBGRA8Unorm, ALL_CAP | FormatCapability::TextureBufferRead)
-    APPEND_CAP(
-        WMTPixelFormatBGRA8Unorm_sRGB, FormatCapability::Filter | FormatCapability::Color | FormatCapability::MSAA |
-                                             FormatCapability::Resolve | FormatCapability::Blend
-    )
-
-    // 32-bit packed
-    APPEND_CAP(WMTPixelFormatRGB10A2Unorm, ALL_CAP | TEXTURE_BUFFER_READ_OR_WRITE)
-    APPEND_CAP(WMTPixelFormatBGR10A2Unorm, ALL_CAP)
-    APPEND_CAP(WMTPixelFormatRGB10A2Uint, NONAPPLE_INT_FORMAT_CAP | TEXTURE_BUFFER_READ_OR_WRITE)
-    APPEND_CAP(WMTPixelFormatRG11B10Float, ALL_CAP | TEXTURE_BUFFER_READ_OR_WRITE)
-    APPEND_CAP(WMTPixelFormatRGB9E5Float, FormatCapability::Filter)
-
-    // 64-bit
-    APPEND_CAP(WMTPixelFormatRG32Uint, NONAPPLE_INT_FORMAT_CAP | TEXTURE_BUFFER_READ_OR_WRITE)
-    APPEND_CAP(WMTPixelFormatRG32Sint, NONAPPLE_INT_FORMAT_CAP | TEXTURE_BUFFER_READ_OR_WRITE)
-    APPEND_CAP(WMTPixelFormatRG32Float, ALL_CAP | TEXTURE_BUFFER_READ_OR_WRITE)
-    APPEND_CAP(WMTPixelFormatRGBA16Unorm, ALL_CAP | TEXTURE_BUFFER_READ_OR_WRITE)
-    APPEND_CAP(WMTPixelFormatRGBA16Snorm, ALL_CAP | TEXTURE_BUFFER_READ_OR_WRITE)
-    APPEND_CAP(WMTPixelFormatRGBA16Uint, NONAPPLE_INT_FORMAT_CAP | TEXTURE_BUFFER_ALL_CAP)
-    APPEND_CAP(WMTPixelFormatRGBA16Sint, NONAPPLE_INT_FORMAT_CAP | TEXTURE_BUFFER_ALL_CAP)
-    APPEND_CAP(WMTPixelFormatRGBA16Float, ALL_CAP | TEXTURE_BUFFER_ALL_CAP)
-
-    // 128-bit
-    APPEND_CAP(
-        WMTPixelFormatRGBA32Uint,
-        FormatCapability::Write | FormatCapability::Color | FormatCapability::MSAA | TEXTURE_BUFFER_ALL_CAP
-    )
-    APPEND_CAP(
-        WMTPixelFormatRGBA32Sint,
-        FormatCapability::Write | FormatCapability::Color | FormatCapability::MSAA | TEXTURE_BUFFER_ALL_CAP
-    )
-    APPEND_CAP(WMTPixelFormatRGBA32Float, ALL_CAP | TEXTURE_BUFFER_ALL_CAP)
-
-    // compressed : TODO
-
-    // BC
-    APPEND_CAP(WMTPixelFormatBC1_RGBA, FormatCapability::Filter)
-    APPEND_CAP(WMTPixelFormatBC1_RGBA_sRGB, FormatCapability::Filter)
-    APPEND_CAP(WMTPixelFormatBC2_RGBA, FormatCapability::Filter)
-    APPEND_CAP(WMTPixelFormatBC2_RGBA_sRGB, FormatCapability::Filter)
-    APPEND_CAP(WMTPixelFormatBC3_RGBA, FormatCapability::Filter)
-    APPEND_CAP(WMTPixelFormatBC3_RGBA_sRGB, FormatCapability::Filter)
-    APPEND_CAP(WMTPixelFormatBC4_RUnorm, FormatCapability::Filter)
-    APPEND_CAP(WMTPixelFormatBC4_RSnorm, FormatCapability::Filter)
-    APPEND_CAP(WMTPixelFormatBC5_RGSnorm, FormatCapability::Filter)
-    APPEND_CAP(WMTPixelFormatBC5_RGUnorm, FormatCapability::Filter)
-    APPEND_CAP(WMTPixelFormatBC6H_RGBUfloat, FormatCapability::Filter)
-    APPEND_CAP(WMTPixelFormatBC6H_RGBFloat, FormatCapability::Filter)
-    APPEND_CAP(WMTPixelFormatBC7_RGBAUnorm, FormatCapability::Filter)
-    APPEND_CAP(WMTPixelFormatBC7_RGBAUnorm_sRGB, FormatCapability::Filter)
-
-    // YUV
-    APPEND_CAP(WMTPixelFormatGBGR422, FormatCapability::Filter)
-    APPEND_CAP(WMTPixelFormatBGRG422, FormatCapability::Filter)
-
-    // depth & stencil
-    APPEND_CAP(
-        WMTPixelFormatDepth16Unorm,
-        FormatCapability::Filter | FormatCapability::MSAA | FormatCapability::Resolve | FormatCapability::DepthStencil
-    )
-    APPEND_CAP(
-        WMTPixelFormatDepth32Float,
-        FormatCapability::Filter | FormatCapability::MSAA | FormatCapability::Resolve | FormatCapability::DepthStencil
-    )
-    APPEND_CAP(WMTPixelFormatStencil8, FormatCapability::MSAA | FormatCapability::DepthStencil)
-    // APPEND_CAP(
-    //     WMTPixelFormatDepth24Unorm_Stencil8,
-    //     FormatCapability::Filter | FormatCapability::MSAA | FormatCapability::Resolve | FormatCapability::DepthStencil
-    // );
-    APPEND_CAP(
-        WMTPixelFormatDepth32Float_Stencil8,
-        FormatCapability::MSAA | FormatCapability::Resolve | FormatCapability::DepthStencil
-    )
-    // APPEND_CAP(WMTPixelFormatX24_Stencil8, FormatCapability::MSAA | FormatCapability::DepthStencil)
-    APPEND_CAP(WMTPixelFormatX32_Stencil8, FormatCapability::MSAA | FormatCapability::DepthStencil)
-
-    // extended range
-    // APPEND_CAP(WMTPixelFormatBGRA10_XR, ALL_CAP) // not available
-    // APPEND_CAP(WMTPixelFormatBGRA10_XR_sRGB, ALL_CAP)  // not available
-    // APPEND_CAP(WMTPixelFormatBGR10_XR, ALL_CAP)  // not available
-    // APPEND_CAP(WMTPixelFormatBGR10_XR_sRGB, ALL_CAP)  // not available
-
-    return;
-  } else {
-    throw MTLD3DError("Invalid MTLDevice");
+bool
+FormatCapabilities::Inspect(WMT::Device device) {
+  using enum FormatCapability;
+  const bool apple = device.supportsFamily(WMTGPUFamilyApple7);
+  if (!apple && !device.supportsFamily(WMTGPUFamilyMac2))
+    return false;
+  capabilities_ = apple ? default_capabilities.apple : default_capabilities.mac;
+  if (!apple || device.supportsBCTextureCompression()) {
+    for (auto format : {WMTPixelFormatBC1_RGBA, WMTPixelFormatBC1_RGBA_sRGB, WMTPixelFormatBC2_RGBA,
+                        WMTPixelFormatBC2_RGBA_sRGB, WMTPixelFormatBC3_RGBA, WMTPixelFormatBC3_RGBA_sRGB,
+                        WMTPixelFormatBC4_RUnorm, WMTPixelFormatBC4_RSnorm, WMTPixelFormatBC5_RGSnorm,
+                        WMTPixelFormatBC5_RGUnorm, WMTPixelFormatBC6H_RGBUfloat, WMTPixelFormatBC6H_RGBFloat,
+                        WMTPixelFormatBC7_RGBAUnorm, WMTPixelFormatBC7_RGBAUnorm_sRGB})
+      capabilities_[format] = apple ? Filter | Sparse : Filter;
   }
+  if (!apple)
+    return true;
+
+  // Metal feature set tables, notes 5, 6 and 10
+  if (device.supportsPlacementSparse())
+    for (auto format : {WMTPixelFormatDepth16Unorm, WMTPixelFormatDepth32Float, WMTPixelFormatStencil8})
+      capabilities_[format] |= Sparse;
+  bool filter32 = device.supports32BitFloatFiltering();
+  if (device.supports32BitMSAA())
+    for (auto format : {WMTPixelFormatRGBA32Uint, WMTPixelFormatRGBA32Sint})
+      capabilities_[format] |= MSAA;
+  if (device.supportsFamily(WMTGPUFamilyApple8)) {
+    capabilities_[WMTPixelFormatRG32Uint] |= Atomic;
+    filter32 |= device.supportsFamily(WMTGPUFamilyApple9);
+  }
+  if (filter32)
+    for (auto format : {WMTPixelFormatR32Float, WMTPixelFormatRG32Float, WMTPixelFormatRGBA32Float})
+      capabilities_[format] |= Filter | Resolve;
+  return true;
+}
+
+FormatCapability
+FormatCapabilities::operator[](WMTPixelFormat format) const {
+  auto original = ORIGINAL_FORMAT(format);
+  if (original >= capabilities_.size())
+    return FormatCapability::None;
+  auto capability = capabilities_[original];
+  // rotated channels would blend red with alpha's factors
+  if (format != original && RenderTargetChannels(format) != RenderTargetChannels(original))
+    capability = capability & ~FormatCapability::Blend;
+  return capability;
+}
+
+namespace {
+
+enum class PixelKind : uint8_t { Plain, Integer, Block, UnsupportedCompression };
+
+struct PixelLayout {
+  uint32_t bytes;
+  WMTPixelFormat uint_view = WMTPixelFormatInvalid;
+  PixelKind kind = PixelKind::Plain;
+  UIntClearWrite clear = UIntClearWrite::IntegerView;
+  WMTPixelFormat linear = WMTPixelFormatInvalid;
+  WMTPixelFormat srgb = WMTPixelFormatInvalid;
 };
+
+constexpr auto pixel_layouts = [] {
+  std::array<PixelLayout, kPixelFormatCount> pixels{};
+  pixels[WMTPixelFormatA8Unorm] = {1, WMTPixelFormatR8Uint};
+  pixels[WMTPixelFormatR8Unorm] = {1, WMTPixelFormatR8Uint, PixelKind::Plain, UIntClearWrite::Unorm};
+  pixels[WMTPixelFormatR8Snorm] = {1, WMTPixelFormatR8Uint};
+  pixels[WMTPixelFormatR8Uint] = {1, WMTPixelFormatR8Uint, PixelKind::Integer};
+  pixels[WMTPixelFormatR8Sint] = {1, WMTPixelFormatR8Uint, PixelKind::Integer};
+
+  pixels[WMTPixelFormatR16Unorm] = {2, WMTPixelFormatR16Uint, PixelKind::Plain, UIntClearWrite::Unorm};
+  pixels[WMTPixelFormatR16Snorm] = {2, WMTPixelFormatR16Uint};
+  pixels[WMTPixelFormatR16Uint] = {2, WMTPixelFormatR16Uint, PixelKind::Integer};
+  pixels[WMTPixelFormatR16Sint] = {2, WMTPixelFormatR16Uint, PixelKind::Integer};
+  pixels[WMTPixelFormatR16Float] = {2, WMTPixelFormatR16Uint, PixelKind::Plain, UIntClearWrite::Half};
+  pixels[WMTPixelFormatRG8Unorm] = {2, WMTPixelFormatRG8Uint, PixelKind::Plain, UIntClearWrite::Unorm};
+  pixels[WMTPixelFormatRG8Snorm] = {2, WMTPixelFormatRG8Uint};
+  pixels[WMTPixelFormatRG8Uint] = {2, WMTPixelFormatRG8Uint, PixelKind::Integer};
+  pixels[WMTPixelFormatRG8Sint] = {2, WMTPixelFormatRG8Uint, PixelKind::Integer};
+  pixels[WMTPixelFormatB5G6R5Unorm] = {2, WMTPixelFormatR16Uint};
+  pixels[WMTPixelFormatA1BGR5Unorm] = {2, WMTPixelFormatR16Uint};
+  pixels[WMTPixelFormatABGR4Unorm] = {2, WMTPixelFormatR16Uint};
+  pixels[WMTPixelFormatBGR5A1Unorm] = {2, WMTPixelFormatR16Uint};
+  pixels[WMTPixelFormatDepth16Unorm] = {2};
+
+  pixels[WMTPixelFormatR32Uint] = {4, WMTPixelFormatR32Uint, PixelKind::Integer};
+  pixels[WMTPixelFormatR32Sint] = {4, WMTPixelFormatR32Uint, PixelKind::Integer};
+  pixels[WMTPixelFormatR32Float] = {4, WMTPixelFormatR32Uint, PixelKind::Plain, UIntClearWrite::Float};
+  pixels[WMTPixelFormatRG16Unorm] = {4, WMTPixelFormatRG16Uint, PixelKind::Plain, UIntClearWrite::Unorm};
+  pixels[WMTPixelFormatRG16Snorm] = {4, WMTPixelFormatRG16Uint};
+  pixels[WMTPixelFormatRG16Uint] = {4, WMTPixelFormatRG16Uint, PixelKind::Integer};
+  pixels[WMTPixelFormatRG16Sint] = {4, WMTPixelFormatRG16Uint, PixelKind::Integer};
+  pixels[WMTPixelFormatRG16Float] = {4, WMTPixelFormatRG16Uint, PixelKind::Plain, UIntClearWrite::Half};
+  pixels[WMTPixelFormatRGBA8Unorm] = {4, WMTPixelFormatRGBA8Uint, PixelKind::Plain, UIntClearWrite::Unorm};
+  pixels[WMTPixelFormatRGBA8Snorm] = {4, WMTPixelFormatRGBA8Uint};
+  pixels[WMTPixelFormatRGBA8Uint] = {4, WMTPixelFormatRGBA8Uint, PixelKind::Integer};
+  pixels[WMTPixelFormatRGBA8Sint] = {4, WMTPixelFormatRGBA8Uint, PixelKind::Integer};
+  pixels[WMTPixelFormatBGRA8Unorm] = {4, WMTPixelFormatRGBA8Uint, PixelKind::Plain, UIntClearWrite::Unorm};
+  pixels[WMTPixelFormatRGB10A2Unorm] = {4, WMTPixelFormatRGB10A2Uint, PixelKind::Plain, UIntClearWrite::Unorm};
+  pixels[WMTPixelFormatRGB10A2Uint] = {4, WMTPixelFormatRGB10A2Uint, PixelKind::Integer};
+  pixels[WMTPixelFormatRG11B10Float] = {4, WMTPixelFormatInvalid, PixelKind::Plain, UIntClearWrite::SmallFloat};
+  pixels[WMTPixelFormatRGB9E5Float] = {4};
+  pixels[WMTPixelFormatBGR10A2Unorm] = {4, WMTPixelFormatInvalid, PixelKind::Plain, UIntClearWrite::Unorm};
+  pixels[WMTPixelFormatBGR10_XR] = {4};
+  pixels[WMTPixelFormatDepth32Float] = {4};
+
+  pixels[WMTPixelFormatRG32Uint] = {8, WMTPixelFormatRG32Uint, PixelKind::Integer};
+  pixels[WMTPixelFormatRG32Sint] = {8, WMTPixelFormatRG32Uint, PixelKind::Integer};
+  pixels[WMTPixelFormatRG32Float] = {8, WMTPixelFormatRG32Uint, PixelKind::Plain, UIntClearWrite::Float};
+  pixels[WMTPixelFormatRGBA16Unorm] = {8, WMTPixelFormatRGBA16Uint, PixelKind::Plain, UIntClearWrite::Unorm};
+  pixels[WMTPixelFormatRGBA16Snorm] = {8, WMTPixelFormatRGBA16Uint};
+  pixels[WMTPixelFormatRGBA16Uint] = {8, WMTPixelFormatRGBA16Uint, PixelKind::Integer};
+  pixels[WMTPixelFormatRGBA16Sint] = {8, WMTPixelFormatRGBA16Uint, PixelKind::Integer};
+  pixels[WMTPixelFormatRGBA16Float] = {8, WMTPixelFormatRGBA16Uint, PixelKind::Plain, UIntClearWrite::Half};
+  pixels[WMTPixelFormatBGRA10_XR] = {8};
+  pixels[WMTPixelFormatBC1_RGBA] = {8, WMTPixelFormatInvalid, PixelKind::Block};
+  pixels[WMTPixelFormatBC4_RUnorm] = {8, WMTPixelFormatInvalid, PixelKind::Block};
+  pixels[WMTPixelFormatBC4_RSnorm] = {8, WMTPixelFormatInvalid, PixelKind::Block};
+
+  pixels[WMTPixelFormatRGBA32Uint] = {16, WMTPixelFormatRGBA32Uint, PixelKind::Integer};
+  pixels[WMTPixelFormatRGBA32Sint] = {16, WMTPixelFormatRGBA32Uint, PixelKind::Integer};
+  pixels[WMTPixelFormatRGBA32Float] = {16, WMTPixelFormatRGBA32Uint, PixelKind::Plain, UIntClearWrite::Float};
+  pixels[WMTPixelFormatBC2_RGBA] = {16, WMTPixelFormatInvalid, PixelKind::Block};
+  pixels[WMTPixelFormatBC3_RGBA] = {16, WMTPixelFormatInvalid, PixelKind::Block};
+  pixels[WMTPixelFormatBC5_RGUnorm] = {16, WMTPixelFormatInvalid, PixelKind::Block};
+  pixels[WMTPixelFormatBC5_RGSnorm] = {16, WMTPixelFormatInvalid, PixelKind::Block};
+  pixels[WMTPixelFormatBC6H_RGBFloat] = {16, WMTPixelFormatInvalid, PixelKind::Block};
+  pixels[WMTPixelFormatBC6H_RGBUfloat] = {16, WMTPixelFormatInvalid, PixelKind::Block};
+  pixels[WMTPixelFormatBC7_RGBAUnorm] = {16, WMTPixelFormatInvalid, PixelKind::Block};
+
+  pixels[WMTPixelFormatStencil8].kind = PixelKind::Integer;
+
+  for (auto format : {WMTPixelFormatPVRTC_RGB_2BPP, WMTPixelFormatPVRTC_RGB_4BPP, WMTPixelFormatPVRTC_RGBA_2BPP,
+                      WMTPixelFormatPVRTC_RGBA_4BPP, WMTPixelFormatEAC_R11Unorm, WMTPixelFormatEAC_R11Snorm,
+                      WMTPixelFormatEAC_RG11Unorm, WMTPixelFormatEAC_RG11Snorm, WMTPixelFormatEAC_RGBA8,
+                      WMTPixelFormatETC2_RGB8, WMTPixelFormatETC2_RGB8A1, WMTPixelFormatASTC_4x4_sRGB,
+                      WMTPixelFormatASTC_5x4_sRGB, WMTPixelFormatASTC_5x5_sRGB, WMTPixelFormatASTC_6x5_sRGB,
+                      WMTPixelFormatASTC_6x6_sRGB, WMTPixelFormatASTC_8x5_sRGB, WMTPixelFormatASTC_8x6_sRGB,
+                      WMTPixelFormatASTC_8x8_sRGB, WMTPixelFormatASTC_10x5_sRGB, WMTPixelFormatASTC_10x6_sRGB,
+                      WMTPixelFormatASTC_10x8_sRGB, WMTPixelFormatASTC_10x10_sRGB, WMTPixelFormatASTC_12x10_sRGB,
+                      WMTPixelFormatASTC_12x12_sRGB, WMTPixelFormatASTC_4x4_LDR, WMTPixelFormatASTC_5x4_LDR,
+                      WMTPixelFormatASTC_5x5_LDR, WMTPixelFormatASTC_6x5_LDR, WMTPixelFormatASTC_6x6_LDR,
+                      WMTPixelFormatASTC_8x5_LDR, WMTPixelFormatASTC_8x6_LDR, WMTPixelFormatASTC_8x8_LDR,
+                      WMTPixelFormatASTC_10x5_LDR, WMTPixelFormatASTC_10x6_LDR, WMTPixelFormatASTC_10x8_LDR,
+                      WMTPixelFormatASTC_10x10_LDR, WMTPixelFormatASTC_12x10_LDR, WMTPixelFormatASTC_12x12_LDR,
+                      WMTPixelFormatASTC_4x4_HDR, WMTPixelFormatASTC_5x4_HDR, WMTPixelFormatASTC_5x5_HDR,
+                      WMTPixelFormatASTC_6x5_HDR, WMTPixelFormatASTC_6x6_HDR, WMTPixelFormatASTC_8x5_HDR,
+                      WMTPixelFormatASTC_8x6_HDR, WMTPixelFormatASTC_8x8_HDR, WMTPixelFormatASTC_10x5_HDR,
+                      WMTPixelFormatASTC_10x6_HDR, WMTPixelFormatASTC_10x8_HDR, WMTPixelFormatASTC_10x10_HDR,
+                      WMTPixelFormatASTC_12x10_HDR, WMTPixelFormatASTC_12x12_HDR})
+    pixels[format].kind = PixelKind::UnsupportedCompression;
+
+  auto pair = [&](WMTPixelFormat linear, WMTPixelFormat srgb) {
+    pixels[srgb] = pixels[linear];
+    pixels[srgb].linear = linear;
+    pixels[srgb].clear = UIntClearWrite::IntegerView;
+    pixels[linear].srgb = srgb;
+  };
+  pair(WMTPixelFormatR8Unorm, WMTPixelFormatR8Unorm_sRGB);
+  pair(WMTPixelFormatRG8Unorm, WMTPixelFormatRG8Unorm_sRGB);
+  pair(WMTPixelFormatRGBA8Unorm, WMTPixelFormatRGBA8Unorm_sRGB);
+  pair(WMTPixelFormatBGRA8Unorm, WMTPixelFormatBGRA8Unorm_sRGB);
+  pair(WMTPixelFormatBGR10_XR, WMTPixelFormatBGR10_XR_sRGB);
+  pair(WMTPixelFormatBGRA10_XR, WMTPixelFormatBGRA10_XR_sRGB);
+  pair(WMTPixelFormatBC1_RGBA, WMTPixelFormatBC1_RGBA_sRGB);
+  pair(WMTPixelFormatBC2_RGBA, WMTPixelFormatBC2_RGBA_sRGB);
+  pair(WMTPixelFormatBC3_RGBA, WMTPixelFormatBC3_RGBA_sRGB);
+  pair(WMTPixelFormatBC7_RGBAUnorm, WMTPixelFormatBC7_RGBAUnorm_sRGB);
+  pair(WMTPixelFormatPVRTC_RGBA_2BPP, WMTPixelFormatPVRTC_RGBA_2BPP_sRGB);
+  pair(WMTPixelFormatPVRTC_RGBA_4BPP, WMTPixelFormatPVRTC_RGBA_4BPP_sRGB);
+  pair(WMTPixelFormatPVRTC_RGB_2BPP, WMTPixelFormatPVRTC_RGB_2BPP_sRGB);
+  pair(WMTPixelFormatPVRTC_RGB_4BPP, WMTPixelFormatPVRTC_RGB_4BPP_sRGB);
+  pair(WMTPixelFormatEAC_RGBA8, WMTPixelFormatEAC_RGBA8_sRGB);
+  pair(WMTPixelFormatETC2_RGB8, WMTPixelFormatETC2_RGB8_sRGB);
+  pair(WMTPixelFormatETC2_RGB8A1, WMTPixelFormatETC2_RGB8A1_sRGB);
+  return pixels;
+}();
+
+constexpr const PixelLayout &
+pixelLayout(WMTPixelFormat format) {
+  return pixel_layouts[format < pixel_layouts.size() ? format : WMTPixelFormatInvalid];
+}
+
+} // namespace
 
 WMTPixelFormat
 Forget_sRGB(WMTPixelFormat format) {
-  switch (format) {
-  case WMTPixelFormatR8Unorm_sRGB:
-    return WMTPixelFormatR8Unorm;
-  case WMTPixelFormatRG8Unorm_sRGB:
-    return WMTPixelFormatRG8Unorm;
-  case WMTPixelFormatRGBA8Unorm_sRGB:
-    return WMTPixelFormatRGBA8Unorm;
-  case WMTPixelFormatBGRA8Unorm_sRGB:
-    return WMTPixelFormatBGRA8Unorm;
-  case WMTPixelFormatBGRX8Unorm_sRGB:
+  if (format == WMTPixelFormatBGRX8Unorm_sRGB)
     return WMTPixelFormatBGRX8Unorm;
-  case WMTPixelFormatBGR10_XR_sRGB:
-    return WMTPixelFormatBGR10_XR;
-  case WMTPixelFormatBGRA10_XR_sRGB:
-    return WMTPixelFormatBGRA10_XR;
-  case WMTPixelFormatBC1_RGBA_sRGB:
-    return WMTPixelFormatBC1_RGBA;
-  case WMTPixelFormatBC2_RGBA_sRGB:
-    return WMTPixelFormatBC2_RGBA;
-  case WMTPixelFormatBC3_RGBA_sRGB:
-    return WMTPixelFormatBC3_RGBA;
-  case WMTPixelFormatBC7_RGBAUnorm_sRGB:
-    return WMTPixelFormatBC7_RGBAUnorm;
-  case WMTPixelFormatPVRTC_RGBA_2BPP_sRGB:
-    return WMTPixelFormatPVRTC_RGBA_2BPP;
-  case WMTPixelFormatPVRTC_RGBA_4BPP_sRGB:
-    return WMTPixelFormatPVRTC_RGBA_4BPP;
-  case WMTPixelFormatPVRTC_RGB_2BPP_sRGB:
-    return WMTPixelFormatPVRTC_RGB_2BPP;
-  case WMTPixelFormatPVRTC_RGB_4BPP_sRGB:
-    return WMTPixelFormatPVRTC_RGB_4BPP;
-  case WMTPixelFormatEAC_RGBA8_sRGB:
-    return WMTPixelFormatEAC_RGBA8;
-  case WMTPixelFormatETC2_RGB8_sRGB:
-    return WMTPixelFormatETC2_RGB8;
-  case WMTPixelFormatETC2_RGB8A1_sRGB:
-    return WMTPixelFormatETC2_RGB8A1;
-  default:
-    return format;
-  }
+  auto linear = pixelLayout(format).linear;
+  return linear ? linear : format;
 }
 
 WMTPixelFormat
 Recall_sRGB(WMTPixelFormat format) {
-  switch (format) {
-  case WMTPixelFormatR8Unorm:
-    return WMTPixelFormatR8Unorm_sRGB;
-  case WMTPixelFormatRG8Unorm:
-    return WMTPixelFormatRG8Unorm_sRGB;
-  case WMTPixelFormatRGBA8Unorm:
-    return WMTPixelFormatRGBA8Unorm_sRGB;
-  case WMTPixelFormatBGRA8Unorm:
-    return WMTPixelFormatBGRA8Unorm_sRGB;
-  case WMTPixelFormatBGRX8Unorm:
+  if (format == WMTPixelFormatBGRX8Unorm)
     return WMTPixelFormatBGRX8Unorm_sRGB;
-  case WMTPixelFormatBGR10_XR:
-    return WMTPixelFormatBGR10_XR_sRGB;
-  case WMTPixelFormatBGRA10_XR:
-    return WMTPixelFormatBGRA10_XR_sRGB;
-  case WMTPixelFormatBC1_RGBA:
-    return WMTPixelFormatBC1_RGBA_sRGB;
-  case WMTPixelFormatBC2_RGBA:
-    return WMTPixelFormatBC2_RGBA_sRGB;
-  case WMTPixelFormatBC3_RGBA:
-    return WMTPixelFormatBC3_RGBA_sRGB;
-  case WMTPixelFormatBC7_RGBAUnorm:
-    return WMTPixelFormatBC7_RGBAUnorm_sRGB;
-  case WMTPixelFormatPVRTC_RGBA_2BPP:
-    return WMTPixelFormatPVRTC_RGBA_2BPP_sRGB;
-  case WMTPixelFormatPVRTC_RGBA_4BPP:
-    return WMTPixelFormatPVRTC_RGBA_4BPP_sRGB;
-  case WMTPixelFormatPVRTC_RGB_2BPP:
-    return WMTPixelFormatPVRTC_RGB_2BPP_sRGB;
-  case WMTPixelFormatPVRTC_RGB_4BPP:
-    return WMTPixelFormatPVRTC_RGB_4BPP_sRGB;
-  case WMTPixelFormatEAC_RGBA8:
-    return WMTPixelFormatEAC_RGBA8_sRGB;
-  case WMTPixelFormatETC2_RGB8:
-    return WMTPixelFormatETC2_RGB8_sRGB;
-  case WMTPixelFormatETC2_RGB8A1:
-    return WMTPixelFormatETC2_RGB8A1_sRGB;
-  default:
-    return format;
-  }
+  auto srgb = pixelLayout(format).srgb;
+  return srgb ? srgb : format;
 }
 
 bool
 IsBlockCompressionFormat(WMTPixelFormat format) {
-  switch (format) {
-  case WMTPixelFormatBC1_RGBA:
-  case WMTPixelFormatBC1_RGBA_sRGB:
-  case WMTPixelFormatBC2_RGBA:
-  case WMTPixelFormatBC2_RGBA_sRGB:
-  case WMTPixelFormatBC3_RGBA:
-  case WMTPixelFormatBC3_RGBA_sRGB:
-  case WMTPixelFormatBC4_RUnorm:
-  case WMTPixelFormatBC4_RSnorm:
-  case WMTPixelFormatBC5_RGUnorm:
-  case WMTPixelFormatBC5_RGSnorm:
-  case WMTPixelFormatBC6H_RGBUfloat:
-  case WMTPixelFormatBC6H_RGBFloat:
-  case WMTPixelFormatBC7_RGBAUnorm:
-  case WMTPixelFormatBC7_RGBAUnorm_sRGB:
-    return true;
-  default:
-    break;
-  }
-  return false;
+  return pixelLayout(format).kind == PixelKind::Block;
 }
 
 uint32_t
@@ -483,11 +336,16 @@ DepthStencilPlanarFlags(WMTPixelFormat format) {
   }
 }
 
-uint32_t DXGIFormatType(uint32_t format) {
-  if (mullion_is_swizzled_format(format))
-    return DXGIFormatType(mullion_swizzled_base(format));
+namespace {
+
+constexpr auto kDxgiFormatCount = DXGI_FORMAT_A4B4G4R4_UNORM + 1;
+
+constexpr auto dxgi_families = [] {
+  std::array<uint32_t, kDxgiFormatCount> families{};
+  for (uint32_t format = 0; format < families.size(); format++)
+    families[format] = format;
   // type groups from D3D11.3 19.1.4 and XR (Microsoft Learn, Casting Ability of XR Formats)
-  static constexpr uint32_t groups[][2] = {
+  constexpr uint32_t groups[][2] = {
       {DXGI_FORMAT_R32G32B32A32_TYPELESS, DXGI_FORMAT_R32G32B32A32_SINT},
       {DXGI_FORMAT_R32G32B32_TYPELESS, DXGI_FORMAT_R32G32B32_SINT},
       {DXGI_FORMAT_R16G16B16A16_TYPELESS, DXGI_FORMAT_R16G16B16A16_SINT},
@@ -511,14 +369,188 @@ uint32_t DXGIFormatType(uint32_t format) {
       {DXGI_FORMAT_BC6H_TYPELESS, DXGI_FORMAT_BC6H_SF16},
       {DXGI_FORMAT_BC7_TYPELESS, DXGI_FORMAT_BC7_UNORM_SRGB},
   };
-  if (format == DXGI_FORMAT_B8G8R8A8_UNORM)
-    return DXGI_FORMAT_B8G8R8A8_TYPELESS;
-  if (format == DXGI_FORMAT_B8G8R8X8_UNORM)
-    return DXGI_FORMAT_B8G8R8X8_TYPELESS;
-  for (auto &group : groups)
-    if (format >= group[0] && format <= group[1])
-      return group[0];
-  return format == DXGI_FORMAT_R10G10B10_XR_BIAS_A2_UNORM ? DXGI_FORMAT_R10G10B10A2_TYPELESS : format;
+  for (auto [first, last] : groups)
+    for (auto format = first; format <= last; format++)
+      families[format] = first;
+  families[DXGI_FORMAT_B8G8R8A8_UNORM] = DXGI_FORMAT_B8G8R8A8_TYPELESS;
+  families[DXGI_FORMAT_B8G8R8X8_UNORM] = DXGI_FORMAT_B8G8R8X8_TYPELESS;
+  families[DXGI_FORMAT_R10G10B10_XR_BIAS_A2_UNORM] = DXGI_FORMAT_R10G10B10A2_TYPELESS;
+  return families;
+}();
+
+constexpr MTL_DXGI_FORMAT_DESC
+texel(WMTPixelFormat pixel, WMTAttributeFormat attribute = WMTAttributeFormatInvalid, uint16_t flags = 0) {
+  auto size = pixelLayout(ORIGINAL_FORMAT(pixel)).bytes;
+  return {pixel, pixel, attribute, size, 1, flags};
+}
+
+constexpr MTL_DXGI_FORMAT_DESC
+block(WMTPixelFormat pixel, uint16_t flags = 0) {
+  return texel(pixel, WMTAttributeFormatInvalid, flags | MTL_DXGI_FORMAT_BC);
+}
+
+constexpr MTL_DXGI_FORMAT_DESC
+rgb32(WMTPixelFormat rgba, WMTPixelFormat buffer, WMTAttributeFormat attribute, uint16_t flags = 0) {
+  auto pixel = rgba | WMTPixelFormatRGB1Swizzle;
+  flags |= MTL_DXGI_FORMAT_EMULATED_RGB32;
+  return {pixel, buffer, attribute, 3 * sizeof(uint32_t), 1, flags};
+}
+
+constexpr MTL_DXGI_FORMAT_DESC
+depthStencil(WMTPixelFormat pixel, uint32_t size, uint16_t flags) {
+  return {pixel, pixel, WMTAttributeFormatInvalid, size, 2, flags};
+}
+
+using FormatTable = std::array<MTL_DXGI_FORMAT_DESC, kDxgiFormatCount>;
+
+constexpr void
+setColorFormats(FormatTable &formats) {
+  constexpr auto typeless = MTL_DXGI_FORMAT_TYPELESS;
+  constexpr auto backbuffer = MTL_DXGI_FORMAT_BACKBUFFER;
+  formats[DXGI_FORMAT_R32G32B32A32_TYPELESS] = texel(WMTPixelFormatRGBA32Uint, WMTAttributeFormatInvalid, typeless);
+  formats[DXGI_FORMAT_R32G32B32A32_UINT] = texel(WMTPixelFormatRGBA32Uint, WMTAttributeFormatUInt4);
+  formats[DXGI_FORMAT_R32G32B32A32_SINT] = texel(WMTPixelFormatRGBA32Sint, WMTAttributeFormatInt4);
+  formats[DXGI_FORMAT_R32G32B32A32_FLOAT] = texel(WMTPixelFormatRGBA32Float, WMTAttributeFormatFloat4);
+  formats[DXGI_FORMAT_R32G32B32_TYPELESS] =
+      rgb32(WMTPixelFormatRGBA32Uint, WMTPixelFormatR32Uint, WMTAttributeFormatInvalid, typeless);
+  formats[DXGI_FORMAT_R32G32B32_UINT] =
+      rgb32(WMTPixelFormatRGBA32Uint, WMTPixelFormatR32Uint, WMTAttributeFormatUInt3);
+  formats[DXGI_FORMAT_R32G32B32_SINT] =
+      rgb32(WMTPixelFormatRGBA32Sint, WMTPixelFormatR32Sint, WMTAttributeFormatInt3);
+  formats[DXGI_FORMAT_R32G32B32_FLOAT] =
+      rgb32(WMTPixelFormatRGBA32Float, WMTPixelFormatR32Float, WMTAttributeFormatFloat3);
+  formats[DXGI_FORMAT_R16G16B16A16_TYPELESS] = texel(WMTPixelFormatRGBA16Float, WMTAttributeFormatInvalid, typeless);
+  formats[DXGI_FORMAT_R16G16B16A16_FLOAT] = texel(WMTPixelFormatRGBA16Float, WMTAttributeFormatHalf4, backbuffer);
+  formats[DXGI_FORMAT_R16G16B16A16_UNORM] = texel(WMTPixelFormatRGBA16Unorm, WMTAttributeFormatUShort4Normalized);
+  formats[DXGI_FORMAT_R16G16B16A16_UINT] = texel(WMTPixelFormatRGBA16Uint, WMTAttributeFormatUShort4);
+  formats[DXGI_FORMAT_R16G16B16A16_SNORM] = texel(WMTPixelFormatRGBA16Snorm, WMTAttributeFormatShort4Normalized);
+  formats[DXGI_FORMAT_R16G16B16A16_SINT] = texel(WMTPixelFormatRGBA16Sint, WMTAttributeFormatShort4);
+  formats[DXGI_FORMAT_R32G32_TYPELESS] = texel(WMTPixelFormatRG32Uint, WMTAttributeFormatInvalid, typeless);
+  formats[DXGI_FORMAT_R32G32_FLOAT] = texel(WMTPixelFormatRG32Float, WMTAttributeFormatFloat2);
+  formats[DXGI_FORMAT_R32G32_UINT] = texel(WMTPixelFormatRG32Uint, WMTAttributeFormatUInt2);
+  formats[DXGI_FORMAT_R32G32_SINT] = texel(WMTPixelFormatRG32Sint, WMTAttributeFormatInt2);
+  formats[DXGI_FORMAT_R10G10B10A2_TYPELESS] = texel(WMTPixelFormatRGB10A2Uint, WMTAttributeFormatInvalid, typeless);
+  formats[DXGI_FORMAT_R10G10B10A2_UNORM] =
+      texel(WMTPixelFormatRGB10A2Unorm, WMTAttributeFormatUInt1010102Normalized, backbuffer);
+  formats[DXGI_FORMAT_R10G10B10A2_UINT] = texel(WMTPixelFormatRGB10A2Uint, WMTAttributeFormatUInt1010102);
+  formats[DXGI_FORMAT_R11G11B10_FLOAT] = texel(WMTPixelFormatRG11B10Float, WMTAttributeFormatFloatRG11B10);
+  formats[DXGI_FORMAT_R8G8B8A8_TYPELESS] = texel(WMTPixelFormatRGBA8Unorm, WMTAttributeFormatInvalid, typeless);
+  formats[DXGI_FORMAT_R8G8B8A8_UNORM] =
+      texel(WMTPixelFormatRGBA8Unorm, WMTAttributeFormatUChar4Normalized, backbuffer);
+  formats[DXGI_FORMAT_R8G8B8A8_UNORM_SRGB] =
+      texel(WMTPixelFormatRGBA8Unorm_sRGB, WMTAttributeFormatInvalid, backbuffer);
+  formats[DXGI_FORMAT_R8G8B8A8_UINT] = texel(WMTPixelFormatRGBA8Uint, WMTAttributeFormatUChar4);
+  formats[DXGI_FORMAT_R8G8B8A8_SNORM] = texel(WMTPixelFormatRGBA8Snorm, WMTAttributeFormatChar4Normalized);
+  formats[DXGI_FORMAT_R8G8B8A8_SINT] = texel(WMTPixelFormatRGBA8Sint, WMTAttributeFormatChar4);
+  formats[DXGI_FORMAT_R16G16_TYPELESS] = texel(WMTPixelFormatRG16Uint, WMTAttributeFormatInvalid, typeless);
+  formats[DXGI_FORMAT_R16G16_FLOAT] = texel(WMTPixelFormatRG16Float, WMTAttributeFormatHalf2);
+  formats[DXGI_FORMAT_R16G16_UNORM] = texel(WMTPixelFormatRG16Unorm, WMTAttributeFormatUShort2Normalized);
+  formats[DXGI_FORMAT_R16G16_UINT] = texel(WMTPixelFormatRG16Uint, WMTAttributeFormatUShort2);
+  formats[DXGI_FORMAT_R16G16_SNORM] = texel(WMTPixelFormatRG16Snorm, WMTAttributeFormatShort2Normalized);
+  formats[DXGI_FORMAT_R16G16_SINT] = texel(WMTPixelFormatRG16Sint, WMTAttributeFormatShort2);
+  formats[DXGI_FORMAT_R32_TYPELESS] = texel(WMTPixelFormatR32Uint, WMTAttributeFormatInvalid, typeless);
+  formats[DXGI_FORMAT_R32_FLOAT] = texel(WMTPixelFormatR32Float, WMTAttributeFormatFloat);
+  formats[DXGI_FORMAT_R32_UINT] = texel(WMTPixelFormatR32Uint, WMTAttributeFormatUInt);
+  formats[DXGI_FORMAT_R32_SINT] = texel(WMTPixelFormatR32Sint, WMTAttributeFormatInt);
+  formats[DXGI_FORMAT_R8G8_TYPELESS] = texel(WMTPixelFormatRG8Uint, WMTAttributeFormatInvalid, typeless);
+  formats[DXGI_FORMAT_R8G8_UNORM] = texel(WMTPixelFormatRG8Unorm, WMTAttributeFormatUChar2Normalized);
+  formats[DXGI_FORMAT_R8G8_UINT] = texel(WMTPixelFormatRG8Uint, WMTAttributeFormatUChar2);
+  formats[DXGI_FORMAT_R8G8_SNORM] = texel(WMTPixelFormatRG8Snorm, WMTAttributeFormatChar2Normalized);
+  formats[DXGI_FORMAT_R8G8_SINT] = texel(WMTPixelFormatRG8Sint, WMTAttributeFormatChar2);
+  formats[DXGI_FORMAT_R16_TYPELESS] = texel(WMTPixelFormatR16Uint, WMTAttributeFormatInvalid, typeless);
+  formats[DXGI_FORMAT_R16_FLOAT] = texel(WMTPixelFormatR16Float, WMTAttributeFormatHalf);
+  formats[DXGI_FORMAT_R16_UNORM] = texel(WMTPixelFormatR16Unorm, WMTAttributeFormatUShortNormalized);
+  formats[DXGI_FORMAT_R16_UINT] = texel(WMTPixelFormatR16Uint, WMTAttributeFormatUShort);
+  formats[DXGI_FORMAT_R16_SNORM] = texel(WMTPixelFormatR16Snorm, WMTAttributeFormatShortNormalized);
+  formats[DXGI_FORMAT_R16_SINT] = texel(WMTPixelFormatR16Sint, WMTAttributeFormatShort);
+  formats[DXGI_FORMAT_R8_TYPELESS] = texel(WMTPixelFormatR8Uint, WMTAttributeFormatInvalid, typeless);
+  formats[DXGI_FORMAT_R8_UNORM] = texel(WMTPixelFormatR8Unorm, WMTAttributeFormatUCharNormalized);
+  formats[DXGI_FORMAT_R8_UINT] = texel(WMTPixelFormatR8Uint, WMTAttributeFormatUChar);
+  formats[DXGI_FORMAT_R8_SNORM] = texel(WMTPixelFormatR8Snorm, WMTAttributeFormatCharNormalized);
+  formats[DXGI_FORMAT_R8_SINT] = texel(WMTPixelFormatR8Sint, WMTAttributeFormatChar);
+  formats[DXGI_FORMAT_A8_UNORM] = texel(WMTPixelFormatA8Unorm);
+  formats[DXGI_FORMAT_R9G9B9E5_SHAREDEXP] = texel(WMTPixelFormatRGB9E5Float);
+  formats[DXGI_FORMAT_B5G6R5_UNORM] = texel(WMTPixelFormatB5G6R5Unorm);
+  formats[DXGI_FORMAT_B5G5R5A1_UNORM] = texel(WMTPixelFormatBGR5A1Unorm);
+  formats[DXGI_FORMAT_B8G8R8A8_UNORM] =
+      texel(WMTPixelFormatBGRA8Unorm, WMTAttributeFormatUChar4Normalized_BGRA, backbuffer);
+  formats[DXGI_FORMAT_B8G8R8X8_UNORM] = texel(WMTPixelFormatBGRX8Unorm, WMTAttributeFormatUChar4Normalized_BGRX);
+  // only scan-out decodes XR. views are ordinary 10:10:10:2 (Casting Ability of XR Formats)
+  formats[DXGI_FORMAT_R10G10B10_XR_BIAS_A2_UNORM] =
+      texel(WMTPixelFormatRGB10A2Unorm, WMTAttributeFormatInvalid, typeless | backbuffer);
+  formats[DXGI_FORMAT_B8G8R8A8_TYPELESS] = texel(WMTPixelFormatBGRA8Unorm, WMTAttributeFormatInvalid, typeless);
+  formats[DXGI_FORMAT_B8G8R8A8_UNORM_SRGB] =
+      texel(WMTPixelFormatBGRA8Unorm_sRGB, WMTAttributeFormatInvalid, backbuffer);
+  formats[DXGI_FORMAT_B8G8R8X8_TYPELESS] = texel(WMTPixelFormatBGRX8Unorm, WMTAttributeFormatInvalid, typeless);
+  formats[DXGI_FORMAT_B8G8R8X8_UNORM_SRGB] = texel(WMTPixelFormatBGRX8Unorm_sRGB);
+  formats[DXGI_FORMAT_B4G4R4A4_UNORM] = texel(WMTPixelFormatBGRA4Unorm);
+  // red in the high four bits, alpha in the low four (vkd3d-proton uses R4G4B4A4_UNORM_PACK16)
+  formats[DXGI_FORMAT_A4B4G4R4_UNORM] = texel(WMTPixelFormatABGR4Unorm);
+}
+
+constexpr auto dxgi_formats = [] {
+  FormatTable formats{};
+  setColorFormats(formats);
+
+  constexpr auto typeless = MTL_DXGI_FORMAT_TYPELESS;
+  constexpr auto depth = MTL_DXGI_FORMAT_DEPTH_PLANER;
+  constexpr auto stencil = MTL_DXGI_FORMAT_STENCIL_PLANER;
+  constexpr auto d24 = MTL_DXGI_FORMAT_EMULATED_D24;
+  constexpr auto both = depth | stencil | MTL_DXGI_FORMAT_EMULATED_LINEAR_DEPTH_STENCIL;
+  formats[DXGI_FORMAT_R32G8X24_TYPELESS] = depthStencil(WMTPixelFormatDepth32Float_Stencil8, 8, typeless | both);
+  formats[DXGI_FORMAT_D32_FLOAT_S8X24_UINT] = depthStencil(WMTPixelFormatDepth32Float_Stencil8, 8, both);
+  formats[DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS] = depthStencil(WMTPixelFormatR32X8X32, 0, typeless | depth);
+  formats[DXGI_FORMAT_X32_TYPELESS_G8X24_UINT] = depthStencil(WMTPixelFormatX32G8X32, 0, typeless | stencil);
+  formats[DXGI_FORMAT_D32_FLOAT] = texel(WMTPixelFormatDepth32Float, WMTAttributeFormatInvalid, depth);
+  formats[DXGI_FORMAT_R24G8_TYPELESS] = depthStencil(WMTPixelFormatDepth32Float_Stencil8, 4, typeless | both | d24);
+  formats[DXGI_FORMAT_D24_UNORM_S8_UINT] = depthStencil(WMTPixelFormatDepth32Float_Stencil8, 4, both | d24);
+  formats[DXGI_FORMAT_R24_UNORM_X8_TYPELESS] = depthStencil(WMTPixelFormatR32X8X32, 0, depth | d24);
+  formats[DXGI_FORMAT_X24_TYPELESS_G8_UINT] = depthStencil(WMTPixelFormatX32G8X32, 0, stencil | d24);
+  formats[DXGI_FORMAT_D16_UNORM] = texel(WMTPixelFormatDepth16Unorm, WMTAttributeFormatInvalid, depth);
+
+  formats[DXGI_FORMAT_BC1_TYPELESS] = block(WMTPixelFormatBC1_RGBA, typeless);
+  formats[DXGI_FORMAT_BC1_UNORM] = block(WMTPixelFormatBC1_RGBA);
+  formats[DXGI_FORMAT_BC1_UNORM_SRGB] = block(WMTPixelFormatBC1_RGBA_sRGB);
+  formats[DXGI_FORMAT_BC2_TYPELESS] = block(WMTPixelFormatBC2_RGBA, typeless);
+  formats[DXGI_FORMAT_BC2_UNORM] = block(WMTPixelFormatBC2_RGBA);
+  formats[DXGI_FORMAT_BC2_UNORM_SRGB] = block(WMTPixelFormatBC2_RGBA_sRGB);
+  formats[DXGI_FORMAT_BC3_TYPELESS] = block(WMTPixelFormatBC3_RGBA, typeless);
+  formats[DXGI_FORMAT_BC3_UNORM] = block(WMTPixelFormatBC3_RGBA);
+  formats[DXGI_FORMAT_BC3_UNORM_SRGB] = block(WMTPixelFormatBC3_RGBA_sRGB);
+  formats[DXGI_FORMAT_BC4_TYPELESS] = block(WMTPixelFormatBC4_RUnorm, typeless);
+  formats[DXGI_FORMAT_BC4_UNORM] = block(WMTPixelFormatBC4_RUnorm);
+  formats[DXGI_FORMAT_BC4_SNORM] = block(WMTPixelFormatBC4_RSnorm);
+  formats[DXGI_FORMAT_BC5_TYPELESS] = block(WMTPixelFormatBC5_RGUnorm, typeless);
+  formats[DXGI_FORMAT_BC5_UNORM] = block(WMTPixelFormatBC5_RGUnorm);
+  formats[DXGI_FORMAT_BC5_SNORM] = block(WMTPixelFormatBC5_RGSnorm);
+  formats[DXGI_FORMAT_BC6H_TYPELESS] = block(WMTPixelFormatBC6H_RGBUfloat, typeless);
+  formats[DXGI_FORMAT_BC6H_UF16] = block(WMTPixelFormatBC6H_RGBUfloat);
+  formats[DXGI_FORMAT_BC6H_SF16] = block(WMTPixelFormatBC6H_RGBFloat);
+  formats[DXGI_FORMAT_BC7_TYPELESS] = block(WMTPixelFormatBC7_RGBAUnorm, typeless);
+  formats[DXGI_FORMAT_BC7_UNORM] = block(WMTPixelFormatBC7_RGBAUnorm);
+  formats[DXGI_FORMAT_BC7_UNORM_SRGB] = block(WMTPixelFormatBC7_RGBAUnorm_sRGB);
+
+  // DirectX-Headers GetPlaneCount also describes formats that have no Metal storage.
+  // Metal's 422 formats do not replicate each pair's red and blue as D3D11.3 19.4 requires.
+  for (auto format : {DXGI_FORMAT_UNKNOWN, DXGI_FORMAT_R8G8_B8G8_UNORM, DXGI_FORMAT_G8R8_G8B8_UNORM,
+                      DXGI_FORMAT_AYUV, DXGI_FORMAT_Y410, DXGI_FORMAT_Y416, DXGI_FORMAT_420_OPAQUE, DXGI_FORMAT_YUY2,
+                      DXGI_FORMAT_Y210, DXGI_FORMAT_Y216, DXGI_FORMAT_AI44, DXGI_FORMAT_IA44, DXGI_FORMAT_P8,
+                      DXGI_FORMAT_A8P8, DXGI_FORMAT_NV12})
+    formats[format].PlanarCount = 1;
+  for (auto format : {DXGI_FORMAT_P010, DXGI_FORMAT_P016, DXGI_FORMAT_NV11, DXGI_FORMAT_P208})
+    formats[format].PlanarCount = 2;
+  for (auto format : {DXGI_FORMAT_V208, DXGI_FORMAT_V408})
+    formats[format].PlanarCount = 3;
+  return formats;
+}();
+
+} // namespace
+
+uint32_t
+DXGIFormatType(uint32_t format) {
+  if (mullion_is_swizzled_format(format))
+    format = mullion_swizzled_base(format);
+  return format < dxgi_families.size() ? dxgi_families[format] : format;
 }
 
 int32_t
@@ -574,654 +606,14 @@ MTLQueryDXGIFormat(WMT::Device device, uint32_t format, MTL_DXGI_FORMAT_DESC &de
     description.PlaneFormat = format;
     return S_OK;
   }
-  description.PixelFormat = WMTPixelFormatInvalid;
-  description.BufferPixelFormat = WMTPixelFormatInvalid;
-  description.AttributeFormat = WMTAttributeFormatInvalid;
-  description.BytesPerTexel = 0;
-  description.PlanarCount = 1;
-  description.Flag = 0;
+  if (format < dxgi_formats.size())
+    description = dxgi_formats[format];
+  else if (format == MULLION_FORMAT_B10G10R10A2_UNORM)
+    description = texel(WMTPixelFormatBGR10A2Unorm, WMTAttributeFormatInvalid, MTL_DXGI_FORMAT_BACKBUFFER);
+  else
+    description = {};
   description.PlaneFormat = format;
-  description.SubsampleWidth = description.SubsampleHeight = 1;
-
-  switch (format) {
-  case DXGI_FORMAT_R32G32B32A32_TYPELESS: {
-    description.PixelFormat = WMTPixelFormatRGBA32Uint;
-    description.BytesPerTexel = 16;
-    description.Flag = MTL_DXGI_FORMAT_TYPELESS;
-    break;
-  }
-  case DXGI_FORMAT_R32G32B32A32_UINT: {
-    description.PixelFormat = WMTPixelFormatRGBA32Uint;
-    description.AttributeFormat = WMTAttributeFormatUInt4;
-    description.BytesPerTexel = 16;
-    break;
-  }
-  case DXGI_FORMAT_R32G32B32A32_SINT: {
-    description.PixelFormat = WMTPixelFormatRGBA32Sint;
-    description.AttributeFormat = WMTAttributeFormatInt4;
-    description.BytesPerTexel = 16;
-    break;
-  }
-  case DXGI_FORMAT_R32G32B32A32_FLOAT: {
-    description.PixelFormat = WMTPixelFormatRGBA32Float;
-    description.AttributeFormat = WMTAttributeFormatFloat4;
-    description.BytesPerTexel = 16;
-    break;
-  }
-  case DXGI_FORMAT_R32G32B32_TYPELESS: {
-    description.PixelFormat = WMTPixelFormat(WMTPixelFormatRGBA32Uint | WMTPixelFormatRGB1Swizzle);
-    description.BufferPixelFormat = WMTPixelFormatR32Uint;
-    description.BytesPerTexel = 12;
-    description.Flag = MTL_DXGI_FORMAT_TYPELESS | MTL_DXGI_FORMAT_EMULATED_RGB32;
-    break;
-  }
-  case DXGI_FORMAT_R32G32B32_UINT: {
-    description.PixelFormat = WMTPixelFormat(WMTPixelFormatRGBA32Uint | WMTPixelFormatRGB1Swizzle);
-    description.BufferPixelFormat = WMTPixelFormatR32Uint;
-    description.AttributeFormat = WMTAttributeFormatUInt3;
-    description.BytesPerTexel = 12;
-    description.Flag = MTL_DXGI_FORMAT_EMULATED_RGB32;
-    break;
-  }
-  case DXGI_FORMAT_R32G32B32_SINT: {
-    description.PixelFormat = WMTPixelFormat(WMTPixelFormatRGBA32Sint | WMTPixelFormatRGB1Swizzle);
-    description.BufferPixelFormat = WMTPixelFormatR32Sint;
-    description.AttributeFormat = WMTAttributeFormatInt3;
-    description.BytesPerTexel = 12;
-    description.Flag = MTL_DXGI_FORMAT_EMULATED_RGB32;
-    break;
-  }
-  case DXGI_FORMAT_R32G32B32_FLOAT: {
-    description.PixelFormat = WMTPixelFormat(WMTPixelFormatRGBA32Float | WMTPixelFormatRGB1Swizzle);
-    description.BufferPixelFormat = WMTPixelFormatR32Float;
-    description.AttributeFormat = WMTAttributeFormatFloat3;
-    description.BytesPerTexel = 12;
-    description.Flag = MTL_DXGI_FORMAT_EMULATED_RGB32;
-    break;
-  }
-  case DXGI_FORMAT_R16G16B16A16_TYPELESS: {
-    description.PixelFormat = WMTPixelFormatRGBA16Float;
-    description.BytesPerTexel = 8;
-    description.Flag = MTL_DXGI_FORMAT_TYPELESS;
-    break;
-  }
-  case DXGI_FORMAT_R16G16B16A16_FLOAT: {
-    description.PixelFormat = WMTPixelFormatRGBA16Float;
-    description.AttributeFormat = WMTAttributeFormatHalf4;
-    description.BytesPerTexel = 8;
-    description.Flag = MTL_DXGI_FORMAT_BACKBUFFER; // 11.1
-    break;
-  }
-  case DXGI_FORMAT_R16G16B16A16_UNORM: {
-    description.PixelFormat = WMTPixelFormatRGBA16Unorm;
-    description.AttributeFormat = WMTAttributeFormatUShort4Normalized;
-    description.BytesPerTexel = 8;
-    break;
-  }
-  case DXGI_FORMAT_R16G16B16A16_UINT: {
-    description.PixelFormat = WMTPixelFormatRGBA16Uint;
-    description.AttributeFormat = WMTAttributeFormatUShort4;
-    description.BytesPerTexel = 8;
-    break;
-  }
-  case DXGI_FORMAT_R16G16B16A16_SNORM: {
-    description.PixelFormat = WMTPixelFormatRGBA16Snorm;
-    description.AttributeFormat = WMTAttributeFormatShort4Normalized;
-    description.BytesPerTexel = 8;
-    break;
-  }
-  case DXGI_FORMAT_R16G16B16A16_SINT: {
-    description.PixelFormat = WMTPixelFormatRGBA16Sint;
-    description.AttributeFormat = WMTAttributeFormatShort4;
-    description.BytesPerTexel = 8;
-    break;
-  }
-  case DXGI_FORMAT_R32G32_TYPELESS: {
-    description.PixelFormat = WMTPixelFormatRG32Uint;
-    description.BytesPerTexel = 8;
-    description.Flag = MTL_DXGI_FORMAT_TYPELESS;
-    break;
-  }
-  case DXGI_FORMAT_R32G32_FLOAT: {
-    description.PixelFormat = WMTPixelFormatRG32Float;
-    description.AttributeFormat = WMTAttributeFormatFloat2;
-    description.BytesPerTexel = 8;
-    break;
-  }
-  case DXGI_FORMAT_R32G32_UINT: {
-    description.PixelFormat = WMTPixelFormatRG32Uint;
-    description.AttributeFormat = WMTAttributeFormatUInt2;
-    description.BytesPerTexel = 8;
-    break;
-  }
-  case DXGI_FORMAT_R32G32_SINT: {
-    description.PixelFormat = WMTPixelFormatRG32Sint;
-    description.AttributeFormat = WMTAttributeFormatInt2;
-    description.BytesPerTexel = 8;
-    break;
-  }
-  case DXGI_FORMAT_R32G8X24_TYPELESS: {
-    description.PixelFormat = WMTPixelFormatDepth32Float_Stencil8;
-    description.Flag = MTL_DXGI_FORMAT_TYPELESS | MTL_DXGI_FORMAT_DEPTH_PLANER | MTL_DXGI_FORMAT_STENCIL_PLANER |
-                       MTL_DXGI_FORMAT_EMULATED_LINEAR_DEPTH_STENCIL;
-    description.BytesPerTexel = 8;
-    description.PlanarCount = 2;
-    break;
-  }
-  case DXGI_FORMAT_D32_FLOAT_S8X24_UINT: {
-    description.PixelFormat = WMTPixelFormatDepth32Float_Stencil8;
-    description.Flag = MTL_DXGI_FORMAT_DEPTH_PLANER | MTL_DXGI_FORMAT_STENCIL_PLANER |
-                       MTL_DXGI_FORMAT_EMULATED_LINEAR_DEPTH_STENCIL;
-    description.BytesPerTexel = 8;
-    description.PlanarCount = 2;
-    break;
-  }
-  case DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS: {
-    description.PixelFormat = WMTPixelFormatR32X8X32;
-    description.Flag = MTL_DXGI_FORMAT_TYPELESS | MTL_DXGI_FORMAT_DEPTH_PLANER;
-    description.PlanarCount = 2;
-    break;
-  }
-  case DXGI_FORMAT_X32_TYPELESS_G8X24_UINT: {
-    description.PixelFormat = WMTPixelFormatX32G8X32;
-    description.Flag = MTL_DXGI_FORMAT_TYPELESS | MTL_DXGI_FORMAT_STENCIL_PLANER;
-    description.PlanarCount = 2;
-    break;
-  }
-  case DXGI_FORMAT_R10G10B10A2_TYPELESS: {
-    description.PixelFormat = WMTPixelFormatRGB10A2Uint;
-    description.BytesPerTexel = 4;
-    description.Flag = MTL_DXGI_FORMAT_TYPELESS;
-    break;
-  }
-  case MULLION_FORMAT_B10G10R10A2_UNORM: {
-    description.PixelFormat = WMTPixelFormatBGR10A2Unorm;
-    description.BytesPerTexel = 4;
-    description.Flag = MTL_DXGI_FORMAT_BACKBUFFER;
-    break;
-  }
-  case DXGI_FORMAT_R10G10B10A2_UNORM: {
-    description.PixelFormat = WMTPixelFormatRGB10A2Unorm;
-    description.AttributeFormat = WMTAttributeFormatUInt1010102Normalized;
-    description.BytesPerTexel = 4;
-    description.Flag = MTL_DXGI_FORMAT_BACKBUFFER; // 11.1
-    break;
-  }
-  case DXGI_FORMAT_R10G10B10A2_UINT: {
-    description.PixelFormat = WMTPixelFormatRGB10A2Uint;
-    description.AttributeFormat = WMTAttributeFormatUInt1010102;
-    description.BytesPerTexel = 4;
-    break;
-  }
-  case DXGI_FORMAT_R11G11B10_FLOAT: {
-    description.PixelFormat = WMTPixelFormatRG11B10Float;
-    description.AttributeFormat = WMTAttributeFormatFloatRG11B10;
-    description.BytesPerTexel = 4;
-    break;
-  }
-  case DXGI_FORMAT_R8G8B8A8_TYPELESS: {
-    description.PixelFormat = WMTPixelFormatRGBA8Unorm;
-    description.BytesPerTexel = 4;
-    description.Flag = MTL_DXGI_FORMAT_TYPELESS;
-    break;
-  }
-  case DXGI_FORMAT_R8G8B8A8_UNORM: {
-    description.PixelFormat = WMTPixelFormatRGBA8Unorm;
-    description.AttributeFormat = WMTAttributeFormatUChar4Normalized;
-    description.BytesPerTexel = 4;
-    description.Flag = MTL_DXGI_FORMAT_BACKBUFFER; // 11.1, swizzle from BGRA8Unorm
-    // FIXME: backbuffer format not supported!
-    // need some workaround for GetDisplayModeList
-    break;
-  }
-  case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB: {
-    description.PixelFormat = WMTPixelFormatRGBA8Unorm_sRGB;
-    description.BytesPerTexel = 4;
-    description.Flag = MTL_DXGI_FORMAT_BACKBUFFER; // 11.1, swizzle from BGRA8Unorm
-    break;
-  }
-  case DXGI_FORMAT_R8G8B8A8_UINT: {
-    description.PixelFormat = WMTPixelFormatRGBA8Uint;
-    description.AttributeFormat = WMTAttributeFormatUChar4;
-    description.BytesPerTexel = 4;
-    break;
-  }
-  case DXGI_FORMAT_R8G8B8A8_SNORM: {
-    description.PixelFormat = WMTPixelFormatRGBA8Snorm;
-    description.AttributeFormat = WMTAttributeFormatChar4Normalized;
-    description.BytesPerTexel = 4;
-    break;
-  }
-  case DXGI_FORMAT_R8G8B8A8_SINT: {
-    description.PixelFormat = WMTPixelFormatRGBA8Sint;
-    description.AttributeFormat = WMTAttributeFormatChar4;
-    description.BytesPerTexel = 4;
-    break;
-  }
-  case DXGI_FORMAT_R16G16_TYPELESS: {
-    description.PixelFormat = WMTPixelFormatRG16Uint;
-    description.BytesPerTexel = 4;
-    description.Flag = MTL_DXGI_FORMAT_TYPELESS;
-    break;
-  }
-  case DXGI_FORMAT_R16G16_FLOAT: {
-    description.PixelFormat = WMTPixelFormatRG16Float;
-    description.AttributeFormat = WMTAttributeFormatHalf2;
-    description.BytesPerTexel = 4;
-    break;
-  }
-  case DXGI_FORMAT_R16G16_UNORM: {
-    description.PixelFormat = WMTPixelFormatRG16Unorm;
-    description.AttributeFormat = WMTAttributeFormatUShort2Normalized;
-    description.BytesPerTexel = 4;
-    break;
-  }
-  case DXGI_FORMAT_R16G16_UINT: {
-    description.PixelFormat = WMTPixelFormatRG16Uint;
-    description.AttributeFormat = WMTAttributeFormatUShort2;
-    description.BytesPerTexel = 4;
-    break;
-  }
-  case DXGI_FORMAT_R16G16_SNORM: {
-    description.PixelFormat = WMTPixelFormatRG16Snorm;
-    description.AttributeFormat = WMTAttributeFormatShort2Normalized;
-    description.BytesPerTexel = 4;
-    break;
-  }
-  case DXGI_FORMAT_R16G16_SINT: {
-    description.PixelFormat = WMTPixelFormatRG16Sint;
-    description.AttributeFormat = WMTAttributeFormatShort2;
-    description.BytesPerTexel = 4;
-    break;
-  }
-  case DXGI_FORMAT_R32_TYPELESS: {
-    description.PixelFormat = WMTPixelFormatR32Uint;
-    description.BytesPerTexel = 4;
-    description.Flag = MTL_DXGI_FORMAT_TYPELESS;
-    break;
-  }
-  case DXGI_FORMAT_D32_FLOAT: {
-    description.PixelFormat = WMTPixelFormatDepth32Float;
-    description.Flag = MTL_DXGI_FORMAT_DEPTH_PLANER;
-    description.BytesPerTexel = 4;
-    break;
-  }
-  case DXGI_FORMAT_R32_FLOAT: {
-    description.PixelFormat = WMTPixelFormatR32Float;
-    description.AttributeFormat = WMTAttributeFormatFloat;
-    description.BytesPerTexel = 4;
-    break;
-  }
-  case DXGI_FORMAT_R32_UINT: {
-    description.PixelFormat = WMTPixelFormatR32Uint;
-    description.AttributeFormat = WMTAttributeFormatUInt;
-    description.BytesPerTexel = 4;
-    break;
-  }
-  case DXGI_FORMAT_R32_SINT: {
-    description.PixelFormat = WMTPixelFormatR32Sint;
-    description.AttributeFormat = WMTAttributeFormatInt;
-    description.BytesPerTexel = 4;
-    break;
-  }
-  case DXGI_FORMAT_R24G8_TYPELESS: {
-    description.Flag = MTL_DXGI_FORMAT_TYPELESS | MTL_DXGI_FORMAT_DEPTH_PLANER | MTL_DXGI_FORMAT_STENCIL_PLANER |
-                       MTL_DXGI_FORMAT_EMULATED_LINEAR_DEPTH_STENCIL | MTL_DXGI_FORMAT_EMULATED_D24;
-    description.PixelFormat = WMTPixelFormatDepth32Float_Stencil8;
-    description.BytesPerTexel = 4;
-    description.PlanarCount = 2;
-    break;
-  }
-  case DXGI_FORMAT_D24_UNORM_S8_UINT: {
-    description.Flag = MTL_DXGI_FORMAT_DEPTH_PLANER | MTL_DXGI_FORMAT_STENCIL_PLANER |
-                       MTL_DXGI_FORMAT_EMULATED_LINEAR_DEPTH_STENCIL | MTL_DXGI_FORMAT_EMULATED_D24;
-    description.PixelFormat = WMTPixelFormatDepth32Float_Stencil8;
-    description.BytesPerTexel = 4;
-    description.PlanarCount = 2;
-    break;
-  }
-  case DXGI_FORMAT_R24_UNORM_X8_TYPELESS: {
-    description.Flag = MTL_DXGI_FORMAT_DEPTH_PLANER | MTL_DXGI_FORMAT_EMULATED_D24;
-    description.PixelFormat = WMTPixelFormatR32X8X32;
-    description.PlanarCount = 2;
-    break;
-  }
-  case DXGI_FORMAT_X24_TYPELESS_G8_UINT: {
-    description.Flag = MTL_DXGI_FORMAT_STENCIL_PLANER | MTL_DXGI_FORMAT_EMULATED_D24;
-    description.PixelFormat = WMTPixelFormatX32G8X32;
-    description.PlanarCount = 2;
-    break;
-  }
-  case DXGI_FORMAT_R8G8_TYPELESS: {
-    description.PixelFormat = WMTPixelFormatRG8Uint;
-    description.BytesPerTexel = 2;
-    description.Flag = MTL_DXGI_FORMAT_TYPELESS;
-    break;
-  }
-  case DXGI_FORMAT_R8G8_UNORM: {
-    description.PixelFormat = WMTPixelFormatRG8Unorm;
-    description.AttributeFormat = WMTAttributeFormatUChar2Normalized;
-    description.BytesPerTexel = 2;
-    break;
-  }
-  case DXGI_FORMAT_R8G8_UINT: {
-    description.PixelFormat = WMTPixelFormatRG8Uint;
-    description.AttributeFormat = WMTAttributeFormatUChar2;
-    description.BytesPerTexel = 2;
-    break;
-  }
-  case DXGI_FORMAT_R8G8_SNORM: {
-    description.PixelFormat = WMTPixelFormatRG8Snorm;
-    description.AttributeFormat = WMTAttributeFormatChar2Normalized;
-    description.BytesPerTexel = 2;
-    break;
-  }
-  case DXGI_FORMAT_R8G8_SINT: {
-    description.PixelFormat = WMTPixelFormatRG8Sint;
-    description.AttributeFormat = WMTAttributeFormatChar2;
-    description.BytesPerTexel = 2;
-    break;
-  }
-  case DXGI_FORMAT_R16_TYPELESS: {
-    description.PixelFormat = WMTPixelFormatR16Uint;
-    description.BytesPerTexel = 2;
-    description.Flag = MTL_DXGI_FORMAT_TYPELESS;
-    break;
-  }
-  case DXGI_FORMAT_R16_FLOAT: {
-    description.PixelFormat = WMTPixelFormatR16Float;
-    description.AttributeFormat = WMTAttributeFormatHalf;
-    description.BytesPerTexel = 2;
-    break;
-  }
-  case DXGI_FORMAT_D16_UNORM: {
-    description.PixelFormat = WMTPixelFormatDepth16Unorm;
-    description.Flag = MTL_DXGI_FORMAT_DEPTH_PLANER;
-    description.BytesPerTexel = 2;
-    break;
-  }
-  case DXGI_FORMAT_R16_UNORM: {
-    description.PixelFormat = WMTPixelFormatR16Unorm;
-    description.AttributeFormat = WMTAttributeFormatUShortNormalized;
-    description.BytesPerTexel = 2;
-    break;
-  }
-  case DXGI_FORMAT_R16_UINT: {
-    description.PixelFormat = WMTPixelFormatR16Uint;
-    description.AttributeFormat = WMTAttributeFormatUShort;
-    description.BytesPerTexel = 2;
-    break;
-  }
-  case DXGI_FORMAT_R16_SNORM: {
-    description.PixelFormat = WMTPixelFormatR16Snorm;
-    description.AttributeFormat = WMTAttributeFormatShortNormalized;
-    description.BytesPerTexel = 2;
-    break;
-  }
-  case DXGI_FORMAT_R16_SINT: {
-    description.PixelFormat = WMTPixelFormatR16Sint;
-    description.AttributeFormat = WMTAttributeFormatShort;
-    description.BytesPerTexel = 2;
-    break;
-  }
-  case DXGI_FORMAT_R8_TYPELESS: {
-    description.PixelFormat = WMTPixelFormatR8Uint;
-    description.BytesPerTexel = 1;
-    description.Flag = MTL_DXGI_FORMAT_TYPELESS;
-    break;
-  }
-  case DXGI_FORMAT_R8_UNORM: {
-    description.PixelFormat = WMTPixelFormatR8Unorm;
-    description.AttributeFormat = WMTAttributeFormatUCharNormalized;
-    description.BytesPerTexel = 1;
-    break;
-  }
-  case DXGI_FORMAT_R8_UINT: {
-    description.PixelFormat = WMTPixelFormatR8Uint;
-    description.AttributeFormat = WMTAttributeFormatUChar;
-    description.BytesPerTexel = 1;
-    break;
-  }
-  case DXGI_FORMAT_R8_SNORM: {
-    description.PixelFormat = WMTPixelFormatR8Snorm;
-    description.AttributeFormat = WMTAttributeFormatCharNormalized;
-    description.BytesPerTexel = 1;
-    break;
-  }
-  case DXGI_FORMAT_R8_SINT: {
-    description.PixelFormat = WMTPixelFormatR8Sint;
-    description.AttributeFormat = WMTAttributeFormatChar;
-    description.BytesPerTexel = 1;
-    break;
-  }
-  case DXGI_FORMAT_A8_UNORM: {
-    description.PixelFormat = WMTPixelFormatA8Unorm;
-    description.BytesPerTexel = 1;
-    break;
-  }
-  case DXGI_FORMAT_R1_UNORM: {
-    description.PlanarCount = 0;
-    return E_FAIL;
-  }
-  case DXGI_FORMAT_R9G9B9E5_SHAREDEXP: {
-    description.PixelFormat = WMTPixelFormatRGB9E5Float;
-    description.BytesPerTexel = 4;
-    break;
-  }
-  // Metal's BGRG422 and GBGR422 are not these: inside a row a texel reads red and blue that are neither its pair's
-  // nor a neighbour's (an M5 Pro), where D3D replicates the pair's (D3D11.3 19.4)
-  case DXGI_FORMAT_R8G8_B8G8_UNORM:
-  case DXGI_FORMAT_G8R8_G8B8_UNORM:
-    return E_FAIL;
-  case DXGI_FORMAT_BC1_TYPELESS: {
-    description.PixelFormat = WMTPixelFormatBC1_RGBA;
-    description.Flag = MTL_DXGI_FORMAT_TYPELESS | MTL_DXGI_FORMAT_BC;
-    description.BlockSize = 8;
-    break;
-  }
-  /**
-  from doc:
-  Reinterpretation of image data between pixel formats is supported:
-  - sRGB and non-sRGB forms of the same compressed format
-  */
-  case DXGI_FORMAT_BC1_UNORM: {
-    description.PixelFormat = WMTPixelFormatBC1_RGBA;
-    description.Flag = MTL_DXGI_FORMAT_BC;
-    description.BlockSize = 8;
-    break;
-  }
-  case DXGI_FORMAT_BC1_UNORM_SRGB: {
-    description.PixelFormat = WMTPixelFormatBC1_RGBA_sRGB;
-    description.Flag = MTL_DXGI_FORMAT_BC;
-    description.BlockSize = 8;
-    break;
-  }
-  case DXGI_FORMAT_BC2_TYPELESS: {
-    description.PixelFormat = WMTPixelFormatBC2_RGBA;
-    description.Flag = MTL_DXGI_FORMAT_TYPELESS | MTL_DXGI_FORMAT_BC;
-    description.BlockSize = 16;
-    break;
-  }
-  case DXGI_FORMAT_BC2_UNORM: {
-    description.PixelFormat = WMTPixelFormatBC2_RGBA;
-    description.Flag = MTL_DXGI_FORMAT_BC;
-    description.BlockSize = 16;
-    break;
-  }
-  case DXGI_FORMAT_BC2_UNORM_SRGB: {
-    description.PixelFormat = WMTPixelFormatBC2_RGBA_sRGB;
-    description.Flag = MTL_DXGI_FORMAT_BC;
-    description.BlockSize = 16;
-    break;
-  }
-  case DXGI_FORMAT_BC3_TYPELESS: {
-    description.PixelFormat = WMTPixelFormatBC3_RGBA;
-    description.Flag = MTL_DXGI_FORMAT_TYPELESS | MTL_DXGI_FORMAT_BC;
-    description.BlockSize = 16;
-    break;
-  }
-  case DXGI_FORMAT_BC3_UNORM: {
-    description.PixelFormat = WMTPixelFormatBC3_RGBA;
-    description.Flag = MTL_DXGI_FORMAT_BC;
-    description.BlockSize = 16;
-    break;
-  }
-  case DXGI_FORMAT_BC3_UNORM_SRGB: {
-    description.PixelFormat = WMTPixelFormatBC3_RGBA_sRGB;
-    description.Flag = MTL_DXGI_FORMAT_BC;
-    description.BlockSize = 16;
-    break;
-  }
-  case DXGI_FORMAT_BC4_TYPELESS: {
-    description.PixelFormat = WMTPixelFormatBC4_RUnorm;
-    description.Flag = MTL_DXGI_FORMAT_TYPELESS | MTL_DXGI_FORMAT_BC;
-    description.BlockSize = 8;
-    break;
-  }
-  case DXGI_FORMAT_BC4_UNORM: {
-    description.PixelFormat = WMTPixelFormatBC4_RUnorm;
-    description.Flag = MTL_DXGI_FORMAT_BC;
-    description.BlockSize = 8;
-    break;
-  }
-  case DXGI_FORMAT_BC4_SNORM: {
-    description.PixelFormat = WMTPixelFormatBC4_RSnorm;
-    description.Flag = MTL_DXGI_FORMAT_BC;
-    description.BlockSize = 8;
-    break;
-  }
-  case DXGI_FORMAT_BC5_TYPELESS: {
-    description.PixelFormat = WMTPixelFormatBC5_RGUnorm;
-    description.Flag = MTL_DXGI_FORMAT_TYPELESS | MTL_DXGI_FORMAT_BC;
-    description.BlockSize = 16;
-    break;
-  }
-  case DXGI_FORMAT_BC5_UNORM: {
-    description.PixelFormat = WMTPixelFormatBC5_RGUnorm;
-    description.Flag = MTL_DXGI_FORMAT_BC;
-    description.BlockSize = 16;
-    break;
-  }
-  case DXGI_FORMAT_BC5_SNORM: {
-    description.PixelFormat = WMTPixelFormatBC5_RGSnorm;
-    description.Flag = MTL_DXGI_FORMAT_BC;
-    description.BlockSize = 16;
-    break;
-  }
-  case DXGI_FORMAT_B5G6R5_UNORM: {
-    description.PixelFormat = WMTPixelFormatB5G6R5Unorm;
-    description.BytesPerTexel = 2;
-    break;
-  }
-  case DXGI_FORMAT_B5G5R5A1_UNORM: {
-    description.PixelFormat = WMTPixelFormatBGR5A1Unorm;
-    description.BytesPerTexel = 2;
-    break;
-  }
-  case DXGI_FORMAT_B8G8R8A8_UNORM: {
-    description.PixelFormat = WMTPixelFormatBGRA8Unorm;
-    description.AttributeFormat = WMTAttributeFormatUChar4Normalized_BGRA;
-    description.BytesPerTexel = 4;
-    description.Flag = MTL_DXGI_FORMAT_BACKBUFFER; // 11.1
-    break;
-  }
-  case DXGI_FORMAT_B8G8R8X8_UNORM: {
-    description.PixelFormat = WMTPixelFormatBGRX8Unorm;
-    description.AttributeFormat = WMTAttributeFormatUChar4Normalized_BGRX;
-    description.BytesPerTexel = 4;
-    break;
-  }
-  case DXGI_FORMAT_R10G10B10_XR_BIAS_A2_UNORM: {
-    // only scan-out decodes XR; views are ordinary 10:10:10:2 (Microsoft Learn, Casting Ability of XR Formats)
-    description.PixelFormat = WMTPixelFormatRGB10A2Unorm;
-    description.BytesPerTexel = sizeof(uint32_t);
-    description.Flag = MTL_DXGI_FORMAT_TYPELESS | MTL_DXGI_FORMAT_BACKBUFFER;
-    break;
-  }
-  case DXGI_FORMAT_B8G8R8A8_TYPELESS: {
-    description.PixelFormat = WMTPixelFormatBGRA8Unorm;
-    description.BytesPerTexel = 4;
-    description.Flag = MTL_DXGI_FORMAT_TYPELESS;
-    break;
-  }
-  case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB: {
-    description.PixelFormat = WMTPixelFormatBGRA8Unorm_sRGB;
-    description.BytesPerTexel = 4;
-    description.Flag = MTL_DXGI_FORMAT_BACKBUFFER; // 11.1
-    break;
-  }
-  case DXGI_FORMAT_B8G8R8X8_TYPELESS: {
-    description.PixelFormat = WMTPixelFormatBGRX8Unorm;
-    description.BytesPerTexel = 4;
-    description.Flag = MTL_DXGI_FORMAT_TYPELESS;
-    break;
-  }
-  case DXGI_FORMAT_B8G8R8X8_UNORM_SRGB: {
-    description.PixelFormat = WMTPixelFormatBGRX8Unorm_sRGB;
-    description.BytesPerTexel = 4;
-    break;
-  }
-  case DXGI_FORMAT_BC6H_TYPELESS: {
-    description.PixelFormat = WMTPixelFormatBC6H_RGBUfloat;
-    description.Flag = MTL_DXGI_FORMAT_TYPELESS | MTL_DXGI_FORMAT_BC;
-    description.BlockSize = 16;
-    break;
-  }
-  case DXGI_FORMAT_BC6H_UF16: {
-    description.PixelFormat = WMTPixelFormatBC6H_RGBUfloat;
-    description.Flag = MTL_DXGI_FORMAT_BC;
-    description.BlockSize = 16;
-    break;
-  }
-  case DXGI_FORMAT_BC6H_SF16: {
-    description.PixelFormat = WMTPixelFormatBC6H_RGBFloat;
-    description.Flag = MTL_DXGI_FORMAT_BC;
-    description.BlockSize = 16;
-    break;
-  }
-  case DXGI_FORMAT_BC7_TYPELESS: {
-    description.PixelFormat = WMTPixelFormatBC7_RGBAUnorm;
-    description.Flag = MTL_DXGI_FORMAT_TYPELESS | MTL_DXGI_FORMAT_BC;
-    description.BlockSize = 16;
-    break;
-  }
-  case DXGI_FORMAT_BC7_UNORM: {
-    description.PixelFormat = WMTPixelFormatBC7_RGBAUnorm;
-    description.Flag = MTL_DXGI_FORMAT_BC;
-    description.BlockSize = 16;
-    break;
-  }
-  case DXGI_FORMAT_BC7_UNORM_SRGB: {
-    description.PixelFormat = WMTPixelFormatBC7_RGBAUnorm_sRGB;
-    description.Flag = MTL_DXGI_FORMAT_BC;
-    description.BlockSize = 16;
-    break;
-  }
-  case DXGI_FORMAT_B4G4R4A4_UNORM:  {
-    description.PixelFormat = WMTPixelFormatBGRA4Unorm;
-    description.BytesPerTexel = 2;
-    break;
-  }
-  // R in the high 4 bits, A in the low (vkd3d-proton's VK_FORMAT_R4G4B4A4_UNORM_PACK16)
-  case DXGI_FORMAT_A4B4G4R4_UNORM: {
-    description.PixelFormat = WMTPixelFormatABGR4Unorm;
-    description.BytesPerTexel = 2;
-    break;
-  }
-  case DXGI_FORMAT_AYUV:
-  case DXGI_FORMAT_Y410:
-  case DXGI_FORMAT_Y416:
-  case DXGI_FORMAT_420_OPAQUE:
-  case DXGI_FORMAT_YUY2:
-  case DXGI_FORMAT_Y210:
-  case DXGI_FORMAT_Y216:
-  case DXGI_FORMAT_AI44:
-  case DXGI_FORMAT_IA44:
-  case DXGI_FORMAT_P8:
-  case DXGI_FORMAT_A8P8:
-  case DXGI_FORMAT_UNKNOWN:
-    return E_FAIL;
-  case DXGI_FORMAT_NV12: {
+  if (format == DXGI_FORMAT_NV12) {
     // DirectX-Headers, GetPlaneCount and GetPlaneSubsampledSizeAndFormatForCopyableLayout
     if (plane != ~0u && plane >= 2)
       return E_INVALIDARG;
@@ -1234,29 +626,9 @@ MTLQueryDXGIFormat(WMT::Device device, uint32_t format, MTL_DXGI_FORMAT_DESC &de
       description.SubsampleWidth = 2;
       description.SubsampleHeight = 2;
     }
-    break;
-  }
-  // layout metadata exists even without Metal storage (DirectX-Headers, GetPlaneCount)
-  case DXGI_FORMAT_P010:
-  case DXGI_FORMAT_P016:
-  case DXGI_FORMAT_NV11:
-  case DXGI_FORMAT_P208:
-    description.PlanarCount = 2;
-    return E_FAIL;
-  case DXGI_FORMAT_V208:
-  case DXGI_FORMAT_V408:
-    description.PlanarCount = 3;
-    return E_FAIL;
-  case DXGI_FORMAT_FORCE_UINT:
-  default:
-    description.PlanarCount = 0;
-    return E_FAIL;
-  }
-
-  if (!description.BufferPixelFormat)
     description.BufferPixelFormat = description.PixelFormat;
-
-  return S_OK;
+  }
+  return description.PixelFormat != WMTPixelFormatInvalid ? S_OK : E_FAIL;
 }
 
 void
@@ -1274,234 +646,23 @@ CopyRGB32(void *dst, const void *src, size_t count, bool expand) {
 
 uint32_t
 MTLGetTexelSize(WMTPixelFormat format) {
-  switch (ORIGINAL_FORMAT(format)) {
-  case WMTPixelFormatInvalid:
-    return 0;
-  case WMTPixelFormatA8Unorm:
-  case WMTPixelFormatR8Unorm:
-  case WMTPixelFormatR8Unorm_sRGB:
-  case WMTPixelFormatR8Snorm:
-  case WMTPixelFormatR8Uint:
-  case WMTPixelFormatR8Sint:
-    return 1;
-  case WMTPixelFormatR16Unorm:
-  case WMTPixelFormatR16Snorm:
-  case WMTPixelFormatR16Uint:
-  case WMTPixelFormatR16Sint:
-  case WMTPixelFormatR16Float:
-  case WMTPixelFormatRG8Unorm:
-  case WMTPixelFormatRG8Unorm_sRGB:
-  case WMTPixelFormatRG8Snorm:
-  case WMTPixelFormatRG8Uint:
-  case WMTPixelFormatRG8Sint:
-  case WMTPixelFormatB5G6R5Unorm:
-  case WMTPixelFormatA1BGR5Unorm:
-  case WMTPixelFormatABGR4Unorm:
-  case WMTPixelFormatBGR5A1Unorm:
-    return 2;
-  case WMTPixelFormatR32Uint:
-  case WMTPixelFormatR32Sint:
-  case WMTPixelFormatR32Float:
-  case WMTPixelFormatRG16Unorm:
-  case WMTPixelFormatRG16Snorm:
-  case WMTPixelFormatRG16Uint:
-  case WMTPixelFormatRG16Sint:
-  case WMTPixelFormatRG16Float:
-  case WMTPixelFormatRGBA8Unorm:
-  case WMTPixelFormatRGBA8Unorm_sRGB:
-  case WMTPixelFormatRGBA8Snorm:
-  case WMTPixelFormatRGBA8Uint:
-  case WMTPixelFormatRGBA8Sint:
-  case WMTPixelFormatBGRA8Unorm:
-  case WMTPixelFormatBGRA8Unorm_sRGB:
-  case WMTPixelFormatRGB10A2Unorm:
-  case WMTPixelFormatRGB10A2Uint:
-  case WMTPixelFormatRG11B10Float:
-  case WMTPixelFormatRGB9E5Float:
-  case WMTPixelFormatBGR10A2Unorm:
-  case WMTPixelFormatBGR10_XR:
-  case WMTPixelFormatBGR10_XR_sRGB:
-    return 4;
-  case WMTPixelFormatRG32Uint:
-  case WMTPixelFormatRG32Sint:
-  case WMTPixelFormatRG32Float:
-  case WMTPixelFormatRGBA16Unorm:
-  case WMTPixelFormatRGBA16Snorm:
-  case WMTPixelFormatRGBA16Uint:
-  case WMTPixelFormatRGBA16Sint:
-  case WMTPixelFormatRGBA16Float:
-  case WMTPixelFormatBGRA10_XR:
-  case WMTPixelFormatBGRA10_XR_sRGB:
-  case WMTPixelFormatBC1_RGBA:
-  case WMTPixelFormatBC1_RGBA_sRGB:
-  case WMTPixelFormatBC4_RUnorm:
-  case WMTPixelFormatBC4_RSnorm:
-    return 8;
-  case WMTPixelFormatRGBA32Uint:
-  case WMTPixelFormatRGBA32Sint:
-  case WMTPixelFormatRGBA32Float:
-  case WMTPixelFormatBC2_RGBA:
-  case WMTPixelFormatBC2_RGBA_sRGB:
-  case WMTPixelFormatBC3_RGBA:
-  case WMTPixelFormatBC3_RGBA_sRGB:
-  case WMTPixelFormatBC5_RGUnorm:
-  case WMTPixelFormatBC5_RGSnorm:
-  case WMTPixelFormatBC6H_RGBFloat:
-  case WMTPixelFormatBC6H_RGBUfloat:
-  case WMTPixelFormatBC7_RGBAUnorm:
-  case WMTPixelFormatBC7_RGBAUnorm_sRGB:
-    return 16;
-  case WMTPixelFormatPVRTC_RGB_2BPP:
-  case WMTPixelFormatPVRTC_RGB_2BPP_sRGB:
-  case WMTPixelFormatPVRTC_RGB_4BPP:
-  case WMTPixelFormatPVRTC_RGB_4BPP_sRGB:
-  case WMTPixelFormatPVRTC_RGBA_2BPP:
-  case WMTPixelFormatPVRTC_RGBA_2BPP_sRGB:
-  case WMTPixelFormatPVRTC_RGBA_4BPP:
-  case WMTPixelFormatPVRTC_RGBA_4BPP_sRGB:
-  case WMTPixelFormatEAC_R11Unorm:
-  case WMTPixelFormatEAC_R11Snorm:
-  case WMTPixelFormatEAC_RG11Unorm:
-  case WMTPixelFormatEAC_RG11Snorm:
-  case WMTPixelFormatEAC_RGBA8:
-  case WMTPixelFormatEAC_RGBA8_sRGB:
-  case WMTPixelFormatETC2_RGB8:
-  case WMTPixelFormatETC2_RGB8_sRGB:
-  case WMTPixelFormatETC2_RGB8A1:
-  case WMTPixelFormatETC2_RGB8A1_sRGB:
-  case WMTPixelFormatASTC_4x4_sRGB:
-  case WMTPixelFormatASTC_5x4_sRGB:
-  case WMTPixelFormatASTC_5x5_sRGB:
-  case WMTPixelFormatASTC_6x5_sRGB:
-  case WMTPixelFormatASTC_6x6_sRGB:
-  case WMTPixelFormatASTC_8x5_sRGB:
-  case WMTPixelFormatASTC_8x6_sRGB:
-  case WMTPixelFormatASTC_8x8_sRGB:
-  case WMTPixelFormatASTC_10x5_sRGB:
-  case WMTPixelFormatASTC_10x6_sRGB:
-  case WMTPixelFormatASTC_10x8_sRGB:
-  case WMTPixelFormatASTC_10x10_sRGB:
-  case WMTPixelFormatASTC_12x10_sRGB:
-  case WMTPixelFormatASTC_12x12_sRGB:
-  case WMTPixelFormatASTC_4x4_LDR:
-  case WMTPixelFormatASTC_5x4_LDR:
-  case WMTPixelFormatASTC_5x5_LDR:
-  case WMTPixelFormatASTC_6x5_LDR:
-  case WMTPixelFormatASTC_6x6_LDR:
-  case WMTPixelFormatASTC_8x5_LDR:
-  case WMTPixelFormatASTC_8x6_LDR:
-  case WMTPixelFormatASTC_8x8_LDR:
-  case WMTPixelFormatASTC_10x5_LDR:
-  case WMTPixelFormatASTC_10x6_LDR:
-  case WMTPixelFormatASTC_10x8_LDR:
-  case WMTPixelFormatASTC_10x10_LDR:
-  case WMTPixelFormatASTC_12x10_LDR:
-  case WMTPixelFormatASTC_12x12_LDR:
-  case WMTPixelFormatASTC_4x4_HDR:
-  case WMTPixelFormatASTC_5x4_HDR:
-  case WMTPixelFormatASTC_5x5_HDR:
-  case WMTPixelFormatASTC_6x5_HDR:
-  case WMTPixelFormatASTC_6x6_HDR:
-  case WMTPixelFormatASTC_8x5_HDR:
-  case WMTPixelFormatASTC_8x6_HDR:
-  case WMTPixelFormatASTC_8x8_HDR:
-  case WMTPixelFormatASTC_10x5_HDR:
-  case WMTPixelFormatASTC_10x6_HDR:
-  case WMTPixelFormatASTC_10x8_HDR:
-  case WMTPixelFormatASTC_10x10_HDR:
-  case WMTPixelFormatASTC_12x10_HDR:
-  case WMTPixelFormatASTC_12x12_HDR:
-    assert(0 && "");
-    return 0;
-  case WMTPixelFormatDepth16Unorm:
-    return 2;
-  case WMTPixelFormatDepth32Float:
-    return 4;
-  default:
-    break;
-  }
-  return 0;
-};
+  auto &layout = pixelLayout(WMTPixelFormat(ORIGINAL_FORMAT(format)));
+  assert(layout.kind != PixelKind::UnsupportedCompression);
+  return layout.bytes;
+}
 
 WMTPixelFormat
 MTLGetUnsignedIntegerFormat(WMTPixelFormat format) {
   switch (format) {
-  case WMTPixelFormatA8Unorm:
-  case WMTPixelFormatR8Unorm:
-  case WMTPixelFormatR8Unorm_sRGB:
-  case WMTPixelFormatR8Snorm:
-  case WMTPixelFormatR8Uint:
-  case WMTPixelFormatR8Sint:
-    return WMTPixelFormatR8Uint;
-  case WMTPixelFormatR16Unorm:
-  case WMTPixelFormatR16Snorm:
-  case WMTPixelFormatR16Uint:
-  case WMTPixelFormatR16Sint:
-  case WMTPixelFormatR16Float:
-    return WMTPixelFormatR16Uint;
-  case WMTPixelFormatRG8Unorm:
-  case WMTPixelFormatRG8Unorm_sRGB:
-  case WMTPixelFormatRG8Snorm:
-  case WMTPixelFormatRG8Uint:
-  case WMTPixelFormatRG8Sint:
-    return WMTPixelFormatRG8Uint;
-  case WMTPixelFormatB5G6R5Unorm:
-  case WMTPixelFormatA1BGR5Unorm:
-  case WMTPixelFormatABGR4Unorm:
   case WMTPixelFormatBGRA4Unorm:
-  case WMTPixelFormatBGR5A1Unorm:
     return WMTPixelFormatR16Uint;
-  case WMTPixelFormatR32Uint:
-  case WMTPixelFormatR32Sint:
-  case WMTPixelFormatR32Float:
-    return WMTPixelFormatR32Uint;
-  case WMTPixelFormatRG16Unorm:
-  case WMTPixelFormatRG16Snorm:
-  case WMTPixelFormatRG16Uint:
-  case WMTPixelFormatRG16Sint:
-  case WMTPixelFormatRG16Float:
-    return WMTPixelFormatRG16Uint;
-  case WMTPixelFormatRGBA8Unorm:
-  case WMTPixelFormatRGBA8Unorm_sRGB:
-  case WMTPixelFormatRGBA8Snorm:
-  case WMTPixelFormatRGBA8Uint:
-  case WMTPixelFormatRGBA8Sint:
-  case WMTPixelFormatBGRA8Unorm:
-  case WMTPixelFormatBGRA8Unorm_sRGB:
   case WMTPixelFormatBGRX8Unorm:
   case WMTPixelFormatBGRX8Unorm_sRGB:
     return WMTPixelFormatRGBA8Uint;
-  case WMTPixelFormatRGB10A2Unorm:
-  case WMTPixelFormatRGB10A2Uint:
-    return WMTPixelFormatRGB10A2Uint;
-  case WMTPixelFormatRG11B10Float:
-  case WMTPixelFormatRGB9E5Float:
-  case WMTPixelFormatBGR10A2Unorm:
-  case WMTPixelFormatBGR10_XR:
-  case WMTPixelFormatBGR10_XR_sRGB:
-    break;
-  case WMTPixelFormatRG32Uint:
-  case WMTPixelFormatRG32Sint:
-  case WMTPixelFormatRG32Float:
-    return WMTPixelFormatRG32Uint;
-  case WMTPixelFormatRGBA16Unorm:
-  case WMTPixelFormatRGBA16Snorm:
-  case WMTPixelFormatRGBA16Uint:
-  case WMTPixelFormatRGBA16Sint:
-  case WMTPixelFormatRGBA16Float:
-    return WMTPixelFormatRGBA16Uint;
-  case WMTPixelFormatBGRA10_XR:
-  case WMTPixelFormatBGRA10_XR_sRGB:
-    break;
-  case WMTPixelFormatRGBA32Uint:
-  case WMTPixelFormatRGBA32Sint:
-  case WMTPixelFormatRGBA32Float:
-    return WMTPixelFormatRGBA32Uint;
   default:
-    break;
-  };
-  return WMTPixelFormatInvalid;
-};
+    return pixelLayout(format).uint_view;
+  }
+}
 
 WMTPixelFormat
 MTLGetTexelBitsFormat(WMTPixelFormat format) {
@@ -1543,60 +704,12 @@ MotionVectorFormat(WMTPixelFormat format) {
 
 bool
 IsIntegerFormat(WMTPixelFormat format) {
-  switch (format) {
-  case WMTPixelFormatR8Uint:
-  case WMTPixelFormatR8Sint:
-  case WMTPixelFormatR16Uint:
-  case WMTPixelFormatR16Sint:
-  case WMTPixelFormatRG8Uint:
-  case WMTPixelFormatRG8Sint:
-  case WMTPixelFormatR32Uint:
-  case WMTPixelFormatR32Sint:
-  case WMTPixelFormatRG16Uint:
-  case WMTPixelFormatRG16Sint:
-  case WMTPixelFormatRGBA8Uint:
-  case WMTPixelFormatRGBA8Sint:
-  case WMTPixelFormatRGB10A2Uint:
-  case WMTPixelFormatRG32Uint:
-  case WMTPixelFormatRG32Sint:
-  case WMTPixelFormatRGBA16Uint:
-  case WMTPixelFormatRGBA16Sint:
-  case WMTPixelFormatRGBA32Uint:
-  case WMTPixelFormatRGBA32Sint:
-  case WMTPixelFormatStencil8:
-    return true;
-  default:
-    break;
-  }
-  return false;
+  return pixelLayout(format).kind == PixelKind::Integer;
 }
 
 UIntClearWrite
 GetUIntClearWrite(WMTPixelFormat format) {
-  switch (format) {
-  case WMTPixelFormatR8Unorm:
-  case WMTPixelFormatRG8Unorm:
-  case WMTPixelFormatRGBA8Unorm:
-  case WMTPixelFormatBGRA8Unorm:
-  case WMTPixelFormatR16Unorm:
-  case WMTPixelFormatRG16Unorm:
-  case WMTPixelFormatRGBA16Unorm:
-  case WMTPixelFormatRGB10A2Unorm:
-  case WMTPixelFormatBGR10A2Unorm:
-    return UIntClearWrite::Unorm;
-  case WMTPixelFormatR16Float:
-  case WMTPixelFormatRG16Float:
-  case WMTPixelFormatRGBA16Float:
-    return UIntClearWrite::Half;
-  case WMTPixelFormatR32Float:
-  case WMTPixelFormatRG32Float:
-  case WMTPixelFormatRGBA32Float:
-    return UIntClearWrite::Float;
-  case WMTPixelFormatRG11B10Float:
-    return UIntClearWrite::SmallFloat;
-  default:
-    return UIntClearWrite::IntegerView;
-  }
+  return pixelLayout(format).clear;
 }
 
 bool
@@ -1823,12 +936,109 @@ TypedUnorderedAccess(FormatCapability texture, FormatCapability buffer) {
          any_bit_set(buffer & (FormatCapability::TextureBufferWrite | FormatCapability::TextureBufferReadWrite));
 }
 
-/* D3D11_FORMAT_SUPPORT and D3D11_FORMAT_SUPPORT2 bits, derived from Metal; D3D12_FORMAT_SUPPORT1 and 2 share their
-   values. `GetMTLPixelFormatCapability` is the device's own capability table */
+// D3D12_FORMAT_SUPPORT1 and 2 share the D3D11 bit values
+constexpr uint32_t atomic_buffer_support =
+    D3D11_FORMAT_SUPPORT2_UAV_ATOMIC_ADD | D3D11_FORMAT_SUPPORT2_UAV_ATOMIC_BITWISE_OPS |
+    D3D11_FORMAT_SUPPORT2_UAV_ATOMIC_COMPARE_STORE_OR_COMPARE_EXCHANGE | D3D11_FORMAT_SUPPORT2_UAV_ATOMIC_EXCHANGE |
+    D3D11_FORMAT_SUPPORT2_UAV_ATOMIC_SIGNED_MIN_OR_MAX | D3D11_FORMAT_SUPPORT2_UAV_ATOMIC_UNSIGNED_MIN_OR_MAX |
+    D3D11_FORMAT_SUPPORT2_SHAREABLE;
+
+static void
+TextureFormatSupport(
+    const MTL_DXGI_FORMAT_DESC &layout, const FormatCapabilities &format_caps, uint32_t &support1, uint32_t &support2
+) {
+  using enum FormatCapability;
+  const auto format = layout.PlaneFormat;
+  const auto pixel = layout.PixelFormat;
+  const auto buffer = format_caps[layout.BufferPixelFormat];
+  const bool swizzled = pixel != ORIGINAL_FORMAT(pixel);
+  const bool integer = IsIntegerFormat(pixel);
+  const bool sample = !integer && !(layout.Flag & MTL_DXGI_FORMAT_STENCIL_PLANER);
+  constexpr auto planes = MTL_DXGI_FORMAT_DEPTH_PLANER | MTL_DXGI_FORMAT_STENCIL_PLANER;
+
+  // D3D11.3 19.1.4 gives integer and stencil views loads without sampling, gather or generated mips
+  support1 = D3D11_FORMAT_SUPPORT_SHADER_LOAD | D3D11_FORMAT_SUPPORT_MULTISAMPLE_LOAD |
+             D3D11_FORMAT_SUPPORT_CPU_LOCKABLE | D3D11_FORMAT_SUPPORT_TEXTURE1D | D3D11_FORMAT_SUPPORT_TEXTURE2D |
+             D3D11_FORMAT_SUPPORT_TEXTURE3D | D3D11_FORMAT_SUPPORT_TEXTURECUBE | D3D11_FORMAT_SUPPORT_MIP |
+             D3D11_FORMAT_SUPPORT_CAST_WITHIN_BIT_LAYOUT;
+  if (sample)
+    support1 |= D3D11_FORMAT_SUPPORT_SHADER_GATHER | D3D11_FORMAT_SUPPORT_SHADER_SAMPLE;
+  if (!(layout.Flag & (MTL_DXGI_FORMAT_BC | planes))) {
+    if (sample)
+      support1 |= D3D11_FORMAT_SUPPORT_MIP_AUTOGEN;
+    // a texture buffer cannot swizzle channels
+    if (!swizzled && any_bit_set(buffer & (TextureBufferRead | TextureBufferWrite | TextureBufferReadWrite)))
+      support1 |= D3D11_FORMAT_SUPPORT_BUFFER;
+  }
+  if (layout.Flag & MTL_DXGI_FORMAT_BACKBUFFER)
+    support1 |= D3D11_FORMAT_SUPPORT_DISPLAY;
+  if (layout.AttributeFormat) {
+    support1 |= D3D11_FORMAT_SUPPORT_IA_VERTEX_BUFFER;
+    // stream output takes typed 32-bit components. RGB32 is emulated separately
+    const auto family = DXGIFormatType(format);
+    if (family == DXGI_FORMAT_R32_TYPELESS || family == DXGI_FORMAT_R32G32_TYPELESS ||
+        family == DXGI_FORMAT_R32G32B32A32_TYPELESS)
+      support1 |= D3D11_FORMAT_SUPPORT_SO_BUFFER;
+  }
+  if (pixel == WMTPixelFormatR32Uint || pixel == WMTPixelFormatR16Uint)
+    support1 |= D3D11_FORMAT_SUPPORT_IA_INDEX_BUFFER;
+
+  auto capability = format_caps[pixel];
+  // D3D11.3 19.1.4 allows shaders to read the shared-exponent format but nothing to render to it
+  if (format == DXGI_FORMAT_R9G9B9E5_SHAREDEXP)
+    capability = capability & Filter;
+  if (layout.Flag & MTL_DXGI_FORMAT_BC)
+    support1 &= ~D3D11_FORMAT_SUPPORT_TEXTURE1D;
+  if (any_bit_set(capability & DepthStencil)) {
+    support1 &= ~D3D11_FORMAT_SUPPORT_TEXTURE3D;
+    support1 |= D3D11_FORMAT_SUPPORT_DEPTH_STENCIL;
+  }
+  // Metal compares R32_FLOAT and R16_UNORM color textures bound as depth (D3D11_FILTER)
+  if (any_bit_set(capability & DepthStencil) || format == DXGI_FORMAT_R32_FLOAT || format == DXGI_FORMAT_R16_UNORM)
+    support1 |= D3D11_FORMAT_SUPPORT_SHADER_SAMPLE_COMPARISON | D3D11_FORMAT_SUPPORT_SHADER_GATHER_COMPARISON;
+
+  if (any_bit_set(capability & Color))
+    support1 |= D3D11_FORMAT_SUPPORT_RENDER_TARGET;
+  if (any_bit_set(capability & Blend))
+    support1 |= D3D11_FORMAT_SUPPORT_BLENDABLE;
+  // a color format Metal cannot resolve is resolved by a draw (fs_resolve_float)
+  if (any_bit_set(capability & Resolve) ||
+      (any_bit_set(capability & Color) && any_bit_set(capability & MSAA) && !integer))
+    support1 |= D3D11_FORMAT_SUPPORT_MULTISAMPLE_RESOLVE;
+  if (any_bit_set(capability & MSAA))
+    support1 |= D3D11_FORMAT_SUPPORT_MULTISAMPLE_RENDERTARGET;
+  if (TypedUnorderedAccess(capability, buffer))
+    support1 |= D3D11_FORMAT_SUPPORT_TYPED_UNORDERED_ACCESS_VIEW;
+  if (any_bit_set(capability & (TextureBufferRead | TextureBufferReadWrite)))
+    support2 |= D3D11_FORMAT_SUPPORT2_UAV_TYPED_LOAD;
+  if (any_bit_set(capability & (TextureBufferWrite | TextureBufferReadWrite)))
+    support2 |= D3D11_FORMAT_SUPPORT2_UAV_TYPED_STORE;
+  if (any_bit_set(capability & Atomic))
+    support2 |= atomic_buffer_support;
+  if (any_bit_set(capability & Sparse))
+    support2 |= D3D11_FORMAT_SUPPORT2_TILED;
+
+#ifndef MULLION_NO_PRIVATE_API
+  // D3D11.3 17.7.1 limits logic ops to renderable UINT formats
+  if (any_bit_set(capability & Color) && !(layout.Flag & MTL_DXGI_FORMAT_TYPELESS) && integer &&
+      MTLGetUnsignedIntegerFormat(pixel) == pixel)
+    support2 |= D3D11_FORMAT_SUPPORT2_OUTPUT_MERGER_LOGIC_OP;
+#endif
+
+  // a depth stencil target allows no shader reads. its plane views allow no rendering
+  if (swizzled) {
+    if (any_bit_set(capability & DepthStencil))
+      support1 &= ~(D3D11_FORMAT_SUPPORT_DEPTH_STENCIL | D3D11_FORMAT_SUPPORT_MULTISAMPLE_RENDERTARGET);
+  } else if ((layout.Flag & planes) && !(layout.Flag & MTL_DXGI_FORMAT_TYPELESS)) {
+    support1 &= ~(D3D11_FORMAT_SUPPORT_SHADER_LOAD | D3D11_FORMAT_SUPPORT_SHADER_SAMPLE |
+                  D3D11_FORMAT_SUPPORT_SHADER_SAMPLE_COMPARISON | D3D11_FORMAT_SUPPORT_SHADER_GATHER |
+                  D3D11_FORMAT_SUPPORT_SHADER_GATHER_COMPARISON);
+  }
+}
+
 int32_t
 MTLQueryDXGIFormatSupport(
-    WMT::Device device, uint32_t Format, const std::function<FormatCapability(WMTPixelFormat)> &GetMTLPixelFormatCapability,
-    uint32_t &Support1, uint32_t &Support2
+    WMT::Device device, uint32_t Format, const FormatCapabilities &format_caps, uint32_t &Support1, uint32_t &Support2
 ) {
   Support1 = Support2 = 0;
   // a swizzled view format is read as its base is: sampled and loaded, not written (mullion_swizzled_format.h)
@@ -1837,7 +1047,7 @@ MTLQueryDXGIFormatSupport(
     if (FAILED(MTLQueryDXGIFormat(device, Format, swizzled)))
       return E_FAIL;
     int32_t hr = MTLQueryDXGIFormatSupport(
-        device, mullion_swizzled_base(Format), GetMTLPixelFormatCapability, Support1, Support2
+        device, mullion_swizzled_base(Format), format_caps, Support1, Support2
     );
     Support1 &= D3D11_FORMAT_SUPPORT_TEXTURE1D | D3D11_FORMAT_SUPPORT_TEXTURE2D | D3D11_FORMAT_SUPPORT_TEXTURE3D |
                 D3D11_FORMAT_SUPPORT_TEXTURECUBE | D3D11_FORMAT_SUPPORT_SHADER_LOAD |
@@ -1853,11 +1063,7 @@ MTLQueryDXGIFormatSupport(
   }
   if (Format == DXGI_FORMAT_UNKNOWN) {
     Support1 = D3D11_FORMAT_SUPPORT_BUFFER | D3D11_FORMAT_SUPPORT_CPU_LOCKABLE;
-    Support2 = D3D11_FORMAT_SUPPORT2_UAV_ATOMIC_ADD | D3D11_FORMAT_SUPPORT2_UAV_ATOMIC_BITWISE_OPS |
-               D3D11_FORMAT_SUPPORT2_UAV_ATOMIC_COMPARE_STORE_OR_COMPARE_EXCHANGE |
-               D3D11_FORMAT_SUPPORT2_UAV_ATOMIC_EXCHANGE | D3D11_FORMAT_SUPPORT2_UAV_ATOMIC_SIGNED_MIN_OR_MAX |
-               D3D11_FORMAT_SUPPORT2_UAV_ATOMIC_UNSIGNED_MIN_OR_MAX | D3D11_FORMAT_SUPPORT2_UAV_TYPED_LOAD |
-               D3D11_FORMAT_SUPPORT2_UAV_TYPED_STORE | D3D11_FORMAT_SUPPORT2_SHAREABLE;
+    Support2 = atomic_buffer_support | D3D11_FORMAT_SUPPORT2_UAV_TYPED_LOAD | D3D11_FORMAT_SUPPORT2_UAV_TYPED_STORE;
     return S_OK;
   }
 
@@ -1867,7 +1073,7 @@ MTLQueryDXGIFormatSupport(
   }
 
   // Microsoft Learn, Format support for Direct3D Feature Level 10.0/11.0 hardware, RGB32 rows.
-  if (DXGIFormatType(Format) == DXGI_FORMAT_R32G32B32_TYPELESS) {
+  if (metal_format.Flag & MTL_DXGI_FORMAT_EMULATED_RGB32) {
     Support1 = D3D11_FORMAT_SUPPORT_TEXTURE1D | D3D11_FORMAT_SUPPORT_TEXTURE2D | D3D11_FORMAT_SUPPORT_TEXTURE3D |
                D3D11_FORMAT_SUPPORT_TEXTURECUBE | D3D11_FORMAT_SUPPORT_MIP | D3D11_FORMAT_SUPPORT_CPU_LOCKABLE |
                D3D11_FORMAT_SUPPORT_CAST_WITHIN_BIT_LAYOUT;
@@ -1886,15 +1092,15 @@ MTLQueryDXGIFormatSupport(
     Support1 = D3D11_FORMAT_SUPPORT_TEXTURE2D | D3D11_FORMAT_SUPPORT_CPU_LOCKABLE | D3D11_FORMAT_SUPPORT_DISPLAY |
                D3D11_FORMAT_SUPPORT_CAST_WITHIN_BIT_LAYOUT | D3D11_FORMAT_SUPPORT_BACK_BUFFER_CAST;
     Support2 = D3D11_FORMAT_SUPPORT2_SHAREABLE;
-    if (any_bit_set(GetMTLPixelFormatCapability(metal_format.PixelFormat) & FormatCapability::Sparse))
+    if (any_bit_set(format_caps[metal_format.PixelFormat] & FormatCapability::Sparse))
       Support2 |= D3D11_FORMAT_SUPPORT2_TILED;
     return S_OK;
   }
 
   if (metal_format.Flag & MTL_DXGI_FORMAT_VIDEO_PLANAR) {
-    auto capability = GetMTLPixelFormatCapability(metal_format.PixelFormat);
+    auto capability = format_caps[metal_format.PixelFormat];
     MTLQueryDXGIFormat(device, Format, metal_format, 1);
-    capability = capability & GetMTLPixelFormatCapability(metal_format.PixelFormat);
+    capability = capability & format_caps[metal_format.PixelFormat];
     Support1 = D3D11_FORMAT_SUPPORT_TEXTURE2D | D3D11_FORMAT_SUPPORT_SHADER_LOAD |
                D3D11_FORMAT_SUPPORT_SHADER_GATHER | D3D11_FORMAT_SUPPORT_CPU_LOCKABLE;
     if (any_bit_set(capability & FormatCapability::Filter))
@@ -1910,156 +1116,7 @@ MTLQueryDXGIFormatSupport(
     return S_OK;
   }
 
-  if (metal_format.PixelFormat) {
-    // integer formats, a stencil view's as well, have neither gather4 nor generated mips (Microsoft Learn, format
-    // support for Direct3D feature level 11.0 hardware, the UINT and SINT rows)
-    bool integer = IsIntegerFormat(metal_format.PixelFormat) || (metal_format.Flag & MTL_DXGI_FORMAT_STENCIL_PLANER);
-    Support1 |= D3D11_FORMAT_SUPPORT_SHADER_LOAD | D3D11_FORMAT_SUPPORT_MULTISAMPLE_LOAD | D3D11_FORMAT_SUPPORT_CPU_LOCKABLE;
-    if (!integer)
-      Support1 |= D3D11_FORMAT_SUPPORT_SHADER_GATHER;
-
-    /* UNCHECKED */
-    Support1 |= D3D11_FORMAT_SUPPORT_TEXTURE1D | D3D11_FORMAT_SUPPORT_TEXTURE2D |
-                        D3D11_FORMAT_SUPPORT_TEXTURE3D | D3D11_FORMAT_SUPPORT_TEXTURECUBE |
-                        D3D11_FORMAT_SUPPORT_MIP |
-                        D3D11_FORMAT_SUPPORT_CAST_WITHIN_BIT_LAYOUT;
-
-    if (!(metal_format.Flag & (MTL_DXGI_FORMAT_BC | MTL_DXGI_FORMAT_DEPTH_PLANER | MTL_DXGI_FORMAT_STENCIL_PLANER))) {
-      if (!integer)
-        Support1 |= D3D11_FORMAT_SUPPORT_MIP_AUTOGEN;
-      // a buffer's view has no swizzle to put a format's channels in their places, and is a texture buffer
-      if (metal_format.PixelFormat == ORIGINAL_FORMAT(metal_format.PixelFormat) &&
-          any_bit_set(GetMTLPixelFormatCapability(metal_format.BufferPixelFormat) &
-                      (FormatCapability::TextureBufferRead | FormatCapability::TextureBufferWrite |
-                       FormatCapability::TextureBufferReadWrite)))
-        Support1 |= D3D11_FORMAT_SUPPORT_BUFFER;
-    }
-
-    if (metal_format.Flag & MTL_DXGI_FORMAT_BACKBUFFER) {
-      Support1 |= D3D11_FORMAT_SUPPORT_DISPLAY;
-    }
-  }
-
-  if (metal_format.AttributeFormat) {
-    Support1 |= D3D11_FORMAT_SUPPORT_IA_VERTEX_BUFFER;
-  }
-
-  if (metal_format.PixelFormat == WMTPixelFormatR32Uint ||
-      metal_format.PixelFormat == WMTPixelFormatR16Uint) {
-    Support1 |= D3D11_FORMAT_SUPPORT_IA_INDEX_BUFFER;
-  }
-
-  auto Capability = MTLGetDXGIFormatCapability(metal_format, GetMTLPixelFormatCapability(metal_format.PixelFormat));
-  // D3D11.3 19.1.4: shaders read the shared-exponent format and nothing renders to it, though Metal can
-  if (Format == DXGI_FORMAT_R9G9B9E5_SHAREDEXP)
-    Capability = Capability & FormatCapability::Filter;
-  // the same table gives a depth stencil format, its planes and their parent no 3D texture, and a block compressed
-  // format no 1D texture
-  if (any_bit_set(Capability & FormatCapability::DepthStencil))
-    Support1 &= ~D3D11_FORMAT_SUPPORT_TEXTURE3D;
-  if (metal_format.Flag & MTL_DXGI_FORMAT_BC)
-    Support1 &= ~D3D11_FORMAT_SUPPORT_TEXTURE1D;
-
-  // integer formats have shader loads, not shader samples (D3D11.3 19.1.4)
-  if (metal_format.PixelFormat && !IsIntegerFormat(metal_format.PixelFormat) &&
-      !(metal_format.Flag & MTL_DXGI_FORMAT_STENCIL_PLANER))
-    Support1 |= D3D11_FORMAT_SUPPORT_SHADER_SAMPLE;
-
-  if (any_bit_set(Capability & FormatCapability::Color)) {
-    Support1 |= D3D11_FORMAT_SUPPORT_RENDER_TARGET;
-  }
-
-  if (any_bit_set(Capability & FormatCapability::Blend)) {
-    Support1 |= D3D11_FORMAT_SUPPORT_BLENDABLE;
-  }
-
-  if (any_bit_set(Capability & FormatCapability::DepthStencil)) {
-    Support1 |= D3D11_FORMAT_SUPPORT_DEPTH_STENCIL |
-                        D3D11_FORMAT_SUPPORT_SHADER_SAMPLE_COMPARISON |
-                        D3D11_FORMAT_SUPPORT_SHADER_GATHER_COMPARISON;
-  }
-  // comparison filters take R32_FLOAT and R16_UNORM as well as the depth planes (D3D11_FILTER), and Metal compares
-  // those color textures bound as depth ones
-  if (Format == DXGI_FORMAT_R32_FLOAT || Format == DXGI_FORMAT_R16_UNORM)
-    Support1 |= D3D11_FORMAT_SUPPORT_SHADER_SAMPLE_COMPARISON | D3D11_FORMAT_SUPPORT_SHADER_GATHER_COMPARISON;
-
-  // a color format Metal cannot resolve is resolved by a draw (fs_resolve_float)
-  if (any_bit_set(Capability & FormatCapability::Resolve) ||
-      (any_bit_set(Capability & FormatCapability::Color) && any_bit_set(Capability & FormatCapability::MSAA) &&
-       !IsIntegerFormat(metal_format.PixelFormat))) {
-    Support1 |= D3D11_FORMAT_SUPPORT_MULTISAMPLE_RESOLVE;
-  }
-
-  if (any_bit_set(Capability & FormatCapability::MSAA)) {
-    Support1 |= D3D11_FORMAT_SUPPORT_MULTISAMPLE_RENDERTARGET;
-  }
-
-  if (TypedUnorderedAccess(Capability, GetMTLPixelFormatCapability(metal_format.BufferPixelFormat))) {
-    Support1 |= D3D11_FORMAT_SUPPORT_TYPED_UNORDERED_ACCESS_VIEW;
-  }
-
-  if (Format == DXGI_FORMAT_R32_FLOAT || Format == DXGI_FORMAT_R32_UINT ||
-      Format == DXGI_FORMAT_R32_SINT || Format == DXGI_FORMAT_R32G32_FLOAT ||
-      Format == DXGI_FORMAT_R32G32_UINT ||
-      Format == DXGI_FORMAT_R32G32_SINT ||
-      Format == DXGI_FORMAT_R32G32B32_FLOAT ||
-      Format == DXGI_FORMAT_R32G32B32_UINT ||
-      Format == DXGI_FORMAT_R32G32B32_SINT ||
-      Format == DXGI_FORMAT_R32G32B32A32_FLOAT ||
-      Format == DXGI_FORMAT_R32G32B32A32_UINT ||
-      Format == DXGI_FORMAT_R32G32B32A32_SINT)
-    Support1 |= D3D11_FORMAT_SUPPORT_SO_BUFFER;
-
-
-  if (any_bit_set(Capability & FormatCapability::TextureBufferRead)) {
-    Support2 |= D3D11_FORMAT_SUPPORT2_UAV_TYPED_LOAD;
-  }
-
-  if (any_bit_set(Capability & FormatCapability::TextureBufferWrite)) {
-    Support2 |= D3D11_FORMAT_SUPPORT2_UAV_TYPED_STORE;
-  }
-
-  if (any_bit_set(Capability & FormatCapability::TextureBufferReadWrite)) {
-    Support2 |= D3D11_FORMAT_SUPPORT2_UAV_TYPED_LOAD |
-                               D3D11_FORMAT_SUPPORT2_UAV_TYPED_STORE;
-  }
-
-  if (any_bit_set(Capability & FormatCapability::Atomic)) {
-    Support2 |=
-        D3D11_FORMAT_SUPPORT2_UAV_ATOMIC_ADD |
-        D3D11_FORMAT_SUPPORT2_UAV_ATOMIC_BITWISE_OPS |
-        D3D11_FORMAT_SUPPORT2_UAV_ATOMIC_COMPARE_STORE_OR_COMPARE_EXCHANGE |
-        D3D11_FORMAT_SUPPORT2_UAV_ATOMIC_EXCHANGE |
-        D3D11_FORMAT_SUPPORT2_UAV_ATOMIC_SIGNED_MIN_OR_MAX |
-        D3D11_FORMAT_SUPPORT2_UAV_ATOMIC_UNSIGNED_MIN_OR_MAX |
-        D3D11_FORMAT_SUPPORT2_SHAREABLE;
-  }
-
-#ifndef MULLION_NO_PRIVATE_API
-  // "Logic ops are supported only on renderable UINT formats", and then on all of them (D3D11.3 17.7.1): a typeless
-  // format is none
-  if (any_bit_set(Capability & FormatCapability::Color) && !(metal_format.Flag & MTL_DXGI_FORMAT_TYPELESS) &&
-      IsIntegerFormat(metal_format.PixelFormat) &&
-      MTLGetUnsignedIntegerFormat(metal_format.PixelFormat) == metal_format.PixelFormat)
-    Support2 |= D3D11_FORMAT_SUPPORT2_OUTPUT_MERGER_LOGIC_OP;
-#endif
-
-  if (any_bit_set(Capability & FormatCapability::Sparse)) {
-    Support2 |= D3D11_FORMAT_SUPPORT2_TILED;
-  }
-
-  // Microsoft Learn, "Format support for Direct3D Feature Level 11.0 hardware": a depth stencil format is a target no
-  // shader reads, and the format of one of its planes is read and is no target
-  if (metal_format.PixelFormat != ORIGINAL_FORMAT(metal_format.PixelFormat)) {
-    if (any_bit_set(Capability & FormatCapability::DepthStencil))
-      Support1 &= ~(D3D11_FORMAT_SUPPORT_DEPTH_STENCIL | D3D11_FORMAT_SUPPORT_MULTISAMPLE_RENDERTARGET);
-  } else if ((metal_format.Flag & (MTL_DXGI_FORMAT_DEPTH_PLANER | MTL_DXGI_FORMAT_STENCIL_PLANER)) &&
-             !(metal_format.Flag & MTL_DXGI_FORMAT_TYPELESS)) {
-    Support1 &= ~(D3D11_FORMAT_SUPPORT_SHADER_LOAD | D3D11_FORMAT_SUPPORT_SHADER_SAMPLE |
-                  D3D11_FORMAT_SUPPORT_SHADER_SAMPLE_COMPARISON | D3D11_FORMAT_SUPPORT_SHADER_GATHER |
-                  D3D11_FORMAT_SUPPORT_SHADER_GATHER_COMPARISON);
-  }
-
+  TextureFormatSupport(metal_format, format_caps, Support1, Support2);
   return S_OK;
 }
 

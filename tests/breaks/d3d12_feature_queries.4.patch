@@ -1,11 +1,9 @@
 --- a/src/d3d12/d3d12_device.cpp
 +++ b/src/d3d12/d3d12_device.cpp
-@@ -823,7 +823,7 @@ public:
-       MTLQueryDXGIFormatSupport(
-           metal, out->Format, [this](WMTPixelFormat f) { return GetMTLPixelFormatCapability(f); }, support1, support2
-       );
+@@ -1147,5 +1147,5 @@
+       uint32_t support1 = 0, support2 = 0;
+       MTLQueryDXGIFormatSupport(metal, out->Format, format_caps, support1, support2);
 -      bool multisample = support1 & D3D12_FORMAT_SUPPORT1_MULTISAMPLE_RENDERTARGET;
 +      bool multisample = true;
        if (out->SampleCount == 1 || (!out->Flags && multisample && HasSampleCount(metal, format_desc, out->SampleCount, true)))
          out->NumQualityLevels = 1;
-       return S_OK;

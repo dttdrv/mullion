@@ -119,7 +119,7 @@ ApplyPlacedTextureUsage(
   if (!Device->GetMTLDevice().supportsFamily(WMTGPUFamilyApple9) &&
       Info.sample_count == 1 && !(Format.Flag & MTL_DXGI_FORMAT_BC) &&
       !DepthStencilPlanarFlags(pixel) &&
-      any_bit_set(Device->GetMTLPixelFormatCapability(Info.pixel_format) & FormatCapability::Color) &&
+      any_bit_set(Device->format_caps[Info.pixel_format] & FormatCapability::Color) &&
       !(Info.usage & WMTTextureUsageShaderWrite) &&
       (has_srgb_twin || !Castable.empty()))
     Info.usage = WMTTextureUsage(Info.usage | WMTTextureUsagePixelFormatView);
@@ -304,7 +304,7 @@ PopulateWMTTextureInfo(
     if (GetUIntClearWrite(pixel) == UIntClearWrite::IntegerView && MTLGetUnsignedIntegerFormat(pixel) != pixel)
       Usage |= WMTTextureUsagePixelFormatView;
     // Metal runs a shader's atomic functions only on a texture made for them
-    if (any_bit_set(Device->GetMTLPixelFormatCapability(InfoOut.pixel_format) & FormatCapability::Atomic))
+    if (any_bit_set(Device->format_caps[InfoOut.pixel_format] & FormatCapability::Atomic))
       Usage |= WMTTextureUsageShaderAtomic;
   }
   // a resolve reads its source's samples in a shader, whatever the resource allows the application's; and so does the
@@ -314,7 +314,7 @@ PopulateWMTTextureInfo(
     Usage |= WMTTextureUsageShaderRead;
   // and renders its destination, which D3D12 lets be any single-sampled texture of a format that resolves
   if (InfoOut.type == WMTTextureType2D || InfoOut.type == WMTTextureType2DArray)
-    if (any_bit_set(Device->GetMTLPixelFormatCapability(InfoOut.pixel_format) & FormatCapability::Color))
+    if (any_bit_set(Device->format_caps[InfoOut.pixel_format] & FormatCapability::Color))
       Usage |= WMTTextureUsageRenderTarget;
   // and a kernel decodes sampler feedback into any single-sampled 2D texture of the transcode format, whatever its
   // flags (Sampler Feedback, "General semantics" of transcoding)
@@ -598,8 +598,7 @@ public:
       // gives the format sparse tiles
       uint32_t support1, support2;
       if (FAILED(MTLQueryDXGIFormatSupport(
-              device_->GetMTLDevice(), desc_.Format,
-              [this](WMTPixelFormat f) { return device_->GetMTLPixelFormatCapability(f); }, support1, support2
+              device_->GetMTLDevice(), desc_.Format, device_->format_caps, support1, support2
           )) ||
           !(support2 & D3D11_FORMAT_SUPPORT2_TILED)) {
         ERR("D3D12Texture: format ", desc_.Format, " is not tiled");

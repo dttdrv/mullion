@@ -415,6 +415,10 @@ A Direct3D 9 device owns a Direct3D 11 device and draws through its immediate co
 ([`d3d9_device.hpp`](../src/d3d9/d3d9_device.hpp)). Everything past that context is the path the earlier sections
 describe, so this layer holds only what Direct3D 9 does differently.
 
+- **Adapter queries.** [The D9 factory](../src/d3d9/d3d9_direct3d.cpp) asks Direct3D 11 for the adapter's
+  feature level without creating a device. It reads the Metal format capabilities on the first format query.
+  The factory and a live Direct3D 11 device apply the [same feature-level and sample-count rules](../src/d3d11/d3d11_format.hpp).
+  A depth texture can use different formats for the depth target and its shader view, so the factory checks both.
 - **State.** A game sets render states, texture stages, transforms and lights one value at a time. The device keeps
   them ([`d3d9_device_state.hpp`](../src/d3d9/d3d9_device_state.hpp)) and makes the Direct3D 11 state objects at the
   draw that needs them ([`d3d9_state.cpp`](../src/d3d9/d3d9_state.cpp)). State blocks save and restore them through
