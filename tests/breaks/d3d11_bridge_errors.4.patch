@@ -1,9 +1,8 @@
 # return the MTLLibrary_newFunctionWithConstants error without ownership
-diff --git a/src/winemetal/unix/winemetal_unix.c b/src/winemetal/unix/winemetal_unix.c
-index 587ba59..c58d2c9 100644
---- a/src/winemetal/unix/winemetal_unix.c
-+++ b/src/winemetal/unix/winemetal_unix.c
-@@ -2923,7 +2923,7 @@ unix_MTLLibrary_newFunctionWithConstants(
+diff --git a/src/winemetal/unix/metal_device.c b/src/winemetal/unix/metal_device.c
+--- a/src/winemetal/unix/metal_device.c
++++ b/src/winemetal/unix/metal_device.c
+@@ -803,7 +803,7 @@
  
      obj_handle_t ret = (obj_handle_t)[library newFunctionWithName:name constantValues:values error:&err];
      if (err_out)

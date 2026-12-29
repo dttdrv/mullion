@@ -1,9 +1,8 @@
 # the name's port never answers a request
-diff --git a/src/winemetal/unix/winemetal_unix.c b/src/winemetal/unix/winemetal_unix.c
-index 3bfe156..01b1b9d 100644
---- a/src/winemetal/unix/winemetal_unix.c
-+++ b/src/winemetal/unix/winemetal_unix.c
-@@ -3403,7 +3403,7 @@ _WMTBootstrapRegister(void *obj) {
+diff --git a/src/winemetal/unix/ipc_sync.c b/src/winemetal/unix/ipc_sync.c
+--- a/src/winemetal/unix/ipc_sync.c
++++ b/src/winemetal/unix/ipc_sync.c
+@@ -490,7 +490,7 @@
    }
    entry->objects = 1;
    entry->source = dispatch_source_create(DISPATCH_SOURCE_TYPE_MACH_RECV, entry->receive, 0, shared_name_queue());

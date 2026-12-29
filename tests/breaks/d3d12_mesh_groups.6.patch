@@ -1,9 +1,8 @@
 # the mesh grid limit is the 1048575 the tables give, a grid of the 2^20 Metal reports runs none of its threadgroups
-diff --git a/src/winemetal/unix/winemetal_unix.c b/src/winemetal/unix/winemetal_unix.c
-index 587ba59..35a2979 100644
---- a/src/winemetal/unix/winemetal_unix.c
-+++ b/src/winemetal/unix/winemetal_unix.c
-@@ -3692,8 +3692,6 @@ unix_MTLRenderPipelineState_maxTotalThreadgroupsPerMeshGrid(obj_handle_t pipelin
+diff --git a/src/winemetal/unix/metal_device.c b/src/winemetal/unix/metal_device.c
+--- a/src/winemetal/unix/metal_device.c
++++ b/src/winemetal/unix/metal_device.c
+@@ -918,8 +918,6 @@
    uint64_t ret = [(id<MTLRenderPipelineState>)pipeline maxTotalThreadgroupsPerMeshGrid];
    // an M4 reports 2^20, yet a grid of 2^20 threadgroups runs none of them: the Metal feature set tables'
    // 1048575 ("Maximum threadgroups per mesh shader grid") is the limit the GPU honours

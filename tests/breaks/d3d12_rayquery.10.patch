@@ -18,11 +18,10 @@ index c1766b7..1ff593f 100644
      // elements a stride of zero apart are one element, which Metal reads as many: it is repeated, twice as many with
      // each copy. elements of 16-bit components may lie at any even address ("D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC",
      // VertexBuffer), where Metal does not read them: they are moved
-diff --git a/src/winemetal/unix/winemetal_unix.c b/src/winemetal/unix/winemetal_unix.c
-index 587ba59..c2006df 100644
---- a/src/winemetal/unix/winemetal_unix.c
-+++ b/src/winemetal/unix/winemetal_unix.c
-@@ -6081,13 +6081,14 @@ API_AVAILABLE(macos(26.0)) metal4_structure_descriptor(
+diff --git a/src/winemetal/unix/metal_encoders.c b/src/winemetal/unix/metal_encoders.c
+--- a/src/winemetal/unix/metal_encoders.c
++++ b/src/winemetal/unix/metal_encoders.c
+@@ -1227,13 +1227,14 @@
      MullionMetal4Buffer *state, const struct WMTAccelerationStructureInfo *info
  ) {
    if (info->instances) {

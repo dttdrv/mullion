@@ -30,7 +30,7 @@ the draw gets its own `WMTRenderCommandDraw`. A pass can span blocks, so a point
 tell us whether that command can grow.
 
 The [bridge](#6-the-bridge) reads both forms in
-[`read_render_commands`](../src/winemetal/unix/winemetal_unix.c). It applies the offsets before drawing on both
+[`read_render_commands`](../src/winemetal/unix/metal_encoders.c). It applies the offsets before drawing on both
 Metal 3 and Metal 4. Even when a missing pipeline suppresses the draw, later draws still inherit the offsets.
 Check a [record layout](../src/winemetal/winemetal.h) change against this reader, both encoders and
 [both recording paths](TESTING.md#checking-a-shared-draw).
@@ -146,7 +146,7 @@ command list that the immediate context later executes ([`d3d11_context_def.cpp`
 The [queue](../src/mullion/mullion_command_queue.cpp) selects its Metal version when it starts the two worker threads.
 One runs each chunk's operations against [`ArgumentEncodingContext`](../src/mullion/mullion_context.cpp).
 Metal 4 can split a chunk into several command buffers to put an event between them. A queue signal covers
-earlier GPU work. A buffer's feedback covers only its own commit. The [bridge](../src/winemetal/unix/winemetal_unix.c)
+earlier GPU work. A buffer's feedback covers only its own commit. The [bridge](../src/winemetal/unix/metal_encoders.c)
 keeps one completion group per chunk. Every accepted segment enters before submission and leaves after writing
 its feedback. The encoder publishes the chunk to the completion thread after the final submission.
 
@@ -345,28 +345,33 @@ cannot know or is kept from doing. A general LLVM pass is added only when Metal'
 
 ## 6. The bridge
 
-A Windows [`WMT` wrapper](../src/winemetal/Metal.hpp) calls a [C thunk](../src/winemetal/winemetal_thunks.c).
-The thunk packs the arguments for Wine's Unix call. The [native side](../src/winemetal/unix/winemetal_unix.c)
-unpacks them and calls Metal. Each render, compute or blit pass crosses with a linked list of
-[`wmtcmd_base` records](../src/winemetal/winemetal.h). Each list has one reader for both Metal versions.
+Every call from Windows code to Metal is defined once in [`winemetal_calls.h`](../src/winemetal/winemetal_calls.h).
+Its entry generates the [C prototype](../src/winemetal/winemetal.h), the
+[parameter block](../src/winemetal/winemetal_thunks.h), the [Windows thunk](../src/winemetal/winemetal_thunks.c)
+that packs the arguments for Wine's Unix call, the [`WMT` method](../src/winemetal/Metal.hpp) with its ownership and
+the [native unpacker](../src/winemetal/unix/dispatch.c). Append new calls: position determines the call number on
+both sides.
 
-Append calls to [`WMT_UNIX_CALLS`](../src/winemetal/winemetal_calls.h). Position determines the call number
-on both sides. For a call returning a value (`R`) or void (`D`), this entry generates the declaration,
-[parameter block](../src/winemetal/winemetal_thunks.h), thunk and unpacker. Use `VAL` for a fixed-width value.
-`PTR` reserves eight bytes even for a 32-bit pointer. The list also assigns numbers to handwritten calls
-(`X`) and shader conversion calls with separate 32-bit thunks (`T`).
+Each render, compute or blit pass crosses with a linked list of [`wmtcmd_base` records](../src/winemetal/winemetal.h).
+Each list has [one reader](../src/winemetal/unix/metal_encoders.c) for both Metal versions. The other native files
+follow the subject: [devices, resources and pipelines](../src/winemetal/unix/metal_device.c),
+[MetalFX](../src/winemetal/unix/metalfx.c), [windows and displays](../src/winemetal/unix/window_display.c),
+[sharing and waits](../src/winemetal/unix/ipc_sync.c), [diagnostics](../src/winemetal/unix/diagnostics.c) and
+[shader conversion](../src/winemetal/unix/airconv_bridge.c).
 
 The bridge keeps three contracts:
 
-- **Representation.** Handles, pointers, parameter layouts and call indices are the same on both sides.
+- **Representation.** Handles, pointers, parameter layouts and call indices are the same on both sides across arm64,
+  ARM64EC, x86-64 and i386 (`_Alignas(8)` fixed-width parameter blocks).
 - **Ownership.** `WMT::Reference` either retains a handle it is given or takes over one a call returned already
-  retained.
-- **Conversion.** Structures that hold pointers are converted for 32-bit callers, nested ones included
-  ([`airconv_thunks.h`](../src/winemetal/airconv_thunks.h)). Matching structure sizes do not show that a pointer,
-  the lifetime of what it points to, or a result crossed correctly.
+  retained, declared per call in `winemetal_calls.h` (`OWN` vs `BORROW`).
+- **Conversion.** Only the five `SM50Compile*` calls convert nested guest pointer chains for 32-bit callers
+  ([`unix/airconv_bridge.c`](../src/winemetal/unix/airconv_bridge.c)). Matching structure sizes do not show that a
+  pointer, the lifetime of what it points to, or a result crossed correctly.
 
-When Mullion is not cross-compiled, [`src/nativemetal`](../src/nativemetal) builds the same native sources into a
-macOS build without Wine.
+The compiled PE and Unix libraries keep the filenames `winemetal.dll` and `winemetal.so` so existing Wine prefixes,
+installers, `WINEDLLOVERRIDES`, and launchers keep working without a forwarding stub. When Mullion is not
+cross-compiled, [`src/nativemetal`](../src/nativemetal) builds the same native sources into a macOS build without Wine.
 
 ## 7. Presentation
 
@@ -426,7 +431,7 @@ encoded. It leaves the hardware's supported sample counts, texture layouts and r
 
 ### MetalFX
 
-The [NGX implementation](../src/nvngx/nvngx_d3d12.cpp) translates game requests to MetalFX. The [command list](../src/d3d12/d3d12_command_list.cpp) records inputs, sizes and history resets. [`ChooseTemporalUpscale`](../src/mullion/mullion_scaler.cpp) decides for D3D11 and D3D12 how the depth and motion vectors reach the scaler. The [native bridge](../src/winemetal/unix/winemetal_unix.c) creates and encodes the MetalFX objects.
+The [NGX implementation](../src/nvngx/nvngx_d3d12.cpp) translates game requests to MetalFX. The [command list](../src/d3d12/d3d12_command_list.cpp) records inputs, sizes and history resets. [`ChooseTemporalUpscale`](../src/mullion/mullion_scaler.cpp) decides for D3D11 and D3D12 how the depth and motion vectors reach the scaler. The [native bridge](../src/winemetal/unix/metalfx.c) creates and encodes the MetalFX objects.
 
 | Game request | MetalFX operation | Conditions to check |
 |---|---|---|

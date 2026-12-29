@@ -1,9 +1,8 @@
 # the name's receive right is destroyed as soon as it is registered, while its object lives
-diff --git a/src/winemetal/unix/winemetal_unix.c b/src/winemetal/unix/winemetal_unix.c
-index 587ba59..3725108 100644
---- a/src/winemetal/unix/winemetal_unix.c
-+++ b/src/winemetal/unix/winemetal_unix.c
-@@ -3562,6 +3562,7 @@ unix_WMTBootstrapRegister(const char *name, obj_handle_t object, mach_port_t mac
+diff --git a/src/winemetal/unix/ipc_sync.c b/src/winemetal/unix/ipc_sync.c
+--- a/src/winemetal/unix/ipc_sync.c
++++ b/src/winemetal/unix/ipc_sync.c
+@@ -501,6 +501,7 @@
    shared_names = entry;
    pthread_mutex_unlock(&shared_names_lock);
    shared_name_keep(entry, (id)object);

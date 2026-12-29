@@ -90,19 +90,8 @@ EncodePresentPass(
   if constexpr (metal4)
     if (window_fence)
       batch.Update(window_fence, WMTRenderStageFragment);
-  if constexpr (metal4) {
-    // allocation can fail while binding fragment data, even after creating the encoder.
-    WMTSampleBufferAttachmentInfo sample{};
-    batch.Encode(cmdbuf, info, sample);
-    return !cmdbuf.error();
-  } else {
-    auto encoder = cmdbuf.renderCommandEncoder(info);
-    if (!encoder)
-      return false;
-    encoder.encodeCommands(batch.Before(nullptr));
-    encoder.endEncoding();
-    return true;
-  }
+  WMTSampleBufferAttachmentInfo sample{};
+  return batch.Encode(cmdbuf, info, sample);
 }
 
 class Presenter final : public RcObject<Presenter> {
