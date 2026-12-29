@@ -166,7 +166,7 @@ CommandQueue::CommandQueue(WMT::Device device) :
 }
 
 WMT::Metal4CommandBuffer
-CommandQueue::SplitMetal4(uint64_t seq) {
+CommandQueue::SplitMetal4(uint64_t seq, AsyncPresenter::Write &present) {
   auto &backend = std::get<Metal4>(backend_);
   auto &attached = backend.buffers[seq % kCommandChunkCount];
   if (profile_) {
@@ -182,6 +182,11 @@ CommandQueue::SplitMetal4(uint64_t seq) {
     if (device_failed)
       device_failed();
     ERR("Device error in chunk ", seq, ": ", attached.error().description().getUTF8String());
+  }
+  if (present) {
+    if (segment.committed)
+      present->publish(backend.queue);
+    present.reset();
   }
   attached = WMT::Reference<WMT::Metal4CommandBuffer>(segment.next);
   return attached;
@@ -286,7 +291,8 @@ CommandQueue::EncodingThread(Backend &backend) {
     const bool resident = device.currentAllocatedSize() <= memory::Budget(device);
     argument_encoding_ctx.uses_residency_set = resident;
     auto began = profile_ ? diag::Now() : 0;
-    chunk.encode(cmdbuf, argument_encoding_ctx, encoding_cancelled_);
+    AsyncPresenter::Write present;
+    chunk.encode(cmdbuf, argument_encoding_ctx, encoding_cancelled_, present);
     if (encoding_cancelled_ || stopped.load(std::memory_order_acquire))
       break;
     if (profile_) {
@@ -306,6 +312,8 @@ CommandQueue::EncodingThread(Backend &backend) {
     else
       MTLCommandBuffer_commitAndSignal(cmdbuf, event, chunk.chunk_event_id);
     heartbeat::Submitted();
+    if (present && AsyncPresenter::committed(cmdbuf.status()))
+      present->publish(backend.queue);
     ready_for_commit.advance();
   }
   TRACE("encoder thread gracefully terminates");

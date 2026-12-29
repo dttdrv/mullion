@@ -25,7 +25,7 @@
 #include "mullion_counter.hpp"
 #include "mullion_pass.hpp"
 #include "mullion_query.hpp"
-#include "mullion_presenter.hpp"
+#include "mullion_async_presenter.hpp"
 #include "mullion_residency.hpp"
 #include "mullion_ring_bump_allocator.hpp"
 #include "mullion_sampler.hpp"
@@ -121,8 +121,6 @@ struct StreamOutputBinding {
   Rc<Buffer> buffer;
   Rc<Counter> filled;
 };
-
-class AsyncPresenter;
 
 struct PresentData : EncoderData {
   WMT::Reference<WMT::Texture> backbuffer;
@@ -685,7 +683,7 @@ public:
   AllocatedTempBufferSlice allocateTempBuffer1(size_t size, size_t alignment);
 
   template <bool Profile, typename CommandBuffer>
-  QueryReadbacks flushCommands(CommandBuffer cmdbuf, uint64_t seqId);
+  QueryReadbacks flushCommands(CommandBuffer cmdbuf, uint64_t seqId, AsyncPresenter::Write &present);
 
   uint64_t currentSeqId() {return seq_id_;}
 
@@ -802,7 +800,8 @@ private:
   uint64_t encoder_id_ = kParityLane; // actually important to not start from 0
   std::array<WMT::Reference<WMT::Fence>, kParityLane> fence_pool_;
   union {
-    std::array<wmtcmd_render_fence_op, 2 * kParityLane> render_fences_;
+    // presentation can also wait on and signal the window readback fence
+    std::array<wmtcmd_render_fence_op, 2 * kParityLane + 2> render_fences_;
     std::array<wmtcmd_compute_fence_op, 2 * kParityLane> compute_fences_;
     std::array<wmtcmd_blit_fence_op, 2 * kParityLane> blit_fences_;
   };

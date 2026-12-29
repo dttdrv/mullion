@@ -275,14 +275,24 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
 
   // an encoder that waits for all work before it: fence_ and the current group's passes, which waited for the group
   // before. it updates fence_, which then stands for them all
-  template <typename Wait>
   void
-  WaitAll(Wait &&wait) {
+  PendingWaits(auto &&wait) {
     wait(WMT::Fence(fence_));
     for (unsigned i = 0; i < group_count_; i++)
       wait(WMT::Fence(group_fences_[group_half_ * kGroupPasses + i]));
+  }
+
+  void
+  ConsumeWaits() {
     group_count_ = previous_count_ = older_count_ = inherited_count_ = 0;
   }
+
+  void
+  WaitAll(auto &&wait) {
+    PendingWaits(wait);
+    ConsumeWaits();
+  }
+
   CaptureState capture_;
   // a Signal and a timestamp resolve wait here for a command buffer the completion thread is done with
   std::shared_ptr<Reached> retired_ = std::make_shared<Reached>();
@@ -3246,16 +3256,14 @@ public:
     };
     bool try_async = async_presenter && dump_frames.empty() && !gate_closed() &&
                      async_presenter->isAsyncEligible(after, state, occluded);
-    std::optional<AsyncPresenter::Slot> slot;
-    if (try_async)
-      slot = async_presenter->acquireSlot(state);
+    auto slot = try_async ? async_presenter->acquireSlot(state) : std::nullopt;
 
     WMT::Reference<WMT::MetalDrawable> acquired;
     auto acquire_drawable = [&] {
-      if (async_presenter)
-        async_presenter->syncBarrier();
       if (occluded || !presenter->hasLayer())
         return;
+      if (async_presenter)
+        async_presenter->syncBarrier();
       auto pool = WMT::MakeAutoreleasePool();
       acquired = presenter->acquireDrawable(state);
     };
@@ -3265,7 +3273,6 @@ public:
     std::unique_lock lock(mutex_commit_);
     if (slot && gate_->closed.load(std::memory_order_acquire)) {
       // a concurrent Wait won the lock. encodeCommands needs a drawable, and the gate could defer a slot's signal.
-      async_presenter->abortSlot(*slot);
       slot.reset();
       lock.unlock();
       acquire_drawable();
@@ -3274,11 +3281,8 @@ public:
     auto scope = CommittingScope(this, std::move(lock));
     auto &cmdbuf = scope.inflight->cmdbuf;
     if constexpr (Metal4)
-      if (!cmdbuf) {
-        if (slot)
-          async_presenter->abortSlot(*slot);
+      if (!cmdbuf)
         return device_->RemovedReason();
-      }
     if (profile_)
       diag::Frame(device_->GetMTLDevice(), profile_->id, inflight_cmdbuf_seq_.load());
 
@@ -3327,14 +3331,8 @@ public:
       // Metal 4 can report WMTCommandBufferStatusError (5) before submission if commit options allocation fails.
       auto ended = scope.inflight->cmdbuf;
       scope.End();
-      const auto status = ended.status();
-      if (status >= WMTCommandBufferStatusCommitted && status <= WMTCommandBufferStatusCompleted) {
-        if constexpr (Metal4)
-          submit_.queue.signalEvent(async_presenter->readyEvent(), slot->ready_serial);
-        async_presenter->publishSlot(*slot);
-      } else {
-        async_presenter->abortSlot(*slot);
-      }
+      if (AsyncPresenter::committed(ended.status()))
+        slot->publish(submit_.queue);
     }
     return S_OK;
   }
@@ -3343,7 +3341,7 @@ public:
   EncodePresent(
       CommittingScope &scope, Presenter *presenter, WMT::Texture source, const Presenter::PresentState &state,
       double after, SpatialScaler *scaler, WMT::Texture upscaled, WMT::MetalDrawable acquired,
-      const std::optional<AsyncPresenter::Slot> &slot
+      AsyncPresenter::Write &slot
   ) {
     auto &cmdbuf = scope.inflight->cmdbuf;
     // MetalFX: the shown view, upscaled after all the work before it, and presented from `upscaled` once the scaler
@@ -3358,29 +3356,29 @@ public:
     }
 
     unsigned present_encoders = 0;
-    auto wait_fences = [&](auto encoder) {
-      WaitAll([&](WMT::Fence fence) { encoder.waitForFence(fence, WMTRenderStageFragment); });
+    // group plus queue wait, scaler wait, queue update and the two window fences
+    std::array<wmtcmd_render_fence_op, kGroupPasses + 5> ops;
+    auto wait_fences = [&](auto add) {
+      PendingWaits(add);
       if (scaler && upscaled)
-        encoder.waitForFence(scaler->fence(), WMTRenderStageFragment);
+        add(scaler->fence());
     };
-    auto update_fences = [&](auto encoder) { encoder.updateFence(fence_, WMTRenderStageFragment); };
-    if (slot) {
-      presenter->encodeCommandsToTarget(
-          MetalCommandBuffer(cmdbuf), source, state, wait_fences, update_fences, inflight_cmdbuf_seq_.load(),
-          diag::trace_encoders ? &present_encoders : nullptr, slot->texture
+    auto update_fences = [&](auto add) { add(fence_); };
+    auto render = [&](auto surface) {
+      return presenter->encodeCommands(
+          MetalCommandBuffer(cmdbuf), source, state, ops, wait_fences, update_fences, inflight_cmdbuf_seq_.load(),
+          diag::trace_encoders ? &present_encoders : nullptr, surface, after
       );
-    } else {
-      auto drawable = presenter->encodeCommands(
-          MetalCommandBuffer(cmdbuf), source, state, wait_fences, update_fences, inflight_cmdbuf_seq_.load(),
-          diag::trace_encoders ? &present_encoders : nullptr, acquired
-      );
-      if (!drawable)
-        scope.inflight->completed = [presenter = Rc(presenter), after] { presenter->drawToWindow(after); };
-      else if (after > 0)
-        cmdbuf.presentDrawableAfterMinimumDuration(drawable, after);
-      else
-        cmdbuf.presentDrawable(drawable);
+    };
+    // only a successful pass makes fence_ stand for the preceding group.
+    if (slot ? render(slot->texture) : render(acquired))
+      ConsumeWaits();
+    else if (slot) {
+      ERR("could not create the async frame encoder");
+      slot.reset();
     }
+    if (!presenter->hasLayer())
+      scope.inflight->completed = [presenter = Rc(presenter), after] { presenter->drawToWindow(after); };
     if (diag::trace_encoders && present_encoders) {
       scope.inflight->physical[WMTMetal4Render]++;
       scope.inflight->physical[WMTMetal4Blit] += present_encoders - 1;

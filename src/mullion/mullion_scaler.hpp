@@ -11,6 +11,7 @@ class SpatialScaler : public RcObject<SpatialScaler> {
 public:
   // metal4: a scaler for Metal 4 command buffers (MTL4FXSpatialScaler)
   SpatialScaler(WMT::Device device, const WMTFXSpatialScalerInfo &info, bool metal4 = false);
+  const uint32_t output_width, output_height;
 
   WMT::FXSpatialScaler scaler() {
     return scaler_;

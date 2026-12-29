@@ -244,7 +244,7 @@ public:
       async_presenter_->syncBarrier();
     if (metalfx_) {
       upscaled_backbuffer_ = std::move(upscaled);
-      metalfx_scaler = std::move(scaler);
+      metalfx_scaler_ = std::move(scaler);
     }
     desc_ = desc;
     backbuffer_desc_ = backbuffer_desc;
@@ -283,16 +283,10 @@ public:
     return S_OK;
   }
 
-  // the layer's size on screen changes after the buffers do (a window going fullscreen is resized by macOS after
-  // ResizeBuffers, which saw its earlier size): the scaler follows it, so the frame is upscaled to what it is shown
-  // at. frames already queued keep the scaler and texture they were given
   void
   FollowLayerSize() {
-    if (!metalfx_scaler || !upscaled_backbuffer_ || backbuffers_.empty())
-      return;
-    UINT width = upscaled_backbuffer_->texture()->width(), height = upscaled_backbuffer_->texture()->height();
-    if (!presenter->upscaleOutputSize(desc_.Width, desc_.Height, width, height) ||
-        (width == upscaled_backbuffer_->texture()->width() && height == upscaled_backbuffer_->texture()->height()))
+    uint32_t width, height;
+    if (!ChangedLayerSize(width, height))
       return;
     Com<D3D11ResourceCommon> upscaled;
     Rc<SpatialScaler> scaler;
@@ -301,21 +295,9 @@ public:
         ))
       return;
     upscaled_backbuffer_ = std::move(upscaled);
-    metalfx_scaler = std::move(scaler);
+    metalfx_scaler_ = std::move(scaler);
     ApplyLayerProps();
   }
-
-  void ApplyLayerProps() {
-    settings_.Update(desc_, fullscreen_desc_.Windowed, hWnd, *presenter);
-    double width = settings_.target_width * scale_factor, height = settings_.target_height * scale_factor;
-    // the target scaled as MetalFX scales the buffer: a window the picture keeps its size in has its own size
-    if (upscaled_backbuffer_) {
-      width = settings_.target_width * double(upscaled_backbuffer_->texture()->width()) / desc_.Width;
-      height = settings_.target_height * double(upscaled_backbuffer_->texture()->height()) / desc_.Height;
-    }
-    if (presenter->changeLayerProperties(desc_.Format, LayerColorSpace(), width, height, desc_.SampleDesc.Count))
-      LayerChanged();
-  };
 
   HRESULT
   PresentFrame(UINT SyncInterval, UINT PresentFlags, const DXGI_PRESENT_PARAMETERS *pPresentParameters) final {
@@ -384,10 +366,6 @@ public:
       }
     };
     device_context_->PrepareFlush();
-    if (async_presenter_ && (window_occluded || hr == DXGI_STATUS_OCCLUDED))
-      device_->GetMullionDevice().queue().CurrentChunk()->emitcc([async = async_presenter_](ArgumentEncodingContext &) {
-        async->syncBarrier();
-      });
     if (hr == DXGI_STATUS_OCCLUDED) {
       // flush commands without presenting, still rotating sequential backbuffers
       if (!(PresentFlags & DXGI_PRESENT_DO_NOT_SEQUENCE))
@@ -426,7 +404,7 @@ public:
     const auto present_id = ++presentation_count_;
     chunk->emitcc([this, vsync_duration, backbuffer = backbuffers_[0]->texture(), eye,
                    upscaled = upscaled_backbuffer_ ? upscaled_backbuffer_->texture() : Rc<Texture>(),
-                   scaler = metalfx_scaler, state = presenter->synchronizeLayerProperties(present_id),
+                   scaler = metalfx_scaler_, state = presenter->synchronizeLayerProperties(present_id),
 #ifdef MULLION_DEBUG
                    recording = std::exchange(cmd_queue.recording, {}),
 #endif
@@ -539,7 +517,6 @@ private:
   std::vector<Com<D3D11ResourceCommon, false>> backbuffers_;
 
   Rc<AsyncPresenter> async_presenter_;
-  Rc<SpatialScaler> metalfx_scaler;
   Com<D3D11ResourceCommon> upscaled_backbuffer_;
 };
 
