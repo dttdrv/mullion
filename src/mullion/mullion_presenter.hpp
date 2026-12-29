@@ -49,6 +49,32 @@ struct MullionPresentMetadata {
   MullionPresentation presentation;
 };
 
+template <bool Metal4>
+void
+EncodePresentDraw(
+    WMT::RenderCommandEncoderBase<Metal4> encoder, WMT::Texture frame, const WMT::Texture *gamma,
+    const MullionPresentMetadata &metadata, WMT::RenderPipelineState pipeline, const WMTLayerProps &layer
+) {
+  wmtcmd_render_draw draw{
+      .type = WMTRenderCommandDraw, .primitive_type = WMTPrimitiveTypeTriangle, .vertex_count = 3, .instance_count = 1
+  };
+  wmtcmd_render_setviewport viewport{
+      .type = WMTRenderCommandSetViewport, .next = {&draw},
+      .viewport = {0, 0, layer.drawable_width, layer.drawable_height, 0, 1}
+  };
+  wmtcmd_render_setpso pso{.type = WMTRenderCommandSetPSO, .next = {&viewport}, .pso = pipeline};
+  wmtcmd_render_setbytes data{
+      .type = WMTRenderCommandSetFragmentBytes, .next = {&pso}, .bytes = {&metadata}, .length = sizeof(metadata)
+  };
+  wmtcmd_render_settexture lut{.type = WMTRenderCommandSetFragmentTexture, .next = {&data}, .index = 1};
+  wmtcmd_render_settexture image{.type = WMTRenderCommandSetFragmentTexture, .next = {&data}, .texture = frame};
+  if (gamma) {
+    lut.texture = *gamma;
+    image.next.set(&lut);
+  }
+  encoder.encodeCommands(reinterpret_cast<const wmtcmd_render_nop *>(&image));
+}
+
 class Presenter final : public RcObject<Presenter> {
 public:
   // without a layer (a Wine whose winemac.drv hides the Metal view exports), frames reach `window` through GDI; with

@@ -5,6 +5,7 @@ on:
   pull_request:
     paths:
       - .github/workflows/windows-reference.yml
+      - tests/d3d11/d3d11_ia_limits.cpp
       - tests/dxgi/dxgi_resize_views.cpp
       - tests/trace.hpp
 
@@ -12,14 +13,14 @@ permissions:
   contents: read
 
 jobs:
-  resize-views:
+  warp:
     runs-on: windows-2025
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Run the back buffer reference cases with WARP
+      - name: Check back buffer and vertex input limits with WARP
         shell: pwsh
         run: |
           $where = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
@@ -29,3 +30,7 @@ jobs:
           cl.exe /std:c++20 /EHsc /O2 /W4 /nologo tests\dxgi\dxgi_resize_views.cpp d3d10.lib d3d11.lib dxgi.lib user32.lib
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           .\dxgi_resize_views.exe --warp
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cl.exe /std:c++20 /EHsc /O2 /W4 /nologo tests\d3d11\d3d11_ia_limits.cpp d3d10.lib d3d11.lib dxgi.lib d3dcompiler.lib
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          .\d3d11_ia_limits.exe --warp

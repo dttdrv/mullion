@@ -85,9 +85,19 @@ Only the latter counts commands for the queue's scheduling decisions. A non-inde
 buffer offset record (`AppendDirectDraw`). Compute work that prepares an indirect draw goes on the
 render pass's separate list of commands to run first (`EncodeBeforeRender`).
 
-[`PassRecorder`](../src/mullion/mullion_command_context.hpp) records operations such as
-[clears](../src/mullion/mullion_command_clear.hpp) for both APIs. Binding a texture on Direct3D 11 tracks its
-access on the encoding thread. Direct3D 12 records the view in the list and keeps its own barrier rules.
+**Clearing an unordered access view.** [Direct3D 11](../src/d3d11/d3d11_context_impl.cpp) records a single
+operation that owns the resource, values and any rectangles until execution. The encoding thread tracks the
+resource when it binds the view. [Direct3D 12](../src/d3d12/d3d12_command_list.cpp) reads the descriptor
+while recording the list and retains its own barriers, sparse writes and blit paths.
+
+[`ClearUAV`](../src/mullion/mullion_command_clear.hpp) handles both the whole view and clipped rectangles.
+[Buffer rectangles](../src/mullion/mullion_clear_regions.hpp) count elements. A structured element spans
+all its words. The Direct3D 12 descriptor keeps the byte stride even when its 32-bit length cannot hold
+the whole view. A typed element is a texel in the bound window. A raw buffer binding includes the
+allocation and view offsets in bytes. An array view selects its own layers. Only a volume needs a first
+depth slice in the [shader](../src/mullion/mullion_command.metal).
+[`PassRecorder`](../src/mullion/mullion_command_context.hpp) asks the device library for a kernel on the first
+clear that uses it and keeps that pipeline for later clears.
 
 **Describing the pass.** [`BuildRenderPassInfo`](../src/mullion/mullion_render_pass.hpp) copies the
 attachments, load and store actions, clear values, resolve targets, sample count and dimensions into the
@@ -101,6 +111,18 @@ initial buffer bindings before the draws. An ordinary Metal 4 pass crosses the W
 context consumes the pass and can append fence updates to its tail. A Direct3D 12 list can execute on two queues
 at once. Its recorded commands stay unchanged and each execution supplies its own fences. Draws that need
 argument preparation, labeled passes and passes that continue into the next list can keep the encoder open.
+
+**Sending dispatches and copies.** [`EncodeComputePass`](../src/mullion/mullion_render_pass.hpp)
+sends a label, fence waits, initial bindings, the recorded commands and fence updates in order. Only
+the recorded commands belong to the pass. Each execution supplies the other lists and lends them to
+[the bridge](#6-the-bridge) for one call. Even a 32-bit caller uses eight bytes per list address.
+
+[Direct3D 11](../src/mullion/mullion_context.cpp) binds its argument buffer twice, once for constants
+and once for the argument table. [Direct3D 12](../src/d3d12/d3d12_command_queue.cpp) supplies the sparse
+buffer when needed. On Metal 3 the queue can choose serial dispatch when each dispatch depends on
+the previous one. On Metal 4 a copy uses the compute encoder. Its waits cover dispatch, copy and
+acceleration structure work. A Direct3D 12 segment can leave the encoder open when it has no fence
+to signal. Dispatches split into parts still need their own sequence of barriers.
 
 **Direct3D 11.** A context call validates the state it needs and records an operation, which captures that state
 ([`d3d11_context_impl.cpp`](../src/d3d11/d3d11_context_impl.cpp)). Draws with geometry shaders or tessellation choose
@@ -325,6 +347,9 @@ A swap chain is created through DXGI ([`dxgi_factory.cpp`](../src/dxgi/dxgi_fact
 ([`d3d11_swapchain.cpp`](../src/d3d11/d3d11_swapchain.cpp), [`d3d12_swapchain.cpp`](../src/d3d12/d3d12_swapchain.cpp)),
 and both present through the shared presenter ([`mullion_presenter.cpp`](../src/mullion/mullion_presenter.cpp)). The
 presenter scales and applies gamma, so presentation has visible behaviour of its own.
+Both the synchronous and asynchronous presenters send the frame, optional gamma table, color settings,
+pipeline, viewport and triangle as [one draw](../src/mullion/mullion_presenter.hpp). Those commands
+borrow the frame data only until the call returns.
 
 A window presents through a Metal layer or through GDI. The layer comes from Wine's exported Metal view functions,
 or from a `CAMetalLayer` the bridge attaches to Wine's window when those functions are missing. Attaching a layer runs

@@ -338,11 +338,7 @@ AsyncPresenter::present(const AsyncPresentRing::Slot &slot, bool &logged_error) 
     return PresentStatus::Retry;
   }
   MullionPresentMetadata metadata{1.0f, 0, 0, MullionPresentation{}};
-  encoder.setRenderPipelineState(copy_pipeline_);
-  encoder.setFragmentTexture(frame.texture, 0);
-  encoder.setFragmentBytes(&metadata, sizeof(metadata), 0);
-  encoder.setViewport({0, 0, state.layer_props.drawable_width, state.layer_props.drawable_height, 0, 1});
-  encoder.drawPrimitives(WMTPrimitiveTypeTriangle, 0, 3);
+  EncodePresentDraw(encoder, frame.texture, nullptr, metadata, copy_pipeline_, state.layer_props);
   encoder.endEncoding();
   presenter_->countPresent(drawable, state.present_id);
   cmdbuf.presentDrawable(drawable);

@@ -1,15 +1,12 @@
 # omits a full-view UAV clear when no rectangles are supplied.
 --- a/src/d3d11/d3d11_context_impl.cpp
 +++ b/src/d3d11/d3d11_context_impl.cpp
-@@ -968,11 +968,6 @@
-             enc.clear_uav_cmd.begin(color, buffer.ptr(), view);
-           });
-         }
--      }
--      if (!NumRects) {
--        EmitOP([=](ArgumentEncodingContext &enc) {
--          enc.clear_uav_cmd.clear(first_element, 0, width * element_stride, height);
--        });
+@@ -792,7 +792,7 @@
+     if (auto expected = com_cast<ID3D11UnorderedAccessView>(pView)) {
+       auto uav = static_cast<D3D11UnorderedAccessView *>(expected.ptr());
+       // ClearView excludes volumes. only volume UAVs carry a range of W slices.
+-      if (!uav->w_range_) {
++      if (!uav->w_range_ && NumRects) {
+         InvalidateCurrentPass(true);
+         ClearUAV(uav, color, {pRect, NumRects});
        }
-       for (unsigned i = 0; i < NumRects; i++) {
-         auto rect = pRect[i];
