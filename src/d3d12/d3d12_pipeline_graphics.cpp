@@ -2193,12 +2193,37 @@ CreateGraphicsPipelineState(
   return E_OUTOFMEMORY;
 }
 
-Sha1Digest
-SamplerVariantKey(const Sha1Digest &pipeline, uint32_t left_out) {
-  Sha1HashState key;
-  key.update(pipeline);
-  key.update(left_out);
-  return key.final();
+SamplerVariant
+ChooseSamplerVariant(MTLD3D12Device *device, const Sha1Digest &pipeline, uint32_t unused, bool specialize) {
+  auto variant = [&](uint32_t omitted) -> SamplerVariant {
+    if (!omitted && !specialize)
+      return {0, pipeline};
+    Sha1HashState key;
+    key.update(pipeline);
+    key.update(omitted);
+    return {omitted, key.final()};
+  };
+  const auto predicted = variant(unused & ~device->prior_sampler_emulations);
+  // Prefer the predicted binary, including on a cold miss. A sampler made only after an earlier batch
+  // was archived need not force that batch to compile again. TakeFuller still checks every draw.
+  if (unused == predicted.left_out || !device->KeepsArchive() || device->InArchive(predicted.key))
+    return predicted;
+  auto current = variant(unused);
+  if (device->InArchive(current.key))
+    return current;
+  // A batch can have seen just some of the previous run's samplers. Only vary those bits: emulations
+  // needed now must stay in every candidate. Bound a cold miss to at most 14 additional lookups.
+  auto pending = unused ^ predicted.left_out;
+  bool small = std::popcount(pending) <= 4;
+  for (auto bits = pending; bits; bits = small ? (bits - 1) & pending : bits & (bits - 1)) {
+    auto omitted = unused & ~(small ? bits : 1u << std::countr_zero(bits));
+    if (omitted == predicted.left_out)
+      continue;
+    auto next = variant(omitted);
+    if (device->InArchive(next.key))
+      return next;
+  }
+  return predicted;
 }
 
 void
@@ -2206,11 +2231,12 @@ Lean(MTLD3D12PipelineState &pso, const Sha1Digest &metal, MTLD3D12Device *device
      const MTLD3D12RootSignature &signature) {
   // a sampler written after a draw is recorded is not seen by the draw's check (TakeFuller): such a pipeline keeps
   // every emulation
-  pso.left_out = signature.LateSamplers ? 0 : device->UnusedSamplerEmulations();
-  pso.archive_key = metal;
+  auto unused = signature.LateSamplers ? 0 : device->UnusedSamplerEmulations();
+  auto variant = ChooseSamplerVariant(device, metal, unused, pso.specialize_signature != nullptr);
+  pso.left_out = variant.left_out;
+  pso.archive_key = variant.key;
   if (!pso.left_out && !pso.specialize_signature)
     return;
-  pso.archive_key = SamplerVariantKey(metal, pso.left_out);
   // only a draw or dispatch can request a different variant
   if (replay::expected)
     return;
