@@ -11,19 +11,9 @@
 //   texture, and a draw after either takes the dimensions bound for it (no stale variant survives a change).
 // - A stage with no texture bound samples the device's white texel (the two-stage paths' documented fill), which is a
 //   2D sample, not a cube or volume one.
-#include <windows.h>
-#include <d3d9.h>
-#include <wrl/client.h>
-#include <cstdio>
-#include <cstring>
+#include "d3d9_frame.hpp"
 
 using Microsoft::WRL::ComPtr;
-
-#define CHECK(x)                                                                                                       \
-  if (FAILED(x)) {                                                                                                     \
-    printf("failed: %s (line %d)\n", #x, __LINE__);                                                                    \
-    return 1;                                                                                                          \
-  }
 
 namespace {
 
@@ -145,16 +135,7 @@ main() {
   ComPtr<IDirect3DSurface9> back, readback;
   CHECK(device->GetBackBuffer(0, 0, D3DBACKBUFFER_TYPE_MONO, &back));
   CHECK(device->CreateOffscreenPlainSurface(kClient, kClient, D3DFMT_X8R8G8B8, D3DPOOL_SYSTEMMEM, &readback, nullptr));
-  auto centre_pixel = [&]() -> D3DCOLOR {
-    if (FAILED(device->GetRenderTargetData(back.Get(), readback.Get())))
-      return 0;
-    D3DLOCKED_RECT locked{};
-    if (FAILED(readback->LockRect(&locked, nullptr, D3DLOCK_READONLY)))
-      return 0;
-    const DWORD got = ((const DWORD *)((const char *)locked.pBits + (kClient / 2) * locked.Pitch))[kClient / 2];
-    readback->UnlockRect();
-    return got & 0x00FFFFFF;
-  };
+  auto pixel = d3d9_test::pixel_reader(device, back, readback, expect);
   // one full-screen quad whose four corners carry the same coordinate: every pixel's coordinate is the one the case
   // names, so the pixel says what that coordinate samples
   auto draw = [&](float u, float v) -> D3DCOLOR {
@@ -165,7 +146,7 @@ main() {
     if (FAILED(device->Clear(0, nullptr, D3DCLEAR_TARGET, kClear, 1.0f, 0)) || FAILED(device->BeginScene()) ||
         FAILED(device->DrawPrimitiveUP(D3DPT_TRIANGLELIST, 2, quad, sizeof(Vertex))) || FAILED(device->EndScene()))
       return 0xFFFFFFFFu;
-    return centre_pixel();
+    return pixel(kClient / 2, kClient / 2);
   };
 
   // ---- a 2D texture samples (u, v) ------------------------------------------------------------------------------
@@ -217,7 +198,7 @@ main() {
     CHECK(device->BeginScene());
     CHECK(device->DrawPrimitiveUP(D3DPT_TRIANGLELIST, 2, quad, sizeof(Transformed)));
     CHECK(device->EndScene());
-    const D3DCOLOR got = centre_pixel();
+    const D3DCOLOR got = pixel(kClient / 2, kClient / 2);
     expect(got == kBlue, "a cube sampled by a transformed (XYZ) vertex did not read its +X face");
     printf("transformed cube: %06lx (blue)\n", (unsigned long)got);
     CHECK(device->SetFVF(kFVF));
@@ -256,7 +237,7 @@ main() {
     CHECK(device->BeginScene());
     CHECK(device->DrawPrimitiveUP(D3DPT_TRIANGLELIST, 2, quad, sizeof(Transformed)));
     CHECK(device->EndScene());
-    const D3DCOLOR got = centre_pixel();
+    const D3DCOLOR got = pixel(kClient / 2, kClient / 2);
     expect(got == kWhite, "a minified draw of a managed AUTOGENMIPMAP cube did not sample a generated level of its face");
     printf("autogen cube minified: %06lx (white)\n", (unsigned long)got);
     CHECK(device->SetFVF(kFVF));

@@ -1,7 +1,7 @@
 // contract: CreateVolumeTexture makes a TEXTURE3D (Microsoft Learn, IDirect3DDevice9::CreateVolumeTexture).
 // LockBox writes a voxel, SetTexture samples it from a programmable ps_2_0 tex3D, GetVolumeLevel is the same lock,
 // and UpdateTexture copies a managed volume into a default-pool one.
-#include <windows.h>
+#include "d3d9_check.hpp"
 #include <d3d9.h>
 #include <d3dcompiler.h>
 #include <wrl/client.h>
@@ -9,12 +9,6 @@
 #include <cstring>
 
 using Microsoft::WRL::ComPtr;
-
-#define CHECK(x)                                                                                                       \
-  if (FAILED(x)) {                                                                                                     \
-    printf("failed: %s (line %d)\n", #x, __LINE__);                                                                    \
-    return 1;                                                                                                          \
-  }
 
 static const UINT kClient = 64;
 static const D3DCOLOR kClear = D3DCOLOR_XRGB(0, 0, 255);

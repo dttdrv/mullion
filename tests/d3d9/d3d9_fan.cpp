@@ -3,7 +3,7 @@
 // centre that is not vertex 0, so a conversion that advances the first index with the others draws different colours
 // in the middle and a different area.
 // https://learn.microsoft.com/en-us/windows/win32/direct3d9/d3dprimitivetype
-#include <windows.h>
+#include "d3d9_check.hpp"
 #include <d3d9.h>
 #include <wrl/client.h>
 #include <algorithm>
@@ -13,12 +13,6 @@
 #include <vector>
 
 using Microsoft::WRL::ComPtr;
-
-#define CHECK(x)                                                                                                       \
-  if (FAILED(x)) {                                                                                                     \
-    printf("failed: %s (line %d)\n", #x, __LINE__);                                                                    \
-    return 1;                                                                                                          \
-  }
 
 namespace {
 
@@ -108,20 +102,17 @@ main() {
   CHECK(device->GetBackBuffer(0, 0, D3DBACKBUFFER_TYPE_MONO, &back_buffer));
 
   std::vector<D3DCOLOR> pixels;
-  auto read_back = [&]() -> bool {
-    if (FAILED(device->GetRenderTargetData(back_buffer.Get(), readback.Get())))
-      return false;
+  auto read_back = [&]() -> HRESULT {
+    CHECK(device->GetRenderTargetData(back_buffer.Get(), readback.Get()));
     D3DLOCKED_RECT locked{};
-    if (FAILED(readback->LockRect(&locked, nullptr, D3DLOCK_READONLY)))
-      return false;
+    CHECK(readback->LockRect(&locked, nullptr, D3DLOCK_READONLY));
     pixels.assign((size_t)kClient * kClient, 0);
     for (UINT y = 0; y < kClient; y++) {
       const DWORD *row = (const DWORD *)((const char *)locked.pBits + (size_t)y * locked.Pitch);
       for (UINT x = 0; x < kClient; x++)
         pixels[(size_t)y * kClient + x] = row[x] & 0x00FFFFFF;
     }
-    readback->UnlockRect();
-    return true;
+    return readback->UnlockRect();
   };
   auto at = [&](UINT x, UINT y) { return pixels[(size_t)y * kClient + x]; };
   auto covered = [&]() {
@@ -130,25 +121,17 @@ main() {
 
   // the centre is the fan's first vertex and reads its colour, not a blend of the vertices the sliding conversion
   // would have used there; each corner is dominated by its own vertex's colour
-  auto frame = [&](const char *what, int path) -> int {
+  auto frame = [&](const char *what, bool indexed) -> HRESULT {
     CHECK(device->Clear(0, nullptr, D3DCLEAR_TARGET, clear, 1.0f, 0));
     CHECK(device->BeginScene());
-    switch (path) {
-    case 0:
-      CHECK(device->DrawPrimitiveUP(D3DPT_TRIANGLEFAN, 4, kVerticesUp, sizeof(Vertex)));
-      break;
-    case 1:
+    if (indexed) {
       CHECK(device->DrawIndexedPrimitiveUP(D3DPT_TRIANGLEFAN, 0, 6, 4, kIndices, D3DFMT_INDEX16, kVertices,
                                            sizeof(Vertex)));
-      break;
-    default:
-      break;
+    } else {
+      CHECK(device->DrawPrimitiveUP(D3DPT_TRIANGLEFAN, 4, kVerticesUp, sizeof(Vertex)));
     }
     CHECK(device->EndScene());
-    if (!read_back()) {
-      expect(false, what);
-      return 0;
-    }
+    CHECK(read_back());
     const D3DCOLOR centre = at(64, 64);
     printf("probe: %s centre %06lx area %u\n", what, (unsigned long)centre, covered());
     expect((centre & 0xFF0000) >= 0xF00000 && (centre & 0x00FF00) <= 0x0F0000 && (centre & 0x0000FF) <= 0x0F0000,
@@ -162,10 +145,10 @@ main() {
            "the bottom-right corner is not white");
     expect((bl & 0x00FF0000) >= 0xC00000 && (bl & 0x0000FF00) >= 0x0000C000 && (bl & 0x000000FF) <= 0x30,
            "the bottom-left corner is not yellow");
-    return 0;
+    return S_OK;
   };
-  frame("DrawPrimitiveUP", 0);
-  frame("DrawIndexedPrimitiveUP", 1);
+  CHECK(frame("DrawPrimitiveUP", false));
+  CHECK(frame("DrawIndexedPrimitiveUP", true));
 
   // the indexed forms: a 16-bit index buffer whose fan starts at index 2 and whose vertices start at vertex 3, so both
   // StartIndex and BaseVertexIndex are nonzero
@@ -188,23 +171,24 @@ main() {
   CHECK(device->SetStreamSource(0, vertex_buffer.Get(), 0, sizeof(Vertex)));
   CHECK(device->SetIndices(index16.Get()));
   auto indexed_centre = [&](INT base_vertex, UINT start_index, UINT min_vertex, UINT vertex_count,
-                            const char *what) -> int {
+                            const char *what) -> HRESULT {
     CHECK(device->Clear(0, nullptr, D3DCLEAR_TARGET, clear, 1.0f, 0));
     CHECK(device->BeginScene());
     const HRESULT hr =
         device->DrawIndexedPrimitive(D3DPT_TRIANGLEFAN, base_vertex, min_vertex, vertex_count, start_index, 4);
     CHECK(device->EndScene());
     expect(SUCCEEDED(hr), what);
-    if (!SUCCEEDED(hr) || !read_back())
-      return 0;
+    if (FAILED(hr))
+      return hr;
+    CHECK(read_back());
     const D3DCOLOR centre = at(64, 64);
     printf("probe: %s centre %06lx area %u\n", what, (unsigned long)centre, covered());
     expect((centre & 0xFF0000) >= 0xF00000 && (centre & 0x00FF00) <= 0x0F0000 && (centre & 0x0000FF) <= 0x0F0000,
            what);
     expect(covered() >= 9000 && covered() <= 9400, what);
-    return 0;
+    return S_OK;
   };
-  indexed_centre(3, 2, 0, 6, "a fan with StartIndex and BaseVertexIndex is not the fan it indexes");
+  CHECK(indexed_centre(3, 2, 0, 6, "a fan with StartIndex and BaseVertexIndex is not the fan it indexes"));
 
   // a 32-bit index buffer whose fan is past the 16-bit boundary: a reader that takes 16-bit indices from it finds
   // different vertices, and the centre is not red
@@ -221,7 +205,7 @@ main() {
   CHECK(index32->Unlock());
   CHECK(device->SetIndices(index32.Get()));
   CHECK(device->SetStreamSource(0, vertex_buffer.Get(), 0, sizeof(Vertex)));
-  indexed_centre(3, kFar, 0, 6, "a 32-bit fan past index 65535 is not read as 16-bit indices");
+  CHECK(indexed_centre(3, kFar, 0, 6, "a 32-bit fan past index 65535 is not read as 16-bit indices"));
 
   // the same fan as vertices whose indices are past 65535: a 16-bit conversion cannot address them at all
   const UINT kHigh = 70000;
@@ -248,7 +232,8 @@ main() {
   const HRESULT high_hr = device->DrawIndexedPrimitive(D3DPT_TRIANGLEFAN, 0, kHigh, 6, 0, 4);
   CHECK(device->EndScene());
   expect(SUCCEEDED(high_hr), "a fan whose indices are past 65535 was refused");
-  if (SUCCEEDED(high_hr) && read_back()) {
+  if (SUCCEEDED(high_hr)) {
+    CHECK(read_back());
     const D3DCOLOR centre = at(64, 64);
     printf("probe: indices past 65535 centre %06lx area %u\n", (unsigned long)centre, covered());
     expect((centre & 0xFF0000) >= 0xF00000 && (centre & 0x00FF00) <= 0x0F0000 && (centre & 0x0000FF) <= 0x0F0000,
@@ -264,18 +249,16 @@ main() {
   CHECK(device->BeginScene());
   CHECK(device->DrawIndexedPrimitive(D3DPT_TRIANGLEFAN, 3, 0, 6, 2, 4));
   CHECK(device->EndScene());
-  if (read_back()) {
-    printf("probe: culled area %u, centre %06lx\n", covered(), (unsigned long)at(64, 64));
-    expect(at(64, 64) == (clear & 0x00FFFFFF), "a culled fan still drew its centre");
-  }
+  CHECK(read_back());
+  printf("probe: culled area %u, centre %06lx\n", covered(), (unsigned long)at(64, 64));
+  expect(at(64, 64) == (clear & 0x00FFFFFF), "a culled fan still drew its centre");
   CHECK(device->SetRenderState(D3DRS_CULLMODE, D3DCULL_CCW));
   CHECK(device->Clear(0, nullptr, D3DCLEAR_TARGET, clear, 1.0f, 0));
   CHECK(device->BeginScene());
   CHECK(device->DrawIndexedPrimitive(D3DPT_TRIANGLEFAN, 3, 0, 6, 2, 4));
   CHECK(device->EndScene());
-  if (read_back()) {
-    expect((at(64, 64) & 0xFF0000) >= 0xF00000, "the fan's winding is not the front face it draws");
-  }
+  CHECK(read_back());
+  expect((at(64, 64) & 0xFF0000) >= 0xF00000, "the fan's winding is not the front face it draws");
   CHECK(device->SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE));
 
   // the scratch buffer is reused and grown: a large fan after a small one, then the small one again
@@ -302,20 +285,22 @@ main() {
   CHECK(large_indices_buffer->Lock(0, 0, &data, 0));
   memcpy(data, large_indices.data(), large_indices.size() * sizeof(WORD));
   CHECK(large_indices_buffer->Unlock());
-  auto large_frame = [&]() -> int {
+  auto large_frame = [&](const char *what) -> HRESULT {
     CHECK(device->SetStreamSource(0, large_buffer.Get(), 0, sizeof(Vertex)));
     CHECK(device->SetIndices(large_indices_buffer.Get()));
     CHECK(device->Clear(0, nullptr, D3DCLEAR_TARGET, clear, 1.0f, 0));
     CHECK(device->BeginScene());
     CHECK(device->DrawIndexedPrimitive(D3DPT_TRIANGLEFAN, 0, 0, kRing + 1, 0, kRing - 2));
     CHECK(device->EndScene());
-    return read_back() && (at(64, 64) & 0xFF0000) >= 0xF00000 && at(64, 20) != (clear & 0x00FFFFFF) ? 0 : 1;
+    CHECK(read_back());
+    expect((at(64, 64) & 0xFF0000) >= 0xF00000 && at(64, 20) != (clear & 0x00FFFFFF), what);
+    return S_OK;
   };
-  expect(large_frame() == 0, "a large fan did not draw");
+  CHECK(large_frame("a large fan did not draw"));
   CHECK(device->SetStreamSource(0, vertex_buffer.Get(), 0, sizeof(Vertex)));
   CHECK(device->SetIndices(index16.Get()));
-  indexed_centre(3, 2, 0, 6, "a fan after a larger fan did not reuse the scratch buffer");
-  expect(large_frame() == 0, "the large fan did not draw after the scratch buffer was reused");
+  CHECK(indexed_centre(3, 2, 0, 6, "a fan after a larger fan did not reuse the scratch buffer"));
+  CHECK(large_frame("the large fan did not draw after the scratch buffer was reused"));
 
   device.Reset();
   d3d9.Reset();

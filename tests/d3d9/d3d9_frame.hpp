@@ -3,31 +3,24 @@
 // both draw on such a frame and compare the pixels it comes back with, which is the whole of what they share: what each
 // of them draws, the state it draws under and what a pixel should be are its own.
 #pragma once
-#include <windows.h>
+#include "d3d9_check.hpp"
 #include <d3d9.h>
 #include <wrl/client.h>
 #include <cstdio>
 #include <cstring>
 #include <vector>
 
-// also used inside HRESULT helpers. returning 1 there would mean S_FALSE, a successful call.
-#define CHECK(x)                                                                                                       \
-  if (const HRESULT result_ = (x); FAILED(result_)) {                                                                  \
-    printf("failed: %s (line %d, hr %#lx)\n", #x, __LINE__, (unsigned long)result_);                                   \
-    return E_FAIL;                                                                                                     \
-  }
-
 namespace d3d9_test {
 
 // each frame replaces the back buffer after drawing, so read through the caller's live ComPtr.
 inline auto
 pixel_reader(Microsoft::WRL::ComPtr<IDirect3DDevice9> &device, Microsoft::WRL::ComPtr<IDirect3DSurface9> &source,
-             Microsoft::WRL::ComPtr<IDirect3DSurface9> &staging, auto &expect) {
-  return [&](UINT x, UINT y) -> DWORD {
+             Microsoft::WRL::ComPtr<IDirect3DSurface9> &staging, auto &expect, DWORD mask = 0x00FFFFFF) {
+  return [&, mask](UINT x, UINT y) -> DWORD {
     auto checked = [&](HRESULT hr, const char *call) {
       if (FAILED(hr)) {
         printf("failed: %s (hr %#lx)\n", call, (unsigned long)hr);
-        expect(false, "back buffer read failed");
+        expect(false, "pixel read failed");
       }
       return SUCCEEDED(hr);
     };
@@ -36,8 +29,8 @@ pixel_reader(Microsoft::WRL::ComPtr<IDirect3DDevice9> &device, Microsoft::WRL::C
         !checked(staging->LockRect(&locked, nullptr, D3DLOCK_READONLY), "LockRect"))
       return 0;
     const auto *row = static_cast<const BYTE *>(locked.pBits) + (size_t)y * locked.Pitch;
-    const DWORD rgb = reinterpret_cast<const DWORD *>(row)[x] & 0x00FFFFFF;
-    return checked(staging->UnlockRect(), "UnlockRect") ? rgb : 0;
+    const DWORD pixel = reinterpret_cast<const DWORD *>(row)[x] & mask;
+    return checked(staging->UnlockRect(), "UnlockRect") ? pixel : 0;
   };
 }
 

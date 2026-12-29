@@ -12,7 +12,7 @@
 //
 // remove the actual 9On12 device after a live frame. the removal must reach the same D3D11 path as a failed frame.
 // https://learn.microsoft.com/en-us/windows/win32/api/d3d12/nf-d3d12-id3d12device5-removedevice
-#include <windows.h>
+#include "d3d9_check.hpp"
 #include <d3d9.h>
 #include <d3d12.h>
 #include "../../src/d3d9/d3d9_on12.hpp"
@@ -21,12 +21,6 @@
 #include <cstring>
 
 using Microsoft::WRL::ComPtr;
-
-#define CHECK(x)                                                                                                       \
-  if (FAILED(x)) {                                                                                                     \
-    printf("failed: %s (line %d)\n", #x, __LINE__);                                                                    \
-    return 1;                                                                                                          \
-  }
 
 static const DWORD kFVF = D3DFVF_XYZRHW | D3DFVF_DIFFUSE;
 

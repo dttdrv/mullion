@@ -13,7 +13,7 @@
 //   and vertical blank (Microsoft Learn, IDirect3DDevice9::GetSwapChain and GetNumberOfSwapChains).
 // - CheckResourceResidency answers for this device's resources, and refuses a set it cannot answer for (Microsoft
 //   Learn, IDirect3DDevice9Ex::CheckResourceResidency).
-#include <windows.h>
+#include "d3d9_check.hpp"
 #include <d3d9.h>
 #include <wrl/client.h>
 #include <algorithm>
@@ -22,12 +22,6 @@
 #include <vector>
 
 using Microsoft::WRL::ComPtr;
-
-#define CHECK(x)                                                                                                       \
-  if (FAILED(x)) {                                                                                                     \
-    printf("failed: %s (line %d)\n", #x, __LINE__);                                                                    \
-    return 1;                                                                                                          \
-  }
 
 namespace {
 
