@@ -48,40 +48,11 @@ struct sm50_free_error_params {
   sm50_error_t error;
 };
 
-struct sm50_compile_geometry_pipeline_vertex_params {
-  sm50_shader_t vertex;
-  sm50_shader_t geometry;
-  void *vertex_args;
-  const char *func_name;
-  sm50_bitcode_t *bitcode;
-  sm50_error_t *error;
-  int ret;
-};
-
-struct sm50_compile_geometry_pipeline_geometry_params {
-  sm50_shader_t vertex;
-  sm50_shader_t geometry;
-  void *geometry_args;
-  const char *func_name;
-  sm50_bitcode_t *bitcode;
-  sm50_error_t *error;
-  int ret;
-};
-
-struct sm50_compile_tessellation_pipeline_hull_params {
-  sm50_shader_t vertex;
-  sm50_shader_t hull;
-  void *hull_args;
-  const char *func_name;
-  sm50_bitcode_t *bitcode;
-  sm50_error_t *error;
-  int ret;
-};
-
-struct sm50_compile_tessellation_pipeline_domain_params {
-  sm50_shader_t hull;
-  sm50_shader_t domain;
-  void *domain_args;
+// two stages Metal runs as one pipeline: args belong to the one that is compiled
+struct sm50_compile_pair_params {
+  sm50_shader_t first;
+  sm50_shader_t second;
+  void *args;
   const char *func_name;
   sm50_bitcode_t *bitcode;
   sm50_error_t *error;
@@ -138,53 +109,17 @@ struct sm50_get_error_message_params32 {
 
 COMPATIBLE_STRUCT32(sm50_get_error_message_params, 24)
 
-struct sm50_compile_geometry_pipeline_vertex_params32 {
-  sm50_shader_t vertex;
-  sm50_shader_t geometry;
-  uint32_t vertex_args;
+struct sm50_compile_pair_params32 {
+  sm50_shader_t first;
+  sm50_shader_t second;
+  uint32_t args;
   uint32_t func_name;
   uint32_t bitcode;
   uint32_t error;
   int ret;
 };
 
-COMPATIBLE_STRUCT32(sm50_compile_geometry_pipeline_vertex_params, 40)
-
-struct sm50_compile_geometry_pipeline_geometry_params32 {
-  sm50_shader_t vertex;
-  sm50_shader_t geometry;
-  uint32_t geometry_args;
-  uint32_t func_name;
-  uint32_t bitcode;
-  uint32_t error;
-  int ret;
-};
-
-COMPATIBLE_STRUCT32(sm50_compile_geometry_pipeline_geometry_params, 40)
-
-struct sm50_compile_tessellation_pipeline_hull_params32 {
-  sm50_shader_t vertex;
-  sm50_shader_t hull;
-  uint32_t hull_args;
-  uint32_t func_name;
-  uint32_t bitcode;
-  uint32_t error;
-  int ret;
-};
-
-COMPATIBLE_STRUCT32(sm50_compile_tessellation_pipeline_hull_params, 40)
-
-struct sm50_compile_tessellation_pipeline_domain_params32 {
-  sm50_shader_t hull;
-  sm50_shader_t domain;
-  uint32_t domain_args;
-  uint32_t func_name;
-  uint32_t bitcode;
-  uint32_t error;
-  int ret;
-};
-
-COMPATIBLE_STRUCT32(sm50_compile_tessellation_pipeline_domain_params, 40)
+COMPATIBLE_STRUCT32(sm50_compile_pair_params, 40)
 
 struct sm50_get_ray_shader_params {
   sm50_shader_t shader;

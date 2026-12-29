@@ -373,18 +373,6 @@ public:
   }
 
 protected:
-  // the waits for the first count fences, linked to go to Metal in one call
-  template <typename Op, size_t N>
-  static std::array<Op, N>
-  fenceWaits(decltype(Op::type) type, const std::array<Fence, N> &fences, unsigned count) {
-    std::array<Op, N> ops{};
-    for (unsigned i = 0; i < count; i++) {
-      ops[i].type = type;
-      ops[i].fence = fences[i].handle;
-      ops[i].next.set(i + 1 < count ? &ops[i + 1] : nullptr);
-    }
-    return ops;
-  }
 };
 
 class VisibleFunctionTable : public Object {
@@ -471,31 +459,56 @@ public:
 using RenderCommandEncoder = RenderCommandEncoderBase<false>;
 using Metal4RenderCommandEncoder = RenderCommandEncoderBase<true>;
 
-class BlitCommandEncoder : public CommandEncoder {
+// an encoder whose commands run as one stage: `Commands` names its command types and its way to Metal
+template <typename Commands> class StageCommandEncoder : public CommandEncoder {
+  using FenceOp = Commands::FenceOp;
+
 public:
   void
-  encodeCommands(const wmtcmd_blit_nop *cmd_head) {
-    MTLBlitCommandEncoder_encodeCommands(handle, (const wmtcmd_base *)cmd_head);
+  encodeCommands(const Commands::Nop *cmd_head) {
+    Commands::encode(handle, reinterpret_cast<const wmtcmd_base *>(cmd_head));
   }
 
   void
   waitForFence(Fence fence) {
-    struct wmtcmd_blit_fence_op cmd;
-    cmd.type = WMTBlitCommandWaitForFence;
-    cmd.next.set(nullptr);
-    cmd.fence = fence.handle;
-    MTLBlitCommandEncoder_encodeCommands(handle, (const wmtcmd_base *)&cmd);
+    waitForFences(std::array{fence}, 1);
+  }
+
+  // the waits for the first count fences go to Metal in one call
+  template <size_t N>
+  void
+  waitForFences(const std::array<Fence, N> &fences, unsigned count) {
+    std::array<FenceOp, N> ops{};
+    for (unsigned i = 0; i < count; i++) {
+      ops[i].type = Commands::wait;
+      ops[i].fence = fences[i].handle;
+      ops[i].next.set(i + 1 < count ? &ops[i + 1] : nullptr);
+    }
+    if (count)
+      Commands::encode(handle, reinterpret_cast<const wmtcmd_base *>(ops.data()));
   }
 
   void
   updateFence(Fence fence) {
-    struct wmtcmd_blit_fence_op cmd;
-    cmd.type = WMTBlitCommandUpdateFence;
-    cmd.next.set(nullptr);
-    cmd.fence = fence.handle;
-    MTLBlitCommandEncoder_encodeCommands(handle, (const wmtcmd_base *)&cmd);
+    FenceOp op{};
+    op.type = Commands::update;
+    op.fence = fence.handle;
+    Commands::encode(handle, reinterpret_cast<const wmtcmd_base *>(&op));
   }
+};
 
+struct BlitCommands {
+  using Nop = wmtcmd_blit_nop;
+  using FenceOp = wmtcmd_blit_fence_op;
+  static constexpr auto wait = WMTBlitCommandWaitForFence, update = WMTBlitCommandUpdateFence;
+  static void
+  encode(obj_handle_t encoder, const wmtcmd_base *commands) {
+    MTLBlitCommandEncoder_encodeCommands(encoder, commands);
+  }
+};
+
+class BlitCommandEncoder : public StageCommandEncoder<BlitCommands> {
+public:
   void
   resolveCounters(CounterSampleBuffer sample_buffer, uint32_t start, uint32_t len, Buffer dst, uint64_t dst_offset) {
     struct wmtcmd_blit_resolvecounters cmd;
@@ -523,73 +536,27 @@ public:
   }
 };
 
-class AccelerationStructureCommandEncoder : public CommandEncoder {
-public:
-  void
-  encodeCommands(const wmtcmd_accelerationstructure_nop *cmd_head) {
-    MTLAccelerationStructureCommandEncoder_encodeCommands(handle, (const wmtcmd_base *)cmd_head);
-  }
-
-  void
-  waitForFence(Fence fence) {
-    struct wmtcmd_accelerationstructure_fence_op cmd;
-    cmd.type = WMTAccelerationStructureCommandWaitForFence;
-    cmd.next.set(nullptr);
-    cmd.fence = fence.handle;
-    MTLAccelerationStructureCommandEncoder_encodeCommands(handle, (const wmtcmd_base *)&cmd);
-  }
-
-  template <size_t N>
-  void
-  waitForFences(const std::array<Fence, N> &fences, unsigned count) {
-    auto ops = fenceWaits<wmtcmd_accelerationstructure_fence_op>(WMTAccelerationStructureCommandWaitForFence, fences, count);
-    if (count)
-      encodeCommands(reinterpret_cast<const wmtcmd_accelerationstructure_nop *>(ops.data()));
-  }
-
-  void
-  updateFence(Fence fence) {
-    struct wmtcmd_accelerationstructure_fence_op cmd;
-    cmd.type = WMTAccelerationStructureCommandUpdateFence;
-    cmd.next.set(nullptr);
-    cmd.fence = fence.handle;
-    MTLAccelerationStructureCommandEncoder_encodeCommands(handle, (const wmtcmd_base *)&cmd);
+struct AccelerationStructureCommands {
+  using Nop = wmtcmd_accelerationstructure_nop;
+  using FenceOp = wmtcmd_accelerationstructure_fence_op;
+  static constexpr auto wait = WMTAccelerationStructureCommandWaitForFence, update = WMTAccelerationStructureCommandUpdateFence;
+  static void
+  encode(obj_handle_t encoder, const wmtcmd_base *commands) {
+    MTLAccelerationStructureCommandEncoder_encodeCommands(encoder, commands);
   }
 };
+using AccelerationStructureCommandEncoder = StageCommandEncoder<AccelerationStructureCommands>;
 
-class ComputeCommandEncoder : public CommandEncoder {
-public:
-  void
-  encodeCommands(const wmtcmd_compute_nop *cmd_head) {
-    MTLComputeCommandEncoder_encodeCommands(handle, (const wmtcmd_base *)cmd_head);
-  }
-
-  void
-  waitForFence(Fence fence) {
-    struct wmtcmd_compute_fence_op cmd;
-    cmd.type = WMTComputeCommandWaitForFence;
-    cmd.next.set(nullptr);
-    cmd.fence = fence.handle;
-    MTLComputeCommandEncoder_encodeCommands(handle, (const wmtcmd_base *)&cmd);
-  }
-
-  template <size_t N>
-  void
-  waitForFences(const std::array<Fence, N> &fences, unsigned count) {
-    auto ops = fenceWaits<wmtcmd_compute_fence_op>(WMTComputeCommandWaitForFence, fences, count);
-    if (count)
-      encodeCommands(reinterpret_cast<const wmtcmd_compute_nop *>(ops.data()));
-  }
-
-  void
-  updateFence(Fence fence) {
-    struct wmtcmd_compute_fence_op cmd;
-    cmd.type = WMTComputeCommandUpdateFence;
-    cmd.next.set(nullptr);
-    cmd.fence = fence.handle;
-    MTLComputeCommandEncoder_encodeCommands(handle, (const wmtcmd_base *)&cmd);
+struct ComputeCommands {
+  using Nop = wmtcmd_compute_nop;
+  using FenceOp = wmtcmd_compute_fence_op;
+  static constexpr auto wait = WMTComputeCommandWaitForFence, update = WMTComputeCommandUpdateFence;
+  static void
+  encode(obj_handle_t encoder, const wmtcmd_base *commands) {
+    MTLComputeCommandEncoder_encodeCommands(encoder, commands);
   }
 };
+using ComputeCommandEncoder = StageCommandEncoder<ComputeCommands>;
 
 // what a presenter's frames did on screen
 class PresentStatistics : public Object {
@@ -700,7 +667,39 @@ public:
   }
 };
 
-class CommandBuffer : public Object {
+// what MetalFX encodes into a command buffer of either kind
+template <bool metal4> class ScalingCommandBuffer : public Object {
+public:
+  void
+  encodeSpatialScale(
+      FXSpatialScaler scaler, Texture color, Texture output, Fence fence, uint32_t content_width = 0,
+      uint32_t content_height = 0
+  ) {
+    MTLCommandBuffer_encodeSpatialScale(handle, scaler, color, output, fence, content_width, content_height, metal4);
+  }
+
+  void
+  encodeTemporalScale(
+      FXTemporalScaler scaler, Texture color, Texture output, Texture depth, Texture motion, Texture exposure,
+      Texture reactive, Fence fence, const WMTFXTemporalScalerProps &props
+  ) {
+    MTLCommandBuffer_encodeTemporalScale(
+        handle, scaler, color, output, depth, motion, exposure, reactive, fence, &props, metal4
+    );
+  }
+
+  void
+  encodeDenoisedScale(FXDenoisedScaler scaler, const WMTFXDenoisedScaleArgs &args) {
+    MTLCommandBuffer_encodeDenoisedScale(handle, scaler, &args, metal4);
+  }
+
+  void
+  encodeFrameInterpolation(FXFrameInterpolator interpolator, const WMTFXFrameInterpolateArgs &args) {
+    MTLCommandBuffer_encodeFrameInterpolation(handle, interpolator, &args, metal4);
+  }
+};
+
+class CommandBuffer : public ScalingCommandBuffer<false> {
 public:
   void
   commit() {
@@ -818,42 +817,20 @@ public:
   presentDrawableAfterMinimumDuration(MetalDrawable drawable, double after) {
     MTLCommandBuffer_presentDrawableAfterMinimumDuration(handle, drawable, after);
   }
+};
 
-  void
-  encodeSpatialScale(
-      FXSpatialScaler scaler, Texture color, Texture output, Fence fence, uint32_t content_width = 0,
-      uint32_t content_height = 0
-  ) {
-    MTLCommandBuffer_encodeSpatialScale(handle, scaler, color, output, fence, content_width, content_height);
-  }
-
-  void
-  encodeDenoisedScale(FXDenoisedScaler scaler, const WMTFXDenoisedScaleArgs &args) {
-    MTLCommandBuffer_encodeDenoisedScale(handle, scaler, &args, false);
-  }
-
-  void
-  encodeFrameInterpolation(FXFrameInterpolator interpolator, const WMTFXFrameInterpolateArgs &args) {
-    MTLCommandBuffer_encodeFrameInterpolation(handle, interpolator, &args, false);
-  }
-
-  void
-  encodeTemporalScale(
-      FXTemporalScaler scaler, Texture color, Texture output, Texture depth, Texture motion, Texture exposure,
-      Texture reactive, Fence fence, const WMTFXTemporalScalerProps &props
-  ) {
-    MTLCommandBuffer_encodeTemporalScale(
-        handle, scaler, color, output, depth, motion, exposure, reactive, fence, &props
-    );
+struct Metal4ComputeCommands : ComputeCommands {
+  static void
+  encode(obj_handle_t encoder, const wmtcmd_base *commands) {
+    MTL4CommandEncoder_encodeCommands(encoder, WMTMetal4Compute, commands);
   }
 };
 
-class Metal4ComputeCommandEncoder : public CommandEncoder {
+// a fence waits before every stage of the work encoded after it, and is updated after every stage of the work before
+// it. the encoder is then no ordering point: its end leaves the buffer's fence as it was
+class Metal4ComputeCommandEncoder : public StageCommandEncoder<Metal4ComputeCommands> {
 public:
-  void
-  encodeCommands(const wmtcmd_compute_nop *head) {
-    MTL4CommandEncoder_encodeCommands(handle, WMTMetal4Compute, reinterpret_cast<const wmtcmd_base *>(head));
-  }
+  using StageCommandEncoder::encodeCommands;
   void
   encodeCommands(const wmtcmd_blit_nop *head) {
     MTL4CommandEncoder_encodeCommands(handle, WMTMetal4Blit, reinterpret_cast<const wmtcmd_base *>(head));
@@ -872,27 +849,6 @@ public:
   endSegment() {
     MTL4CommandEncoder_endEncoding(handle, true);
   }
-  // before every stage of the work encoded after it
-  void
-  waitForFence(Fence fence) {
-    wmtcmd_compute_fence_op cmd{.type = WMTComputeCommandWaitForFence, .reserved = {}, .next = {}, .fence = fence.handle};
-    encodeCommands(reinterpret_cast<const wmtcmd_compute_nop *>(&cmd));
-  }
-  // after every stage of the work encoded before it. the encoder is then no ordering point: its end leaves the
-  // buffer's fence as it was
-  void
-  updateFence(Fence fence) {
-    wmtcmd_compute_fence_op cmd{.type = WMTComputeCommandUpdateFence, .reserved = {}, .next = {}, .fence = fence.handle};
-    encodeCommands(reinterpret_cast<const wmtcmd_compute_nop *>(&cmd));
-  }
-
-  template <size_t N>
-  void
-  waitForFences(const std::array<Fence, N> &fences, unsigned count) {
-    auto ops = fenceWaits<wmtcmd_compute_fence_op>(WMTComputeCommandWaitForFence, fences, count);
-    if (count)
-      encodeCommands(reinterpret_cast<const wmtcmd_compute_nop *>(ops.data()));
-  }
   void
   copyFromBuffer(
       Buffer source, uint64_t source_offset, Buffer destination, uint64_t destination_offset, uint64_t size
@@ -908,7 +864,7 @@ public:
   }
 };
 
-class Metal4CommandBuffer : public Object {
+class Metal4CommandBuffer : public ScalingCommandBuffer<true> {
 public:
   void
   pushDebugGroup(String name) {
@@ -997,30 +953,6 @@ public:
   void
   presentDrawableAfterMinimumDuration(MetalDrawable drawable, double after) {
     MTL4CommandBuffer_present(handle, drawable, after);
-  }
-  void
-  encodeSpatialScale(
-      FXSpatialScaler scaler, Texture color, Texture output, Fence fence, uint32_t content_width = 0,
-      uint32_t content_height = 0
-  ) {
-    MTL4CommandBuffer_encodeSpatialScale(handle, scaler, color, output, fence, content_width, content_height);
-  }
-  void
-  encodeTemporalScale(
-      FXTemporalScaler scaler, Texture color, Texture output, Texture depth, Texture motion, Texture exposure,
-      Texture reactive, Fence fence, const WMTFXTemporalScalerProps &props
-  ) {
-    MTL4CommandBuffer_encodeTemporalScale(
-        handle, scaler, color, output, depth, motion, exposure, reactive, fence, &props
-    );
-  }
-  void
-  encodeDenoisedScale(FXDenoisedScaler scaler, const WMTFXDenoisedScaleArgs &args) {
-    MTLCommandBuffer_encodeDenoisedScale(handle, scaler, &args, true);
-  }
-  void
-  encodeFrameInterpolation(FXFrameInterpolator interpolator, const WMTFXFrameInterpolateArgs &args) {
-    MTLCommandBuffer_encodeFrameInterpolation(handle, interpolator, &args, true);
   }
 };
 
@@ -1393,25 +1325,15 @@ public:
     return MTLDevice_hasUnifiedMemory(handle);
   }
 
+  // metal4: one that Metal 4 command buffers encode; empty where the device has none
   Reference<FXTemporalScaler>
-  newTemporalScaler(const WMTFXTemporalScalerInfo &info) {
-    return Reference<FXTemporalScaler>(MTLDevice_newTemporalScaler(handle, &info));
+  newTemporalScaler(const WMTFXTemporalScalerInfo &info, bool metal4) {
+    return Reference<FXTemporalScaler>(MTLDevice_newTemporalScaler(handle, &info, metal4));
   }
 
   Reference<FXSpatialScaler>
-  newSpatialScaler(const WMTFXSpatialScalerInfo &info) {
-    return Reference<FXSpatialScaler>(MTLDevice_newSpatialScaler(handle, &info));
-  }
-
-  // a scaler Metal 4 command buffers encode (MTL4FXSpatialScaler); empty where the device has none
-  Reference<FXSpatialScaler>
-  newSpatialScaler4(const WMTFXSpatialScalerInfo &info) {
-    return Reference<FXSpatialScaler>(MTLDevice_newSpatialScaler4(handle, &info));
-  }
-
-  Reference<FXTemporalScaler>
-  newTemporalScaler4(const WMTFXTemporalScalerInfo &info) {
-    return Reference<FXTemporalScaler>(MTLDevice_newTemporalScaler4(handle, &info));
+  newSpatialScaler(const WMTFXSpatialScalerInfo &info, bool metal4) {
+    return Reference<FXSpatialScaler>(MTLDevice_newSpatialScaler(handle, &info, metal4));
   }
 
   // empty where the device has none (before macOS 26, or without MetalFX denoising)
@@ -1620,8 +1542,10 @@ InitializeRenderPassInfo(WMTRenderPassInfo &info) {
   info.depth.clear_depth = 1.0f;
 };
 
+// what a pipeline has whatever its stages before the rasterizer are
+template <typename PipelineInfo>
 inline void
-InitializeRenderPipelineInfo(WMTRenderPipelineInfo &info) {
+InitializeRasterInfo(PipelineInfo &info) {
   for (unsigned i = 0; i < 8; i++) {
     info.colors[i].pixel_format = WMTPixelFormatInvalid;
     info.colors[i].write_mask = WMTColorWriteMaskAll;
@@ -1640,7 +1564,11 @@ InitializeRenderPipelineInfo(WMTRenderPipelineInfo &info) {
   info.stencil_pixel_format = WMTPixelFormatInvalid;
   info.logic_operation_enabled = false;
   info.logic_operation = WMTLogicOperationClear;
+}
 
+inline void
+InitializeRenderPipelineInfo(WMTRenderPipelineInfo &info) {
+  InitializeRasterInfo(info);
   info.input_primitive_topology = WMTPrimitiveTopologyClassUnspecified;
   info.max_tessellation_factor = 16.0f;
   info.tessellation_factor_step = WMTTessellationFactorStepFunctionConstant;
@@ -1673,25 +1601,7 @@ InitializeComputePipelineInfo(WMTComputePipelineInfo &info) {
 
 inline void
 InitializeMeshRenderPipelineInfo(WMTMeshRenderPipelineInfo &info) {
-  for (unsigned i = 0; i < 8; i++) {
-    info.colors[i].pixel_format = WMTPixelFormatInvalid;
-    info.colors[i].write_mask = WMTColorWriteMaskAll;
-    info.colors[i].blending_enabled = false;
-    info.colors[i].alpha_blend_operation = WMTBlendOperationAdd;
-    info.colors[i].rgb_blend_operation = WMTBlendOperationAdd;
-    info.colors[i].dst_alpha_blend_factor = WMTBlendFactorZero;
-    info.colors[i].dst_rgb_blend_factor = WMTBlendFactorZero;
-    info.colors[i].src_alpha_blend_factor = WMTBlendFactorOne;
-    info.colors[i].src_rgb_blend_factor = WMTBlendFactorOne;
-  }
-  info.alpha_to_coverage_enabled = false;
-  info.rasterization_enabled = true;
-  info.raster_sample_count = 1;
-  info.depth_pixel_format = WMTPixelFormatInvalid;
-  info.stencil_pixel_format = WMTPixelFormatInvalid;
-  info.logic_operation_enabled = false;
-  info.logic_operation = WMTLogicOperationClear;
-
+  InitializeRasterInfo(info);
   info.object_function = NULL_OBJECT_HANDLE;
   info.mesh_function = NULL_OBJECT_HANDLE;
   info.fragment_function = NULL_OBJECT_HANDLE;

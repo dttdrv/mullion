@@ -1,12 +1,14 @@
 # return the MTLDevice_newLibrary error without ownership
+diff --git a/src/winemetal/unix/winemetal_unix.c b/src/winemetal/unix/winemetal_unix.c
+index 587ba59..70de22b 100644
 --- a/src/winemetal/unix/winemetal_unix.c
 +++ b/src/winemetal/unix/winemetal_unix.c
-@@ -352,7 +352,7 @@
-   id<MTLDevice> device = (id<MTLDevice>)params->device;
-   NSError *err = NULL;
-   params->ret_library = (obj_handle_t)[device newLibraryWithData:(dispatch_data_t)params->data error:&err];
--  params->ret_error = (obj_handle_t)[err retain];
-+  params->ret_error = (obj_handle_t)err;
-   return STATUS_SUCCESS;
+@@ -462,7 +462,7 @@ unix_MTLDevice_newLibrary(obj_handle_t device_handle, obj_handle_t data, obj_han
+     NSError *err = NULL;
+     obj_handle_t ret = (obj_handle_t)[device newLibraryWithData:(dispatch_data_t)data error:&err];
+     if (err_out)
+-      *err_out = (obj_handle_t)[err retain];
++      *err_out = (obj_handle_t)err;
+     return ret;
+   }
  }
- 

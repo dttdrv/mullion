@@ -89,16 +89,4 @@ bool getDisplayMode(HMONITOR hMonitor, uint32_t modeNumber, WsiMode *pMode);
  */
 bool getCurrentDisplayMode(HMONITOR hMonitor, WsiMode *pMode);
 
-/**
- * \brief Get the current display mode
- *
- * This is the display mode of the user's
- * default desktop.
- *
- * \param [in] hMonitor The monitor
- * \param [out] pMode The resultant mode
- * \returns \c true on success, \c false on failure
- */
-bool getDesktopDisplayMode(HMONITOR hMonitor, WsiMode *pMode);
-
 } // namespace mullion::wsi

@@ -87,24 +87,25 @@ SM50FreeError(sm50_error_t pError) {
   WINE_UNIX_CALL(WMTUnix_SM50FreeError, &params);
 }
 
+static int
+compile_pair(
+    unsigned int call, sm50_shader_t first, sm50_shader_t second, struct SM50_SHADER_COMPILATION_ARGUMENT_DATA *args,
+    const char *name, sm50_bitcode_t *bitcode, sm50_error_t *error
+) {
+  struct sm50_compile_pair_params params = {first, second, args, name, bitcode, error, 0};
+  return WINE_UNIX_CALL(call, &params) ? -1 : params.ret;
+}
+
 AIRCONV_API int
 SM50CompileTessellationPipelineHull(
     sm50_shader_t pVertexShader, sm50_shader_t pHullShader,
     struct SM50_SHADER_COMPILATION_ARGUMENT_DATA *pHullShaderArgs, const char *FunctionName, sm50_bitcode_t *ppBitcode,
     sm50_error_t *ppError
 ) {
-  struct sm50_compile_tessellation_pipeline_hull_params params;
-  params.vertex = pVertexShader;
-  params.hull = pHullShader;
-  params.hull_args = pHullShaderArgs;
-  params.func_name = FunctionName;
-  params.bitcode = ppBitcode;
-  params.error = ppError;
-  NTSTATUS status;
-  status = WINE_UNIX_CALL(WMTUnix_SM50CompileTessellationPipelineHull, &params);
-  if (status)
-    return -1;
-  return params.ret;
+  return compile_pair(
+      WMTUnix_SM50CompileTessellationPipelineHull, pVertexShader, pHullShader, pHullShaderArgs, FunctionName,
+      ppBitcode, ppError
+  );
 }
 
 AIRCONV_API int
@@ -113,18 +114,10 @@ SM50CompileTessellationPipelineDomain(
     struct SM50_SHADER_COMPILATION_ARGUMENT_DATA *pDomainShaderArgs, const char *FunctionName,
     sm50_bitcode_t *ppBitcode, sm50_error_t *ppError
 ) {
-  struct sm50_compile_tessellation_pipeline_domain_params params;
-  params.domain = pDomainShader;
-  params.hull = pHullShader;
-  params.domain_args = pDomainShaderArgs;
-  params.func_name = FunctionName;
-  params.bitcode = ppBitcode;
-  params.error = ppError;
-  NTSTATUS status;
-  status = WINE_UNIX_CALL(WMTUnix_SM50CompileTessellationPipelineDomain, &params);
-  if (status)
-    return -1;
-  return params.ret;
+  return compile_pair(
+      WMTUnix_SM50CompileTessellationPipelineDomain, pHullShader, pDomainShader, pDomainShaderArgs, FunctionName,
+      ppBitcode, ppError
+  );
 }
 
 AIRCONV_API int
@@ -133,18 +126,10 @@ SM50CompileGeometryPipelineVertex(
     struct SM50_SHADER_COMPILATION_ARGUMENT_DATA *pVertexShaderArgs, const char *FunctionName,
     sm50_bitcode_t *ppBitcode, sm50_error_t *ppError
 ) {
-  struct sm50_compile_geometry_pipeline_vertex_params params;
-  params.vertex = pVertexShader;
-  params.geometry = pGeometryShader;
-  params.vertex_args = pVertexShaderArgs;
-  params.func_name = FunctionName;
-  params.bitcode = ppBitcode;
-  params.error = ppError;
-  NTSTATUS status;
-  status = WINE_UNIX_CALL(WMTUnix_SM50CompileGeometryPipelineVertex, &params);
-  if (status)
-    return -1;
-  return params.ret;
+  return compile_pair(
+      WMTUnix_SM50CompileGeometryPipelineVertex, pVertexShader, pGeometryShader, pVertexShaderArgs, FunctionName,
+      ppBitcode, ppError
+  );
 }
 
 AIRCONV_API int
@@ -153,18 +138,10 @@ SM50CompileGeometryPipelineGeometry(
     struct SM50_SHADER_COMPILATION_ARGUMENT_DATA *pGeometryShaderArgs, const char *FunctionName,
     sm50_bitcode_t *ppBitcode, sm50_error_t *ppError
 ) {
-  struct sm50_compile_geometry_pipeline_geometry_params params;
-  params.vertex = pVertexShader;
-  params.geometry = pGeometryShader;
-  params.geometry_args = pGeometryShaderArgs;
-  params.func_name = FunctionName;
-  params.bitcode = ppBitcode;
-  params.error = ppError;
-  NTSTATUS status;
-  status = WINE_UNIX_CALL(WMTUnix_SM50CompileGeometryPipelineGeometry, &params);
-  if (status)
-    return -1;
-  return params.ret;
+  return compile_pair(
+      WMTUnix_SM50CompileGeometryPipelineGeometry, pVertexShader, pGeometryShader, pGeometryShaderArgs, FunctionName,
+      ppBitcode, ppError
+  );
 }
 
 AIRCONV_API void SM50GetArgumentsInfo(

@@ -6,7 +6,7 @@
 #include <sys/time.h>
 #include "sqlite3.h"
 #define WINEMETAL_API
-#include "../winemetal_thunks.h"
+#include "../winemetal.h"
 
 @interface CacheReader : NSObject
 - (instancetype)initWithPath:(NSString *)path version:(uint64_t)version;
@@ -641,52 +641,47 @@ new_store_key(const void *bytes, uint64_t length) {
 
 @end
 
-int
-_CacheReader_alloc_init(void *obj) {
-  struct unixcall_cache_alloc_init *params = obj;
-  NSString *path = [[NSString alloc] initWithCString:params->path.ptr encoding:NSUTF8StringEncoding];
-  params->ret_cache = (obj_handle_t)[[CacheReader alloc] initWithPath:path version:params->version];
-  [path release];
-  return 0;
+obj_handle_t
+unix_CacheReader_alloc_init(const char *path, uint64_t version) {
+  NSString *path_str = [[NSString alloc] initWithCString:path encoding:NSUTF8StringEncoding];
+  obj_handle_t ret = (obj_handle_t)[[CacheReader alloc] initWithPath:path_str version:version];
+  [path_str release];
+  return ret;
 }
 
-int
-_CacheReader_get(void *obj) {
-  struct unixcall_cache_get *params = obj;
-  NSData *key = new_store_key(params->key.ptr, params->key_length);
-  CacheReader *reader = (CacheReader *)params->cache;
-  params->ret_data = (obj_handle_t)[reader get:key];
+obj_handle_t
+unix_CacheReader_get(obj_handle_t reader_handle, const void *key_bytes, uint64_t length) {
+  NSData *key = new_store_key(key_bytes, length);
+  CacheReader *reader = (CacheReader *)reader_handle;
+  obj_handle_t ret = (obj_handle_t)[reader get:key];
   [key release];
-  return 0;
+  return ret;
 }
 
-int
-_CacheWriter_alloc_init(void *obj) {
-  struct unixcall_cache_alloc_init *params = obj;
-  NSString *path = [[NSString alloc] initWithCString:params->path.ptr encoding:NSUTF8StringEncoding];
-  params->ret_cache = (obj_handle_t)[[CacheWriter alloc] initWithPath:path version:params->version];
-  [path release];
-  return 0;
-}
-
-int
-_CacheWriter_set(void *obj) {
-  struct unixcall_cache_set *params = obj;
-  NSData *key = new_store_key(params->key.ptr, params->key_length);
-  CacheWriter *writer = (CacheWriter *)params->cache;
-  [writer set:key value:(dispatch_data_t)params->value_data];
-  [key release];
-  return 0;
+obj_handle_t
+unix_CacheWriter_alloc_init(const char *path, uint64_t version) {
+  NSString *path_str = [[NSString alloc] initWithCString:path encoding:NSUTF8StringEncoding];
+  obj_handle_t ret = (obj_handle_t)[[CacheWriter alloc] initWithPath:path_str version:version];
+  [path_str release];
+  return ret;
 }
 
 void
-cache_index_archive(const struct unixcall_generic_index_archive *params) {
-  uint64_t stride = params->stride, file = params->file;
-  if (!params->writer || !params->keys.ptr || !stride || !params->count || params->count > SIZE_MAX / stride ||
-      atomic_load(&detached))
+unix_CacheWriter_set(obj_handle_t writer_handle, const void *key_bytes, uint64_t key_length, obj_handle_t value) {
+  NSData *key = new_store_key(key_bytes, key_length);
+  CacheWriter *writer = (CacheWriter *)writer_handle;
+  [writer set:key value:(dispatch_data_t)value];
+  [key release];
+}
+
+void
+unix_CacheWriter_indexArchive(
+    obj_handle_t writer_handle, const void *keys_bytes, uint64_t stride, uint64_t count, uint64_t file
+) {
+  if (!stride || !count || count > SIZE_MAX / stride || atomic_load(&detached))
     return;
-  CacheWriter *writer = (CacheWriter *)params->writer;
-  NSData *keys = [[NSData alloc] initWithBytes:params->keys.ptr length:params->count * stride];
+  CacheWriter *writer = (CacheWriter *)writer_handle;
+  NSData *keys = [[NSData alloc] initWithBytes:keys_bytes length:count * stride];
   // an archive can update a key from the preceding batch. keep later writes after it.
   os_unfair_lock_lock(&enqueue_lock);
   tail_writer = nil;
@@ -700,19 +695,16 @@ cache_index_archive(const struct unixcall_generic_index_archive *params) {
   [keys release];
 }
 
-int
-_WMTRemoveOtherVersions(void *obj) {
-  struct unixcall_remove_other_versions *params = obj;
+obj_handle_t
+unix_WMTRemoveOtherVersions(const char *stem_str, const char *kept_str) {
   // the calling thread may have no pool of its own
   @autoreleasepool {
-    NSString *stem = resolve_cache_dir([NSString stringWithUTF8String:params->stem.ptr], true);
+    NSString *stem = resolve_cache_dir([NSString stringWithUTF8String:stem_str], true);
     NSMutableData *archives = [NSMutableData data];
     if (stem)
-      remove_other_versions(stem, [NSString stringWithUTF8String:params->kept.ptr], archives);
-    params->ret_archives =
-        (obj_handle_t)dispatch_data_create(archives.bytes, archives.length, nil, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
+      remove_other_versions(stem, [NSString stringWithUTF8String:kept_str], archives);
+    return (obj_handle_t)dispatch_data_create(archives.bytes, archives.length, nil, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
   }
-  return 0;
 }
 
 #ifndef MULLION_NO_PRIVATE_API
@@ -845,28 +837,25 @@ limit_cache_folders(NSString *cache) {
   });
 }
 
-int
-_WMTSetMetalShaderCachePath(void *obj) {
-  struct unixcall_setmetalcachepath *params = obj;
-  NSString *path = [[NSString alloc] initWithCString:params->path.ptr encoding:NSUTF8StringEncoding];
+bool
+unix_WMTSetMetalShaderCachePath(const char *path_str) {
+  NSString *path = [[NSString alloc] initWithCString:path_str encoding:NSUTF8StringEncoding];
   NSString *resolved_path = resolve_cache_dir(path, false);
   MTLSetShaderCachePath(resolved_path);
-  params->ret_success = [MTLGetShaderCachePath() isEqualToString:resolved_path];
-  if (params->ret_success) {
+  bool success = [MTLGetShaderCachePath() isEqualToString:resolved_path];
+  if (success) {
     remove_archive_folders(resolved_path);
     limit_cache_folders(resolved_path);
   }
   [path release];
-  return 0;
-};
+  return success;
+}
 
 #else
 
-int
-WMTSetMetalShaderCachePath(void *obj) {
-  struct unixcall_setmetalcachepath *params = obj;
-  params->ret_success = 0;
-  return 0;
+bool
+unix_WMTSetMetalShaderCachePath(const char *path_str) {
+  return false;
 }
 
 #endif
