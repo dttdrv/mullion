@@ -44,6 +44,7 @@
 #include <map>
 #include <iomanip>
 #include <limits>
+#include <list>
 #include "d3d10_1.h"
 #include "d3d11_4.h"
 
@@ -429,16 +430,23 @@ class MTLD3D12DeviceImpl : public MTLD3D12Object<ComObject<MTLD3D12Device, ID3DD
   // the archive: it drops what it holds past 1 GB, some 8,000 of that game's 52,000 pipelines
   static constexpr uint32_t kPipelinesPerArchive = 32;
   static constexpr size_t kOpenShards = 16, kOpenShardsShort = 4;
+  static constexpr uint64_t kOpenShardBytes = 64ull << 20;
   // the pipelines waiting to be added at most. Metal adds them one at a time while a game's precompile makes them on
   // every compile thread (Phantom Blade Zero: 42,700 made and 8,900 added in seven minutes), and each is held with its
   // functions until its turn. one past this is not kept: a later launch makes it again, and keeps it then
   static constexpr uint32_t kMaxArchiveAdds = 1024;
   // the files open for lookups, the last used last (ArchiveShards)
+  struct OpenShard {
+    std::shared_ptr<ArchiveShard> shard;
+    uint64_t bytes;
+  };
   mullion::mutex open_shards_lock_;
-  std::vector<std::shared_ptr<ArchiveShard>> open_shards_;
+  std::list<OpenShard> open_shards_;
+  uint64_t open_bytes_ = 0, open_limit_ = 0;
+  std::atomic<bool> can_trim_archives_{false};
   // the archive's files found when it was opened and those written since, without those Metal could not read. the store
   // can name others: deleted ones, and ones another process has written since. under open_shards_lock_
-  std::unordered_set<uint64_t> archive_files_;
+  std::unordered_map<uint64_t, uint64_t> archive_files_;
   std::string archive_path_;
   mullion::mutex archive_mutex_;
   mullion::condition_variable archive_changed_;
@@ -450,6 +458,9 @@ class MTLD3D12DeviceImpl : public MTLD3D12Object<ComObject<MTLD3D12Device, ID3DD
   // made, ahead of the first pipeline, which would wait for them otherwise. a device released at once waits for it
   // (~MTLD3D12DeviceImpl)
   std::shared_ptr<DeferredPipeline> archive_opener_;
+  // the pipelines created before archive_opener_ knows the archive's files, for it to defer: none once it does
+  mullion::mutex deferred_lock_;
+  std::optional<std::vector<std::pair<std::shared_ptr<DeferredPipeline>, Sha1Digest>>> deferred_;
   bool archive_closing_ = false;
   mullion::thread archive_writer_;
   mullion::mutex depth_stencil_lock_;
@@ -520,6 +531,8 @@ public:
     heartbeat_ = heartbeat::Watch([this](bool resident) {
       // an idle GPU: the pooled memory nothing is made from goes back
       AgePools();
+      if (!resident)
+        TrimIdleArchives();
       if (UsesMetal4())
         AgeCommandQueuePools(this, !resident);
       std::unique_lock<mullion::mutex> lock(residency_.mutex);
@@ -537,10 +550,22 @@ public:
     report_emulated_features = Config::getInstance().getOption<bool>("d3d12.reportEmulatedFeatures", false);
     if (ArchiveKept()) {
       archive_opener_ = std::make_shared<DeferredPipeline>([this] {
-        ShaderCache::getInstance(WMTMetalVersion(metal_version_));
-        KeepsArchive();
+        try {
+          ShaderCache::getInstance(WMTMetalVersion(metal_version_));
+          KeepsArchive();
+        } catch (const std::bad_alloc &) {
+          // the next to ask for the archive opens it
+        }
+        std::unique_lock lock(deferred_lock_);
+        auto deferred = std::move(*deferred_);
+        deferred_.reset();
+        lock.unlock();
+        for (auto &[pipeline, key] : deferred)
+          Defer(std::move(pipeline), key);
       });
-      DeferredPipeline::Queue(archive_opener_);
+      deferred_.emplace();
+      if (!DeferredPipeline::Queue(archive_opener_))
+        deferred_.reset();
     }
     
     WMTDepthStencilInfo info{};
@@ -759,9 +784,11 @@ public:
       auto pipelines = str::format(ShaderCacheDirectory(), "pipelines_", uint32_t(metal_version_), "_");
       archive_path_ = str::format(pipelines, "v", kMullionShaderCacheVersion, "1_");
       WMT::Reference<WMT::DispatchData> found(WMTRemoveOtherVersions(pipelines.c_str(), archive_path_.c_str()));
-      std::vector<uint64_t> files(found.getBytes(nullptr, 0) / sizeof(uint64_t));
-      found.getBytes(files.data(), files.size() * sizeof(uint64_t));
-      archive_files_.insert(files.begin(), files.end());
+      std::vector<WMTArchiveFile> files(found.getBytes(nullptr, 0) / sizeof(WMTArchiveFile));
+      found.getBytes(files.data(), files.size() * sizeof(WMTArchiveFile));
+      for (auto [file, bytes] : files)
+        archive_files_.emplace(file, bytes);
+      open_limit_ = std::min(kOpenShardBytes, memory::Limit(GetMTLDevice()) / 128);
       try {
         archive_writer_ = mullion::thread([this] { WriteArchive(); });
       } catch (const MTLD3DError &error) {
@@ -773,26 +800,47 @@ public:
     return archive_kept_;
   }
 
+  // under open_shards_lock_. release what no lookup uses any more after the lock
+  void
+  TrimOpenShards(std::list<OpenShard> &closed, bool pressure) {
+    auto keep = pressure ? kOpenShardsShort : kOpenShards;
+    while (open_shards_.size() > keep && (pressure || open_bytes_ > open_limit_)) {
+      open_bytes_ -= open_shards_.front().bytes;
+      closed.splice(closed.end(), open_shards_, open_shards_.begin());
+    }
+    can_trim_archives_.store(open_shards_.size() > kOpenShardsShort, std::memory_order_relaxed);
+  }
+
+  // pressure can arrive long after the last pipeline lookup
+  void
+  TrimIdleArchives() {
+    std::list<OpenShard> closed;
+    std::lock_guard lock(open_shards_lock_);
+    TrimOpenShards(closed, true);
+  }
+
   std::vector<std::shared_ptr<ArchiveShard>>
   ArchiveShards(const Sha1Digest &key) override {
-    std::vector<std::shared_ptr<ArchiveShard>> shards, closed;
+    std::vector<std::shared_ptr<ArchiveShard>> shards;
+    std::list<OpenShard> closed;
     for (auto file : ShaderCache::getInstance(WMTMetalVersion(metal_version_)).archivedIn(ArchiveKey(key))) {
       std::shared_ptr<ArchiveShard> shard;
       {
         std::lock_guard lock(open_shards_lock_);
-        auto found = std::ranges::find(open_shards_, file, [](auto &open) { return open->file; });
+        auto found = std::ranges::find(open_shards_, file, [](auto &open) { return open.shard->file; });
         if (found != open_shards_.end()) {
-          shard = std::move(*found);
-          open_shards_.erase(found);
+          open_shards_.splice(open_shards_.end(), open_shards_, found);
         } else {
-          shard = std::make_shared<ArchiveShard>(file);
+          // only small files of known size earn more places. a missing or newly written file takes the whole allowance
+          auto entry = archive_files_.find(file);
+          auto bytes = entry != archive_files_.end() && entry->second
+                           ? std::clamp(entry->second, memory::kPoolMinBytes, kOpenShardBytes)
+                           : kOpenShardBytes;
+          open_shards_.push_back({std::make_shared<ArchiveShard>(file), bytes});
+          open_bytes_ += bytes;
         }
-        open_shards_.push_back(shard);
-        // what no lookup uses any more is released after the lock
-        for (size_t most = memory::Governing() ? kOpenShardsShort : kOpenShards; open_shards_.size() > most;) {
-          closed.push_back(std::move(open_shards_.front()));
-          open_shards_.erase(open_shards_.begin());
-        }
+        shard = open_shards_.back().shard;
+        TrimOpenShards(closed, memory::Governing());
       }
       std::call_once(shard->opened, [&] {
         WMT::Reference<WMT::Error> error;
@@ -847,9 +895,24 @@ public:
     return h.final();
   }
 
+  void
+  Defer(std::shared_ptr<DeferredPipeline> pipeline, const Sha1Digest &key) override {
+    // a replay worker takes its own job after the last archive lookup
+    if (replay::expected)
+      return;
+    {
+      std::lock_guard lock(deferred_lock_);
+      if (deferred_) {
+        deferred_->emplace_back(std::move(pipeline), key);
+        return;
+      }
+    }
+    if (!InArchive(key))
+      DeferredPipeline::Queue(std::move(pipeline));
+  }
+
   bool
   InArchive(const Sha1Digest &key) override {
-    // a first pipeline need not wait for the background directory scan
     if (!archive_kept_)
       return false;
     auto files = ShaderCache::getInstance(WMTMetalVersion(metal_version_)).archivedIn(ArchiveKey(key));
@@ -919,7 +982,7 @@ public:
         } else {
           {
             std::lock_guard lock(open_shards_lock_);
-            archive_files_.insert(file);
+            archive_files_.emplace(file, 0);
           }
           for (auto &key : keys)
             key = ArchiveKey(key);
@@ -2960,6 +3023,7 @@ public:
   // a retry needs the removals committed without bringing any queued additions into memory
   void
   DrainPools() final {
+    TrimIdleArchives();
     AgeTexturePool(0);
     AgeInputBuffers(0);
     if (UsesMetal4())
@@ -2973,6 +3037,8 @@ public:
   WMT::ResidencySet
   CommitResidency() final {
     heartbeat::Submitted();
+    if (can_trim_archives_.load(std::memory_order_relaxed) && memory::Governing())
+      TrimIdleArchives();
     std::unique_lock<mullion::mutex> lock(residency_.mutex);
     ApplyResidencyChanges();
     residency_.Commit();

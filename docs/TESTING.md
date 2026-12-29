@@ -206,6 +206,13 @@ lacks is a skip. Support that the API version, feature level or reported tier re
 missing, the test fails. A capability Mullion reports and then fails to provide is a failure as well, and a support
 check does not hide it.
 
+**6.3 Measure the shader store.** On an idle Mac, run
+`meson test -C build --no-rebuild -j1 --benchmark --verbose host_shader_store host_shader_store_held`
+against an existing build. Each case queues 16,384 tiny records and 512 archive updates in a fresh store, checks
+lookups and verifies every record and file number after the queue drains. The second keeps the writer locked
+through submission and lookup. Compare the time from submission through drain as well as p50, p95, p99 and
+maximum submission latency per 32 records. These host measurements exclude Wine, pipeline compilation and GPU work.
+
 ### Checking a shared draw
 
 For a change to [`AppendDirectDraw`](ARCHITECTURE.md#following-a-draw), start with one run that reaches the

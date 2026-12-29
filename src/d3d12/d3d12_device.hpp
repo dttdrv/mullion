@@ -1120,14 +1120,7 @@ public:
   // archive holds it: then its first draw makes it from there, which is a lookup, and one the application never draws
   // is never made. a Metal pipeline costs the process its memory from when it is made to the process's end, released
   // or not (macOS 27.3)
-  void
-  Defer(std::shared_ptr<DeferredPipeline> pipeline, const Sha1Digest &key) {
-    // a replay worker takes its own job after the last archive lookup
-    if (replay::expected)
-      return;
-    if (!InArchive(key))
-      DeferredPipeline::Queue(std::move(pipeline));
-  }
+  virtual void Defer(std::shared_ptr<DeferredPipeline> pipeline, const Sha1Digest &key) = 0;
 
   // ExecuteIndirect's indirect command buffers that no allocator holds: what an allocator's last use left unused, and
   // what an allocator held when it was destroyed. an allocator takes from its own pool first, then from this one, so
