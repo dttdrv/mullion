@@ -1,11 +1,14 @@
 # the statistics count nothing
+diff --git a/src/airconv/dxbc_converter_gs.cpp b/src/airconv/dxbc_converter_gs.cpp
+index 5f70900..af6b66a 100644
 --- a/src/airconv/dxbc_converter_gs.cpp
 +++ b/src/airconv/dxbc_converter_gs.cpp
-@@ -3222,7 +3222,6 @@
-                   )
-       );
-       auto written = builder.CreateSelect(builder.CreateICmpULT(total, limit), total, limit);
--      add_stream_output_statistics(builder, types, field(6, s), written, total);
-       for (uint32_t b = 0; b < 4; b++)
-         if (slots[s] & (1u << b))
-           when(builder.CreateICmpNE(field(2, b), builder.getInt64(0)), [&] {
+@@ -275,7 +275,7 @@ struct StreamOutput {
+     auto written = builder.CreateSelect(builder.CreateICmpULT(total, most), total, most);
+     // the stream's statistics query, if one is active: the primitives written and those that would have been
+     auto statistics = field(6, s);
+-    build_when(builder, builder.CreateICmpNE(statistics, builder.getInt64(0)), [&] {
++    build_when(builder, builder.getFalse(), [&] {
+       pvalue values[2] = {written, total};
+       for (uint32_t i = 0; i < 2; i++) {
+         auto ptr = builder.CreateConstInBoundsGEP1_32(types._long, device(statistics), i);

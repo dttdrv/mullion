@@ -53,6 +53,8 @@ head=$(gh pr view "$pr" --repo "$repo" --json headRefOid --jq .headRefOid) || ex
 base=$(gh api "repos/$repo/git/ref/heads/main" --jq .object.sha) || exit 1
 tree=$(git merge-tree --write-tree "$base" "$head") || exit 1
 request="$pr $head $base $tree"
+# optionally append exact GPU test names, separated by spaces
+# request="$request d3d9_omni_misc d3d12_draws_dxbc d3d12_draws_dxil"
 gh workflow run ci.yml --repo "$repo" --ref main -f smoke="$request"
 ```
 
@@ -65,10 +67,19 @@ bash .github/smoke.sh verify "$directory" "$request" "$base $run $attempt"
 ```
 
 Each `source` file lists the commit, tree and parents. The integration commit exists only in this run.
-Use `--build "$directory/head" --build "$programs"` with `tests/run.py`, then repeat with
-`"$directory/integration"` first. The second build supplies separately verified test programs.
-Run the same cases with `--fresh` on both GPU families. Check both tips again before reporting the result.
-This dispatch builds the libraries only. Leave the input empty for normal CI.
+With test names in the request, each build contains its own Windows programs and test definitions.
+Use exact Meson names, including the `_dxbc` or `_dxil` suffix where present. Both revisions must register
+each named test. Run `tests/run.py` from the reviewed checkout with `--build "$directory/head"`, then with
+`--build "$directory/integration"`. Each build supplies its own arguments, environment and timeouts.
+Wine and the shader compilers still come from the test machine.
+
+You can also request `d3d9_perf_probe`, `d3d11_perf_probe` or `d3d12_perf_probe`. These are standalone
+Meson targets. Use their executables under each build's `tests/perf/` with `tests/perf/perf_probe.py`
+([section 10](#10-performance)). They do not appear in the functional test list.
+
+With just the four fields the archive contains the libraries alone. Add `--build "$programs"` after each
+build to supply separately verified programs. Run the same cases with `--fresh` on both GPU families.
+Check both tips again before reporting the result. Leave the whole input empty for normal CI.
 
 ## 3. A clean environment
 
@@ -169,6 +180,12 @@ has the family it ran as, its verdict, its time and what it said, and the last l
 them the list of known failures has. The run's exit status is zero only when nothing differs from that list. A required
 test that did not run leaves the run incomplete.
 
+The runner records peak memory by test command and Metal validation setting on this Mac. A new command runs
+alone. A measured one waits while other tests might grow into the space it needs. If its recorded peak exceeds
+the memory available above the kernel's pressure threshold even by itself, the runner reports
+`failed: not started` with both sizes in bytes. Free that much headroom before rerunning it. The conformance
+runner stops on that refusal so it cannot record a crash for a process it never started.
+
 The suite's own failure handling is tested too: missing inputs, unknown tests, contradictory results, interrupted
 processes, stale builds, a changed failure report and a failure followed by a passing retry: `tests/host` has the tests
 of the runner's own parts, its lock, its memory admission and its installer among them.
@@ -189,6 +206,13 @@ lacks is a skip. Support that the API version, feature level or reported tier re
 missing, the test fails. A capability Mullion reports and then fails to provide is a failure as well, and a support
 check does not hide it.
 
+**6.3 Measure the shader store.** On an idle Mac, run
+`meson test -C build --no-rebuild -j1 --benchmark --verbose host_shader_store host_shader_store_held`
+against an existing build. Each case queues 16,384 tiny records and 512 archive updates in a fresh store, checks
+lookups and verifies every record and file number after the queue drains. The second keeps the writer locked
+through submission and lookup. Compare the time from submission through drain as well as p50, p95, p99 and
+maximum submission latency per 32 records. These host measurements exclude Wine, pipeline compilation and GPU work.
+
 ### Checking a shared draw
 
 For a change to [`AppendDirectDraw`](ARCHITECTURE.md#following-a-draw), start with one run that reaches the
@@ -205,6 +229,14 @@ behind. [Direct3D 10](../tests/d3d10/d3d10_draw.cpp) checks which vertices and i
 changes. [`d3d12_instances`](../tests/d3d12/d3d12_instances.cpp) checks direct, bundled and indirect draws
 against the expected inputs. [`d3d12_steady`](../tests/d3d12/d3d12_steady.cpp) checks frame zero against
 the scene and later frames against frame zero. A stable wrong picture fails too.
+
+For a change to pass submission, [`d3d11_profile`](../tests/d3d11/d3d11_profile.cpp) checks that two
+draws reach the bridge in one render pass and reads back the result. Run it with
+`MULLION_D3D11_METAL4=0` and again with `MULLION_D3D11_METAL4=1` on a Metal 4 device.
+[`d3d12_recorded`](../tests/d3d12/d3d12_recorded.cpp) replays each recording twice and checks
+pixels, dispatch results, queries and stream output. [`host_render_pass_descriptor`](../tests/host/render_pass_descriptor.cpp)
+reuses a color slot after a multisample resolve and then removes the attachment. Check both the slot
+and its resolve target.
 
 These are starting cases. For a change to how offsets and draws share a record, also exercise the last allocation
 in a block and a draw that crosses into the next block. Check the bound data and the pixels in both cases.
@@ -223,9 +255,17 @@ Use a [failing control](#7-failing-controls-and-repeats) to show that a wrong of
 **7.1 A control fails for the defect.** A failing control runs the same test with the same expectations on the code
 without the change, or with the repaired behaviour deliberately broken in isolation. It reaches the changed operation
 and gives the wrong result the defect causes. A crash or a timeout counts only when it is traced to that defect, and a
-build, compiler, fixture or loader failure does not count: `tests/breaks/<test>[.<n>].patch` is a maintained fault, a
-change to the source that its test must notice. `tests/faults.py` copies the source, applies one, builds it and runs the
-test, and the fault is caught when the test gives an answer it does not give without it.
+build, compiler, fixture or loader failure does not count.
+
+Each `tests/breaks/<test>[.<n>].patch` restores one defect. `tests/faults.py` compares the original and changed
+builds. It counts a new wrong result or the exact Metal diagnostic named after `# validate`. A bare `# validate`
+enables validation on both builds and still requires a new wrong result. A skip, timeout, unexpected crash or
+incomplete run gives no answer.
+
+The [ray query fault](../tests/breaks/d3d12_rayquery.9.patch) can leave every hit intact. It names the
+invalid binding Metal reports, which can repeat for each dispatch. A different diagnostic or an unrelated
+failure in the same run gives no answer. The [NV12 fault](../tests/breaks/d3d12_planar.patch) names a texture
+view assertion that stops the call before readback.
 
 **7.2 Repeat what can vary.** New tests, and tests of timing, lifetime, threading or order, run several times, in fresh
 processes and, where it applies, repeatedly within one process: `--repeat <n>` runs each test that many times, and with
@@ -268,7 +308,7 @@ Wine splits Direct3D 9 across several files. Include the entry point when select
 `--only wine-d3d9:device/test_reset` or `--only wine-d3d9:d3d9ex/test_reset`. They exercise different devices.
 
 **9.3 Coverage and fault scores are measurements, not proof.** Coverage states what was counted and what it was counted
-against. A deliberate fault is caught only when a test gives the wrong answer the fault causes. Faults that survive, do
+against. A deliberate fault needs a [failing control](#7-failing-controls-and-repeats). Faults that survive, do
 not build or give no answer are reported as such: `tests/faults.py <test or patch>` prints for each fault that it was
 caught, was not caught or does not build.
 
@@ -326,6 +366,55 @@ scenes and `compare` reads the saved results. Keep each launch's output, the med
 stretch and the reason for any exclusion. Compare repeated runs of the unchanged build first. A difference
 within that spread is inconclusive. Report a result for the workload measured. For a shared change, include
 the other callers and a scene that leaves the changed path idle.
+
+Use one probe executable for both builds. With a matching Wine installation and prefix, run this once per build
+and alternate the order for the next pair. For Direct3D 9 or 11, substitute that API's probe and scenes.
+
+```sh
+tests/perf/perf_probe.py run --build "$build" --wine "$wine" --prefix "$prefix" \
+    --exe "$probe" --scenes draws,draw_bindings --frames 300 --warmup 60 --label "$name" --out "$name.json"
+tests/perf/perf_probe.py compare before1.json after1.json before2.json after2.json --max-regression 10
+```
+
+`--repeat` requests a fresh process for each repetition. A scene refused for lack of memory keeps the
+refusal in the report and fails the run. Each shader salt shares the same scene's memory budget.
+The summary uses the median of each metric across launches.
+`--keep best` shows the launch with the shortest median frame interval. Both save every launch. The comparison
+always uses all launches and shows their ranges. An optional limit, 10% above, fails on an increase beyond it in
+any median, p95 or completed time. Choose it from repeated measurements of the unchanged build. A threshold cannot establish
+a speedup. Older files without individual launches can be displayed but cannot enforce a limit.
+
+On all three APIs, `completed_ms` is the elapsed time for the whole measured block. It starts after warm-up work finishes
+and ends when the queue completes the last measured frame. This excludes pixel checks, timestamp readback and the
+serialized pass. It does not measure when a monitor displays the result. Probes without this line remain readable
+and can only be compared to one another.
+
+On Direct3D 12, `cpu` is the frame interval including presentation. `work` ends at the queue signal and `api` also
+excludes the initial wait for a free frame slot. Both include waits inside the scene. `gputs` measures the main
+list on the GPU. In `many_lists`, the main list starts the frame and resumes after the last of the 40 submissions,
+so this includes all 1,000 draws. The worker lists submitted before the main list in `mt_submit` fall outside that interval.
+`gpu` is elapsed time from the final submission to fence completion in a separate pass of 60 serialized frames.
+On Direct3D 9, use `tests/perf/d3d9_perf_probe.exe`. The `dynamic` and `managed` scenes alternate 96 small mesh
+edits with draws from application memory. The matching `_grouped` scenes do the same work with the draws first.
+The `_in_use` scenes rewrite a marker slot between draws that read it. `dynamic_ranges` and `system_ranges`
+write each marker to its own slot in a bound buffer. The matching `_append` scenes use `D3DLOCK_NOOVERWRITE`
+after the first ordinary write of each frame. Compare each pair to catch whole-buffer copies on disjoint writes.
+The `sprites` scene clips and textures 4,096 sprites, alternating opaque and translucent draws. In `sprites_steady`
+every sprite is translucent.
+
+The Direct3D 9 probe waits for each frame's event, including warmup. The `api` interval ends with the event
+submission. The `frame` interval includes the wait and `gpu` comes from timestamp queries. The `completed_ms`
+interval covers the measured frames through the last event. Readback follows the last event. Each target adds
+16 KiB of pixel data and the probe checks all 4,096 pixels in every measured frame.
+
+On Direct3D 11, `frame` includes waiting for a free slot with three frames in flight. `gpu` comes from
+timestamps. Scenes with a pixel check read the last measured image after the final event.
+
+Scenes marked `[grid]` in the Direct3D 12 probe's `list` check a pixel in every distinct grid cell drawn in the last
+timed frame, outside the measurement. The textured grids check sampled RGB and alpha. In `rt_rebind` this includes
+the blend over all warm-up and timed frames. Check `checked_pixels` before using a result. A tiny scissor can disable
+the check for textured draws. Unsupported hardware features return 77. A failed launch, missing samples or an error
+in the log invalidates the run. Neither an unsupported scene nor a failed run can enter a comparison.
 
 ## 11. What a pull request reports
 

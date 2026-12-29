@@ -19,18 +19,6 @@ ReadNoneAttribute(LLVMContext &Context) {
   return Attribute::getWithMemoryEffects(Context, MemoryEffects::none());
 }
 
-struct sample_level {
-  Value *lod;
-};
-
-struct sample_min_lod_clamp {
-  Value *lod;
-};
-
-struct sample_bias {
-  Value *bias;
-};
-
 class Texture {
 public:
   enum ResourceKind {
@@ -149,78 +137,39 @@ public:
 
   /* Texture Operations */
 
+  // a sample at its quad's level, at a given one, and at that of given gradients; with a `Reference` it compares
   std::pair<Value *, Value *>
   CreateSample(
-      const Texture &Texture, Value *Handle, Value *Sampler, Value *Coord, Value *ArrayIndex, const int32_t Offset[3]
-  ) {
-    return CreateSampleCommon(Texture, Handle, Sampler, Coord, ArrayIndex, Offset, false, getFloat(0), getFloat(0));
-  }
-
-  std::pair<Value *, Value *>
-  CreateSample(
-      const Texture &Texture, Value *Handle, Value *Sampler, Value *Coord, Value *ArrayIndex, const int32_t Offset[3],
-      sample_level Level
-  ) {
-    return CreateSampleCommon(Texture, Handle, Sampler, Coord, ArrayIndex, Offset, true, Level.lod, getFloat(0));
-  }
-
-  std::pair<Value *, Value *>
-  CreateSample(
-      const Texture &Texture, Value *Handle, Value *Sampler, Value *Coord, Value *ArrayIndex, const int32_t Offset[3],
-      sample_bias Bias
-  ) {
-    return CreateSampleCommon(Texture, Handle, Sampler, Coord, ArrayIndex, Offset, false, Bias.bias, getFloat(0));
-  }
-
-  std::pair<Value *, Value *>
-  CreateSample(
-      const Texture &Texture, Value *Handle, Value *Sampler, Value *Coord, Value *ArrayIndex, const int32_t Offset[3],
-      sample_bias Bias, sample_min_lod_clamp MinLOD
-  ) {
-    return CreateSampleCommon(Texture, Handle, Sampler, Coord, ArrayIndex, Offset, false, Bias.bias, MinLOD.lod);
-  }
-
-  std::pair<Value *, Value *>
-  CreateSample(
-      const Texture &Texture, Value *Handle, Value *Sampler, Value *Coord, Value *ArrayIndex, const int32_t Offset[3],
-      sample_min_lod_clamp MinLOD
-  ) {
-    return CreateSampleCommon(Texture, Handle, Sampler, Coord, ArrayIndex, Offset, false, getFloat(0), MinLOD.lod);
-  }
-
-  std::pair<Value *, Value *>
-  CreateSampleCmp(
       const Texture &Texture, Value *Handle, Value *Sampler, Value *Coord, Value *ArrayIndex, Value *Reference,
-      const int32_t Offset[3], sample_bias Bias, sample_min_lod_clamp MinLOD
+      const int32_t Offset[3], Value *Bias, Value *MinLOD
   ) {
-    return CreateSampleCmpCommon(
-        Texture, Handle, Sampler, Coord, ArrayIndex, Reference, Offset, false, Bias.bias, MinLOD.lod
+    return CreateLookup(
+        Lookup::Sample, Texture, Handle, Sampler, Coord, ArrayIndex, Reference, {}, GetOffset(Texture, Offset),
+        {getBool(false), Bias, MinLOD}
     );
   }
 
   std::pair<Value *, Value *>
-  CreateSampleCmp(
+  CreateSampleLevel(
       const Texture &Texture, Value *Handle, Value *Sampler, Value *Coord, Value *ArrayIndex, Value *Reference,
-      const int32_t Offset[3], sample_level Level
+      const int32_t Offset[3], Value *Level
   ) {
-    return CreateSampleCmpCommon(
-        Texture, Handle, Sampler, Coord, ArrayIndex, Reference, Offset, true, Level.lod, getFloat(0)
+    return CreateLookup(
+        Lookup::Sample, Texture, Handle, Sampler, Coord, ArrayIndex, Reference, {}, GetOffset(Texture, Offset),
+        {getBool(true), Level, getFloat(0)}
     );
   }
 
   std::pair<Value *, Value *>
   CreateSampleGrad(
-      const Texture &Texture, Value *Handle, Value *Sampler, Value *Coord, Value *ArrayIndex, Value *DerivX,
-      Value *DerivY, const int32_t Offset[3]
+      const Texture &Texture, Value *Handle, Value *Sampler, Value *Coord, Value *ArrayIndex, Value *Reference,
+      const int32_t Offset[3], Value *DerivX, Value *DerivY, Value *MinLOD
   ) {
-    return CreateSampleGrad(Texture, Handle, Sampler, Coord, ArrayIndex, DerivX, DerivY, getFloat(0), Offset);
+    return CreateLookup(
+        Lookup::SampleGradient, Texture, Handle, Sampler, Coord, ArrayIndex, Reference,
+        {SampleCoord(DerivX), SampleCoord(DerivY), MinLOD}, GetOffset(Texture, Offset), {}
+    );
   }
-
-  // with a `Reference`, the sample compares it
-  std::pair<Value *, Value *> CreateSampleGrad(
-      const Texture &Texture, Value *Handle, Value *Sampler, Value *Coord, Value *ArrayIndex, Value *DerivX,
-      Value *DerivY, Value *MinLOD, const int32_t Offset[3], Value *Reference = nullptr
-  );
 
   Value *CreateAtomicRMW(
       const Texture &Texture, Value *Handle, AtomicRMWInst::BinOp Op, Value *Pos, Value *ValVec4,
@@ -241,31 +190,17 @@ public:
       const Texture &Texture, Value *Handle, Value *Pos, Value *CmpVec4, Value *NewVec4, Value *ArrayIndex = nullptr
   );
 
+  // the four texels a filter reads: one component of a color texture, or a depth texture's compared with `Reference`
   std::pair<Value *, Value *>
   CreateGather(
-      const Texture &Texture, Value *Handle, Value *Sampler, Value *Coord, Value *ArrayIndex, const int32_t Offset[3],
-      Value *Component
-  ) {
-    return CreateGather(Texture, Handle, Sampler, Coord, ArrayIndex, GetOffset(Texture, Offset), Component);
-  }
-
-  std::pair<Value *, Value *> CreateGather(
-      const Texture &Texture, Value *Handle, Value *Sampler, Value *Coord, Value *ArrayIndex, Value *Offset,
-      Value *Component
-  );
-
-  std::pair<Value *, Value *>
-  CreateGatherCompare(
       const Texture &Texture, Value *Handle, Value *Sampler, Value *Coord, Value *ArrayIndex, Value *Reference,
-      const int32_t Offset[3]
+      Value *Offset, Value *Component
   ) {
-    return CreateGatherCompare(Texture, Handle, Sampler, Coord, ArrayIndex, Reference, GetOffset(Texture, Offset));
+    return CreateLookup(
+        Lookup::Gather, Texture, Handle, Sampler, Coord, ArrayIndex, Reference, {}, Offset,
+        getTextureInfo(Texture.kind).is_depth ? ArrayRef<Value *>{} : Component
+    );
   }
-
-  std::pair<Value *, Value *> CreateGatherCompare(
-      const Texture &Texture, Value *Handle, Value *Sampler, Value *Coord, Value *ArrayIndex, Value *Reference,
-      Value *Offset
-  );
 
   Value *CreateTextureQuery(const Texture &Texture, Value *Handle, Texture::Query Query, Value *Level);
 
@@ -680,7 +615,7 @@ public:
 
   AttributeList
   AirAttributes(
-      std::initializer_list<std::pair<unsigned, Attribute::AttrKind>> Kinds,
+      ArrayRef<std::pair<unsigned, Attribute::AttrKind>> Kinds,
       MemoryEffects Memory = MemoryEffects::unknown()
   ) {
     auto &Context = getContext();
@@ -755,34 +690,11 @@ protected:
     return nullptr;
   }
 
-  std::pair<Value *, Value *>
-  CreateSampleCommon(
-      const Texture &Texture, Value *Handle, Value *Sampler, Value *Coord, Value *ArrayIndex, const int32_t Offset[3],
-      bool ArgsControlBit, Value *Args1, Value *Args2
-  ) {
-    return CreateSampleCommon(
-        Texture, Handle, Sampler, Coord, ArrayIndex, GetOffset(Texture, Offset), ArgsControlBit, Args1, Args2
-    );
-  }
-
-  std::pair<Value *, Value *> CreateSampleCommon(
-      const Texture &Texture, Value *Handle, Value *Sampler, Value *Coord, Value *ArrayIndex, Value *Offset,
-      bool ArgsControlBit, Value *Args1, Value *Args2
-  );
-
-  std::pair<Value *, Value *>
-  CreateSampleCmpCommon(
-      const Texture &Texture, Value *Handle, Value *Sampler, Value *Coord, Value *ArrayIndex, Value *Reference,
-      const int32_t Offset[3], bool ArgsControlBit, Value *Args1, Value *Args2
-  ) {
-    return CreateSampleCmpCommon(
-        Texture, Handle, Sampler, Coord, ArrayIndex, Reference, GetOffset(Texture, Offset), ArgsControlBit, Args1, Args2
-    );
-  }
-
-  std::pair<Value *, Value *> CreateSampleCmpCommon(
-      const Texture &Texture, Value *Handle, Value *Sampler, Value *Coord, Value *ArrayIndex, Value *Reference,
-      Value *Offset, bool ArgsControlBit, Value *Args1, Value *Args2
+  enum class Lookup { Sample, SampleGradient, Gather };
+  // `Before` and `After` are the operands Metal takes around the texel offset
+  std::pair<Value *, Value *> CreateLookup(
+      Lookup Kind, const Texture &Texture, Value *Handle, Value *Sampler, Value *Coord, Value *ArrayIndex,
+      Value *Reference, ArrayRef<Value *> Before, Value *Offset, ArrayRef<Value *> After
   );
 
   Signedness

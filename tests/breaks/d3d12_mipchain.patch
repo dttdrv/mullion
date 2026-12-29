@@ -1,12 +1,13 @@
 # a view of one mip of a 2D texture shows the first mip
+diff --git a/src/d3d12/d3d12_texture.cpp b/src/d3d12/d3d12_texture.cpp
+index e0fb401..4551544 100644
 --- a/src/d3d12/d3d12_texture.cpp
 +++ b/src/d3d12/d3d12_texture.cpp
-@@ -658,7 +658,7 @@ public:
+@@ -1282,6 +1282,7 @@ public:
+     case D3D12_SRV_DIMENSION_TEXTURE2D:
        view_descriptor.type = WMTTextureType2DArray; // as every declaration reads it (lowering_texture_to_array)
-       if (!Holds(ViewDesc.Texture2D.MostDetailedMip, ViewDesc.Texture2D.MipLevels))
-         return FAIL(E_INVALIDARG);
--      view_descriptor.firstMiplevel = ViewDesc.Texture2D.MostDetailedMip;
+       covered = Cover(view_descriptor, ViewDesc.Texture2D.MostDetailedMip, ViewDesc.Texture2D.MipLevels);
 +      view_descriptor.firstMiplevel = 0;
-       if (ViewDesc.Texture2D.MipLevels == ~0u)
-         view_descriptor.miplevelCount = desc_.MipLevels - ViewDesc.Texture2D.MostDetailedMip;
-       else
+       ResourceMinLODClamp = ViewDesc.Texture2D.ResourceMinLODClamp;
+       break;
+     case D3D12_SRV_DIMENSION_TEXTURE2DARRAY:

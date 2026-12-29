@@ -409,104 +409,18 @@ MTLD3D9Texture::MTLD3D9Texture(
     const ComPtr<ID3D11DeviceContext> &context, D3DFORMAT format, D3DPOOL pool, UINT levels, bool can_generate_mips,
     DWORD usage, void *user_memory, UINT user_pitch
 )
-    : device_(device), device_ref_(device, true),
-      storage_(
-          std::move(texture), view, context, format, levels, pool,
+    : Texture2DCommon(
+          device, format, pool, usage, levels, std::move(texture), view, context, format, levels, pool,
           // a lock reaches ATI1 and ATI2 in every pool (Wine device.c test_resource_access)
           pool == D3DPOOL_MANAGED || pool == D3DPOOL_SYSTEMMEM || pool == D3DPOOL_SCRATCH ||
               (usage & D3DUSAGE_DYNAMIC) != 0 || user_memory != nullptr || blocks_unknown(format),
           can_generate_mips, (usage & D3DUSAGE_DYNAMIC) && pool == D3DPOOL_DEFAULT
       ),
-      format_(format), pool_(pool), usage_(usage), levels_count_(levels), user_memory_(user_memory),
-      user_pitch_(user_pitch) {
+      user_memory_(user_memory), user_pitch_(user_pitch) {
   // the managed pool is the one a Reset keeps, so a managed texture is the one the device rebuilds on the device it
   // makes; every other pool is the old device's (d3d9_device.cpp's Reset)
   if (pool_ != D3DPOOL_DEFAULT)
     resources_.attach(device, &storage_);
-}
-
-HRESULT STDMETHODCALLTYPE
-MTLD3D9Texture::QueryInterface(REFIID riid, void **object) {
-  if (!object)
-    return E_POINTER;
-  *object = nullptr;
-  if (riid == IID_IUnknown || riid == __uuidof(IDirect3DResource9) || riid == __uuidof(IDirect3DBaseTexture9) ||
-      riid == __uuidof(IDirect3DTexture9)) {
-    *object = static_cast<IDirect3DTexture9 *>(this);
-  } else if (riid == IID_IMTLD3D9Texture) {
-    *object = static_cast<IMTLD3D9Texture *>(this);
-  } else if (riid == IID_IMTLD3D9LockTarget) {
-    *object = static_cast<IMTLD3D9LockTarget *>(this);
-  } else {
-    return E_NOINTERFACE;
-  }
-  AddRef();
-  return S_OK;
-}
-
-HRESULT STDMETHODCALLTYPE
-MTLD3D9Texture::GetDevice(IDirect3DDevice9 **device) {
-  if (!device)
-    return D3DERR_INVALIDCALL;
-  *device = device_;
-  if (device_)
-    device_->AddRef();
-  return S_OK;
-}
-
-HRESULT STDMETHODCALLTYPE
-MTLD3D9Texture::SetPrivateData(REFGUID guid, const void *data, DWORD size, DWORD flags) {
-  return private_data_.set(guid, data, size, flags);
-}
-
-HRESULT STDMETHODCALLTYPE
-MTLD3D9Texture::GetPrivateData(REFGUID guid, void *data, DWORD *size) {
-  return private_data_.get(guid, data, size);
-}
-
-HRESULT STDMETHODCALLTYPE
-MTLD3D9Texture::FreePrivateData(REFGUID guid) {
-  return private_data_.free(guid);
-}
-
-DWORD STDMETHODCALLTYPE
-MTLD3D9Texture::SetPriority(DWORD priority) {
-  const DWORD previous = priority_;
-  // Only D3DPOOL_MANAGED stores priority (Wine device.c test_resource_priority)
-  if (pool_ == D3DPOOL_MANAGED)
-    priority_ = priority;
-  return previous;
-}
-
-DWORD STDMETHODCALLTYPE
-MTLD3D9Texture::GetPriority() {
-  return priority_;
-}
-
-void STDMETHODCALLTYPE
-MTLD3D9Texture::PreLoad() {}
-
-D3DRESOURCETYPE STDMETHODCALLTYPE
-MTLD3D9Texture::GetType() {
-  return D3DRTYPE_TEXTURE;
-}
-
-DWORD STDMETHODCALLTYPE
-MTLD3D9Texture::SetLOD(DWORD lod) {
-  if (pool_ != D3DPOOL_MANAGED)
-    return 0;
-  resources_.touch(this);
-  return storage_.set_lod(lod);
-}
-
-DWORD STDMETHODCALLTYPE
-MTLD3D9Texture::GetLOD() {
-  return storage_.lod();
-}
-
-DWORD STDMETHODCALLTYPE
-MTLD3D9Texture::GetLevelCount() {
-  return levels_count_;
 }
 
 // D3DTEXF_NONE is refused; POINT/LINEAR/ANISOTROPIC and the quad filters are accepted. A texture without
@@ -525,11 +439,6 @@ set_autogen_filter(D3DTEXTUREFILTERTYPE &filter, D3DTEXTUREFILTERTYPE filter_typ
 HRESULT STDMETHODCALLTYPE
 MTLD3D9Texture::SetAutoGenFilterType(D3DTEXTUREFILTERTYPE filter_type) {
   return set_autogen_filter(autogen_filter_, filter_type);
-}
-
-D3DTEXTUREFILTERTYPE STDMETHODCALLTYPE
-MTLD3D9Texture::GetAutoGenFilterType() {
-  return autogen_filter_;
 }
 
 void STDMETHODCALLTYPE
@@ -651,80 +560,19 @@ MTLD3D9CubeTexture::MTLD3D9CubeTexture(
     const ComPtr<ID3D11DeviceContext> &context, D3DFORMAT format, D3DPOOL pool, UINT levels, bool can_generate_mips,
     DWORD usage
 )
-    : device_(device), device_ref_(device, true),
-      storage_(
-          std::move(texture), view, context, format, levels, pool,
+    : Texture2DCommon(
+          device, format, pool, usage, levels, std::move(texture), view, context, format, levels, pool,
           pool == D3DPOOL_MANAGED || pool == D3DPOOL_SYSTEMMEM || pool == D3DPOOL_SCRATCH ||
               (usage & D3DUSAGE_DYNAMIC) != 0 || blocks_unknown(format),
           can_generate_mips, (usage & D3DUSAGE_DYNAMIC) && pool == D3DPOOL_DEFAULT
-      ),
-      format_(format), pool_(pool), usage_(usage), levels_count_(levels) {
+      ) {
   if (pool_ != D3DPOOL_DEFAULT)
     resources_.attach(device, &storage_);
 }
 
-HRESULT STDMETHODCALLTYPE
-MTLD3D9CubeTexture::QueryInterface(REFIID riid, void **object) {
-  if (!object)
-    return E_POINTER;
-  *object = nullptr;
-  if (riid == IID_IUnknown || riid == __uuidof(IDirect3DResource9) || riid == __uuidof(IDirect3DBaseTexture9) ||
-      riid == __uuidof(IDirect3DCubeTexture9)) {
-    *object = static_cast<IDirect3DCubeTexture9 *>(this);
-  } else if (riid == IID_IMTLD3D9Texture) {
-    *object = static_cast<IMTLD3D9Texture *>(this);
-  } else if (riid == IID_IMTLD3D9LockTarget) {
-    *object = static_cast<IMTLD3D9LockTarget *>(this);
-  } else {
-    return E_NOINTERFACE;
-  }
-  AddRef();
-  return S_OK;
-}
-
-HRESULT STDMETHODCALLTYPE
-MTLD3D9CubeTexture::GetDevice(IDirect3DDevice9 **device) {
-  if (!device)
-    return D3DERR_INVALIDCALL;
-  *device = device_;
-  if (device_)
-    device_->AddRef();
-  return S_OK;
-}
-
-HRESULT STDMETHODCALLTYPE
-MTLD3D9CubeTexture::SetPrivateData(REFGUID guid, const void *data, DWORD size, DWORD flags) {
-  return private_data_.set(guid, data, size, flags);
-}
-HRESULT STDMETHODCALLTYPE
-MTLD3D9CubeTexture::GetPrivateData(REFGUID guid, void *data, DWORD *size) {
-  return private_data_.get(guid, data, size);
-}
-HRESULT STDMETHODCALLTYPE
-MTLD3D9CubeTexture::FreePrivateData(REFGUID guid) {
-  return private_data_.free(guid);
-}
-DWORD STDMETHODCALLTYPE MTLD3D9CubeTexture::SetPriority(DWORD priority) {
-  const DWORD previous = priority_;
-  if (pool_ == D3DPOOL_MANAGED)
-    priority_ = priority;
-  return previous;
-}
-DWORD STDMETHODCALLTYPE MTLD3D9CubeTexture::GetPriority() { return priority_; }
-void STDMETHODCALLTYPE MTLD3D9CubeTexture::PreLoad() {}
-D3DRESOURCETYPE STDMETHODCALLTYPE MTLD3D9CubeTexture::GetType() { return D3DRTYPE_CUBETEXTURE; }
-DWORD STDMETHODCALLTYPE MTLD3D9CubeTexture::SetLOD(DWORD lod) {
-  if (pool_ != D3DPOOL_MANAGED)
-    return 0;
-  resources_.touch(this);
-  return storage_.set_lod(lod);
-}
-DWORD STDMETHODCALLTYPE MTLD3D9CubeTexture::GetLOD() { return storage_.lod(); }
-DWORD STDMETHODCALLTYPE MTLD3D9CubeTexture::GetLevelCount() { return levels_count_; }
 HRESULT STDMETHODCALLTYPE MTLD3D9CubeTexture::SetAutoGenFilterType(D3DTEXTUREFILTERTYPE filter_type) {
   return set_autogen_filter(autogen_filter_, filter_type);
 }
-D3DTEXTUREFILTERTYPE STDMETHODCALLTYPE MTLD3D9CubeTexture::GetAutoGenFilterType() { return autogen_filter_; }
 void STDMETHODCALLTYPE MTLD3D9CubeTexture::GenerateMipSubLevels() {
   if (managed())
     storage_.generate_mips();
@@ -813,24 +661,10 @@ MTLD3D9CubeTexture::AddDirtyRect(D3DCUBEMAP_FACES face, const RECT *rect) {
 
 bool
 SamplerState9::supported(D3DSAMPLERSTATETYPE type) {
-  switch (type) {
-  case D3DSAMP_MINFILTER:
-  case D3DSAMP_MAGFILTER:
-  case D3DSAMP_MIPFILTER:
-  case D3DSAMP_ADDRESSU:
-  case D3DSAMP_ADDRESSV:
-  case D3DSAMP_ADDRESSW:
-  case D3DSAMP_MAXANISOTROPY:
-  case D3DSAMP_MIPMAPLODBIAS:
-  case D3DSAMP_MAXMIPLEVEL:
-  case D3DSAMP_BORDERCOLOR:
-  case D3DSAMP_SRGBTEXTURE:
-  case D3DSAMP_ELEMENTINDEX:
-  case D3DSAMP_DMAPOFFSET:
-    return true;
-  default:
-    return false;
-  }
+  static_assert(
+      D3DSAMP_ADDRESSU == 1 && D3DSAMP_MAXANISOTROPY == 10 && D3DSAMP_SRGBTEXTURE == 11 && D3DSAMP_DMAPOFFSET == 13
+  );
+  return type >= D3DSAMP_ADDRESSU && type <= D3DSAMP_DMAPOFFSET;
 }
 
 bool
@@ -842,59 +676,13 @@ SamplerState9::usable_value(D3DSAMPLERSTATETYPE type, DWORD) {
 
 HRESULT
 SamplerState9::set(D3DSAMPLERSTATETYPE type, DWORD value) {
-  if (!supported(type) || !usable_value(type, value)) {
+  if (!supported(type)) {
     ERR_ONCE("D3D9: this sampler state or value is not honoured yet; the sampler keeps the value it had.");
     return D3DERR_INVALIDCALL;
   }
-
-  switch (type) {
-  case D3DSAMP_MINFILTER:
-    min_filter_ = (D3DTEXTUREFILTERTYPE)value;
-    break;
-  case D3DSAMP_MAGFILTER:
-    mag_filter_ = (D3DTEXTUREFILTERTYPE)value;
-    break;
-  case D3DSAMP_MIPFILTER:
-    mip_filter_ = (D3DTEXTUREFILTERTYPE)value;
-    break;
-  case D3DSAMP_ADDRESSU:
-    address_u_ = (D3DTEXTUREADDRESS)value;
-    break;
-  case D3DSAMP_ADDRESSV:
-    address_v_ = (D3DTEXTUREADDRESS)value;
-    break;
-  case D3DSAMP_ADDRESSW:
-    address_w_ = (D3DTEXTUREADDRESS)value;
-    break;
-  case D3DSAMP_MAXANISOTROPY:
-    max_anisotropy_ = value;
-    break;
-  case D3DSAMP_MIPMAPLODBIAS:
-    mip_lod_bias_ = value;
-    break;
-  case D3DSAMP_MAXMIPLEVEL:
-    max_mip_level_ = value;
-    break;
-  case D3DSAMP_BORDERCOLOR:
-    border_color_ = value;
-    break;
-  case D3DSAMP_SRGBTEXTURE:
-    srgb_texture_ = value;
-    break;
-  case D3DSAMP_ELEMENTINDEX:
-    element_index_ = value;
-    break;
-  case D3DSAMP_DMAPOFFSET:
-    dmap_offset_ = value;
-    break;
-  default:
-    return S_OK;
-  }
-  // filter/address/anisotropy rebuild the D3D11 sampler; SRGB and friends are recorded for Get without remaking it
-  if (type == D3DSAMP_MINFILTER || type == D3DSAMP_MAGFILTER || type == D3DSAMP_MIPFILTER ||
-      type == D3DSAMP_ADDRESSU || type == D3DSAMP_ADDRESSV || type == D3DSAMP_ADDRESSW ||
-      type == D3DSAMP_MAXANISOTROPY || type == D3DSAMP_MIPMAPLODBIAS || type == D3DSAMP_MAXMIPLEVEL ||
-      type == D3DSAMP_BORDERCOLOR)
+  values_[type] = value;
+  // filter/address/anisotropy (1..10) rebuild the D3D11 sampler; SRGB and friends (11..13) are recorded for Get alone
+  if (type <= D3DSAMP_MAXANISOTROPY)
     current_ = false;
   return S_OK;
 }
@@ -903,67 +691,27 @@ HRESULT
 SamplerState9::get(D3DSAMPLERSTATETYPE type, DWORD *value) const {
   if (!value || !supported(type))
     return D3DERR_INVALIDCALL;
-  switch (type) {
-  case D3DSAMP_MINFILTER:
-    *value = min_filter_;
-    break;
-  case D3DSAMP_MAGFILTER:
-    *value = mag_filter_;
-    break;
-  case D3DSAMP_MIPFILTER:
-    *value = mip_filter_;
-    break;
-  case D3DSAMP_ADDRESSU:
-    *value = address_u_;
-    break;
-  case D3DSAMP_ADDRESSV:
-    *value = address_v_;
-    break;
-  case D3DSAMP_ADDRESSW:
-    *value = address_w_;
-    break;
-  case D3DSAMP_MAXANISOTROPY:
-    *value = max_anisotropy_;
-    break;
-  case D3DSAMP_MIPMAPLODBIAS:
-    *value = mip_lod_bias_;
-    break;
-  case D3DSAMP_MAXMIPLEVEL:
-    *value = max_mip_level_;
-    break;
-  case D3DSAMP_BORDERCOLOR:
-    *value = border_color_;
-    break;
-  case D3DSAMP_SRGBTEXTURE:
-    *value = srgb_texture_;
-    break;
-  case D3DSAMP_ELEMENTINDEX:
-    *value = element_index_;
-    break;
-  case D3DSAMP_DMAPOFFSET:
-    *value = dmap_offset_;
-    break;
-  default:
-    *value = 0;
-    break;
-  }
+  *value = values_[type];
   return S_OK;
 }
 
 ID3D11SamplerState *
 SamplerState9::state(ID3D11Device *device, DWORD lod) {
-  const bool mips = mip_filter_ != D3DTEXF_NONE, mip_linear = mip_filter_ > D3DTEXF_POINT;
+  const auto mip_filter = static_cast<D3DTEXTUREFILTERTYPE>(values_[D3DSAMP_MIPFILTER]);
+  const auto min_filter = static_cast<D3DTEXTUREFILTERTYPE>(values_[D3DSAMP_MINFILTER]);
+  const auto mag_filter = static_cast<D3DTEXTUREFILTERTYPE>(values_[D3DSAMP_MAGFILTER]);
+  const bool mips = mip_filter != D3DTEXF_NONE, mip_linear = mip_filter > D3DTEXF_POINT;
   const DWORD only_level = mips ? 0 : lod;
   if (current_ && only_level == only_level_)
     return sampler_.Get();
 
   // DXVK d3d9_device.cpp BindSampler: a filter past POINT is a linear one, a mip filter of NONE samples one level, and
   // an anisotropic minification filter with mips is anisotropic sampling with the game's count
-  const bool min_linear = min_filter_ > D3DTEXF_POINT, mag_linear = mag_filter_ > D3DTEXF_POINT;
+  const bool min_linear = min_filter > D3DTEXF_POINT, mag_linear = mag_filter > D3DTEXF_POINT;
   D3D11_SAMPLER_DESC desc{};
-  if (mips && min_filter_ == D3DTEXF_ANISOTROPIC) {
+  if (mips && min_filter == D3DTEXF_ANISOTROPIC) {
     desc.Filter = D3D11_FILTER_ANISOTROPIC;
-    desc.MaxAnisotropy = std::clamp<UINT>(max_anisotropy_, 1, 16);
+    desc.MaxAnisotropy = std::clamp<UINT>(values_[D3DSAMP_MAXANISOTROPY], 1, 16);
   } else {
     desc.Filter = D3D11_ENCODE_BASIC_FILTER(
         min_linear ? D3D11_FILTER_TYPE_LINEAR : D3D11_FILTER_TYPE_POINT,
@@ -974,16 +722,16 @@ SamplerState9::state(ID3D11Device *device, DWORD lod) {
   }
   // a cube is filtered within each face (MULLION_FILTER_CUBE_SEAMS), as DXVK's d3d9.seamlessCubes = False does
   desc.Filter = static_cast<D3D11_FILTER>(desc.Filter | MULLION_FILTER_CUBE_SEAMS);
-  desc.AddressU = address_of(address_u_);
-  desc.AddressV = address_of(address_v_);
-  desc.AddressW = address_of(address_w_);
+  desc.AddressU = address_of(static_cast<D3DTEXTUREADDRESS>(values_[D3DSAMP_ADDRESSU]));
+  desc.AddressV = address_of(static_cast<D3DTEXTUREADDRESS>(values_[D3DSAMP_ADDRESSV]));
+  desc.AddressW = address_of(static_cast<D3DTEXTUREADDRESS>(values_[D3DSAMP_ADDRESSW]));
   // the levels a draw samples: from D3DSAMP_MAXMIPLEVEL (the largest level, counted from the top) down, offset by
   // D3DSAMP_MIPMAPLODBIAS, or the level SetLOD chose alone without a mip filter
   if (mips) {
     float bias = 0.0f;
-    memcpy(&bias, &mip_lod_bias_, sizeof(bias));
+    memcpy(&bias, &values_[D3DSAMP_MIPMAPLODBIAS], sizeof(bias));
     desc.MipLODBias = std::isfinite(bias) ? std::clamp(bias, -16.0f, 15.99f) : 0.0f;
-    desc.MinLOD = (float)std::min<DWORD>(max_mip_level_, 16);
+    desc.MinLOD = (float)std::min<DWORD>(values_[D3DSAMP_MAXMIPLEVEL], 16);
     desc.MaxLOD = 16.0f;
   } else {
     desc.MipLODBias = 0.0f;
@@ -992,9 +740,10 @@ SamplerState9::state(ID3D11Device *device, DWORD lod) {
   desc.ComparisonFunc = D3D11_COMPARISON_NEVER;
   // D3DSAMP_BORDERCOLOR: Metal borders in transparent black, opaque black or opaque white, and DXVK over MoltenVK
   // borders in transparent black for 0, opaque white for 0xFFFFFFFF and opaque black for every other colour
-  const float border = border_color_ == 0xFFFFFFFF ? 1.0f : 0.0f;
+  const DWORD border_color = values_[D3DSAMP_BORDERCOLOR];
+  const float border = border_color == 0xFFFFFFFF ? 1.0f : 0.0f;
   desc.BorderColor[0] = desc.BorderColor[1] = desc.BorderColor[2] = border;
-  desc.BorderColor[3] = border_color_ == 0 ? 0.0f : 1.0f;
+  desc.BorderColor[3] = border_color == 0 ? 0.0f : 1.0f;
   sampler_.Reset();
   if (FAILED(device->CreateSamplerState(&desc, &sampler_)))
     return nullptr;
@@ -1014,47 +763,40 @@ SamplerState9::all_types(UINT &count) {
   return types;
 }
 
+namespace {
+
+constexpr D3DTEXTURESTAGESTATETYPE kTssTypes[] = {
+    D3DTSS_COLOROP,         D3DTSS_COLORARG1,     D3DTSS_COLORARG2,      D3DTSS_ALPHAOP,
+    D3DTSS_ALPHAARG1,       D3DTSS_ALPHAARG2,     D3DTSS_BUMPENVMAT00,   D3DTSS_BUMPENVMAT01,
+    D3DTSS_BUMPENVMAT10,    D3DTSS_BUMPENVMAT11,  D3DTSS_TEXCOORDINDEX,  D3DTSS_BUMPENVLSCALE,
+    D3DTSS_BUMPENVLOFFSET,  D3DTSS_TEXTURETRANSFORMFLAGS, D3DTSS_COLORARG0, D3DTSS_ALPHAARG0,
+    D3DTSS_RESULTARG,       D3DTSS_CONSTANT,
+};
+
+constexpr uint64_t kTssSupportedMask = [] {
+  uint64_t m = 0;
+  for (auto t : kTssTypes)
+    m |= uint64_t(1) << t;
+  return m;
+}();
+
+} // namespace
+
 bool
 TextureStageState9::supported(D3DTEXTURESTAGESTATETYPE type) {
-  switch (type) {
-  case D3DTSS_COLOROP:
-  case D3DTSS_COLORARG1:
-  case D3DTSS_COLORARG2:
-  case D3DTSS_ALPHAOP:
-  case D3DTSS_ALPHAARG1:
-  case D3DTSS_ALPHAARG2:
-  case D3DTSS_BUMPENVMAT00:
-  case D3DTSS_BUMPENVMAT01:
-  case D3DTSS_BUMPENVMAT10:
-  case D3DTSS_BUMPENVMAT11:
-  case D3DTSS_TEXCOORDINDEX:
-  case D3DTSS_BUMPENVLSCALE:
-  case D3DTSS_BUMPENVLOFFSET:
-  case D3DTSS_TEXTURETRANSFORMFLAGS:
-  case D3DTSS_COLORARG0:
-  case D3DTSS_ALPHAARG0:
-  case D3DTSS_RESULTARG:
-  case D3DTSS_CONSTANT:
-    return true;
-  default:
-    return false;
-  }
+  return uint32_t(type) <= D3DTSS_CONSTANT && (kTssSupportedMask & (uint64_t(1) << type)) != 0;
 }
 
 const D3DTEXTURESTAGESTATETYPE *
 TextureStageState9::all_types(UINT &count) {
-  static const D3DTEXTURESTAGESTATETYPE types[] = {
-      D3DTSS_COLOROP,       D3DTSS_COLORARG1,  D3DTSS_COLORARG2,          D3DTSS_ALPHAOP,   D3DTSS_ALPHAARG1,
-      D3DTSS_ALPHAARG2,     D3DTSS_BUMPENVMAT00, D3DTSS_BUMPENVMAT01,     D3DTSS_BUMPENVMAT10, D3DTSS_BUMPENVMAT11,
-      D3DTSS_TEXCOORDINDEX, D3DTSS_BUMPENVLSCALE, D3DTSS_BUMPENVLOFFSET, D3DTSS_TEXTURETRANSFORMFLAGS,
-      D3DTSS_COLORARG0,     D3DTSS_ALPHAARG0,  D3DTSS_RESULTARG,          D3DTSS_CONSTANT,
-  };
-  count = (UINT)(sizeof(types) / sizeof(types[0]));
-  return types;
+  count = (UINT)(sizeof(kTssTypes) / sizeof(kTssTypes[0]));
+  return kTssTypes;
 }
 
 bool
 TextureStageState9::usable_value(D3DTEXTURESTAGESTATETYPE type, DWORD value) {
+  if (!supported(type))
+    return false;
   switch (type) {
   case D3DTSS_COLOROP:
   case D3DTSS_ALPHAOP:
@@ -1065,113 +807,35 @@ TextureStageState9::usable_value(D3DTEXTURESTAGESTATETYPE type, DWORD value) {
   case D3DTSS_ALPHAARG2:
   case D3DTSS_COLORARG0:
   case D3DTSS_ALPHAARG0:
-  case D3DTSS_RESULTARG: {
+  case D3DTSS_RESULTARG:
     if (value & ~(DWORD)(D3DTA_SELECTMASK | D3DTA_COMPLEMENT | D3DTA_ALPHAREPLICATE))
       return false;
-    switch (value & D3DTA_SELECTMASK) {
-    case D3DTA_TEXTURE:
-    case D3DTA_DIFFUSE:
-    case D3DTA_CURRENT:
-    case D3DTA_TFACTOR:
-    case D3DTA_SPECULAR:
-    case D3DTA_TEMP:
-    case D3DTA_CONSTANT:
-      return true;
-    default:
-      return false;
-    }
-  }
-  case D3DTSS_TEXCOORDINDEX:
-    return true;
-  case D3DTSS_TEXTURETRANSFORMFLAGS:
+    return (value & D3DTA_SELECTMASK) <= D3DTA_CONSTANT;
+  default:
     // any value is stored: Wine visual.c's test_texture_transform_flags sets 0xffffffff and expects it back from Get
     return true;
-  case D3DTSS_BUMPENVMAT00:
-  case D3DTSS_BUMPENVMAT01:
-  case D3DTSS_BUMPENVMAT10:
-  case D3DTSS_BUMPENVMAT11:
-  case D3DTSS_BUMPENVLSCALE:
-  case D3DTSS_BUMPENVLOFFSET:
-  case D3DTSS_CONSTANT:
-    return true;
-  default:
-    return false;
   }
 }
 
 void
 TextureStageState9::bump_env(float matrix[4], float &lscale, float &loffset) const {
-  const DWORD values[4] = {bump_env_mat00_, bump_env_mat01_, bump_env_mat10_, bump_env_mat11_};
+  const DWORD values[4] = {
+      values_[D3DTSS_BUMPENVMAT00], values_[D3DTSS_BUMPENVMAT01], values_[D3DTSS_BUMPENVMAT10],
+      values_[D3DTSS_BUMPENVMAT11]
+  };
   for (UINT at = 0; at < 4; at++)
     memcpy(&matrix[at], &values[at], sizeof(float));
-  memcpy(&lscale, &bump_env_lscale_, sizeof(float));
-  memcpy(&loffset, &bump_env_loffset_, sizeof(float));
+  memcpy(&lscale, &values_[D3DTSS_BUMPENVLSCALE], sizeof(float));
+  memcpy(&loffset, &values_[D3DTSS_BUMPENVLOFFSET], sizeof(float));
 }
 
 HRESULT
 TextureStageState9::set(D3DTEXTURESTAGESTATETYPE type, DWORD value) {
-  if (!supported(type) || !usable_value(type, value)) {
+  if (!usable_value(type, value)) {
     ERR_ONCE("D3D9: this texture stage state or value is not honoured yet; the stage keeps the value it had.");
     return D3DERR_INVALIDCALL;
   }
-  switch (type) {
-  case D3DTSS_COLOROP:
-    colour_op_ = value;
-    break;
-  case D3DTSS_COLORARG1:
-    colour_arg1_ = value;
-    break;
-  case D3DTSS_COLORARG2:
-    colour_arg2_ = value;
-    break;
-  case D3DTSS_ALPHAOP:
-    alpha_op_ = value;
-    break;
-  case D3DTSS_ALPHAARG1:
-    alpha_arg1_ = value;
-    break;
-  case D3DTSS_ALPHAARG2:
-    alpha_arg2_ = value;
-    break;
-  case D3DTSS_COLORARG0:
-    colour_arg0_ = value;
-    break;
-  case D3DTSS_ALPHAARG0:
-    alpha_arg0_ = value;
-    break;
-  case D3DTSS_RESULTARG:
-    result_arg_ = value;
-    break;
-  case D3DTSS_CONSTANT:
-    constant_ = value;
-    break;
-  case D3DTSS_BUMPENVMAT00:
-    bump_env_mat00_ = value;
-    break;
-  case D3DTSS_BUMPENVMAT01:
-    bump_env_mat01_ = value;
-    break;
-  case D3DTSS_BUMPENVMAT10:
-    bump_env_mat10_ = value;
-    break;
-  case D3DTSS_BUMPENVMAT11:
-    bump_env_mat11_ = value;
-    break;
-  case D3DTSS_BUMPENVLSCALE:
-    bump_env_lscale_ = value;
-    break;
-  case D3DTSS_BUMPENVLOFFSET:
-    bump_env_loffset_ = value;
-    break;
-  case D3DTSS_TEXCOORDINDEX:
-    texcoord_index_ = value;
-    break;
-  case D3DTSS_TEXTURETRANSFORMFLAGS:
-    texture_transform_flags_ = value;
-    break;
-  default:
-    return S_OK;
-  }
+  values_[type] = value;
   return S_OK;
 }
 
@@ -1179,65 +843,7 @@ HRESULT
 TextureStageState9::get(D3DTEXTURESTAGESTATETYPE type, DWORD *value) const {
   if (!value || !supported(type))
     return D3DERR_INVALIDCALL;
-  switch (type) {
-  case D3DTSS_COLOROP:
-    *value = colour_op_;
-    break;
-  case D3DTSS_COLORARG1:
-    *value = colour_arg1_;
-    break;
-  case D3DTSS_COLORARG2:
-    *value = colour_arg2_;
-    break;
-  case D3DTSS_ALPHAOP:
-    *value = alpha_op_;
-    break;
-  case D3DTSS_ALPHAARG1:
-    *value = alpha_arg1_;
-    break;
-  case D3DTSS_ALPHAARG2:
-    *value = alpha_arg2_;
-    break;
-  case D3DTSS_COLORARG0:
-    *value = colour_arg0_;
-    break;
-  case D3DTSS_ALPHAARG0:
-    *value = alpha_arg0_;
-    break;
-  case D3DTSS_RESULTARG:
-    *value = result_arg_;
-    break;
-  case D3DTSS_CONSTANT:
-    *value = constant_;
-    break;
-  case D3DTSS_BUMPENVMAT00:
-    *value = bump_env_mat00_;
-    break;
-  case D3DTSS_BUMPENVMAT01:
-    *value = bump_env_mat01_;
-    break;
-  case D3DTSS_BUMPENVMAT10:
-    *value = bump_env_mat10_;
-    break;
-  case D3DTSS_BUMPENVMAT11:
-    *value = bump_env_mat11_;
-    break;
-  case D3DTSS_BUMPENVLSCALE:
-    *value = bump_env_lscale_;
-    break;
-  case D3DTSS_BUMPENVLOFFSET:
-    *value = bump_env_loffset_;
-    break;
-  case D3DTSS_TEXCOORDINDEX:
-    *value = texcoord_index_;
-    break;
-  case D3DTSS_TEXTURETRANSFORMFLAGS:
-    *value = texture_transform_flags_;
-    break;
-  default:
-    *value = 0;
-    break;
-  }
+  *value = values_[type];
   return S_OK;
 }
 
@@ -1434,14 +1040,12 @@ MTLD3D9VolumeTexture::MTLD3D9VolumeTexture(
     IDirect3DDevice9 *device, ComPtr<ID3D11Texture3D> texture, ComPtr<ID3D11ShaderResourceView> view,
     const ComPtr<ID3D11DeviceContext> &context, D3DFORMAT format, D3DPOOL pool, UINT levels, DWORD usage
 )
-    : device_(device), device_ref_(device, true),
-      storage_(
-          std::move(texture), view, context, format, pool,
+    : Texture9Common(
+          device, format, pool, usage, levels, std::move(texture), view, context, format, pool,
           pool == D3DPOOL_MANAGED || pool == D3DPOOL_SYSTEMMEM || pool == D3DPOOL_SCRATCH ||
               (usage & D3DUSAGE_DYNAMIC) != 0,
           (usage & D3DUSAGE_DYNAMIC) != 0
-      ),
-      format_(format), width_(0), height_(0), depth_(0), pool_(pool), usage_(usage), levels_count_(levels) {
+      ) {
   if (storage_.texture()) {
     D3D11_TEXTURE3D_DESC desc{};
     storage_.texture()->GetDesc(&desc);
@@ -1457,9 +1061,9 @@ MTLD3D9VolumeTexture::MTLD3D9VolumeTexture(
     IDirect3DDevice9 *device, D3DFORMAT format, D3DPOOL pool, UINT width, UINT height, UINT depth, UINT levels,
     DWORD usage
 )
-    : device_(device), device_ref_(device, true),
-      storage_(format, pool, width, height, depth, levels, (usage & D3DUSAGE_DYNAMIC) != 0), format_(format), width_(width),
-      height_(height), depth_(depth), pool_(pool), usage_(usage), levels_count_(levels) {
+    : Texture9Common(device, format, pool, usage, levels, format, pool, width, height, depth, levels,
+                     (usage & D3DUSAGE_DYNAMIC) != 0),
+      width_(width), height_(height), depth_(depth) {
 }
 
 ID3D11ShaderResourceView *
@@ -1478,68 +1082,6 @@ MTLD3D9VolumeTexture::view(bool srgb) {
     slot = sample_view_of(base, to_dxgi_view_format(format_, srgb));
   return slot.Get();
 }
-
-HRESULT STDMETHODCALLTYPE
-MTLD3D9VolumeTexture::QueryInterface(REFIID riid, void **object) {
-  if (!object)
-    return E_POINTER;
-  *object = nullptr;
-  if (riid == IID_IUnknown || riid == __uuidof(IDirect3DResource9) || riid == __uuidof(IDirect3DBaseTexture9) ||
-      riid == __uuidof(IDirect3DVolumeTexture9)) {
-    *object = static_cast<IDirect3DVolumeTexture9 *>(this);
-  } else if (riid == IID_IMTLD3D9Texture) {
-    *object = static_cast<IMTLD3D9Texture *>(this);
-  } else {
-    return E_NOINTERFACE;
-  }
-  AddRef();
-  return S_OK;
-}
-
-HRESULT STDMETHODCALLTYPE
-MTLD3D9VolumeTexture::GetDevice(IDirect3DDevice9 **device) {
-  if (!device)
-    return D3DERR_INVALIDCALL;
-  *device = device_;
-  if (device_)
-    device_->AddRef();
-  return S_OK;
-}
-
-HRESULT STDMETHODCALLTYPE
-MTLD3D9VolumeTexture::SetPrivateData(REFGUID guid, const void *data, DWORD size, DWORD flags) {
-  return private_data_.set(guid, data, size, flags);
-}
-HRESULT STDMETHODCALLTYPE
-MTLD3D9VolumeTexture::GetPrivateData(REFGUID guid, void *data, DWORD *size) {
-  return private_data_.get(guid, data, size);
-}
-HRESULT STDMETHODCALLTYPE
-MTLD3D9VolumeTexture::FreePrivateData(REFGUID guid) {
-  return private_data_.free(guid);
-}
-DWORD STDMETHODCALLTYPE MTLD3D9VolumeTexture::SetPriority(DWORD priority) {
-  const DWORD previous = priority_;
-  if (pool_ == D3DPOOL_MANAGED)
-    priority_ = priority;
-  return previous;
-}
-DWORD STDMETHODCALLTYPE MTLD3D9VolumeTexture::GetPriority() { return priority_; }
-void STDMETHODCALLTYPE MTLD3D9VolumeTexture::PreLoad() {}
-D3DRESOURCETYPE STDMETHODCALLTYPE MTLD3D9VolumeTexture::GetType() { return D3DRTYPE_VOLUMETEXTURE; }
-DWORD STDMETHODCALLTYPE MTLD3D9VolumeTexture::SetLOD(DWORD lod) {
-  if (pool_ != D3DPOOL_MANAGED)
-    return 0;
-  resources_.touch(this);
-  return storage_.set_lod(lod);
-}
-DWORD STDMETHODCALLTYPE MTLD3D9VolumeTexture::GetLOD() { return storage_.lod(); }
-DWORD STDMETHODCALLTYPE MTLD3D9VolumeTexture::GetLevelCount() { return levels_count_; }
-HRESULT STDMETHODCALLTYPE MTLD3D9VolumeTexture::SetAutoGenFilterType(D3DTEXTUREFILTERTYPE) {
-  return D3DERR_INVALIDCALL;
-}
-D3DTEXTUREFILTERTYPE STDMETHODCALLTYPE MTLD3D9VolumeTexture::GetAutoGenFilterType() { return D3DTEXF_LINEAR; }
-void STDMETHODCALLTYPE MTLD3D9VolumeTexture::GenerateMipSubLevels() {}
 
 HRESULT STDMETHODCALLTYPE
 MTLD3D9VolumeTexture::GetLevelDesc(UINT level, D3DVOLUME_DESC *desc) {

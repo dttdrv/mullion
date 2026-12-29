@@ -1,17 +1,14 @@
 # A filled size is stored as 64 bits, over the word after it.
+diff --git a/src/airconv/dxbc_converter_gs.cpp b/src/airconv/dxbc_converter_gs.cpp
+index 5f70900..1dc48da 100644
 --- a/src/airconv/dxbc_converter_gs.cpp
 +++ b/src/airconv/dxbc_converter_gs.cpp
-@@ -1363,11 +1363,8 @@
-       if (slots & (1u << b))
-         when(builder.CreateICmpNE(field(2, b), builder.getInt64(0)), [&] {
-           builder.CreateStore(
--              builder.CreateTrunc(
--                  builder.CreateAdd(snapshot[b], builder.CreateMul(written, builder.getInt64(uint64_t(per_primitive) * so->strides[b]))),
--                  types._int
--              ),
--              device(field(2, b))
-+                builder.CreateAdd(snapshot[b], builder.CreateMul(written, builder.getInt64(uint64_t(per_primitive) * so->strides[b]))),
-+              device(field(2, b))
-           );
-         });
-   });
+@@ -286,7 +286,7 @@ struct StreamOutput {
+       auto moved = builder.CreateAdd(
+           start[b], builder.CreateMul(written, builder.getInt64(uint64_t(per_primitive) * so.strides[b]))
+       );
+-      builder.CreateStore(builder.CreateTrunc(moved, types._int), filled);
++      builder.CreateStore(moved, filled);
+     });
+   }
+ };

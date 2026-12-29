@@ -1,12 +1,13 @@
 # the back face receives the front reference
---- a/src/winemetal/unix/winemetal_unix.c
-+++ b/src/winemetal/unix/winemetal_unix.c
-@@ -1076,7 +1076,7 @@
-     }
-     case WMTRenderCommandSetStencilRef: {
-       struct wmtcmd_render_setstencilref *body = (struct wmtcmd_render_setstencilref *)next;
+diff --git a/src/winemetal/unix/metal_encoders.c b/src/winemetal/unix/metal_encoders.c
+--- a/src/winemetal/unix/metal_encoders.c
++++ b/src/winemetal/unix/metal_encoders.c
+@@ -1606,7 +1606,7 @@
+     case WMTRenderCommandSetDSSO: {
+       const struct wmtcmd_render_setdsso *body = (const void *)next;
+       [encoder setDepthStencilState:(id<MTLDepthStencilState>)body->dsso];
 -      [encoder setStencilFrontReferenceValue:body->stencil_ref backReferenceValue:body->back_stencil_ref];
 +      [encoder setStencilFrontReferenceValue:body->stencil_ref backReferenceValue:body->stencil_ref];
        break;
      }
-     case WMTRenderCommandSetDepthTestBounds: {
+     case WMTRenderCommandSetDepthStencilState: {

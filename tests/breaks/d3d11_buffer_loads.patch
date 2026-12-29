@@ -1,12 +1,16 @@
 # a raw component address keeps the bits above the 32-bit byte address
+diff --git a/src/airconv/nt/dxbc_converter_base.cpp b/src/airconv/nt/dxbc_converter_base.cpp
+index 28828fa..8d7fc7e 100644
 --- a/src/airconv/nt/dxbc_converter_base.cpp
 +++ b/src/airconv/nt/dxbc_converter_base.cpp
-@@ -3986,8 +3986,6 @@ Converter::DomainGeneratePrimitives(
- 
- llvm::Value *
- Converter::CreateGEPInt32WithBoundCheck(BufferResourceHandle &Buffer, llvm::Value *Index, bool Inside) {
--  if (!Buffer.StructureStride && !Inside)
--    Index = ir.CreateAnd(Index, llvm::ConstantInt::get(Index->getType(), UINT32_MAX / sizeof(uint32_t)));
-   auto Addr = ir.CreateGEP(ir.getInt32Ty(), Buffer.Pointer, {Index});
-   if (!Buffer.Bounds() || Inside) {
-     return Addr;
+@@ -3218,9 +3218,7 @@ Converter::LoadBufferWords(
+   };
+   // a raw load's byte address wraps at 32 bits, as its words' do
+   auto Wrapped = [&](llvm::Value *Index) {
+-    return Buf.StructureStride
+-               ? Index
+-               : ir.CreateAnd(Index, llvm::ConstantInt::get(Index->getType(), UINT32_MAX / sizeof(uint32_t)));
++    return Index;
+   };
+   unsigned FirstWord = Words ? std::countr_zero(Words) : 0;
+   unsigned LastWord = Words ? llvm::Log2_32(Words) : 0;

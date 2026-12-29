@@ -162,25 +162,6 @@ public:
   }
 };
 
-class SM50Error {
-  sm50_error_t sm50_error_{};
-
-public:
-  sm50_error_t *
-  operator&() {
-    return &sm50_error_;
-  }
-
-  operator sm50_error_t() {
-    return sm50_error_;
-  }
-
-  ~SM50Error() {
-    if (sm50_error_)
-      SM50FreeError(sm50_error_);
-  }
-};
-
 // a pipeline's cached blob (ID3D12PipelineState::GetCachedBlob, D3D12_CACHED_PIPELINE_STATE). what makes a pipeline
 // quick to create again is kept by the shader cache and by Metal's, by the shaders themselves, so a blob carries
 // only the header, AIRCONV_VERSION, and pipeline key: a blob from another driver, another pipeline, or an older build

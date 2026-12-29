@@ -1,0 +1,63 @@
+# Metal 4 reads the same scene count from an upload buffer
+# validate Invalid Metal usage: Resource residency error - MTLAccelerationStructure is not resident at the time of commit.
+# family native
+diff --git a/src/d3d12/d3d12_command_list.cpp b/src/d3d12/d3d12_command_list.cpp
+index c1766b7..1ff593f 100644
+--- a/src/d3d12/d3d12_command_list.cpp
++++ b/src/d3d12/d3d12_command_list.cpp
+@@ -6132,6 +6132,12 @@ public:
+     auto geometries =
+         allocator_->AllocateCommandData<WMTAccelerationStructureGeometry>(top ? 0 : std::max(inputs.NumDescs, 1u));
+     auto info = AccelerationStructureInfo(device_, inputs, geometries, &allocator_->buffer_aliases_);
++    if (top) {
++      auto [mapped, offset] = allocator_->AllocateGPUHeap(sizeof(uint32_t), sizeof(uint32_t));
++      *(uint32_t *)mapped = inputs.NumDescs;
++      info.instance_count_buffer = allocator_->gpu_heap_buffer_;
++      info.instance_count_offset = offset;
++    }
+     // elements a stride of zero apart are one element, which Metal reads as many: it is repeated, twice as many with
+     // each copy. elements of 16-bit components may lie at any even address ("D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC",
+     // VertexBuffer), where Metal does not read them: they are moved
+diff --git a/src/winemetal/unix/metal_encoders.c b/src/winemetal/unix/metal_encoders.c
+--- a/src/winemetal/unix/metal_encoders.c
++++ b/src/winemetal/unix/metal_encoders.c
+@@ -1227,13 +1227,14 @@
+     MullionMetal4Buffer *state, const struct WMTAccelerationStructureInfo *info
+ ) {
+   if (info->instances) {
+-    MTL4InstanceAccelerationStructureDescriptor *desc =
+-        [[[MTL4InstanceAccelerationStructureDescriptor alloc] init] autorelease];
++    MTL4IndirectInstanceAccelerationStructureDescriptor *desc =
++        [[[MTL4IndirectInstanceAccelerationStructureDescriptor alloc] init] autorelease];
+     desc.usage = (MTLAccelerationStructureUsage)info->usage;
+     desc.instanceDescriptorType = MTLAccelerationStructureInstanceDescriptorTypeIndirect;
+     desc.instanceDescriptorBuffer = metal4_range(state, info->instance_buffer, 0);
+     desc.instanceDescriptorStride = sizeof(MTLIndirectAccelerationStructureInstanceDescriptor);
+-    desc.instanceCount = info->instance_count;
++    desc.maxInstanceCount = info->instance_count;
++    desc.instanceCountBuffer = metal4_range(state, info->instance_count_buffer, info->instance_count_offset);
+     return desc;
+   }
+   const struct WMTAccelerationStructureGeometry *geometries = info->geometries.ptr;
+diff --git a/src/winemetal/winemetal.h b/src/winemetal/winemetal.h
+index 2c4158f..34898a3 100644
+--- a/src/winemetal/winemetal.h
++++ b/src/winemetal/winemetal.h
+@@ -2219,6 +2219,8 @@ struct WMTAccelerationStructureInfo {
+   uint32_t geometry_count;
+   uint32_t instance_count;
+   obj_handle_t instance_buffer; // MTLIndirectAccelerationStructureInstanceDescriptor, of an instance structure
++  obj_handle_t instance_count_buffer;
++  uint64_t instance_count_offset;
+   uint32_t usage; // WMTAccelerationStructureUsage
+   bool instances;
+   uint8_t padding[3];
+@@ -2228,7 +2230,7 @@ struct WMTAccelerationStructureInfo {
+   uint64_t refit_scratch_size;
+ };
+ 
+-STATIC_ASSERT(sizeof(WMTAccelerationStructureInfo) == 56);
++STATIC_ASSERT(sizeof(WMTAccelerationStructureInfo) == 72);
+ 
+ enum WMTAccelerationStructureCommandType : uint16_t {
+   WMTAccelerationStructureCommandNop,

@@ -1,13 +1,14 @@
 # no implicit viewport scissor
---- a/src/d3d12/d3d12_command_list.cpp
-+++ b/src/d3d12/d3d12_command_list.cpp
-@@ -947,8 +947,7 @@
-           auto &viewport = viewports[i];
-           LONG left = std::clamp(std::max(d3d_rect.left, LONG(std::floor(viewport.TopLeftX))), (LONG)0, width);
-           LONG top = std::clamp(std::max(d3d_rect.top, LONG(std::floor(viewport.TopLeftY))), (LONG)0, height);
--          LONG right =
--              std::clamp(std::min(d3d_rect.right, LONG(std::floor(viewport.TopLeftX + viewport.Width))), left, width);
-+          LONG right = std::clamp(d3d_rect.right, left, width);
-           LONG bottom =
-               std::clamp(std::min(d3d_rect.bottom, LONG(std::floor(viewport.TopLeftY + viewport.Height))), top, height);
-           metal_scissors[i] = {uint32_t(left), uint32_t(top), uint32_t(right - left), uint32_t(bottom - top)};
+diff --git a/src/mullion/mullion_viewport.hpp b/src/mullion/mullion_viewport.hpp
+index f437d73..15d5122 100644
+--- a/src/mullion/mullion_viewport.hpp
++++ b/src/mullion/mullion_viewport.hpp
+@@ -68,7 +68,7 @@ template <typename Viewport> struct Viewports {
+     auto range = [centers](float origin, float size, LONG low, LONG high, uint32_t limit) {
+       auto edge = [centers](float x) { return LONG(centers ? std::ceil(x - 0.5f) : std::floor(x)); };
+       LONG first = std::clamp(std::max(low, edge(origin)), LONG(0), LONG(limit));
+-      return std::pair{uint32_t(first), uint32_t(std::clamp(std::min(high, edge(origin + size)), first, LONG(limit)) - first)};
++      return std::pair{uint32_t(first), uint32_t(std::clamp(high, first, LONG(limit)) - first)};
+     };
+     for (uint32_t i = 0; i < metal.size(); i++) {
+       metal[i] = {};

@@ -19,6 +19,7 @@
 #pragma once
 #include <cmath>
 #include <optional>
+#include "../air_signature.hpp"
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/FMF.h"
 #include "llvm/IR/IRBuilder.h"
@@ -58,25 +59,22 @@ struct TextureResourceHandle {
   bool IsUAV = false;
 };
 
-struct BufferResourceHandle {
+struct BufferHandle {
   llvm::Value *Pointer;
   llvm::Value *Metadata;    // can be null
   uint32_t StructureStride; // 0 if not structured
-  Swizzle Swizzle;
-  bool GlobalCoherent;
+  bool GlobalCoherent = false;
   bool Bounded = true; // BufferDescriptor::Bounded
   // the metadata an access is checked against, where it has to be
   llvm::Value *Bounds() const { return Bounded ? Metadata : nullptr; }
 };
 
-struct AtomicBufferResourceHandle {
-  llvm::Value *Pointer;
-  llvm::Value *Metadata;  // can be null
-  uint32_t StructureStride; // 0 if not structured
+struct BufferResourceHandle : BufferHandle {
+  Swizzle Swizzle;
+};
+
+struct AtomicBufferResourceHandle : BufferHandle {
   mask_t Mask;
-  bool GlobalCoherent;
-  bool Bounded = true;
-  llvm::Value *Bounds() const { return Bounded ? Metadata : nullptr; }
 };
 
 struct UAVCounterHandle {
@@ -246,8 +244,13 @@ public:
   void StoreOperand(const DstOperandIndexableOutput &DstOp, llvm::Value *Value);
   void StoreOperand(const DstOperandTemp &DstOp, llvm::Value *Value);
   void StoreOperand(const DstOperandIndexableTemp &DstOp, llvm::Value *Value);
-  void StoreOperandHull(const DstOperandOutput &DstOp, llvm::Value *Value);
-  void StoreOperandHull(const DstOperandIndexableOutput &DstOp, llvm::Value *Value);
+  // a register of the stage's outputs, or of the patch's in a hull shader's fork or join `Phase`
+  void StoreOutput(uint32_t Phase, llvm::Value *Register, mask_t Mask, llvm::Value *Value);
+  // the components of a register that is not a vector in memory, each at `IndexOf` it
+  void StoreComponents(
+      llvm::Type *TyHandle, llvm::Value *Handle, mask_t Mask, llvm::Value *Value,
+      llvm::function_ref<llvm::Value *(int)> IndexOf
+  );
 
   void
   StoreOperand(const DstOperand &DstOp, llvm::Value *Value, bool Saturate = false) {
@@ -330,12 +333,7 @@ public:
   void operator()(const InstStoreUAVTyped &);
 
   void operator()(const InstSample &);
-  void operator()(const InstSampleLOD &);
-  void operator()(const InstSampleBias &);
-  void operator()(const InstSampleDerivative &);
-  void operator()(const InstSampleCompare &);
   void operator()(const InstGather &);
-  void operator()(const InstGatherCompare &);
   void operator()(const InstCalcLOD &);
   void operator()(const InstResourceInfo &);
 
@@ -350,8 +348,7 @@ public:
 
   void operator()(const InstAtomicBinOp &);
   void operator()(const InstAtomicImmCmpExchange &);
-  void operator()(const InstAtomicImmIncrement &);
-  void operator()(const InstAtomicImmDecrement &);
+  void operator()(const InstAtomicImmCounter &);
 
   void operator()(const InstInterpolateCentroid &);
   void operator()(const InstInterpolateSample &);
@@ -530,13 +527,37 @@ public:
     return ir.CreateSelect(Empty, llvm::Constant::getNullValue(Value->getType()), Value);
   }
 
+  // what a sample or a gather reads: a texture, through a sampler of its form, at an address of its form
+  struct SampleAccess {
+    TextureResourceHandle Tex;
+    llvm::Value *Sampler, *SamplerMetadata, *SamplerBias, *Border;
+    llvm::Value *Coord, *ArrayIndex; // the index is null for a kind without one
+    std::array<int32_t, 3> Offset = {};
+  };
+
+  // how a sample chooses its LOD (D3D11.3 7.18.11). `Bias` is the sampler's and the sample's own together, `MinLOD` the
+  // view's clamp and the sample's own
+  struct QuadLOD { // from its quad's derivatives, in a pixel shader
+    llvm::Value *Bias, *MinLOD;
+  };
+  struct GradientLOD { // from gradients, not biased yet
+    llvm::Value *DDX, *DDY, *Bias, *MinLOD;
+  };
+  struct ExplicitLOD { // `LOD`, biased and clamped, made from `Level`, which only a sample that does not compare needs
+    llvm::Value *LOD, *Level = nullptr;
+  };
+  using SampleLOD = std::variant<QuadLOD, GradientLOD, ExplicitLOD>;
+
+  // a sample's value, compared with `Reference` (CompareReference) if there is one, and its status, which is only right
+  // when `Feedback` asks for it
+  std::pair<llvm::Value *, llvm::Value *>
+  Sample(const SampleAccess &S, const SampleLOD &LOD, llvm::Value *Reference, bool Feedback);
+
   // D3D's lod: the LOD a sample would use and the LOD before any clamp, both with the sampler's bias (D3D11.3
   // 22.5.6, 7.18.11). the clamp is the sampler's MinLOD and MaxLOD, the view's min-LOD clamp and its mips. `Level`,
   // unbiased, replaces Metal's where it has no derivatives
-  std::pair<llvm::Value *, llvm::Value *> CalculateLOD(
-      const TextureResourceHandle &Tex, llvm::Value *Sampler, llvm::Value *SamplerMetadata, llvm::Value *Coord,
-      llvm::Value *Level = nullptr, bool Conservative = false
-  );
+  std::pair<llvm::Value *, llvm::Value *>
+  CalculateLOD(const SampleAccess &S, llvm::Value *Level = nullptr, bool Conservative = false);
 
   // a sample whose LOD comes from its quad's derivatives, with `Bias` and `MinLOD`, of `Reference` when it compares.
   // Metal biases the footprint's minor axis before an anisotropic filter clamps the footprint's ratio, which can undo
@@ -562,57 +583,37 @@ public:
       KnownReductions[Descriptor.Metadata] = *Descriptor.Reduces;
   }
 
-  std::pair<llvm::Value *, llvm::Value *> SampleImplicit(
-      const TextureResourceHandle &Tex, llvm::Value *Sampler, llvm::Value *SamplerMetadata, llvm::Value *Coord,
-      llvm::Value *ArrayIndex, const int32_t Offset[3], llvm::Value *Reference, llvm::Value *Bias, llvm::Value *MinLOD
-  );
-
-  // how a sample chooses its LOD (D3D11.3 7.18.11): an explicit `Level`, gradients, or its quad's derivatives in a
-  // pixel shader, with `Bias` the sampler's and the sample's own together; then the view's and the sample's `MinLOD`
-  struct Footprint {
-    llvm::Value *Level = nullptr; // before the sampler's bias and clamps
-    llvm::Value *DDX = nullptr, *DDY = nullptr;
-    llvm::Value *Bias = nullptr;
-    llvm::Value *MinLOD = nullptr;
-  };
+  std::pair<llvm::Value *, llvm::Value *>
+  SampleImplicit(const SampleAccess &S, llvm::Value *Sampler, llvm::Value *Reference, const QuadLOD &LOD);
 
   // `Filtered`, the value and status of a sample, with D3D's minimum and maximum filters: "fetches the same set of
   // texels that a normal texture filter would fetch, but ... returns the min() or max() of the texels fetched, on a
   // per-component basis", and a texel the filter weights 0 "still do[es] not contribute" (D3D11.3 5.9.4.5.6). Metal's
   // samplers average where the metadata asks for a reduction (SM50_SAMPLER_REDUCTION), so those samples read the
   // texels themselves. a static sampler that does not reduce costs nothing; any other sampler costs a branch
-  std::pair<llvm::Value *, llvm::Value *> MinMaxFilter(
-      const TextureResourceHandle &Tex, llvm::Value *Sampler, llvm::Value *Border, llvm::Value *SamplerMetadata,
-      llvm::Value *Coord, llvm::Value *ArrayIndex, const int32_t Offset[3], const Footprint &Footprint,
-      std::pair<llvm::Value *, llvm::Value *> Filtered
-  );
+  std::pair<llvm::Value *, llvm::Value *>
+  MinMaxFilter(const SampleAccess &S, const SampleLOD &How, std::pair<llvm::Value *, llvm::Value *> Filtered);
 
   // a sample's texels and status, where Metal's own are wrong: a reserved texture a shader can write reports no
   // texel mapped, and filters as if magnified, when the level is past its last mip (D3D11.3 7.18.10: the level is
-  // "clamped to available miplevels"). `Read` reads again, `Level` or the gradients say how the sample chose its level
+  // "clamped to available miplevels"). `Read` reads the value again
   std::pair<llvm::Value *, llvm::Value *> SamplingResidency(
-      const TextureResourceHandle &Tex, llvm::Value *Sampler, llvm::Value *SamplerMetadata, llvm::Value *Coord,
-      llvm::Value *ArrayIndex, const int32_t Offset[3], std::pair<llvm::Value *, llvm::Value *> Sample,
-      llvm::function_ref<std::pair<llvm::Value *, llvm::Value *>(llvm::Value *)> Read, llvm::Value *Level,
-      llvm::Value *Bias = nullptr, llvm::Value *MinLOD = nullptr, llvm::Value *DDX = nullptr, llvm::Value *DDY = nullptr
+      const SampleAccess &S, const SampleLOD &How, std::pair<llvm::Value *, llvm::Value *> Sample,
+      llvm::function_ref<llvm::Value *()> Read
   );
 
   // D3D's gather, with `Reference` its comparison (D3D11.3 22.4.2-22.4.5). an offset is the low 6 bits of each
   // component, signed; Metal's native offset reaches [-8, 7], so other offsets move the coordinate by whole texels of
   // the view's first mip. gather reads only that mip: a view min-LOD clamp that removes it gives the out-of-bounds 0,
   // compared against the reference with the sampler's comparison function (5.8.6.1)
-  std::pair<llvm::Value *, llvm::Value *> Gather(
-      const TextureResourceHandle &Tex, llvm::Value *Sampler, llvm::Value *SamplerMetadata, llvm::Value *Coord,
-      llvm::Value *ArrayIndex, llvm::Value *Offset, llvm::Value *Component, llvm::Value *Reference,
-      llvm::Value *Border = nullptr
-  );
+  std::pair<llvm::Value *, llvm::Value *>
+  Gather(SampleAccess S, llvm::Value *Offset, llvm::Value *Component, llvm::Value *Reference);
 
   // 1.0 when `Reference` passes the sampler's comparison function against `Texel`, else 0.0
   llvm::Value *SamplerCompare(llvm::Value *SamplerMetadata, llvm::Value *Reference, llvm::Value *Texel);
   llvm::Value *CompareReference(llvm::Value *SamplerMetadata, llvm::Value *Reference);
   llvm::Value *ComparePointAtZero(
-      const TextureResourceHandle &Tex, llvm::Value *SamplerMetadata, llvm::Value *Reference, llvm::Value *Value,
-      llvm::function_ref<llvm::Value *()> Read
+      const SampleAccess &S, llvm::Value *Reference, llvm::Value *Value, llvm::function_ref<llvm::Value *()> Read
   );
 
   // the custom border color (SM50_SAMPLER_BORDER at `Border`) as a texture of `Type` reads it, four channels: a float
@@ -624,9 +625,8 @@ public:
   // `Value`, what `Sampler` read (a sample, a gather of `Component`, or a comparison of either with `Reference`), with
   // the sampler's custom border color (SM50_SAMPLER_BORDER). `Read(Sampler)` repeats the read without its comparison
   llvm::Value *CustomBorder(
-      const TextureResourceHandle &Tex, llvm::Value *Sampler, llvm::Value *Border, llvm::Value *SamplerMetadata,
-      llvm::Value *Value, const std::function<llvm::Value *(llvm::Value *)> &Read, llvm::Value *Reference = nullptr,
-      llvm::Value *Component = nullptr
+      const SampleAccess &S, llvm::Value *Value, llvm::function_ref<llvm::Value *(llvm::Value *)> Read,
+      llvm::Value *Reference = nullptr, llvm::Value *Component = nullptr
   );
 
   // LOD is log2 of the gradient length, so a sampler bias b scales the gradients by 2^b (D3D11.3 7.18.11)
@@ -671,8 +671,7 @@ public:
   void WriteTexel(
       const TextureResourceHandle &Tex, llvm::Value *Address, llvm::Value *ArrayIndex, llvm::Value *Value
   );
-  llvm::Value *ReadSparseTexelBuffer(const TextureResourceHandle &Tex, llvm::Value *Address);
-  void WriteSparseTexelBuffer(const TextureResourceHandle &Tex, llvm::Value *Address, llvm::Value *Value);
+  llvm::Value *SparseTexel(const TextureResourceHandle &Tex, llvm::Value *Address, llvm::Value *Stored);
   llvm::Value *ExtractBits(llvm::Value *Width, llvm::Value *Offset, llvm::Value *Src, bool Signed);
   llvm::Value *InsertBits(llvm::Value *Width, llvm::Value *Offset, llvm::Value *Src, llvm::Value *Dst);
   llvm::Value *MaskedSumOfAbsDiff(llvm::Value *Ref, llvm::Value *Src, llvm::Value *Accum);
@@ -697,12 +696,16 @@ public:
     return Info.is_cube ? 2 : Info.coord_dimension;
   }
 
-  BufferResourceHandle
-  MakeBufferHandle(const BufferDescriptor &Descriptor, Swizzle Swizzle) {
+  BufferHandle
+  MakeBufferHandle(const BufferDescriptor &Descriptor) {
     return {
-        Descriptor.Pointer, Descriptor.Metadata, Descriptor.StructureStride, Swizzle,
+        Descriptor.Pointer, Descriptor.Metadata, Descriptor.StructureStride,
         Descriptor.GlobalCoherent && SupportsMemoryCoherency(), Descriptor.Bounded
     };
+  }
+  BufferResourceHandle
+  MakeBufferHandle(const BufferDescriptor &Descriptor, Swizzle Swizzle) {
+    return {MakeBufferHandle(Descriptor), Swizzle};
   }
 
   TextureResourceHandle
@@ -820,8 +823,11 @@ public:
   llvm::Value *LoadSampleForm(const TextureResourceHandle &Tex, const SrcOperand &operand);
   // a sample address's array index component, clamped; null for a kind with no array index
   llvm::Value *LoadSampleArrayIndex(const TextureResourceHandle &Tex, const SrcOperand &address);
-  // whether a texture kind samples through a cube sampler handle
-  bool IsCubeSample(const TextureResourceHandle &Tex);
+  // an instruction's sample or gather; none through a null descriptor, of a texture that is not sampled, or comparing
+  // where Metal compares depth textures only
+  std::optional<SampleAccess> LoadSampleAccess(
+      const SrcOperandResource &Resource, const SrcOperandSampler &SamplerOp, const SrcOperand &Address, bool Compares
+  );
 
 
   // `Domain`: quad, triangle or isoline. `Capacity`: the workloads `DataPtr` has room for. `TessFactors`: the inside's,
@@ -883,7 +889,19 @@ public:
   );
 
   // `Inside`: the unit is known to be in bounds, and is reached and loaded as it is
-  llvm::Value * CreateGEPInt32WithBoundCheck(BufferResourceHandle &Buffer, llvm::Value* Index, bool Inside = false);
+  llvm::Value * CreateGEPInt32WithBoundCheck(const BufferHandle &Buffer, llvm::Value* Index, bool Inside = false);
+
+  static bool
+  IsThreadgroup(const BufferHandle &Buffer) {
+    return Buffer.Pointer->getType()->getPointerAddressSpace() == uint32_t(air::AddressSpace::threadgroup);
+  }
+  // whether StoreWords stores the masked words as one vector
+  static bool StoresVector(const AtomicBufferResourceHandle &Buffer);
+  // the words of the buffer's mask from `Index` on. `Whole` says they are all inside; where it does not hold, each is
+  // checked if they can be `Partly` inside. without it each is
+  void StoreWords(
+      const AtomicBufferResourceHandle &Buffer, llvm::Value *Index, llvm::Value *Value, llvm::Value *Whole, bool Partly
+  );
 
   llvm::Value *BufferResidency(llvm::Value *Pointer);
   // Then() where Condition holds and Else() where it does not
@@ -901,7 +919,6 @@ public:
       llvm::Value *Within = nullptr
   );
 
-  llvm::Value * CreateGEPInt32WithBoundCheck(AtomicBufferResourceHandle &Buffer, llvm::Value* Index);
 
   [[nodiscard]]
   std::unique_ptr<llvm::IRBuilder<>::FastMathFlagGuard> UseFastMath(bool OptOut);

@@ -103,184 +103,11 @@ static void add_count(device ulong &count, ulong value) {
   add_count(reinterpret_cast<device PipelineStatisticsResult *>(draw.result)->primitives, primitives * instances);
 }
 
-[[kernel]] void clear_texture_1d_uint(
-    texture1d<uint, access::read_write> tex [[texture(0)]],
-    constant uint4& value [[buffer(1)]],
-    ushort pos [[thread_position_in_grid]]
-) {
-  uint width = tex.get_width();
-  if(width > pos) {
-    tex.write(value, pos);
-  }
-}
-
-[[kernel]] void clear_texture_1d_array_uint(
-    texture1d_array<uint, access::read_write> tex [[texture(0)]],
-    constant uint4& value [[buffer(1)]],
-    ushort2 pos [[thread_position_in_grid]]
-) {
-  uint width = tex.get_width();
-  uint array_len = tex.get_array_size();
-  if(width > pos.x && array_len > pos.y) {
-    tex.write(value, pos.x, pos.y);
-  }
-}
-
-[[kernel]] void clear_texture_2d_uint(
-    texture2d<uint, access::read_write> tex [[texture(0)]],
-    constant uint4& value [[buffer(1)]],
-    ushort2 pos [[thread_position_in_grid]]
-) {
-  uint width = tex.get_width();
-  uint height = tex.get_height();
-  if(width > pos.x && height > pos.y) {
-    tex.write(value, pos);
-  }
-}
-
-[[kernel]] void clear_texture_2d_array_uint(
-    texture2d_array<uint, access::read_write> tex [[texture(0)]],
-    constant uint4& value [[buffer(1)]],
-    ushort3 pos [[thread_position_in_grid]]
-) {
-  uint width = tex.get_width();
-  uint height = tex.get_height();
-  uint array_len = tex.get_array_size();
-  if(width > pos.x && height > pos.y && array_len > pos.z) {
-    tex.write(value, pos.xy, pos.z);
-  }
-}
-
-[[kernel]] void clear_texture_3d_uint(
-    texture3d<uint, access::read_write> tex [[texture(0)]],
-    constant uint4& value [[buffer(1)]],
-    constant uint& first_slice [[buffer(2)]],
-    ushort3 pos [[thread_position_in_grid]]
-) {
-  pos.z += first_slice;
-  uint width = tex.get_width();
-  uint height = tex.get_height();
-  uint depth = tex.get_depth();
-  if(width > pos.x && height > pos.y && depth > pos.z) {
-    tex.write(value, pos);
-  }
-}
-
-struct MullionClearTextureBufferUInt {
-  uint4 value;
-  uint offset;
-  uint size;
-};
-
-[[kernel]] void clear_texture_buffer_uint(
-    texture_buffer<uint, access::read_write> tex [[texture(0)]],
-    constant MullionClearTextureBufferUInt& args [[buffer(1)]],
-    uint pos [[thread_position_in_grid]]
-) {
-  uint width = tex.get_width();
-  uint offset = pos + args.offset;
-  if (args.size > pos && width > offset) {
-    tex.write(args.value, offset);
-  }
-}
-
-[[kernel]] void clear_buffer_uint(
-    device uint* tex [[buffer(0)]],
-    constant uint& size [[buffer(2)]],
-    constant uint4& value [[buffer(1)]],
-    uint pos [[thread_position_in_grid]]
-) {
-  if(pos < size) {
-    tex[pos] = value.x;
-  }
-}
-
 [[kernel]] void copy_uint(
     device const uint &src [[buffer(kCustomBufferArgumentIndex0)]],
     device uint &dst [[buffer(kCustomBufferArgumentIndex1)]]
 ) {
   dst = src;
-}
-
-[[kernel]] void clear_texture_1d_float(
-    texture1d<float, access::read_write> tex [[texture(0)]],
-    constant float4& value [[buffer(1)]],
-    ushort pos [[thread_position_in_grid]]
-) {
-  uint width = tex.get_width();
-  if(width > pos) {
-    tex.write(value, pos);
-  }
-}
-
-[[kernel]] void clear_texture_1d_array_float(
-    texture1d_array<float, access::read_write> tex [[texture(0)]],
-    constant float4& value [[buffer(1)]],
-    ushort2 pos [[thread_position_in_grid]]
-) {
-  uint width = tex.get_width();
-  uint array_len = tex.get_array_size();
-  if(width > pos.x && array_len > pos.y) {
-    tex.write(value, pos.x, pos.y);
-  }
-}
-
-[[kernel]] void clear_texture_2d_float(
-    texture2d<float, access::read_write> tex [[texture(0)]],
-    constant float4& value [[buffer(1)]],
-    ushort2 pos [[thread_position_in_grid]]
-) {
-  uint width = tex.get_width();
-  uint height = tex.get_height();
-  if(width > pos.x && height > pos.y) {
-    tex.write(value, pos);
-  }
-}
-
-[[kernel]] void clear_texture_2d_array_float(
-    texture2d_array<float, access::read_write> tex [[texture(0)]],
-    constant float4& value [[buffer(1)]],
-    ushort3 pos [[thread_position_in_grid]]
-) {
-  uint width = tex.get_width();
-  uint height = tex.get_height();
-  uint array_len = tex.get_array_size();
-  if(width > pos.x && height > pos.y && array_len > pos.z) {
-    tex.write(value, pos.xy, pos.z);
-  }
-}
-
-[[kernel]] void clear_texture_3d_float(
-    texture3d<float, access::read_write> tex [[texture(0)]],
-    constant float4& value [[buffer(1)]],
-    constant uint& first_slice [[buffer(2)]],
-    ushort3 pos [[thread_position_in_grid]]
-) {
-  pos.z += first_slice;
-  uint width = tex.get_width();
-  uint height = tex.get_height();
-  uint depth = tex.get_depth();
-  if(width > pos.x && height > pos.y && depth > pos.z) {
-    tex.write(value, pos);
-  }
-}
-
-struct MullionClearTextureBufferFloat {
-  float4 value;
-  uint offset;
-  uint size;
-};
-
-[[kernel]] void clear_texture_buffer_float(
-    texture_buffer<float, access::read_write> tex [[texture(0)]],
-    constant MullionClearTextureBufferFloat& args [[buffer(1)]],
-    uint pos [[thread_position_in_grid]]
-) {
-  uint width = tex.get_width();
-  uint offset = pos + args.offset;
-  if (args.size > pos && width > offset) {
-    tex.write(args.value, offset);
-  }
 }
 
 struct clear_data {
@@ -574,53 +401,12 @@ struct MullionDispatchArguments {
   uint z;
 };
 
-struct MullionTSDispatchMarshal {
-  constant uint2& draw_arguments; // (vertex|index_count, instance_count)
-  device MullionDispatchArguments& dispatch_arguments_out;
-  ulong max_object_threadgroups;
-  ushort control_point_count;
-  ushort patch_per_group;
-  ushort parts;
-  ushort end_of_command;
-};
-
-[[vertex]] void ts_draw_arguments_marshal(
-    constant MullionTSDispatchMarshal* tasks [[buffer(kCustomBufferArgumentIndex0)]]
-) {
-  uint index = 0;
-  for(;;) {
-    constant MullionTSDispatchMarshal& task = tasks[index];
-
-    device MullionDispatchArguments& output = task.dispatch_arguments_out;
-
-    uint patch_count_per_instance = task.draw_arguments.x / (uint)task.control_point_count;
-    // rounded up without wrapping; zero when no patch is complete
-    uint x = patch_count_per_instance / task.patch_per_group + (patch_count_per_instance % task.patch_per_group != 0);
-    if (x == 0 || task.draw_arguments.y == 0 || (ulong)x * task.draw_arguments.y * task.parts > task.max_object_threadgroups) {
-      output.x = 0;
-      output.y = 0;
-      output.z = 0;
-    } else {
-      output.x = x;
-      output.y = task.draw_arguments.y;
-      output.z = task.parts;
-    }
-
-    if (task.end_of_command)
-      break;
-    index++;
-  };
-}
-
-// DrawAuto's arguments: the vertices of `stride` that stream output filled a buffer with past `offset`, as one
-// instance; and for a draw that streams out again, its object threadgroups of `vertex_count_per_warp`
+// DrawAuto's arguments: the vertices of `stride` that stream output filled a buffer with past `offset`, as one instance
 struct MullionDrawAutoMarshal {
   constant ulong& filled;
   device uint4& draw_arguments_out; // (vertex_count, instance_count, start_vertex, start_instance)
-  device uint& warps_out;
   uint offset;
   uint stride;
-  uint vertex_count_per_warp;
   uint end_of_command;
 };
 
@@ -633,9 +419,7 @@ struct MullionDrawAutoMarshal {
 
     uint count = task.filled > task.offset ? uint((task.filled - task.offset) / task.stride) : 0;
     device uint4& draw_arguments = task.draw_arguments_out;
-    device uint& warps = task.warps_out;
     draw_arguments = uint4(count, 1, 0, 0);
-    warps = count / task.vertex_count_per_warp + (count % task.vertex_count_per_warp != 0);
 
     if (task.end_of_command)
       break;
@@ -662,18 +446,17 @@ struct MullionStreamOutputTargets {
   reinterpret_cast<device ulong *>(targets.scratch)[slot] = filled ? *reinterpret_cast<device const uint *>(filled) : 0;
 }
 
-struct MullionGSDispatchMarshal {
+struct MullionMeshDispatchMarshal {
   constant uint2& draw_arguments; // (vertex|index_count, instance_count)
   // one per part the draw is encoded as (parts), each with the first object threadgroup and instance of its part
   device MullionDispatchArguments* dispatch_arguments_out;
   ulong max_object_threadgroups;
   uint vertex_count_per_warp;
   uint end_of_command;
-  // an indirect draw's stream output, or none: its targets, the scratch the encoder's such draws share (to write to
-  // and its address to give) and its size, where to leave what one lacked, and the draw's invocations per object
-  // threadgroup
+  // an indirect draw's stream output, or none: its targets, the scratch the encoder's such draws share and its size,
+  // where to leave what one lacked, and the draw's invocations per object threadgroup. targets that have scratch
+  // already, which a draw of bounded vertices does, are only told the object threadgroups there are
   device MullionStreamOutputTargets* so_targets;
-  device uint* so_scratch_area;
   ulong so_scratch;
   ulong so_scratch_size;
   device ulong* so_overflow;
@@ -683,20 +466,20 @@ struct MullionGSDispatchMarshal {
   device uint2* origins_out;
   uint parts;
   // a tessellated draw's (control_points not 0): its grid is its instances' patch groups, its object threadgroups
-  // `parts` each (ts_draw_arguments_marshal), one dispatch; its stream output's object threadgroups have so_workloads
+  // `parts` each, one dispatch; its stream output's object threadgroups have so_workloads
   // workloads, each of so_invocations (SM50StreamOutputTessellationScratch)
   uint control_points;
   uint patch_per_group;
   uint so_workloads;
 };
 
-[[vertex]] void gs_draw_arguments_marshal(
-    constant MullionGSDispatchMarshal* tasks [[buffer(kCustomBufferArgumentIndex0)]]
+[[vertex]] void mesh_dispatch_marshal(
+    constant MullionMeshDispatchMarshal* tasks [[buffer(kCustomBufferArgumentIndex0)]]
 ) {
   uint index = 0;
   ulong so_used = 0;
   for(;;) {
-    constant MullionGSDispatchMarshal& task = tasks[index];
+    constant MullionMeshDispatchMarshal& task = tasks[index];
 
     uint patches = task.control_points ? task.draw_arguments.x / task.control_points : 0;
     uint x = task.control_points
@@ -713,7 +496,7 @@ struct MullionGSDispatchMarshal {
     ulong columns = width ? ((ulong)x + width - 1) / width : 0, rows = ((ulong)y + height - 1) / height;
     bool runs = x && y && (task.control_points ? object_groups * task.parts <= task.max_object_threadgroups
                                                : columns * rows <= task.parts);
-    if (x && y && !runs)
+    if (x && y && !runs && !task.control_points)
       *task.omitted = max(*task.omitted, object_groups);
     if (task.control_points) {
       device MullionDispatchArguments& out = task.dispatch_arguments_out[0];
@@ -737,7 +520,9 @@ struct MullionGSDispatchMarshal {
     // stream a total per object threadgroup and per block of 1 << 10 of them, and a count per invocation. the counts
     // are written before they are read, the rest starts at zero. a draw it has no room for does not run, and leaves
     // what the encoder's draws needed with it
-    if (task.so_targets && output.x) {
+    if (task.so_targets && task.so_targets->scratch) {
+      task.so_targets->warps = output.x;
+    } else if (task.so_targets && output.x) {
       ulong groups = (ulong)output.x * output.y,
             zeroed = 32 + 16 * (groups + ((groups + 1023) >> 10) + groups * task.so_workloads);
       ulong need = (zeroed + 16 * groups * max(task.so_workloads, 1u) * task.so_invocations + 15) & ~15ul;
@@ -749,7 +534,7 @@ struct MullionGSDispatchMarshal {
           task.dispatch_arguments_out[part].z = 0;
         }
       } else if (runs) {
-        device uint* scratch = task.so_scratch_area + so_used / 4;
+        device uint* scratch = reinterpret_cast<device uint*>(task.so_scratch + so_used);
         for (ulong i = 0; i < zeroed / 4; i++)
           scratch[i] = 0;
         task.so_targets->scratch = task.so_scratch + so_used;
@@ -849,124 +634,101 @@ struct linear_texture_desc {
   }
 }
 
-struct MullionClearFloatMetadata {
-  float4 value;
-  uint2 offset;
-  uint2 size;
-};
-
-struct MullionClearUintMetadata {
-  uint4 value;
-  uint2 offset;
-  uint2 size;
-};
-
 [[kernel]] void cs_clear_texture2d_float(
     texture2d<float, access::write> tex [[texture(0)]],
-    constant MullionClearFloatMetadata& meta [[buffer(1)]],
+    constant UAVClearArguments<float>& args [[buffer(1)]],
     uint2 pos [[thread_position_in_grid]]
 ) {
-  tex.write(meta.value, meta.offset + pos);
+  tex.write(float4(args.r, args.g, args.b, args.a), uint2(args.x, args.y) + pos);
 }
 
 [[kernel]] void cs_clear_texture2d_array_float(
     texture2d_array<float, access::write> tex [[texture(0)]],
-    constant MullionClearFloatMetadata& meta [[buffer(1)]],
+    constant UAVClearArguments<float>& args [[buffer(1)]],
     uint3 pos [[thread_position_in_grid]]
 ) {
-  tex.write(meta.value, meta.offset + pos.xy, pos.z);
+  tex.write(float4(args.r, args.g, args.b, args.a), uint2(args.x, args.y) + pos.xy, pos.z);
 }
 
 [[kernel]] void cs_clear_texture3d_float(
     texture3d<float, access::write> tex [[texture(0)]],
-    constant MullionClearFloatMetadata& meta [[buffer(1)]],
-    constant uint& first_slice [[buffer(2)]],
+    constant UAVClearArguments<float>& args [[buffer(1)]],
     uint3 pos [[thread_position_in_grid]]
 ) {
-  tex.write(meta.value, uint3(meta.offset + pos.xy, first_slice + pos.z));
-}
-
-[[kernel]] void cs_clear_texture2d_uint(
-    texture2d<uint, access::write> tex [[texture(0)]],
-    constant MullionClearUintMetadata& meta [[buffer(1)]],
-    uint2 pos [[thread_position_in_grid]]
-) {
-  tex.write(meta.value, meta.offset + pos);
-}
-
-[[kernel]] void cs_clear_texture2d_array_uint(
-    texture2d_array<uint, access::write> tex [[texture(0)]],
-    constant MullionClearUintMetadata& meta [[buffer(1)]],
-    uint3 pos [[thread_position_in_grid]]
-) {
-  tex.write(meta.value, meta.offset + pos.xy, pos.z);
-}
-
-[[kernel]] void cs_clear_texture3d_uint(
-    texture3d<uint, access::write> tex [[texture(0)]],
-    constant MullionClearUintMetadata& meta [[buffer(1)]],
-    constant uint& first_slice [[buffer(2)]],
-    uint3 pos [[thread_position_in_grid]]
-) {
-  tex.write(meta.value, uint3(meta.offset + pos.xy, first_slice + pos.z));
-}
-
-// a half written as a half keeps a NaN's payload, which one converted from a float loses
-[[kernel]] void cs_clear_texture2d_half(
-    texture2d<half, access::write> tex [[texture(0)]],
-    constant MullionClearUintMetadata& meta [[buffer(1)]],
-    uint2 pos [[thread_position_in_grid]]
-) {
-  tex.write(as_type<half4>(ushort4(meta.value)), meta.offset + pos);
-}
-
-[[kernel]] void cs_clear_texture2d_array_half(
-    texture2d_array<half, access::write> tex [[texture(0)]],
-    constant MullionClearUintMetadata& meta [[buffer(1)]],
-    uint3 pos [[thread_position_in_grid]]
-) {
-  tex.write(as_type<half4>(ushort4(meta.value)), meta.offset + pos.xy, pos.z);
-}
-
-[[kernel]] void cs_clear_texture3d_half(
-    texture3d<half, access::write> tex [[texture(0)]],
-    constant MullionClearUintMetadata& meta [[buffer(1)]],
-    constant uint& first_slice [[buffer(2)]],
-    uint3 pos [[thread_position_in_grid]]
-) {
-  tex.write(as_type<half4>(ushort4(meta.value)), uint3(meta.offset + pos.xy, first_slice + pos.z));
+  tex.write(float4(args.r, args.g, args.b, args.a), uint3(args.x, args.y, args.first_slice) + pos);
 }
 
 [[kernel]] void cs_clear_tbuffer_float(
     texture_buffer<float, access::write> tex [[texture(0)]],
-    constant MullionClearFloatMetadata& meta [[buffer(1)]],
+    constant UAVClearArguments<float>& args [[buffer(1)]],
     uint pos [[thread_position_in_grid]]
 ) {
-  tex.write(meta.value, meta.offset.x + pos);
+  tex.write(float4(args.r, args.g, args.b, args.a), args.x + pos);
+}
+
+[[kernel]] void cs_clear_texture2d_uint(
+    texture2d<uint, access::write> tex [[texture(0)]],
+    constant UAVClearArguments<uint>& args [[buffer(1)]],
+    uint2 pos [[thread_position_in_grid]]
+) {
+  tex.write(uint4(args.r, args.g, args.b, args.a), uint2(args.x, args.y) + pos);
+}
+
+[[kernel]] void cs_clear_texture2d_array_uint(
+    texture2d_array<uint, access::write> tex [[texture(0)]],
+    constant UAVClearArguments<uint>& args [[buffer(1)]],
+    uint3 pos [[thread_position_in_grid]]
+) {
+  tex.write(uint4(args.r, args.g, args.b, args.a), uint2(args.x, args.y) + pos.xy, pos.z);
+}
+
+[[kernel]] void cs_clear_texture3d_uint(
+    texture3d<uint, access::write> tex [[texture(0)]],
+    constant UAVClearArguments<uint>& args [[buffer(1)]],
+    uint3 pos [[thread_position_in_grid]]
+) {
+  tex.write(uint4(args.r, args.g, args.b, args.a), uint3(args.x, args.y, args.first_slice) + pos);
 }
 
 [[kernel]] void cs_clear_tbuffer_uint(
     texture_buffer<uint, access::write> tex [[texture(0)]],
-    constant MullionClearUintMetadata& meta [[buffer(1)]],
+    constant UAVClearArguments<uint>& args [[buffer(1)]],
     uint pos [[thread_position_in_grid]]
 ) {
-  tex.write(meta.value, meta.offset.x + pos);
+  tex.write(uint4(args.r, args.g, args.b, args.a), args.x + pos);
 }
 
-[[kernel]] void cs_clear_buffer_float(
-    device float* buffer [[buffer(0)]],
-    constant MullionClearFloatMetadata& meta [[buffer(1)]],
-    uint pos [[thread_position_in_grid]]
+// writing the half directly preserves a NaN's payload
+[[kernel]] void cs_clear_texture2d_half(
+    texture2d<half, access::write> tex [[texture(0)]],
+    constant UAVClearArguments<uint>& args [[buffer(1)]],
+    uint2 pos [[thread_position_in_grid]]
 ) {
-  buffer[meta.offset.x + pos] = meta.value.x;
+  tex.write(as_type<half4>(ushort4(args.r, args.g, args.b, args.a)), uint2(args.x, args.y) + pos);
+}
+
+[[kernel]] void cs_clear_texture2d_array_half(
+    texture2d_array<half, access::write> tex [[texture(0)]],
+    constant UAVClearArguments<uint>& args [[buffer(1)]],
+    uint3 pos [[thread_position_in_grid]]
+) {
+  tex.write(as_type<half4>(ushort4(args.r, args.g, args.b, args.a)), uint2(args.x, args.y) + pos.xy, pos.z);
+}
+
+[[kernel]] void cs_clear_texture3d_half(
+    texture3d<half, access::write> tex [[texture(0)]],
+    constant UAVClearArguments<uint>& args [[buffer(1)]],
+    uint3 pos [[thread_position_in_grid]]
+) {
+  tex.write(as_type<half4>(ushort4(args.r, args.g, args.b, args.a)), uint3(args.x, args.y, args.first_slice) + pos);
 }
 
 [[kernel]] void cs_clear_buffer_uint(
     device uint* buffer [[buffer(0)]],
-    constant MullionClearUintMetadata& meta [[buffer(1)]],
+    constant uint& value [[buffer(1)]],
     uint pos [[thread_position_in_grid]]
 ) {
-  buffer[meta.offset.x + pos] = meta.value.x;
+  buffer[pos] = value;
 }
 
 [[kernel]] void cs_copy_words(

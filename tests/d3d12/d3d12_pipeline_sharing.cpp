@@ -81,7 +81,8 @@ main(int argc, char **argv) {
   // the calls a creation makes
   auto make = [&](const D3D12_GRAPHICS_PIPELINE_STATE_DESC &made) {
     counted();
-    expect(SUCCEEDED(device->CreateGraphicsPipelineState(&made, IID_PPV_ARGS(&held.emplace_back()))), "created");
+    auto result = device->CreateGraphicsPipelineState(&made, IID_PPV_ARGS(&held.emplace_back()));
+    expect(SUCCEEDED(result) && held.back(), "created");
     return counted();
   };
   make(desc);
@@ -94,6 +95,13 @@ main(int argc, char **argv) {
   step("another depth test");
   expect(make(deeper)["MTLDevice_newDepthStencilState"] > 0, "no depth stencil state made");
 
+  step("the same color shader without a depth buffer");
+  auto color = desc;
+  color.DSVFormat = DXGI_FORMAT_UNKNOWN;
+  color.DepthStencilState = {};
+  auto extra = make(color)["MTLDevice_newLibrary"];
+  expect(!extra, "%llu extra libraries for a shader without depth output", (unsigned long long)extra);
+
   step("more pipelines than one archive file holds");
   // twice what d3d12_device.cpp keeps in a file (kPipelinesPerArchive) and more, each a blend Metal makes apart
   std::vector<D3D12_GRAPHICS_PIPELINE_STATE_DESC> many;
@@ -104,8 +112,17 @@ main(int argc, char **argv) {
       variant.BlendState.RenderTarget[0].SrcBlend = source;
       variant.BlendState.RenderTarget[0].RenderTargetWriteMask = mask;
     }
+  // MIN and MAX ignore their factors (D3D11.3 17.1). cache the Metal state once while keeping each
+  // application's exact description in its own GetCachedBlob result.
+  auto &extrema = many.emplace_back(blended).BlendState.RenderTarget[0];
+  extrema.BlendOp = D3D12_BLEND_OP_MIN;
+  extrema.BlendOpAlpha = D3D12_BLEND_OP_MAX;
   for (auto &variant : many)
     make(variant);
+  if (!held.back())
+    return verdict();
+  ComPtr<ID3DBlob> first;
+  CHECK(held.back()->GetCachedBlob(&first));
 
   step("a device after the first one ended");
   held.clear(), rs.Reset(), device.Reset();
@@ -116,18 +133,29 @@ main(int argc, char **argv) {
   while (archive != INVALID_HANDLE_VALUE && FindNextFileA(archive, &found))
     files++;
   FindClose(archive);
-  expect(files > 1, "%u archive files for %zu pipelines", files, many.size() + 3);
+  expect(files > 1, "%u archive files for %zu pipelines", files, many.size() + 4);
   CHECK(make_device(nullptr, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&device)));
   desc.pRootSignature = (rs = root_signature(device.Get(), {})).Get();
   added();
   auto made = make(desc)["MTLDevice_newRenderPipelineState"];
   expect(made == 1, "%llu Metal pipeline creations, want the archive's one", (unsigned long long)made);
+  extrema.SrcBlend = D3D12_BLEND_ZERO;
+  extrema.DestBlend = D3D12_BLEND_SRC_ALPHA;
+  extrema.SrcBlendAlpha = D3D12_BLEND_INV_DEST_ALPHA;
+  extrema.DestBlendAlpha = D3D12_BLEND_ZERO;
   unsigned missed = 0;
   for (auto &variant : many) {
     variant.pRootSignature = rs.Get();
     missed += make(variant)["MTLDevice_newRenderPipelineState"] != 1;
   }
   expect(!missed, "%u of %zu pipelines not made in one creation", missed, many.size());
+  if (!held.back())
+    return verdict();
+  ComPtr<ID3DBlob> second;
+  CHECK(held.back()->GetCachedBlob(&second));
+  expect(first->GetBufferSize() != second->GetBufferSize() ||
+             memcmp(first->GetBufferPointer(), second->GetBufferPointer(), first->GetBufferSize()),
+         "MIN/MAX combined different cached descriptions");
   auto lacked = added();
   expect(!lacked, "%llu of %zu pipelines not found in the archive", (unsigned long long)lacked, many.size() + 1);
   step("a pipeline the archive lacks");

@@ -5,7 +5,6 @@
 #include "d3d9_on12.hpp"
 #include <optional>
 #include <span>
-#include <vector>
 
 namespace mullion::d3d9 {
 
@@ -19,11 +18,6 @@ struct Adapter9 {
   };
   ComPtr<IDXGIAdapter1> dxgi;
   std::optional<On12> on12;
-  D3D_FEATURE_LEVEL level{};
-  // only MSAA queries need a device. the next CreateDevice can take it over.
-  ComPtr<ID3D11Device> probe;
-  // the display's X8R8G8B8 modes by width, height and refresh rate, listed the first time a question needs them
-  std::vector<D3DDISPLAYMODEEX> modes;
 
   HRESULT configure(std::span<const D3D9ON12_ARGS> overrides);
   HRESULT native(ID3D11Device **device, D3D_FEATURE_LEVEL *feature) const;

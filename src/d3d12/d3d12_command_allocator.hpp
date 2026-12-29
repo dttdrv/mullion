@@ -134,6 +134,8 @@ struct IndirectRenderCommandData {
   // the list's root arguments and its vertex buffer table, where the signature changes some of either: the resolver
   // copies them to each command it runs (rootsig_qwords, vertex_buffer) before the command's own, zero otherwise
   uint64_t rootsig_base, vertex_base;
+  // the commands Metal runs, which the resolver writes: Metal walks an empty one too, so none past the count is in it
+  WMTIndirectCommandBufferExecutionRange execution_range;
 };
 // where the resolver's own declarations of the two have these (mullion_compute_command_data and
 // mullion_render_command_data, d3d12_command_signature.cpp), which Metal lays out as its compiler does
@@ -141,7 +143,7 @@ static_assert(offsetof(IndirectComputeCommandData, rootsig_base) == 104 && sizeo
 static_assert(offsetof(FragmentInputs, rate) == 16 && offsetof(FragmentInputs, image) == 40 && sizeof(FragmentInputs) == 48);
 static_assert(
     offsetof(IndirectRenderCommandData, rootsig_base) == 280 &&
-    offsetof(IndirectRenderCommandData, vertex_base) == 288 && sizeof(IndirectRenderCommandData) == 296
+    offsetof(IndirectRenderCommandData, execution_range) == 296 && sizeof(IndirectRenderCommandData) == 304
 );
 
 // the most commands of an ExecuteIndirect that the list draws one by one where their arguments are: more of them go
@@ -297,8 +299,8 @@ public:
   template <typename T>
   void
   ClearSparseTexelBuffer(
-      const std::array<T, 4> &color, Buffer *buffer, BufferViewKey view, uint64_t first, UINT count, UINT RectCount,
-      const D3D12_RECT *pRects
+      const std::array<T, 4> &color, Buffer *buffer, BufferViewKey view, TexelClearRange range,
+      std::span<const D3D12_RECT> rects
   ) {
     auto texel = Rc(new Buffer(sizeof(color), device_->GetMTLDevice()));
     texel->rename(texel->allocate({}));
@@ -311,30 +313,21 @@ public:
     }
     auto format = buffer->pixelFormat(view);
     auto texel_view = texel->createView({format, true});
-    clear_uav_.begin(color, texel.ptr(), texel_view);
-    clear_uav_.clear(0, 0, 1, 1);
-    clear_uav_.end();
+    clear_uav_.texels(color, texel, texel_view, {0, 1}, {});
+    if (exhausted_)
+      return;
     sparse_clear_texels_.push_back(texel);
 
     ctx.startComputePass();
     ctx.setComputePSO(sparse_clear_pso_, {sparse_clear_pso_.threadExecutionWidth(), 1, 1});
     ctx.setComputeBuffer(0, Rc<Buffer>(buffer), 0, buffer->length(), ResourceAccess::Write);
-    ctx.setComputeBuffer(2, texel, 0, MTLGetTexelSize(format), ResourceAccess::Read);
-    for (UINT i = 0; i < (RectCount ? RectCount : 1); i++) {
-      uint64_t left = 0, right = count;
-      if (RectCount) {
-        auto rect = pRects[i];
-        left = std::max<int64_t>(rect.left, 0);
-        right = std::max<int64_t>(std::min<int64_t>(rect.right, count), 0);
-        if (rect.top >= 1 || rect.bottom <= 0)
-          continue;
-      }
-      if (right <= left)
-        continue;
-      SparseTexelClear meta{(first + left) * MTLGetTexelSize(format), MTLGetTexelSize(format)};
+    auto stride = MTLGetTexelSize(format);
+    ctx.setComputeBuffer(2, texel, 0, stride, ResourceAccess::Read);
+    range.forEach(rects, [&](TexelClearRange region) {
+      SparseTexelClear meta{region.first * stride, stride};
       memcpy(ctx.setComputeBytes(1, sizeof(meta)), &meta, sizeof(meta));
-      ctx.dispatch({right - left, 1, 1});
-    }
+      ctx.dispatch({region.count, 1, 1});
+    });
     ctx.endPass();
   }
 
@@ -592,7 +585,7 @@ public:
   // indirect draws inherit the render encoder's pipeline, resolved by Close
   IndirectRenderCommandData *EncodeIndirectRenderCommand(
       MTLD3D12CommandSignature *pCmdSig, MTLD3D12GraphicsPipelineState *pPSO, size_t MaxCount, bool mesh_draws,
-      bool statistics_cuts, FragmentBindings fragment
+      bool statistics_cuts, bool counted, FragmentBindings fragment
   );
 };
 

@@ -1,0 +1,14 @@
+# let the second indirect resolver overlap the preceding ray dispatch
+# family native
+# family native-metal3
+--- a/src/d3d12/d3d12_command_list.cpp
++++ b/src/d3d12/d3d12_command_list.cpp
+@@ -5142,8 +5142,6 @@
+         // the resolver runs first, in the pass of the dispatches
+         if (!allocator_->encoder_current || allocator_->encoder_current->type != EncoderType::Compute)
+           StartComputePass();
+-        else if (static_cast<ComputeEncoderData *>(allocator_->encoder_current)->rays)
+-          allocator_->OrderDispatches();
+         cmd = allocator_->EncodeComputeResolver(sig, MaxCommandCount);
+         BeginRays(pipeline);
+       } else {

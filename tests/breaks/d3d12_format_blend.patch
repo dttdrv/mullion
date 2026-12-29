@@ -1,11 +1,8 @@
 # use destination alpha for the D3D12 source-alpha color blend factor.
-diff --git a/src/d3d12/d3d12_pipeline_graphics.cpp b/src/d3d12/d3d12_pipeline_graphics.cpp
---- a/src/d3d12/d3d12_pipeline_graphics.cpp
-+++ b/src/d3d12/d3d12_pipeline_graphics.cpp
-@@ -84,5 +84,5 @@ constexpr WMTBlendFactor kBlendFactorMap[] = {
-     WMTBlendFactorSourceColor,
+--- a/src/mullion/mullion_state.hpp
++++ b/src/mullion/mullion_state.hpp
+@@ -60,3 +60,3 @@
      WMTBlendFactorOneMinusSourceColor,
 -    WMTBlendFactorSourceAlpha,
 +    WMTBlendFactorDestinationAlpha,
      WMTBlendFactorOneMinusSourceAlpha,
-     WMTBlendFactorDestinationAlpha,

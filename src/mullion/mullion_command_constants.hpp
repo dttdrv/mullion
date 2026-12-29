@@ -22,6 +22,11 @@ struct RGB32CopyLayout {
   sm50_sparse_qword src_row, src_image, dst_row, dst_image;
 };
 
+template <typename T> struct UAVClearArguments {
+  T r, g, b, a;
+  uint32_t x, y, first_slice;
+};
+
 struct SparseTexelClear {
   sm50_sparse_qword byte_offset;
   sm50_sparse_qword texel_size;

@@ -1,12 +1,14 @@
 # R10G10B10A2_UINT's alpha field takes three bits.
---- a/src/airconv/air_operations.cpp
-+++ b/src/airconv/air_operations.cpp
-@@ -288,7 +288,7 @@
-     auto field = [&](uint32_t c) { return builder.getInt32(c); };
-     value = builder.CreateAnd(
-         builder.CreateLShr(packed, llvm::ConstantVector::get({field(0), field(10), field(20), field(30)})),
--        llvm::ConstantVector::get({field(0x3ff), field(0x3ff), field(0x3ff), field(0x3)})
-+        llvm::ConstantVector::get({field(0x3ff), field(0x3ff), field(0x3ff), field(0x7)})
-     );
+diff --git a/src/airconv/vertex_fetch.cpp b/src/airconv/vertex_fetch.cpp
+index 5cc1af3..2d9d26f 100644
+--- a/src/airconv/vertex_fetch.cpp
++++ b/src/airconv/vertex_fetch.cpp
+@@ -158,7 +158,7 @@ FetchVertexElement(
+         return ConstantVector::get({builder.getInt32(a), builder.getInt32(b), builder.getInt32(c), builder.getInt32(d)});
+       };
+       value = builder.CreateAnd(
+-          builder.CreateLShr(builder.CreateVectorSplat(4, word), each(0, 10, 20, 30)), each(0x3ff, 0x3ff, 0x3ff, 3)
++          builder.CreateLShr(builder.CreateVectorSplat(4, word), each(0, 10, 20, 30)), each(0x3ff, 0x3ff, 0x3ff, 7)
+       );
+     }
      break;
-   }

@@ -1,20 +1,10 @@
 // contract: additional windowed DISCARD swap chains, four vertex streams, fog state stored without being advertised,
 // and mixed FF+programmable draws. Microsoft Learn, IDirect3DDevice9::CreateAdditionalSwapChain, SetStreamSource,
 // D3DRS_FOGENABLE. a fullscreen Reset is accepted. MaxTextureBlendStages is two once extra FF bytecode exists.
-#include <windows.h>
-#include <d3d9.h>
+#include "d3d9_frame.hpp"
 #include <d3dcompiler.h>
-#include <wrl/client.h>
-#include <cstdio>
-#include <cstring>
 
 using Microsoft::WRL::ComPtr;
-
-#define CHECK(x)                                                                                                       \
-  if (FAILED(x)) {                                                                                                     \
-    printf("failed: %s (line %d)\n", #x, __LINE__);                                                                    \
-    return 1;                                                                                                          \
-  }
 
 const char *kVertexHlsl = "struct VSOut { float4 position : POSITION; float4 colour : COLOR0; };\n"
                           "VSOut main(float4 position : POSITION, float4 colour : COLOR0) {\n"
@@ -144,16 +134,7 @@ main() {
     ComPtr<IDirect3DSurface9> back, readback;
     CHECK(device->GetBackBuffer(0, 0, D3DBACKBUFFER_TYPE_MONO, &back));
     CHECK(device->CreateOffscreenPlainSurface(64, 64, D3DFMT_X8R8G8B8, D3DPOOL_SYSTEMMEM, &readback, nullptr));
-    auto pixel_at = [&](UINT x, UINT y) -> D3DCOLOR {
-      D3DLOCKED_RECT locked{};
-      if (FAILED(device->GetRenderTargetData(back.Get(), readback.Get())) ||
-          FAILED(readback->LockRect(&locked, nullptr, D3DLOCK_READONLY)))
-        return 0;
-      const DWORD *row = reinterpret_cast<const DWORD *>(static_cast<const char *>(locked.pBits) + y * locked.Pitch);
-      const D3DCOLOR got = row[x] & 0x00FFFFFF;
-      readback->UnlockRect();
-      return got;
-    };
+    auto pixel_at = d3d9_test::pixel_reader(device, back, readback, expect);
     const float kept[9] = {-0.5f, -0.5f, 0, 0.5f, -0.5f, 0, 0, 0.5f, 0};
     CHECK(positions->Lock(0, 0, &bytes, 0));
     memcpy(bytes, kept, sizeof(kept));

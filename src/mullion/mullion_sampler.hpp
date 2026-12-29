@@ -5,11 +5,8 @@
 
 namespace mullion {
 
-class Sampler {
+class Sampler : public RcObject<Sampler> {
 public:
-  void incRef();
-  void decRef();
-
   /* readonly */
   // what shaders read next to the sampler states (SM50_SAMPLER_METADATA)
   uint64_t metadata;
@@ -34,7 +31,6 @@ public:
 
 private:
   WMTSamplerInfo info_;
-  std::atomic<uint32_t> refcount_ = {0u};
 };
 
 } // namespace mullion

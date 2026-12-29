@@ -1,8 +1,8 @@
 # Metal 4: an aliasing barrier inside the open compute encoder has device visibility alone, not resource-alias
 # family native
---- a/src/winemetal/unix/winemetal_unix.c
-+++ b/src/winemetal/unix/winemetal_unix.c
-@@ -6286,8 +6286,7 @@
+--- a/src/winemetal/unix/metal_encoders.c
++++ b/src/winemetal/unix/metal_encoders.c
+@@ -866,8 +866,7 @@
        [(id<MTL4ComputeCommandEncoder>)state->encoder
            barrierAfterEncoderStages:[(id<MTL4ComputeCommandEncoder>)state->encoder stages]
                  beforeEncoderStages:MTLStageDispatch | MTLStageBlit | MTLStageAccelerationStructure

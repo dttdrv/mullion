@@ -1,12 +1,12 @@
 # a geometry shader whose emits vary has no counts of its invocations
---- a/src/d3d11/d3d11_pipeline_ts.cpp
-+++ b/src/d3d11/d3d11_pipeline_ts.cpp
-@@ -106,7 +106,7 @@
-     if (desc.SOLayout) {
-       so_workloads = workloads;
-       so_invocations =
--          !desc.GeometryShader || desc.GeometryShader->reflection().GeometryShader.FixedEmits ? 0 : pieces * instances;
-+          0;
-     }
-     for (bool counting : {false, true}) {
-       if (counting && !desc.SOLayout)
+--- a/src/mullion/mullion_tessellation.hpp
++++ b/src/mullion/mullion_tessellation.hpp
+@@ -69,7 +69,7 @@
+           payload + uint64_t(grids.workloads) * pieces * grids.instances * dxbc::mesh_size_limit, UINT32_MAX
+       )),
+       .so_workloads = stream_output ? workloads : 0,
+-      .so_invocations = stream_output && geometry && !geometry->FixedEmits ? pieces * instances : 0,
++      .so_invocations = 0,
+   };
+ }
+ 

@@ -1,18 +1,12 @@
 // contract: texkill discards the pixel when a texture coordinate component is negative: ps_1_1 compares the first three
 // (UVW), ps_2_0 and up compare all four, with the coordinate supplied by an FVF whose TEXCOORDSIZE4 names four (Microsoft
 // Learn, texkill - ps; Wine visual.c texkill_test, ids 6362/6371/6423/6432/6443/6452).
-#include <windows.h>
+#include "d3d9_check.hpp"
 #include <d3d9.h>
 #include <wrl/client.h>
 #include <cstdio>
 
 using Microsoft::WRL::ComPtr;
-
-#define CHECK(x)                                                                                                       \
-  if (FAILED(x)) {                                                                                                     \
-    printf("failed: %s (line %d)\n", #x, __LINE__);                                                                    \
-    return 1;                                                                                                          \
-  }
 
 #define REQUIRE(x)                                                                                                     \
   if (FAILED(x)) {                                                                                                     \

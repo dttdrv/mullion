@@ -1,17 +1,14 @@
 # A geometry shader's filled size is stored as 64 bits, over the word after it.
+diff --git a/src/airconv/dxbc_converter_gs.cpp b/src/airconv/dxbc_converter_gs.cpp
+index 5f70900..1dc48da 100644
 --- a/src/airconv/dxbc_converter_gs.cpp
 +++ b/src/airconv/dxbc_converter_gs.cpp
-@@ -996,11 +996,8 @@
-         auto total = builder.CreateAdd(so_base[stream], i64(builder.CreateLoad(types._int, so_count[stream])));
-         auto written = builder.CreateSelect(builder.CreateICmpULT(total, so_limit[stream]), total, so_limit[stream]);
-         builder.CreateStore(
--            builder.CreateTrunc(
--                builder.CreateAdd(so_snapshot[b], builder.CreateMul(written, builder.getInt64(uint64_t(vertices_per_primitive) * so->strides[b]))),
--                types._int
--            ),
--            location
-+            builder.CreateAdd(so_snapshot[b], builder.CreateMul(written, builder.getInt64(uint64_t(vertices_per_primitive) * so->strides[b]))),
-+            builder.CreateBitCast(location, types._long->getPointerTo((uint32_t)air::AddressSpace::device))
-         );
-       }
-       builder.CreateBr(skip);
+@@ -286,7 +286,7 @@ struct StreamOutput {
+       auto moved = builder.CreateAdd(
+           start[b], builder.CreateMul(written, builder.getInt64(uint64_t(per_primitive) * so.strides[b]))
+       );
+-      builder.CreateStore(builder.CreateTrunc(moved, types._int), filled);
++      builder.CreateStore(moved, filled);
+     });
+   }
+ };

@@ -1,0 +1,8 @@
+# lose the logic operation in the shader variant that counts pipeline statistics
+--- a/src/d3d12/d3d12_pipeline_graphics.cpp
++++ b/src/d3d12/d3d12_pipeline_graphics.cpp
+@@ -795,3 +795,3 @@
+     data.disable_depth_output = bare || (data.disable_depth_output && !depth);
+-    data.blend.logic_targets = logic_targets;
++    data.blend.logic_targets = statistics ? 0 : logic_targets;
+     auto name = PixelName(in.ps) + "_" + std::to_string(key);

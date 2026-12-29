@@ -1,14 +1,15 @@
 # a device leaves the archive files other converter versions wrote
 --- a/src/d3d12/d3d12_device.cpp
 +++ b/src/d3d12/d3d12_device.cpp
-@@ -756,10 +756,6 @@
+@@ -767,11 +767,6 @@
        // did not of those before
        auto pipelines = str::format(ShaderCacheDirectory(), "pipelines_", uint32_t(metal_version_), "_");
        archive_path_ = str::format(pipelines, "v", kMullionShaderCacheVersion, "1_");
 -      WMT::Reference<WMT::DispatchData> found(WMTRemoveOtherVersions(pipelines.c_str(), archive_path_.c_str()));
--      std::vector<uint64_t> files(found.getBytes(nullptr, 0) / sizeof(uint64_t));
--      found.getBytes(files.data(), files.size() * sizeof(uint64_t));
--      archive_files_.insert(files.begin(), files.end());
+-      std::vector<WMTArchiveFile> files(found.getBytes(nullptr, 0) / sizeof(WMTArchiveFile));
+-      found.getBytes(files.data(), files.size() * sizeof(WMTArchiveFile));
+-      for (auto [file, bytes] : files)
+-        archive_files_.emplace(file, bytes);
+       open_limit_ = std::min(kOpenShardBytes, memory::Limit(GetMTLDevice()) / 128);
        try {
          archive_writer_ = mullion::thread([this] { WriteArchive(); });
-       } catch (const MTLD3DError &error) {

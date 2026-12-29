@@ -1,12 +1,10 @@
 # a typed D24 staging texture has no linear texel size
-diff --git a/src/mullion/mullion_format.cpp b/src/mullion/mullion_format.cpp
 --- a/src/mullion/mullion_format.cpp
 +++ b/src/mullion/mullion_format.cpp
-@@ -722,7 +722,6 @@
-   case DXGI_FORMAT_D24_UNORM_S8_UINT: {
-     description.Flag = MTL_DXGI_FORMAT_DEPTH_PLANER | MTL_DXGI_FORMAT_STENCIL_PLANER |
-                        MTL_DXGI_FORMAT_EMULATED_LINEAR_DEPTH_STENCIL | MTL_DXGI_FORMAT_EMULATED_D24;
-     description.PixelFormat = WMTPixelFormatDepth32Float_Stencil8;
--    description.BytesPerTexel = 4;
-     description.PlanarCount = 2;
-     break;
+@@ -504,5 +504,5 @@
+   formats[DXGI_FORMAT_D32_FLOAT] = texel(WMTPixelFormatDepth32Float, WMTAttributeFormatInvalid, depth);
+   formats[DXGI_FORMAT_R24G8_TYPELESS] = depthStencil(WMTPixelFormatDepth32Float_Stencil8, 4, typeless | both | d24);
+-  formats[DXGI_FORMAT_D24_UNORM_S8_UINT] = depthStencil(WMTPixelFormatDepth32Float_Stencil8, 4, both | d24);
++  formats[DXGI_FORMAT_D24_UNORM_S8_UINT] = depthStencil(WMTPixelFormatDepth32Float_Stencil8, 0, both | d24);
+   formats[DXGI_FORMAT_R24_UNORM_X8_TYPELESS] = depthStencil(WMTPixelFormatR32X8X32, 0, depth | d24);
+   formats[DXGI_FORMAT_X24_TYPELESS_G8_UINT] = depthStencil(WMTPixelFormatX32G8X32, 0, stencil | d24);

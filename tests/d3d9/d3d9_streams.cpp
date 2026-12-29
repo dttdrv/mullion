@@ -148,8 +148,7 @@ main() {
     index_buffer->Unlock();
   }
 
-  CHECK(device->SetVertexDeclaration(layout.Get()));
-  CHECK(device->SetVertexShader(shader.Get()));
+  CHECK(device->SetFVF(D3DFVF_XYZ));
   CHECK(device->SetPixelShader(nullptr));
   CHECK(device->SetIndices(index_buffer.Get()));
   CHECK(device->SetStreamSource(0, positions.Get(), 0, sizeof(quad[0])));
@@ -174,6 +173,12 @@ main() {
 
   const DWORD red = D3DCOLOR_XRGB(255, 0, 0) & 0x00FFFFFF;
   const DWORD clear = D3DCOLOR_XRGB(0, 0, 255) & 0x00FFFFFF;
+
+  // a declaration change can start reading two streams without rebinding either buffer.
+  expect(frame(true, 1) == D3D_OK, "the position-only draw was refused");
+  expect(pixel(kWidth / 2, kHeight / 2) == 0x00FFFFFF, "the position-only draw did not cover the center");
+  CHECK(device->SetVertexDeclaration(layout.Get()));
+  CHECK(device->SetVertexShader(shader.Get()));
 
   // one instance: the quad is at the left, the right is untouched
   CHECK(device->SetStreamSourceFreq(0, D3DSTREAMSOURCE_INDEXEDDATA | 1));

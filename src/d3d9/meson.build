@@ -34,6 +34,8 @@ d3d9_dll = shared_library('d3d9', d3d9_src, d3d9_res,
   dependencies        : [
     d3d11_dep,
     dxgi_dep,
+    mullion_dep,
+    winemetal_dep,
     util_dep ],
   include_directories : [ mullion_include_path ],
   install             : true,

@@ -1,12 +1,8 @@
 # dual source blending is left out of the key
 --- a/src/d3d12/d3d12_pipeline_graphics.cpp
 +++ b/src/d3d12/d3d12_pipeline_graphics.cpp
-@@ -573,7 +573,7 @@
-       auto &[next, type, mask, dual, depth, formats, statistics, coverage, centered, single, paired, clips,
-              culls, cull_depth, blend, bounds, late, conservative, coarse, rate, quads, diamonds, biased, hull,
-              forced, programmable, unorm24] = *(SM50_SHADER_PSO_PIXEL_SHADER_DATA *)arg;
+@@ -485,3 +485,3 @@
+              forced, programmable, unorm24] = ((SM50_SHADER_PSO_PIXEL_SHADER_DATA *)arg)->state;
 -      hash(mask, dual, depth, formats, statistics, coverage, centered, single, paired, clips, culls, cull_depth,
 +      hash(mask, depth, formats, statistics, coverage, centered, single, paired, clips, culls, cull_depth,
             blend, bounds, late, conservative, coarse, rate, quads, diamonds, biased, hull, forced, programmable,
-            unorm24);
-       break;

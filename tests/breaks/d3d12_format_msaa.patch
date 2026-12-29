@@ -1,12 +1,10 @@
 # R8 multisample values use signed normalization instead of unsigned normalization.
 --- a/src/mullion/mullion_format.cpp
 +++ b/src/mullion/mullion_format.cpp
-@@ -897,7 +897,7 @@
-     break;
-   }
-   case DXGI_FORMAT_R8_UNORM: {
--    description.PixelFormat = WMTPixelFormatR8Unorm;
-+    description.PixelFormat = WMTPixelFormatR8Snorm;
-     description.AttributeFormat = WMTAttributeFormatUCharNormalized;
-     description.BytesPerTexel = 1;
-     break;
+@@ -465,5 +465,5 @@
+   formats[DXGI_FORMAT_R16_SINT] = texel(WMTPixelFormatR16Sint, WMTAttributeFormatShort);
+   formats[DXGI_FORMAT_R8_TYPELESS] = texel(WMTPixelFormatR8Uint, WMTAttributeFormatInvalid, typeless);
+-  formats[DXGI_FORMAT_R8_UNORM] = texel(WMTPixelFormatR8Unorm, WMTAttributeFormatUCharNormalized);
++  formats[DXGI_FORMAT_R8_UNORM] = texel(WMTPixelFormatR8Snorm, WMTAttributeFormatUCharNormalized);
+   formats[DXGI_FORMAT_R8_UINT] = texel(WMTPixelFormatR8Uint, WMTAttributeFormatUChar);
+   formats[DXGI_FORMAT_R8_SNORM] = texel(WMTPixelFormatR8Snorm, WMTAttributeFormatCharNormalized);

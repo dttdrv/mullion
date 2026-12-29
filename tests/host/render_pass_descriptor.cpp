@@ -1,5 +1,3 @@
-// Populate MTLRenderPassDescriptor color attachments via wmt_fill_render_pass_color_attachments:
-// sparse MRT, clear/load actions, MSAA resolve, and real Metal encoder creation when a GPU is available.
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #include "../../src/winemetal/unix/render_pass_descriptor.h"
@@ -82,7 +80,7 @@ main(int argc, char **argv) {
     info.colors[3].clear_color = {0.9, 0.8, 0.7, 0.6};
 
     MTLRenderPassDescriptor *fast = [[[MTLRenderPassDescriptor alloc] init] autorelease];
-    wmt_fill_render_pass_color_attachments(fast, &info);
+    wmt_set_attachments(fast, &info, {});
 
     CHECK(fast.colorAttachments[0].texture == rt0);
     CHECK(fast.colorAttachments[0].level == 1);
@@ -110,11 +108,31 @@ main(int argc, char **argv) {
     msaaInfo.colors[0].resolve_level = 0;
 
     MTLRenderPassDescriptor *msaaPass = [[[MTLRenderPassDescriptor alloc] init] autorelease];
-    wmt_fill_render_pass_color_attachments(msaaPass, &msaaInfo);
+    wmt_set_attachments(msaaPass, &msaaInfo, {});
     CHECK(msaaPass.colorAttachments[0].texture == msaa);
     CHECK(msaaPass.colorAttachments[0].resolveTexture == rt0);
     CHECK(msaaPass.colorAttachments[0].resolveLevel == 0);
     CHECK(msaaPass.colorAttachments[0].storeAction == MTLStoreActionMultisampleResolve);
+
+    // the same color slot goes from resolved to ordinary, then disappears
+    auto reuse = [&](auto *descriptor) {
+      auto live = wmt_set_attachments(descriptor, &msaaInfo, {});
+      CHECK(descriptor.colorAttachments[0].resolveTexture == rt0);
+      live = wmt_set_attachments(descriptor, &info, live);
+      CHECK(descriptor.colorAttachments[0].texture == rt0);
+      CHECK(descriptor.colorAttachments[0].resolveTexture == nil);
+      CHECK(descriptor.colorAttachments[3].texture == rt3);
+      live = wmt_set_attachments(descriptor, &msaaInfo, live);
+      CHECK(descriptor.colorAttachments[3].texture == nil);
+      WMTRenderPassInfo empty{};
+      wmt_set_attachments(descriptor, &empty, live);
+      CHECK(descriptor.colorAttachments[0].texture == nil);
+      CHECK(descriptor.colorAttachments[0].resolveTexture == nil);
+      return 0;
+    };
+    CHECK(!reuse([MTLRenderPassDescriptor renderPassDescriptor]));
+    if (@available(macOS 26.0, *))
+      CHECK(!reuse([[[MTL4RenderPassDescriptor alloc] init] autorelease]));
 
     // 3. When a GPU is present, verify Metal accepts both descriptors for real encoder creation.
     if (device) {
@@ -149,7 +167,7 @@ main(int argc, char **argv) {
       for (int i = 0; i < N; i++) {
         @autoreleasepool {
           MTLRenderPassDescriptor *d = [[MTLRenderPassDescriptor alloc] init];
-          wmt_fill_render_pass_color_attachments(d, &single);
+          wmt_set_attachments(d, &single, {});
           [d release];
         }
       }

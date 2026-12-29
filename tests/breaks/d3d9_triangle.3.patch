@@ -1,0 +1,11 @@
+--- a/src/d3d9/d3d9_buffer.cpp
++++ b/src/d3d9/d3d9_buffer.cpp
+@@ -167,7 +167,7 @@
+ HRESULT
+ Buffer9Storage::consume(BufferRead read) {
+   const bool open = lock_ == Lock::Writing;
+-  if (!open && use_ == Use::Drawn)
++  if (!open && (use_ == Use::Drawn || (format_ != D3DFMT_VERTEXDATA && use_ == Use::Writable)))
+     return S_OK;
+   if (auto shadow = std::get_if<Shadow>(&storage_)) {
+     if (use_ == Use::Appended) {

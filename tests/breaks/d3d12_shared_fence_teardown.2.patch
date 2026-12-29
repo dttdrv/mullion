@@ -1,8 +1,8 @@
 # a notification for a stopped listener still sets its event through the listener's ended runloop
-diff --git a/src/winemetal/unix/winemetal_unix.c b/src/winemetal/unix/winemetal_unix.c
---- a/src/winemetal/unix/winemetal_unix.c
-+++ b/src/winemetal/unix/winemetal_unix.c
-@@ -3495,7 +3495,7 @@ _MTLSharedEvent_setWin32EventAtValue(void *obj) {
+diff --git a/src/winemetal/unix/ipc_sync.c b/src/winemetal/unix/ipc_sync.c
+--- a/src/winemetal/unix/ipc_sync.c
++++ b/src/winemetal/unix/ipc_sync.c
+@@ -148,7 +148,7 @@
                   for (;;) {
                     pthread_mutex_lock(&q->mutex);
                     CFRunLoopRef runloop = atomic_load_explicit(&q->runloop_ref, memory_order_acquire);

@@ -1,6 +1,13 @@
 winemetal_src = [
   '../winemetal/winemetal_thunks.c',
-  '../winemetal/unix/winemetal_unix.c',
+  '../winemetal/unix/dispatch.c',
+  '../winemetal/unix/metal_device.c',
+  '../winemetal/unix/metal_encoders.c',
+  '../winemetal/unix/metalfx.c',
+  '../winemetal/unix/window_display.c',
+  '../winemetal/unix/ipc_sync.c',
+  '../winemetal/unix/diagnostics.c',
+  '../winemetal/unix/airconv_bridge.c',
   '../winemetal/unix/cache.c',
 ]
 winemetal_link_depends = []

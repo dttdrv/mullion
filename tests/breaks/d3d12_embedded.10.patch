@@ -1,10 +1,14 @@
 # a tessellated vertex stage dereferences uncovered bindings
+diff --git a/src/airconv/dxbc_converter_ts.cpp b/src/airconv/dxbc_converter_ts.cpp
+index f3db198..6278f3e 100644
 --- a/src/airconv/dxbc_converter_ts.cpp
 +++ b/src/airconv/dxbc_converter_ts.cpp
-@@ -303,6 +303,4 @@
-                                    SM50_BINDING_INDEX_ARGUMENT_TABLE2
-                                );
+@@ -340,8 +340,6 @@ convert_dxbc_vertex_hull_shader(
+   }
+ 
+   auto binding_map = setup_binding(&vertex_shader_info, func_signature, module, D3D10_SB_VERTEX_SHADER, rootsig_vs, true);
 -  if (!binding_map)
 -    return llvm::make_error<UnsupportedFeature>("invalid root signature or missing resource binding");
-   auto binding_map_hs = rootsig ? setup_binding_rootsig(
-                                       &hull_shader_info, func_signature, module, D3D11_SB_HULL_SHADER,
+   auto binding_map_hs = setup_binding(&hull_shader_info, func_signature, module, D3D11_SB_HULL_SHADER, rootsig);
+   if (!binding_map_hs)
+     return llvm::make_error<UnsupportedFeature>("invalid root signature or missing resource binding");

@@ -28,8 +28,6 @@
 
 namespace mullion {
 
-std::atomic_uint64_t global_buffer_seq = {0};
-
 void
 FreeBufferPages::operator()(void *pages) const {
   wsi::aligned_free(pages);
@@ -274,16 +272,5 @@ Buffer::rename(Rc<BufferAllocation> &&newAllocation) {
   current_ = std::move(newAllocation);
   return old;
 }
-
-void
-Buffer::incRef() {
-  refcount_.fetch_add(1u, std::memory_order_acquire);
-};
-
-void
-Buffer::decRef() {
-  if (refcount_.fetch_sub(1u, std::memory_order_release) == 1u)
-    delete this;
-};
 
 } // namespace mullion

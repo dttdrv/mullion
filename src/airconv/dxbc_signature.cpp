@@ -85,16 +85,69 @@ FindElement(const CSignatureParser &parser, Matcher matcher) {
   return Signature();
 }
 
-void handle_signature_vs(
-  CSignatureParser &inputParser, const CSignatureParser &outputParser,
-  D3D10ShaderBinary::CInstruction &Inst, SM50ShaderInternal *sm50_shader,
-  uint32_t phase_unused
+static uint32_t
+declared_register(const D3D10ShaderBinary::CInstruction &Inst) {
+  return Inst.m_Operands[0].m_Index[0].m_RegIndex;
+}
+
+static uint32_t
+declared_mask(const D3D10ShaderBinary::CInstruction &Inst) {
+  return Inst.m_Operands[0].m_WriteMask >> 4;
+}
+
+// the element of a signature that a declaration without a system value is part of
+static Signature
+declared_element(const CSignatureParser &parser, const D3D10ShaderBinary::CInstruction &Inst) {
+  return FindElement(parser, [reg = declared_register(Inst), mask = declared_mask(Inst)](Signature sig) {
+    return sig.reg() == reg && (sig.mask() & mask);
+  });
+}
+
+static void
+count_register(uint32_t &registers, uint32_t reg) {
+  registers = std::max(reg + 1, registers);
+}
+
+// the clip or cull distances among an output register's components
+static void
+add_distances(SM50ShaderInternal *sm50_shader, D3D10_SB_NAME name, uint32_t reg, uint32_t mask) {
+  auto &scalars = name == D3D10_SB_NAME_CLIP_DISTANCE ? sm50_shader->clip_distance_scalars
+                                                      : sm50_shader->cull_distance_scalars;
+  for (unsigned i = 0; i < 4; i++)
+    if (mask >> i & 1)
+      scalars.push_back({.component = (uint8_t)i, .reg = (uint8_t)reg});
+}
+
+// the function's argument `index` is the resource map's `member`
+static void
+take_argument(SM50ShaderInternal *sm50_shader, uint32_t index, auto member) {
+  sm50_shader->signature_handlers.push_back([=](SignatureContext &ctx) {
+    ctx.prologue.push_back([=](struct context ctx) { ctx.resource.*member = ctx.function->getArg(index); });
+  });
+}
+
+// what `value` finds is the input register's
+static void
+init_input_register(SM50ShaderInternal *sm50_shader, uint32_t reg, uint32_t mask, auto value) {
+  sm50_shader->signature_handlers.push_back([=](SignatureContext &ctx) {
+    ctx.prologue.push_back([=](struct context ctx) {
+      store_at_vec4_array_masked(
+          ctx, ctx.resource.input.type_int4, ctx.resource.input.ptr_int4, ctx.builder.getInt32(reg), value(ctx), mask
+      );
+    });
+  });
+}
+
+// declarations that a stage has no case for are ignored, in every function below
+static void
+handle_signature_vs(
+    const CSignatureParser &inputParser, const CSignatureParser &outputParser, D3D10ShaderBinary::CInstruction &Inst,
+    SM50ShaderInternal *sm50_shader
 ) {
-  uint32_t &max_input_register = sm50_shader->max_input_register;
-  uint32_t &max_output_register = sm50_shader->max_output_register;
   auto &signature_handlers = sm50_shader->signature_handlers;
   auto &func_signature = sm50_shader->func_signature;
-  auto varyings = [&](uint32_t reg, RegisterComponentType declared) {
+  auto reg = declared_register(Inst), mask = declared_mask(Inst);
+  auto varyings = [&](RegisterComponentType declared) {
     define_varyings(sm50_shader, reg, declared, [&](unsigned c, std::string name, air::MSLScalerOrVectorType type) {
       uint32_t assigned_index = func_signature.DefineOutput(OutputVertex{.user = name, .type = type});
       signature_handlers.push_back([=](SignatureContext &ctx) {
@@ -104,186 +157,86 @@ void handle_signature_vs(
       });
     });
   };
-
-  auto findInputElement = [&](auto matcher) { return FindElement(inputParser, matcher); };
-  auto findOutputElement = [&](auto matcher) { return FindElement(outputParser, matcher); };
+  // an output that a stage without a rasterizer leaves out
+  auto output = [&](IRStep step) {
+    signature_handlers.push_back([=](SignatureContext &ctx) {
+      if (!ctx.skip_vertex_output)
+        ctx.epilogue.push_back(step);
+    });
+  };
 
   switch (Inst.m_OpCode) {
-  case D3D10_SB_OPCODE_DCL_INPUT_SGV: {
-    unsigned reg = Inst.m_Operands[0].m_Index[0].m_RegIndex;
-    auto mask = Inst.m_Operands[0].m_WriteMask >> 4;
-    // auto MinPrecision = Inst.m_Operands[0].m_MinPrecision; // not used
-    auto sgv = Inst.m_InputDeclSGV.Name;
-    switch (sgv) {
-    case D3D10_SB_NAME_VERTEX_ID: {
+  case D3D10_SB_OPCODE_DCL_INPUT_SGV:
+    count_register(sm50_shader->max_input_register, reg);
+    if (Inst.m_InputDeclSGV.Name == D3D10_SB_NAME_VERTEX_ID) {
       sm50_shader->vertex_id = true;
-      signature_handlers.push_back([=](SignatureContext &ctx) {
-        ctx.prologue.push_back([=](struct context ctx) {
-          store_at_vec4_array_masked(
-            ctx, ctx.resource.input.type_int4, ctx.resource.input.ptr_int4, ctx.builder.getInt32(reg),
-            ctx.resource.vertex_id, mask
-          );
-        });
-      });
-      break;
+      init_input_register(sm50_shader, reg, mask, [](struct context &ctx) { return ctx.resource.vertex_id; });
+    } else if (Inst.m_InputDeclSGV.Name == D3D10_SB_NAME_INSTANCE_ID) {
+      init_input_register(sm50_shader, reg, mask, [](struct context &ctx) { return ctx.resource.instance_id; });
     }
-    case D3D10_SB_NAME_INSTANCE_ID: {
-      signature_handlers.push_back([=](SignatureContext &ctx) {
-        ctx.prologue.push_back([=](struct context ctx) {
-          store_at_vec4_array_masked(
-            ctx, ctx.resource.input.type_int4, ctx.resource.input.ptr_int4, ctx.builder.getInt32(reg),
-            ctx.resource.instance_id, mask
-          );
-        });
-      });
-      break;
-    }
-    default:
-      // Unexpected/unhandled input system value: the declaration is ignored
-      break;
-    }
-    max_input_register = std::max(reg + 1, max_input_register);
     break;
-  }
   case D3D10_SB_OPCODE_DCL_INPUT: {
-    D3D10_SB_OPERAND_TYPE RegType = Inst.m_Operands[0].m_Type;
-
-    switch (RegType) {
-    case D3D10_SB_OPERAND_TYPE_INPUT: {
-      unsigned reg = Inst.m_Operands[0].m_Index[0].m_RegIndex;
-      assert(Inst.m_Operands[0].m_IndexDimension == D3D10_SB_OPERAND_INDEX_1D);
-
-      auto mask = Inst.m_Operands[0].m_WriteMask >> 4;
-      auto sig = findInputElement([=](Signature &sig) {
-        return (sig.reg() == reg) && ((sig.mask() & mask) != 0);
-      });
-      max_input_register = std::max(reg + 1, max_input_register);
-      if (sig.mask() == 0) break;
-      signature_handlers.push_back(
-        [=, type = (InputAttributeComponentType)sig.componentType(),
-         name = sig.consistentAttributeName()](SignatureContext &ctx) {
-          if (ctx.ia_layout) {
-            for (unsigned i = 0; i < ctx.ia_layout->num_elements; i++) {
-              if (ctx.ia_layout->elements[i].reg == reg) {
-                ctx.prologue.push_back(pull_vertex_input(
-                  ctx.func_signature, reg, mask, ctx.ia_layout->elements[i],
-                  ctx.ia_layout->slot_mask
-                ));
-                break;
-              }
-            }
-          } else {
-            auto assigned_index = ctx.func_signature.DefineInput(
-              InputVertexStageIn{.attribute = reg, .type = type, .name = name}
-            );
-            ctx.prologue.push_back(init_input_reg(assigned_index, reg, mask));
-          }
-        }
-      );
+    if (Inst.m_Operands[0].m_Type != D3D10_SB_OPERAND_TYPE_INPUT)
       break;
-    }
-    default:
-      // unhandled vertex shader input: the declaration is ignored
+    count_register(sm50_shader->max_input_register, reg);
+    auto sig = declared_element(inputParser, Inst);
+    if (sig.mask() == 0)
       break;
-    }
+    signature_handlers.push_back([=, type = (InputAttributeComponentType)sig.componentType(),
+                                  name = sig.consistentAttributeName()](SignatureContext &ctx) {
+      if (!ctx.ia_layout) {
+        auto assigned_index =
+            ctx.func_signature.DefineInput(InputVertexStageIn{.attribute = reg, .type = type, .name = name});
+        ctx.prologue.push_back(init_input_reg(assigned_index, reg, mask));
+        return;
+      }
+      for (unsigned i = 0; i < ctx.ia_layout->num_elements; i++) {
+        if (ctx.ia_layout->elements[i].reg != reg)
+          continue;
+        ctx.prologue.push_back(
+            pull_vertex_input(ctx.func_signature, reg, mask, ctx.ia_layout->elements[i], ctx.ia_layout->slot_mask)
+        );
+        break;
+      }
+    });
     break;
   }
-  case D3D10_SB_OPCODE_DCL_OUTPUT_SIV: {
-    unsigned reg = Inst.m_Operands[0].m_Index[0].m_RegIndex;
-    auto mask = Inst.m_Operands[0].m_WriteMask >> 4;
-    auto siv = Inst.m_OutputDeclSIV.Name;
-    switch (siv) {
-    case D3D10_SB_NAME_CLIP_DISTANCE: {
-      for (unsigned i = 0; i < 4; i++) {
-        if (mask & (1 << i)) {
-          sm50_shader->clip_distance_scalars.push_back(
-            {.component = (uint8_t)(i), .reg = (uint8_t)reg}
-          );
-        }
-      }
-      varyings(reg, RegisterComponentType::Float);
-      max_output_register = std::max(reg + 1, max_output_register);
+  case D3D10_SB_OPCODE_DCL_OUTPUT_SIV:
+    count_register(sm50_shader->max_output_register, reg);
+    switch (auto name = Inst.m_OutputDeclSIV.Name) {
+    case D3D10_SB_NAME_CLIP_DISTANCE:
+    case D3D10_SB_NAME_CULL_DISTANCE:
+      add_distances(sm50_shader, name, reg, mask);
+      varyings(RegisterComponentType::Float);
       break;
-    }
-    case D3D10_SB_NAME_CULL_DISTANCE: {
-      for (unsigned i = 0; i < 4; i++) {
-        if (mask & (1 << i)) {
-          sm50_shader->cull_distance_scalars.push_back(
-            {.component = (uint8_t)(i), .reg = (uint8_t)reg}
-          );
-        }
-      }
-      varyings(reg, RegisterComponentType::Float);
-      max_output_register = std::max(reg + 1, max_output_register);
+    case D3D10_SB_NAME_POSITION:
+      output(pop_output_reg_sanitize_pos(reg, mask, func_signature.DefineOutput(OutputPosition{.type = msl_float4})));
       break;
-    }
-    case D3D10_SB_NAME_POSITION: {
-      auto assigned_index =
-        func_signature.DefineOutput(OutputPosition{.type = msl_float4});
-      signature_handlers.push_back([=](SignatureContext &ctx) {
-        if (ctx.skip_vertex_output)
-          return;
-        ctx.epilogue.push_back(pop_output_reg_sanitize_pos(reg, mask, assigned_index));
-      });
+    case D3D10_SB_NAME_RENDER_TARGET_ARRAY_INDEX:
+      output(pop_output_view_index(reg, mask, func_signature.DefineOutput(OutputRenderTargetArrayIndex{}), false));
       break;
-    }
-    case D3D10_SB_NAME_RENDER_TARGET_ARRAY_INDEX: {
-      auto assigned_index =
-        func_signature.DefineOutput(OutputRenderTargetArrayIndex{});
-      signature_handlers.push_back([=](SignatureContext &ctx) {
-        if (ctx.skip_vertex_output)
-          return;
-        ctx.epilogue.push_back(pop_output_view_index(reg, mask, assigned_index, false));
-      });
+    case D3D10_SB_NAME_VIEWPORT_ARRAY_INDEX:
+      output(pop_output_view_index(reg, mask, func_signature.DefineOutput(OutputViewportArrayIndex{}), true));
       break;
-    }
-    case D3D10_SB_NAME_VIEWPORT_ARRAY_INDEX: {
-      auto assigned_index =
-        func_signature.DefineOutput(OutputViewportArrayIndex{});
-      signature_handlers.push_back([=](SignatureContext &ctx) {
-        if (ctx.skip_vertex_output)
-          return;
-        ctx.epilogue.push_back(pop_output_view_index(reg, mask, assigned_index, true));
-      });
-      break;
-    }
     // a varying of the pixel shader's coarse shading variant (SM50_SHADER_PSO_PIXEL_SHADER_DATA's shading_rate_varying)
     case D3D12_SB_NAME_SHADING_RATE:
-      varyings(reg, RegisterComponentType::Uint);
+      varyings(RegisterComponentType::Uint);
       break;
     default:
-      // Unexpected/unhandled input system value: the declaration is ignored
-      break;
-    }
-    max_output_register = std::max(reg + 1, max_output_register);
-    break;
-  }
-  case D3D10_SB_OPCODE_DCL_OUTPUT: {
-    D3D10_SB_OPERAND_TYPE RegType = Inst.m_Operands[0].m_Type;
-    switch (RegType) {
-    case D3D10_SB_OPERAND_TYPE_OUTPUT: {
-      // normal output register
-      auto reg = Inst.m_Operands[0].m_Index[0].m_RegIndex;
-      auto mask = Inst.m_Operands[0].m_WriteMask >> 4;
-      auto sig = findOutputElement([=](Signature sig) {
-        return (sig.reg() == reg) && ((sig.mask() & mask) != 0);
-      });
-      max_output_register = std::max(reg + 1, max_output_register);
-      if (sig.mask() == 0) break;
-      varyings(reg, sig.componentType());
-      break;
-    }
-    default:
-      // unhandled vertex shader output: the declaration is ignored
       break;
     }
     break;
-  }
+  case D3D10_SB_OPCODE_DCL_OUTPUT:
+    if (Inst.m_Operands[0].m_Type != D3D10_SB_OPERAND_TYPE_OUTPUT)
+      break;
+    count_register(sm50_shader->max_output_register, reg);
+    if (auto sig = declared_element(outputParser, Inst); sig.mask())
+      varyings(sig.componentType());
+    break;
   default:
-    // an unexpected signature declaration: the declaration is ignored
     break;
   }
-};
+}
 
 void define_barycentrics(
   SM50ShaderInternal *sm50_shader, uint32_t element, D3D10_SB_INTERPOLATION_MODE mode, bool evaluated
@@ -352,18 +305,17 @@ void define_barycentrics(
   });
 }
 
-void handle_signature_ps(
-  CSignatureParser &inputParser, const CSignatureParser &outputParser,
-  D3D10ShaderBinary::CInstruction &Inst, SM50ShaderInternal *sm50_shader,
-  uint32_t phase_unused
+static void
+handle_signature_ps(
+    const CSignatureParser &inputParser, const CSignatureParser &outputParser, D3D10ShaderBinary::CInstruction &Inst,
+    SM50ShaderInternal *sm50_shader
 ) {
-  uint32_t &max_input_register = sm50_shader->max_input_register;
-  uint32_t &max_output_register = sm50_shader->max_output_register;
-  uint32_t &pso_valid_output_reg_mask = sm50_shader->pso_valid_output_reg_mask;
   auto &signature_handlers = sm50_shader->signature_handlers;
   auto &func_signature = sm50_shader->func_signature;
+  auto reg = declared_register(Inst), mask = declared_mask(Inst);
+  auto type = Inst.m_Operands[0].m_Type;
   // the components of an input register the shader declares, as varyings
-  auto varyings = [&](uint32_t reg, uint32_t mask, RegisterComponentType type, air::Interpolation interpolation) {
+  auto varyings = [&](RegisterComponentType type, air::Interpolation interpolation) {
     if (interpolation == air::Interpolation::flat || type != RegisterComponentType::Float)
       sm50_shader->ps_flat_input_mask |= 1u << reg;
     else if (interpolation == air::Interpolation::center_no_perspective ||
@@ -413,45 +365,21 @@ void handle_signature_ps(
     });
   };
 
-  auto findInputElement = [&](auto matcher) { return FindElement(inputParser, matcher); };
-  auto findOutputElement = [&](auto matcher) { return FindElement(outputParser, matcher); };
-
   switch (Inst.m_OpCode) {
-  case D3D10_SB_OPCODE_DCL_INPUT_SIV: {
-    // an unexpected signature declaration: the declaration is ignored
-    break;
-  }
-  case D3D10_SB_OPCODE_DCL_INPUT_SGV:
-    // an unexpected signature declaration: the declaration is ignored
-    break;
-  case D3D10_SB_OPCODE_DCL_INPUT: {
-    D3D10_SB_OPERAND_TYPE RegType = Inst.m_Operands[0].m_Type;
-
-    switch (RegType) {
-    case D3D11_SB_OPERAND_TYPE_INPUT_COVERAGE_MASK: {
-      auto assigned_index = func_signature.DefineInput(InputInputCoverage{});
+  case D3D10_SB_OPCODE_DCL_INPUT:
+    if (type == D3D11_SB_OPERAND_TYPE_INPUT_COVERAGE_MASK) {
       sm50_shader->ps_has_coverage_input = 1;
-      signature_handlers.push_back([=](SignatureContext &ctx) {
-        ctx.prologue.push_back([=](struct context ctx) {
-          auto attr = ctx.function->getArg(assigned_index);
-          ctx.resource.coverage_mask_arg = attr;
-        });
-      });
-      break;
-    }
-    case D3D11_SB_OPERAND_TYPE_INNER_COVERAGE:
+      take_argument(
+          sm50_shader, func_signature.DefineInput(InputInputCoverage{}), &io_binding_map::coverage_mask_arg
+      );
+    } else if (type == D3D11_SB_OPERAND_TYPE_INNER_COVERAGE) {
       // the conservative rasterizer's pixel test has it (conservative_overlap)
       sm50_shader->shader_info.use_inner_coverage = true;
-      break;
-    default:
-      // unimplemented vertex input: the declaration is ignored
-      break;
     }
     break;
-  }
   case D3D10_SB_OPCODE_DCL_INPUT_PS_SIV: {
-    unsigned reg = Inst.m_Operands[0].m_Index[0].m_RegIndex;
-    auto mask = Inst.m_Operands[0].m_WriteMask >> 4;
+    // a system value without a case is ignored, its register still counted, as the shader may read it
+    count_register(sm50_shader->max_input_register, reg);
     auto siv = Inst.m_InputPSDeclSIV.Name;
     auto interpolation =
       to_air_interpolation(Inst.m_InputPSDeclSIV.InterpolationMode);
@@ -471,11 +399,6 @@ void handle_signature_ps(
         place_at = func_signature.DefineInput(InputInputCoverage{});
         interpolation = Interpolation::center_no_perspective;
       }
-      // assert(
-      //   interpolation == Interpolation::center_no_perspective ||
-      //   // in case it's per-sample, FIXME: will this cause problem?
-      //   interpolation == Interpolation::sample_no_perspective
-      // );
       assigned_index = func_signature.DefineInput(
         // the only supported interpolation for [[position]]
         InputPosition{.interpolation = interpolation}
@@ -493,13 +416,9 @@ void handle_signature_ps(
       break;
     case D3D10_SB_NAME_CLIP_DISTANCE:
     case D3D10_SB_NAME_CULL_DISTANCE:
-      varyings(reg, mask, RegisterComponentType::Float, interpolation);
-      max_input_register = std::max(reg + 1, max_input_register);
+      varyings(RegisterComponentType::Float, interpolation);
       return;
     default:
-      // Unexpected/unhandled input system value: the declaration is ignored, its register still counted, as the
-      // shader may read it
-      max_input_register = std::max(reg + 1, max_input_register);
       return;
     }
     signature_handlers.push_back([=](SignatureContext &ctx) {
@@ -507,100 +426,61 @@ void handle_signature_ps(
         assigned_index, reg, mask, siv == D3D10_SB_NAME_POSITION, place, place_at
       ));
     });
-    max_input_register = std::max(reg + 1, max_input_register);
     break;
   }
   case D3D10_SB_OPCODE_DCL_INPUT_PS_SGV: {
-    unsigned reg = Inst.m_Operands[0].m_Index[0].m_RegIndex;
-    auto mask = Inst.m_Operands[0].m_WriteMask >> 4;
-    auto siv = Inst.m_InputPSDeclSIV.Name;
+    count_register(sm50_shader->max_input_register, reg);
     // these are not interpolated, so the declared mode is ignored: Wine's d3dcompiler_47 leaves it undefined
     uint32_t assigned_index;
-    switch (siv) {
-    case microsoft::D3D10_SB_NAME_IS_FRONT_FACE:
+    switch (Inst.m_InputPSDeclSIV.Name) {
+    case D3D10_SB_NAME_IS_FRONT_FACE:
       assigned_index = func_signature.DefineInput(InputFrontFacing{});
       break;
-    case microsoft::D3D10_SB_NAME_SAMPLE_INDEX:
+    case D3D10_SB_NAME_SAMPLE_INDEX:
       assigned_index = func_signature.DefineInput(InputSampleIndex{});
       sm50_shader->ps_fine_shading = true;
       // D3D's number of the sample (AIRBuilder PairedSamples)
-      signature_handlers.push_back([=](SignatureContext &ctx) {
-        ctx.prologue.push_back([=](struct context ctx) {
-          auto index = ctx.air.D3DSampleIndex(ctx.function->getArg(assigned_index));
-          store_at_vec4_array_masked(
-              ctx, ctx.resource.input.type_int4, ctx.resource.input.ptr_int4, ctx.builder.getInt32(reg), index, mask
-          );
-        });
+      init_input_register(sm50_shader, reg, mask, [=](struct context &ctx) {
+        return ctx.air.D3DSampleIndex(ctx.function->getArg(assigned_index));
       });
-      max_input_register = std::max(reg + 1, max_input_register);
       return;
-    case microsoft::D3D10_SB_NAME_PRIMITIVE_ID:
+    case D3D10_SB_NAME_PRIMITIVE_ID:
       sm50_shader->ps_primitive_id = true;
       signature_handlers.push_back([=](SignatureContext &ctx) {
         auto index = ctx.func_signature.DefineInput(InputPrimitiveID{});
         ctx.prologue.push_back(init_input_reg(index, reg, mask));
       });
-      max_input_register = std::max(reg + 1, max_input_register);
       return;
     // the coarse pixel's rate, which the coarse shading variant finds (io_binding_map's shading_rate), 1x1 elsewhere
     case D3D12_SB_NAME_SHADING_RATE:
-      signature_handlers.push_back([=](SignatureContext &ctx) {
-        ctx.prologue.push_back([=](struct context ctx) {
-          auto rate = ctx.resource.shading_rate ? ctx.resource.shading_rate : ctx.builder.getInt32(0);
-          store_at_vec4_array_masked(
-              ctx, ctx.resource.input.type_int4, ctx.resource.input.ptr_int4, ctx.builder.getInt32(reg), rate, mask
-          );
-        });
+      init_input_register(sm50_shader, reg, mask, [](struct context &ctx) -> pvalue {
+        return ctx.resource.shading_rate ? ctx.resource.shading_rate : ctx.builder.getInt32(0);
       });
-      max_input_register = std::max(reg + 1, max_input_register);
       return;
     default:
-      // Unexpected/unhandled input system value: the declaration is ignored, its register still counted, as the
-      // shader may read it
-      max_input_register = std::max(reg + 1, max_input_register);
       return;
     }
     signature_handlers.push_back([=](SignatureContext &ctx) {
       ctx.prologue.push_back(init_input_reg(assigned_index, reg, mask));
     });
-    max_input_register = std::max(reg + 1, max_input_register);
     break;
   }
   case D3D10_SB_OPCODE_DCL_INPUT_PS: {
-    unsigned reg = Inst.m_Operands[0].m_Index[0].m_RegIndex;
-    auto mask = Inst.m_Operands[0].m_WriteMask >> 4;
-    auto interpolation =
-      to_air_interpolation(Inst.m_InputPSDecl.InterpolationMode);
-    auto sig = findInputElement([=](Signature sig) {
-      return (sig.reg() == reg) && ((sig.mask() & mask) != 0);
-    });
-    max_input_register = std::max(reg + 1, max_input_register);
-    if (sig.mask() == 0) break;
-    varyings(reg, mask, sig.componentType(), interpolation);
+    count_register(sm50_shader->max_input_register, reg);
+    auto interpolation = to_air_interpolation(Inst.m_InputPSDecl.InterpolationMode);
+    auto sig = declared_element(inputParser, Inst);
+    if (sig.mask() == 0)
+      break;
+    varyings(sig.componentType(), interpolation);
     sm50_shader->ps_fine_shading |=
         interpolation == Interpolation::sample_perspective || interpolation == Interpolation::sample_no_perspective;
     break;
   }
-  case D3D10_SB_OPCODE_DCL_OUTPUT_SGV: {
-    // dcl_output_sgv should not happen for now: the declaration is ignored
-    // only GS PrimitiveID uses this, but we don't support GS for now
+  case D3D10_SB_OPCODE_DCL_OUTPUT_SIV:
+    count_register(sm50_shader->max_output_register, reg);
     break;
-  }
-  case D3D10_SB_OPCODE_DCL_OUTPUT_SIV: {
-    unsigned reg = Inst.m_Operands[0].m_Index[0].m_RegIndex;
-    // auto mask = Inst.m_Operands[0].m_WriteMask >> 4;
-    auto siv = Inst.m_OutputDeclSIV.Name;
-    switch (siv) {
-    default:
-      // Unexpected/unhandled input system value: the declaration is ignored
-      break;
-    }
-    max_output_register = std::max(reg + 1, max_output_register);
-    break;
-  }
-  case D3D10_SB_OPCODE_DCL_OUTPUT: {
-    D3D10_SB_OPERAND_TYPE RegType = Inst.m_Operands[0].m_Type;
-    switch (RegType) {
+  case D3D10_SB_OPCODE_DCL_OUTPUT:
+    switch (type) {
     case D3D10_SB_OPERAND_TYPE_OUTPUT_DEPTH:
     case D3D11_SB_OPERAND_TYPE_OUTPUT_DEPTH_GREATER_EQUAL:
     case D3D11_SB_OPERAND_TYPE_OUTPUT_DEPTH_LESS_EQUAL: {
@@ -621,9 +501,9 @@ void handle_signature_ps(
           return;
         auto assigned_index = ctx.func_signature.DefineOutput(OutputDepth{
           .depth_argument =
-            RegType == D3D11_SB_OPERAND_TYPE_OUTPUT_DEPTH_GREATER_EQUAL
+            type == D3D11_SB_OPERAND_TYPE_OUTPUT_DEPTH_GREATER_EQUAL
               ? DepthArgument::greater
-            : RegType == D3D11_SB_OPERAND_TYPE_OUTPUT_DEPTH_LESS_EQUAL
+            : type == D3D11_SB_OPERAND_TYPE_OUTPUT_DEPTH_LESS_EQUAL
               ? DepthArgument::less
               : DepthArgument::any
         });
@@ -729,14 +609,9 @@ void handle_signature_ps(
     }
 
     case D3D10_SB_OPERAND_TYPE_OUTPUT: {
-      // normal output register
-      auto reg = Inst.m_Operands[0].m_Index[0].m_RegIndex;
-      auto mask = Inst.m_Operands[0].m_WriteMask >> 4;
-      auto sig = findOutputElement([=](Signature sig) {
-        return (sig.reg() == reg) && ((sig.mask() & mask) != 0);
-      });
-      max_output_register = std::max(reg + 1, max_output_register);
-      pso_valid_output_reg_mask |= (1 << reg);
+      count_register(sm50_shader->max_output_register, reg);
+      sm50_shader->pso_valid_output_reg_mask |= 1u << reg;
+      auto sig = declared_element(outputParser, Inst);
       if (sig.mask() == 0) break;
       auto sig_type = sig.componentType();
       if (sig_type != RegisterComponentType::Float && sig_type != RegisterComponentType::Uint &&
@@ -749,22 +624,13 @@ void handle_signature_ps(
         auto type = component_type_from_pixel_format(air::MTLPixelFormat(format & 0xff));
         if (type == RegisterComponentType::Unknown)
           type = sig_type;
-        uint32_t assigned_index;
-        if (ctx.dual_source_blending) {
-          if (reg > 1 || (reg == 1 && ctx.shader_blends_dual_source))
-            return;
-          assigned_index = ctx.func_signature.DefineOutput(OutputRenderTarget{
-            .dual_source_blending = true,
+        if (ctx.dual_source_blending && reg > 1)
+          return;
+        auto assigned_index = ctx.func_signature.DefineOutput(OutputRenderTarget{
+            .dual_source_blending = ctx.dual_source_blending,
             .index = reg,
             .type = to_msl_type(type),
-          });
-        } else {
-          assigned_index = ctx.func_signature.DefineOutput(OutputRenderTarget{
-            .dual_source_blending = false,
-            .index = reg,
-            .type = to_msl_type(type),
-          });
-        }
+        });
         if (format & SM50_PIXEL_FORMAT_CHANNELS)
           ctx.epilogue.push_back(pop_output_reg(reg, mask, assigned_index,
                                          {int(SM50_PIXEL_FORMAT_CHANNEL(format, 0)), int(SM50_PIXEL_FORMAT_CHANNEL(format, 1)),
@@ -775,558 +641,157 @@ void handle_signature_ps(
       break;
     }
     default:
-      // unhandled pixel shader output: the declaration is ignored
       break;
     }
     break;
-  }
   default:
-    // unhandled pixel shader output: the declaration is ignored
     break;
   }
-};
+}
 
-void handle_signature_hs(
-  CSignatureParser &inputParser, const CSignatureParser &outputParser,
-  D3D10ShaderBinary::CInstruction &Inst, SM50ShaderInternal *sm50_shader,
-  uint32_t phase
+// a tessellation factor's place among its domain's, -1 for another system value
+static int8_t
+tess_factor_index(D3D10_SB_NAME name) {
+  if (name < D3D11_SB_NAME_FINAL_QUAD_U_EQ_0_EDGE_TESSFACTOR || name > D3D11_SB_NAME_FINAL_LINE_DENSITY_TESSFACTOR)
+    return -1;
+  if (name <= D3D11_SB_NAME_FINAL_QUAD_V_INSIDE_TESSFACTOR)
+    return name - D3D11_SB_NAME_FINAL_QUAD_U_EQ_0_EDGE_TESSFACTOR;
+  if (name <= D3D11_SB_NAME_FINAL_TRI_INSIDE_TESSFACTOR)
+    return name - D3D11_SB_NAME_FINAL_TRI_U_EQ_0_EDGE_TESSFACTOR;
+  return name - D3D11_SB_NAME_FINAL_LINE_DETAIL_TESSFACTOR;
+}
+
+static void
+handle_signature_hs(D3D10ShaderBinary::CInstruction &Inst, SM50ShaderInternal *sm50_shader, uint32_t phase) {
+  auto reg = declared_register(Inst), mask = declared_mask(Inst);
+  auto type = Inst.m_Operands[0].m_Type;
+  bool system = Inst.m_OpCode == D3D10_SB_OPCODE_DCL_OUTPUT_SIV;
+  if (Inst.m_OpCode == D3D10_SB_OPCODE_DCL_INPUT_SGV)
+    count_register(sm50_shader->max_input_register, reg);
+  if (Inst.m_OpCode == D3D10_SB_OPCODE_DCL_INPUT && type == D3D11_SB_OPERAND_TYPE_OUTPUT_CONTROL_POINT)
+    sm50_shader->shader_info.output_control_point_read = true;
+  if (!system && !(Inst.m_OpCode == D3D10_SB_OPCODE_DCL_OUTPUT && type == D3D10_SB_OPERAND_TYPE_OUTPUT))
+    return;
+  // the control point phase has none
+  bool patch_constant = phase != ~0u;
+  count_register(patch_constant ? sm50_shader->max_patch_constant_output_register : sm50_shader->max_output_register, reg);
+  auto factor = system ? tess_factor_index(Inst.m_OutputDeclSIV.Name) : int8_t(-1);
+  for (unsigned i = 0; i < 4 && (system ? factor >= 0 : patch_constant); i++)
+    if (mask >> i & 1)
+      sm50_shader->patch_constant_scalars.push_back(
+          {.component = (uint8_t)i, .reg = (uint8_t)reg, .tess_factor_index = factor}
+      );
+}
+
+// a domain or a geometry shader, whose function makes what it outputs a mesh's
+static void
+handle_signature_mesh(
+    const CSignatureParser &outputParser, D3D10ShaderBinary::CInstruction &Inst, SM50ShaderInternal *sm50_shader
 ) {
-  uint32_t &max_input_register = sm50_shader->max_input_register;
-  uint32_t &max_output_register = sm50_shader->max_output_register;
-  uint32_t &max_patch_constant_output_register =
-    sm50_shader->max_patch_constant_output_register;
-
-  switch (Inst.m_OpCode) {
-  case D3D10_SB_OPCODE_DCL_INPUT_SGV: {
-    unsigned reg = Inst.m_Operands[0].m_Index[0].m_RegIndex;
-    // auto mask = Inst.m_Operands[0].m_WriteMask >> 4;
-    // auto MinPrecision = Inst.m_Operands[0].m_MinPrecision; // not used
-    auto sgv = Inst.m_InputDeclSGV.Name;
-    switch (sgv) {
-    default:
-      // Unexpected/unhandled hull shader sgv: the declaration is ignored
-      break;
-    }
-    max_input_register = std::max(reg + 1, max_input_register);
-    break;
-  }
-  case D3D10_SB_OPCODE_DCL_INPUT: {
-    D3D10_SB_OPERAND_TYPE RegType = Inst.m_Operands[0].m_Type;
-
-    switch (RegType) {
-    case D3D11_SB_OPERAND_TYPE_OUTPUT_CONTROL_POINT_ID:
-    case D3D11_SB_OPERAND_TYPE_INPUT_FORK_INSTANCE_ID:
-    case D3D11_SB_OPERAND_TYPE_INPUT_JOIN_INSTANCE_ID:
-    case D3D10_SB_OPERAND_TYPE_INPUT_PRIMITIVEID: {
-      break;
-    }
-    case D3D10_SB_OPERAND_TYPE_INPUT: {
-      break;
-    }
-    case D3D11_SB_OPERAND_TYPE_INPUT_PATCH_CONSTANT: {
-      break;
-    }
-    case D3D11_SB_OPERAND_TYPE_INPUT_CONTROL_POINT: {
-      break;
-    }
-    case D3D11_SB_OPERAND_TYPE_OUTPUT_CONTROL_POINT: {
-      sm50_shader->shader_info.output_control_point_read = true;
-      break;
-    }
-
-    default:
-      // unhandled hull shader input: the declaration is ignored
-      break;
-    }
-    break;
-  }
-  case D3D10_SB_OPCODE_DCL_OUTPUT_SGV: {
-    // dcl_output_sgv should not happen for now: the declaration is ignored
-    // only GS PrimitiveID uses this, but we don't support GS for now
-    break;
-  }
-  case D3D10_SB_OPCODE_DCL_OUTPUT_SIV: {
-    unsigned reg = Inst.m_Operands[0].m_Index[0].m_RegIndex;
-    auto mask = Inst.m_Operands[0].m_WriteMask >> 4;
-    auto siv = Inst.m_OutputDeclSIV.Name;
-    switch (siv) {
-    case D3D11_SB_NAME_FINAL_QUAD_U_EQ_0_EDGE_TESSFACTOR:
-    case D3D11_SB_NAME_FINAL_QUAD_V_EQ_0_EDGE_TESSFACTOR:
-    case D3D11_SB_NAME_FINAL_QUAD_U_EQ_1_EDGE_TESSFACTOR:
-    case D3D11_SB_NAME_FINAL_QUAD_V_EQ_1_EDGE_TESSFACTOR:
-    case D3D11_SB_NAME_FINAL_QUAD_U_INSIDE_TESSFACTOR:
-    case D3D11_SB_NAME_FINAL_QUAD_V_INSIDE_TESSFACTOR: {
-      for (unsigned i = 0; i < 4; i++) {
-        if (mask & (1 << i)) {
-          sm50_shader->patch_constant_scalars.push_back(
-              {.component = (uint8_t)(i),
-               .reg = (uint8_t)reg,
-               .tess_factor_index = (int8_t)(siv - D3D11_SB_NAME_FINAL_QUAD_U_EQ_0_EDGE_TESSFACTOR)}
-          );
-        }
-      }
-      break;
-    }
-    case D3D11_SB_NAME_FINAL_TRI_U_EQ_0_EDGE_TESSFACTOR:
-    case D3D11_SB_NAME_FINAL_TRI_V_EQ_0_EDGE_TESSFACTOR:
-    case D3D11_SB_NAME_FINAL_TRI_W_EQ_0_EDGE_TESSFACTOR:
-    case D3D11_SB_NAME_FINAL_TRI_INSIDE_TESSFACTOR: {
-      for (unsigned i = 0; i < 4; i++) {
-        if (mask & (1 << i)) {
-          sm50_shader->patch_constant_scalars.push_back(
-              {.component = (uint8_t)(i),
-               .reg = (uint8_t)reg,
-               .tess_factor_index = (int8_t)(siv - D3D11_SB_NAME_FINAL_TRI_U_EQ_0_EDGE_TESSFACTOR)}
-          );
-        }
-      }
-      break;
-    }
-    case D3D11_SB_NAME_FINAL_LINE_DENSITY_TESSFACTOR:
-    case D3D11_SB_NAME_FINAL_LINE_DETAIL_TESSFACTOR: {
-      for (unsigned i = 0; i < 4; i++) {
-        if (mask & (1 << i)) {
-          sm50_shader->patch_constant_scalars.push_back(
-              {.component = (uint8_t)(i),
-               .reg = (uint8_t)reg,
-               .tess_factor_index = (int8_t)(siv - D3D11_SB_NAME_FINAL_LINE_DETAIL_TESSFACTOR)}
-          );
-        }
-      }
-      break;
-    }
-    default:
-      // Unexpected/unhandled hull shader output siv: the declaration is ignored
-      break;
-    }
-    if (phase != ~0u) {
-      max_patch_constant_output_register =
-        std::max(reg + 1, max_patch_constant_output_register);
-    } else {
-      max_output_register = std::max(reg + 1, max_output_register);
-    }
-    break;
-  }
-  case D3D10_SB_OPCODE_DCL_OUTPUT: {
-    D3D10_SB_OPERAND_TYPE RegType = Inst.m_Operands[0].m_Type;
-    switch (RegType) {
-    case D3D10_SB_OPERAND_TYPE_OUTPUT: {
-      // normal output register
-      auto reg = Inst.m_Operands[0].m_Index[0].m_RegIndex;
-      auto mask = Inst.m_Operands[0].m_WriteMask >> 4;
-      if (phase != ~0u) {
-        assert(
-          Inst.m_Operands[0].m_IndexDimension == D3D10_SB_OPERAND_INDEX_1D
-        );
-        for (unsigned i = 0; i < 4; i++) {
-          if (mask & (1 << i)) {
-            sm50_shader->patch_constant_scalars.push_back(
-              {.component = (uint8_t)(i), .reg = (uint8_t)reg, .tess_factor_index = -1}
-            );
-          }
-        }
-        max_patch_constant_output_register =
-          std::max(reg + 1, max_patch_constant_output_register);
-      } else {
-        max_output_register = std::max(reg + 1, max_output_register);
-      }
-      break;
-    }
-    default:
-      // unhandled hull shader output: the declaration is ignored
-      break;
-    }
-    break;
-  }
-  default:
-    // an unexpected signature declaration: the declaration is ignored
-    break;
-  }
-};
-
-void handle_signature_ds(
-  CSignatureParser &inputParser, const CSignatureParser &outputParser,
-  D3D10ShaderBinary::CInstruction &Inst, SM50ShaderInternal *sm50_shader,
-  uint32_t phase_unused
-) {
-  uint32_t &max_input_register = sm50_shader->max_input_register;
-  uint32_t &max_output_register = sm50_shader->max_output_register;
   auto &func_signature = sm50_shader->func_signature;
-  auto &mesh_output_handlers = sm50_shader->mesh_output_handlers;
-
-  auto findOutputElement = [&](auto matcher) { return FindElement(outputParser, matcher); };
-
-  switch (Inst.m_OpCode) {
-  case D3D10_SB_OPCODE_DCL_INPUT_SIV: {
-    unsigned reg = Inst.m_Operands[0].m_Index[0].m_RegIndex;
-    auto siv = Inst.m_OutputDeclSIV.Name;
-    switch (siv) {
-    case D3D11_SB_NAME_FINAL_QUAD_U_EQ_0_EDGE_TESSFACTOR:
-    case D3D11_SB_NAME_FINAL_QUAD_V_EQ_0_EDGE_TESSFACTOR:
-    case D3D11_SB_NAME_FINAL_QUAD_U_EQ_1_EDGE_TESSFACTOR:
-    case D3D11_SB_NAME_FINAL_QUAD_V_EQ_1_EDGE_TESSFACTOR:
-    case D3D11_SB_NAME_FINAL_QUAD_U_INSIDE_TESSFACTOR:
-    case D3D11_SB_NAME_FINAL_QUAD_V_INSIDE_TESSFACTOR:
-    case D3D11_SB_NAME_FINAL_TRI_U_EQ_0_EDGE_TESSFACTOR:
-    case D3D11_SB_NAME_FINAL_TRI_V_EQ_0_EDGE_TESSFACTOR:
-    case D3D11_SB_NAME_FINAL_TRI_W_EQ_0_EDGE_TESSFACTOR:
-    case D3D11_SB_NAME_FINAL_TRI_INSIDE_TESSFACTOR:
-    case D3D11_SB_NAME_FINAL_LINE_DENSITY_TESSFACTOR:
-    case D3D11_SB_NAME_FINAL_LINE_DETAIL_TESSFACTOR: {
-      max_input_register = std::max(reg + 1, max_input_register);
-      break;
-    }
-    default:
-      // unhandled dcl_input_siv in domain shader: the declaration is ignored
-      break;
-    }
-
-    break;
-  }
-  case D3D10_SB_OPCODE_DCL_INPUT_SGV: {
-    // an unexpected signature declaration: the declaration is ignored
-    break;
-  }
-  case D3D10_SB_OPCODE_DCL_INPUT: {
-    D3D10_SB_OPERAND_TYPE RegType = Inst.m_Operands[0].m_Type;
-
-    switch (RegType) {
-    case D3D11_SB_OPERAND_TYPE_INPUT_DOMAIN_POINT: {
-      // should be defined in convert_dxbc_tessellator_domain_shader()
-      break;
-    }
-    case D3D10_SB_OPERAND_TYPE_INPUT_PRIMITIVEID: {
-      // `convert_dxbc_domain_shader()` will always define [[patch_id]] and initialize `io_binding_map.patch_id` field
-      break;
-    }
-    case D3D10_SB_OPERAND_TYPE_INPUT:
-      // an unexpected signature declaration: the declaration is ignored
-      break;
-    case D3D11_SB_OPERAND_TYPE_INPUT_PATCH_CONSTANT: {
-      unsigned reg = Inst.m_Operands[0].m_Index[0].m_RegIndex;
-      assert(Inst.m_Operands[0].m_IndexDimension == D3D10_SB_OPERAND_INDEX_1D);
-      max_input_register = std::max(reg + 1, max_input_register);
-      break;
-    }
-    case D3D11_SB_OPERAND_TYPE_INPUT_CONTROL_POINT:
-      break;
-    default:
-      // unhandeld domain shader input: the declaration is ignored
-      break;
-    }
-    break;
-  }
-  case D3D10_SB_OPCODE_DCL_OUTPUT_SGV: {
-    // dcl_output_sgv should not happen for now: the declaration is ignored
-    // only GS PrimitiveID uses this, but we don't support GS for now
-    break;
-  }
-  case D3D10_SB_OPCODE_DCL_OUTPUT_SIV: {
-    unsigned reg = Inst.m_Operands[0].m_Index[0].m_RegIndex;
-    auto mask = Inst.m_Operands[0].m_WriteMask >> 4;
-    auto siv = Inst.m_OutputDeclSIV.Name;
-    switch (siv) {
-    case D3D10_SB_NAME_CLIP_DISTANCE: {
-      for (unsigned i = 0; i < 4; i++) {
-        if (mask & (1 << i)) {
-          sm50_shader->clip_distance_scalars.push_back(
-            {.component = (uint8_t)(i), .reg = (uint8_t)reg}
-          );
-        }
-      }
-      define_mesh_varyings(sm50_shader, reg, RegisterComponentType::Float);
-      max_output_register = std::max(reg + 1, max_output_register);
-      break;
-    }
-    case D3D10_SB_NAME_CULL_DISTANCE: {
-      for (unsigned i = 0; i < 4; i++) {
-        if (mask & (1 << i)) {
-          sm50_shader->cull_distance_scalars.push_back(
-            {.component = (uint8_t)(i), .reg = (uint8_t)reg}
-          );
-        }
-      }
-      define_mesh_varyings(sm50_shader, reg, RegisterComponentType::Float);
-      max_output_register = std::max(reg + 1, max_output_register);
-      break;
-    }
-    case D3D10_SB_NAME_POSITION: {
-      func_signature.DefineMeshVertexOutput(OutputPosition{.type = msl_float4});
-      mesh_output_handlers.push_back([=](MeshOutputContext& output) -> IREffect {
-        return pop_mesh_output_position(reg, mask, output.vertex_id);
-      });
-      break;
-    }
-    case D3D10_SB_NAME_RENDER_TARGET_ARRAY_INDEX: {
-      func_signature.DefineMeshPrimitiveOutput(OutputRenderTargetArrayIndex{});
-      mesh_output_handlers.push_back([=](MeshOutputContext& output) -> IREffect {
-        return pop_mesh_output_render_target_array_index(reg, mask, output.primitive_id);
-      });
-      break;
-    }
-    case D3D10_SB_NAME_VIEWPORT_ARRAY_INDEX: {
-      func_signature.DefineMeshPrimitiveOutput(OutputViewportArrayIndex{});
-      mesh_output_handlers.push_back([=](MeshOutputContext& output) -> IREffect {
-        return pop_mesh_output_viewport_array_index(reg, mask, output.primitive_id);
-      });
-      break;
-    }
-    default:
-      // Unexpected/unhandled input system value: the declaration is ignored
-      break;
-    }
-    max_output_register = std::max(reg + 1, max_output_register);
-    break;
-  }
-  case D3D10_SB_OPCODE_DCL_OUTPUT: {
-    D3D10_SB_OPERAND_TYPE RegType = Inst.m_Operands[0].m_Type;
-    switch (RegType) {
-    case D3D10_SB_OPERAND_TYPE_OUTPUT: {
-      // normal output register
-      auto reg = Inst.m_Operands[0].m_Index[0].m_RegIndex;
-      auto mask = Inst.m_Operands[0].m_WriteMask >> 4;
-      auto sig = findOutputElement([=](Signature sig) {
-        return (sig.reg() == reg) && ((sig.mask() & mask) != 0);
-      });
-      max_output_register = std::max(reg + 1, max_output_register);
-      if (sig.mask() == 0) break;
-      define_mesh_varyings(sm50_shader, reg, sig.componentType());
-      break;
-    }
-    default:
-      // unhandled domain shader output: the declaration is ignored
-      break;
-    }
-    break;
-  }
-  default:
-    // an unexpected signature declaration: the declaration is ignored
-    break;
-  }
-};
-
-void handle_signature_cs(
-  CSignatureParser &inputParser_unused, const CSignatureParser &outputParser_unused,
-  D3D10ShaderBinary::CInstruction &Inst, SM50ShaderInternal *sm50_shader,
-  uint32_t phase_unused
-) {
-  auto &signature_handlers = sm50_shader->signature_handlers;
-  auto &func_signature = sm50_shader->func_signature;
+  auto reg = declared_register(Inst), mask = declared_mask(Inst);
+  auto type = Inst.m_Operands[0].m_Type;
+  bool domain = sm50_shader->shader_type == D3D11_SB_DOMAIN_SHADER;
+  auto output = [&](auto pop, pvalue MeshOutputContext::*id) {
+    sm50_shader->mesh_output_handlers.push_back([=](MeshOutputContext &output) { return pop(reg, mask, output.*id); });
+  };
 
   switch (Inst.m_OpCode) {
-  case D3D10_SB_OPCODE_DCL_INPUT_SGV: {
-    // unhandled compute shader sgv: the declaration is ignored
+  // a domain shader's patch constants. its other inputs, and a geometry shader's, are in the function's signature
+  // whether the shader declares them or not
+  case D3D10_SB_OPCODE_DCL_INPUT_SIV:
+    if (domain && tess_factor_index(Inst.m_InputDeclSIV.Name) >= 0)
+      count_register(sm50_shader->max_input_register, reg);
     break;
-  }
-  case D3D10_SB_OPCODE_DCL_INPUT: {
-    D3D10_SB_OPERAND_TYPE RegType = Inst.m_Operands[0].m_Type;
-
-    switch (RegType) {
-    case D3D11_SB_OPERAND_TYPE_INPUT_THREAD_ID: {
-      sm50_shader->reads_dispatch_position = true;
-      auto assigned_index =
-        func_signature.DefineInput(InputThreadPositionInGrid{});
-      signature_handlers.push_back([=](SignatureContext &ctx) {
-        ctx.prologue.push_back([=](struct context ctx) {
-          auto attr = ctx.function->getArg(assigned_index);
-          ctx.resource.thread_id_arg = attr;
-        });
-      });
-      break;
-    }
-    case D3D11_SB_OPERAND_TYPE_INPUT_THREAD_GROUP_ID: {
-      sm50_shader->reads_dispatch_position = true;
-      auto assigned_index =
-        func_signature.DefineInput(InputThreadgroupPositionInGrid{});
-      signature_handlers.push_back([=](SignatureContext &ctx) {
-        ctx.prologue.push_back([=](struct context ctx) {
-          auto attr = ctx.function->getArg(assigned_index);
-          ctx.resource.thread_group_id_arg = attr;
-        });
-      });
-      break;
-    }
-    case D3D11_SB_OPERAND_TYPE_INPUT_THREAD_ID_IN_GROUP: {
-      auto assigned_index =
-        func_signature.DefineInput(InputThreadPositionInThreadgroup{});
-      signature_handlers.push_back([=](SignatureContext &ctx) {
-        ctx.prologue.push_back([=](struct context ctx) {
-          auto attr = ctx.function->getArg(assigned_index);
-          ctx.resource.thread_id_in_group_arg = attr;
-        });
-      });
-      break;
-    }
-    case D3D11_SB_OPERAND_TYPE_INPUT_THREAD_ID_IN_GROUP_FLATTENED: {
-      auto assigned_index =
-        func_signature.DefineInput(InputThreadIndexInThreadgroup{});
-      signature_handlers.push_back([=](SignatureContext &ctx) {
-        ctx.prologue.push_back([=](struct context ctx) {
-          auto attr = ctx.function->getArg(assigned_index);
-          ctx.resource.thread_id_in_group_flat_arg = attr;
-        });
-      });
-      break;
-    }
-    default:
-      // unhandled compute shader input: the declaration is ignored
-      break;
-    }
+  case D3D10_SB_OPCODE_DCL_INPUT:
+    if (domain && type == D3D11_SB_OPERAND_TYPE_INPUT_PATCH_CONSTANT)
+      count_register(sm50_shader->max_input_register, reg);
     break;
-  }
-  default:
-    // an unexpected signature declaration: the declaration is ignored
-    break;
-  }
-};
-
-void
-handle_signature_gs(
-    CSignatureParser &inputParser, const CSignatureParser &outputParser, D3D10ShaderBinary::CInstruction &Inst,
-    SM50ShaderInternal *sm50_shader, uint32_t phase
-) {
-  uint32_t &max_output_register = sm50_shader->max_output_register;
-  auto &func_signature = sm50_shader->func_signature;
-  auto &mesh_output_handlers = sm50_shader->mesh_output_handlers;
-
-  auto findOutputElement = [&](auto matcher) { return FindElement(outputParser, matcher); };
-
-  switch (Inst.m_OpCode) {
-  case D3D10_SB_OPCODE_DCL_INPUT_SGV: {
-    // auto mask = Inst.m_Operands[0].m_WriteMask >> 4;
-    // auto MinPrecision = Inst.m_Operands[0].m_MinPrecision; // not used
-    auto sgv = Inst.m_InputDeclSGV.Name;
-    switch (sgv) {
-    default:
-      // Unexpected/unhandled geometry shader sgv: the declaration is ignored
-      break;
-    }
-    break;
-  }
-  case D3D10_SB_OPCODE_DCL_INPUT_SIV: {
-    D3D10_SB_NAME siv = Inst.m_InputDeclSIV.Name;
-
-    switch (siv) {
-    case D3D10_SB_NAME_POSITION:
-    case D3D10_SB_NAME_CULL_DISTANCE:
-    case D3D10_SB_NAME_CLIP_DISTANCE:
-      break;
-    default:
-      // Unexpected/unhandled geometry shader siv: the declaration is ignored
-      break;
-    }
-    break;
-  }
-  case D3D10_SB_OPCODE_DCL_INPUT: {
-    D3D10_SB_OPERAND_TYPE RegType = Inst.m_Operands[0].m_Type;
-
-    switch (RegType) {
-    case microsoft::D3D10_SB_OPERAND_TYPE_INPUT: {
-      assert(Inst.m_Operands[0].m_IndexDimension == microsoft::D3D10_SB_OPERAND_INDEX_2D);
-      break;
-    }
-    case microsoft::D3D10_SB_OPERAND_TYPE_INPUT_PRIMITIVEID:
-    case microsoft::D3D11_SB_OPERAND_TYPE_INPUT_GS_INSTANCE_ID:
-      break;
-    default:
-      // unhandled geometry shader input: the declaration is ignored
-      break;
-    }
-    break;
-  }
   // DXBC declares the primitive ID a geometry shader outputs as system generated, DXIL as the others
   case D3D10_SB_OPCODE_DCL_OUTPUT_SGV:
-  case D3D10_SB_OPCODE_DCL_OUTPUT_SIV: {
-    unsigned reg = Inst.m_Operands[0].m_Index[0].m_RegIndex;
-    auto mask = Inst.m_Operands[0].m_WriteMask >> 4;
-    auto siv = Inst.m_OpCode == D3D10_SB_OPCODE_DCL_OUTPUT_SGV ? Inst.m_OutputDeclSGV.Name : Inst.m_OutputDeclSIV.Name;
-    switch (siv) {
-    // what the pixel shader reads as the primitive ID (D3D11.3 8.17), a primitive's from its leading vertex
-    case D3D10_SB_NAME_PRIMITIVE_ID: {
+  case D3D10_SB_OPCODE_DCL_OUTPUT_SIV:
+    count_register(sm50_shader->max_output_register, reg);
+    switch (auto name = Inst.m_OpCode == D3D10_SB_OPCODE_DCL_OUTPUT_SGV ? Inst.m_OutputDeclSGV.Name
+                                                                        : Inst.m_OutputDeclSIV.Name) {
+    // what the pixel shader reads as the primitive ID (D3D11.3 8.17), a primitive's from its leading vertex. a domain
+    // shader's function gives its primitives the patch's itself
+    case D3D10_SB_NAME_PRIMITIVE_ID:
+      if (domain)
+        break;
       func_signature.DefineMeshPrimitiveOutput(OutputPrimitiveID{});
-      mesh_output_handlers.push_back([=](MeshOutputContext& output) -> IREffect {
-        return pop_mesh_output_primitive_id(reg, mask, output.primitive_id);
-      });
+      output(pop_mesh_output_primitive_id, &MeshOutputContext::primitive_id);
       break;
-    }
-    case D3D10_SB_NAME_CLIP_DISTANCE: {
-      for (unsigned i = 0; i < 4; i++) {
-        if (mask & (1 << i)) {
-          sm50_shader->clip_distance_scalars.push_back({.component = (uint8_t)(i), .reg = (uint8_t)reg});
-        }
-      }
+    case D3D10_SB_NAME_CLIP_DISTANCE:
+    case D3D10_SB_NAME_CULL_DISTANCE:
+      add_distances(sm50_shader, name, reg, mask);
       define_mesh_varyings(sm50_shader, reg, RegisterComponentType::Float);
-      max_output_register = std::max(reg + 1, max_output_register);
       break;
-    }
-    case D3D10_SB_NAME_CULL_DISTANCE: {
-      for (unsigned i = 0; i < 4; i++) {
-        if (mask & (1 << i)) {
-          sm50_shader->cull_distance_scalars.push_back({.component = (uint8_t)(i), .reg = (uint8_t)reg});
-        }
-      }
-      define_mesh_varyings(sm50_shader, reg, RegisterComponentType::Float);
-      max_output_register = std::max(reg + 1, max_output_register);
-      break;
-    }
-    case D3D10_SB_NAME_POSITION: {
+    case D3D10_SB_NAME_POSITION:
       func_signature.DefineMeshVertexOutput(OutputPosition{.type = msl_float4});
-      mesh_output_handlers.push_back([=](MeshOutputContext& output) -> IREffect {
-        return pop_mesh_output_position(reg, mask, output.vertex_id);
-      });
+      output(pop_mesh_output_position, &MeshOutputContext::vertex_id);
       break;
-    }
-    case D3D10_SB_NAME_RENDER_TARGET_ARRAY_INDEX: {
+    case D3D10_SB_NAME_RENDER_TARGET_ARRAY_INDEX:
       func_signature.DefineMeshPrimitiveOutput(OutputRenderTargetArrayIndex{});
-      mesh_output_handlers.push_back([=](MeshOutputContext& output) -> IREffect {
-        return pop_mesh_output_render_target_array_index(reg, mask, output.primitive_id);
-      });
+      output(pop_mesh_output_render_target_array_index, &MeshOutputContext::primitive_id);
       break;
-    }
-    case D3D10_SB_NAME_VIEWPORT_ARRAY_INDEX: {
+    case D3D10_SB_NAME_VIEWPORT_ARRAY_INDEX:
       func_signature.DefineMeshPrimitiveOutput(OutputViewportArrayIndex{});
-      mesh_output_handlers.push_back([=](MeshOutputContext& output) -> IREffect {
-        return pop_mesh_output_viewport_array_index(reg, mask, output.primitive_id);
-      });
+      output(pop_mesh_output_viewport_array_index, &MeshOutputContext::primitive_id);
       break;
-    }
     // a varying, as the vertex shader's: flat in the pixel shader, so the primitive's first vertex's
     case D3D12_SB_NAME_SHADING_RATE:
       define_mesh_varyings(sm50_shader, reg, RegisterComponentType::Uint);
       break;
     default:
-      // Unexpected/unhandled geometry shader output siv: the declaration is ignored
       break;
     }
-    max_output_register = std::max(reg + 1, max_output_register);
     break;
-  }
-  case D3D10_SB_OPCODE_DCL_OUTPUT: {
-    D3D10_SB_OPERAND_TYPE RegType = Inst.m_Operands[0].m_Type;
-    switch (RegType) {
-    case D3D10_SB_OPERAND_TYPE_OUTPUT: {
-      // normal output register
-      auto reg = Inst.m_Operands[0].m_Index[0].m_RegIndex;
-      auto mask = Inst.m_Operands[0].m_WriteMask >> 4;
-      auto sig = findOutputElement([=](Signature sig) {
-        return (sig.reg() == reg) && ((sig.mask() & mask) != 0);
-      });
-      max_output_register = std::max(reg + 1, max_output_register);
-      if (sig.mask() == 0) break;
+  case D3D10_SB_OPCODE_DCL_OUTPUT:
+    if (type != D3D10_SB_OPERAND_TYPE_OUTPUT)
+      break;
+    count_register(sm50_shader->max_output_register, reg);
+    if (auto sig = declared_element(outputParser, Inst); sig.mask())
       define_mesh_varyings(sm50_shader, reg, sig.componentType());
-      break;
-    }
-    default:
-      // unhandled geometry shader output: the declaration is ignored
-      break;
-    }
     break;
-  }
   default:
-    // an unexpected signature declaration: the declaration is ignored
     break;
   }
-};
+}
+
+static void
+handle_signature_cs(D3D10ShaderBinary::CInstruction &Inst, SM50ShaderInternal *sm50_shader) {
+  auto &func_signature = sm50_shader->func_signature;
+  if (Inst.m_OpCode != D3D10_SB_OPCODE_DCL_INPUT)
+    return;
+  switch (Inst.m_Operands[0].m_Type) {
+  case D3D11_SB_OPERAND_TYPE_INPUT_THREAD_ID:
+    sm50_shader->reads_dispatch_position = true;
+    take_argument(
+        sm50_shader, func_signature.DefineInput(InputThreadPositionInGrid{}), &io_binding_map::thread_id_arg
+    );
+    break;
+  case D3D11_SB_OPERAND_TYPE_INPUT_THREAD_GROUP_ID:
+    sm50_shader->reads_dispatch_position = true;
+    take_argument(
+        sm50_shader, func_signature.DefineInput(InputThreadgroupPositionInGrid{}), &io_binding_map::thread_group_id_arg
+    );
+    break;
+  case D3D11_SB_OPERAND_TYPE_INPUT_THREAD_ID_IN_GROUP:
+    take_argument(
+        sm50_shader, func_signature.DefineInput(InputThreadPositionInThreadgroup{}),
+        &io_binding_map::thread_id_in_group_arg
+    );
+    break;
+  case D3D11_SB_OPERAND_TYPE_INPUT_THREAD_ID_IN_GROUP_FLATTENED:
+    take_argument(
+        sm50_shader, func_signature.DefineInput(InputThreadIndexInThreadgroup{}),
+        &io_binding_map::thread_id_in_group_flat_arg
+    );
+    break;
+  default:
+    break;
+  }
+}
 
 // a compute shader whose dispatch may come in parts (groups_work_together, device_atomics64) and that reads where its
 // thread or group is in the dispatch: each part's groups are numbered from the stage-in grid's origin, which is in
@@ -1361,21 +826,19 @@ void handle_signature(
 ) {
   switch (shader->shader_type) {
   case D3D10_SB_PIXEL_SHADER:
-    return handle_signature_ps(inputParser, *outputParser.Signature(0), Inst, shader, phase);
+    return handle_signature_ps(inputParser, *outputParser.Signature(0), Inst, shader);
   case D3D10_SB_VERTEX_SHADER:
-    return handle_signature_vs(inputParser, *outputParser.Signature(0), Inst, shader, phase);
+    return handle_signature_vs(inputParser, *outputParser.Signature(0), Inst, shader);
   case D3D11_SB_HULL_SHADER:
-    return handle_signature_hs(inputParser, *outputParser.Signature(0), Inst, shader, phase);
+    return handle_signature_hs(Inst, shader, phase);
   case D3D11_SB_DOMAIN_SHADER:
-    return handle_signature_ds(inputParser, *outputParser.Signature(0), Inst, shader, phase);
-  case D3D11_SB_COMPUTE_SHADER:
-    return handle_signature_cs(inputParser, *outputParser.Signature(0), Inst, shader, phase);
   case D3D10_SB_GEOMETRY_SHADER:
-    return handle_signature_gs(inputParser, *outputParser.Signature(0), Inst, shader, phase);
+    return handle_signature_mesh(*outputParser.Signature(0), Inst, shader);
+  case D3D11_SB_COMPUTE_SHADER:
+    return handle_signature_cs(Inst, shader);
   default:
-    // an unexpected signature declaration: the declaration is ignored
     break;
   }
 }
 
-}; // namespace mullion::dxbc
+} // namespace mullion::dxbc

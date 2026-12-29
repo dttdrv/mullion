@@ -4,6 +4,7 @@
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/IR/Function.h"
 #include "llvm/IR/Instructions.h"
+#include "llvm/IR/PassManager.h"
 
 // shared by MergeSampleBranchesPass and MergeMinMaxBranchesPass: both join a
 // second marked diamond onto a first, moving what the first's value does not
@@ -79,6 +80,42 @@ PartitionJoin(BasicBlock *Between, BasicBlock *Reduce, JoinPartition &P) {
       P.Before.push_back(&I);
   }
   return true;
+}
+
+template <typename MatchFn, typename JoinFn, typename PrepFn = void (*)(BasicBlock *)>
+inline PreservedAnalyses
+RunBranchMerge(
+    Function &F, StringRef MetadataName, bool Merge, MatchFn &&match, JoinFn &&join,
+    PrepFn &&prep = [](BasicBlock *) {}
+) {
+  auto Kind = F.getContext().getMDKindID(MetadataName);
+  SmallVector<BasicBlock *, 16> Heads;
+  for (auto &BB : F)
+    if (auto Branch = dyn_cast_or_null<CondBrInst>(BB.getTerminatorOrNull()); Branch && Branch->getMetadata(Kind))
+      Heads.push_back(&BB);
+  bool Changed = false;
+  if (Merge) {
+    for (auto Head : Heads)
+      prep(Head);
+    SmallPtrSet<BasicBlock *, 16> Gone;
+    for (auto Head : Heads) {
+      if (Gone.count(Head))
+        continue;
+      auto First = match(Head, Kind);
+      while (First) {
+        auto Second = match(First->Join, Kind);
+        auto Between = First->Join;
+        if (!Second || !join(*First, *Second))
+          break;
+        Gone.insert(Between);
+        Changed = true;
+      }
+    }
+  }
+  for (auto &BB : F)
+    if (auto Branch = dyn_cast_or_null<CondBrInst>(BB.getTerminatorOrNull()); Branch && Branch->getMetadata(Kind))
+      Branch->setMetadata(Kind, nullptr), Changed = true;
+  return Changed ? PreservedAnalyses::none() : PreservedAnalyses::all();
 }
 
 } // namespace llvm::air

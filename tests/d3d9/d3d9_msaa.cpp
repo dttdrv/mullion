@@ -1,18 +1,12 @@
 // contract: CheckDeviceMultiSampleType, CreateRenderTarget and CreateDepthStencilSurface accept a count D3D11
 // reports quality for, and StretchRect of an MSAA source onto a 1x dest resolves (Microsoft Learn,
 // IDirect3DDevice9::StretchRect), whole, in a rectangle or scaled, and refuses a multisampled destination.
-#include <windows.h>
+#include "d3d9_check.hpp"
 #include <d3d9.h>
 #include <wrl/client.h>
 #include <cstdio>
 
 using Microsoft::WRL::ComPtr;
-
-#define CHECK(x)                                                                                                       \
-  if (FAILED(x)) {                                                                                                     \
-    printf("failed: %s (line %d)\n", #x, __LINE__);                                                                    \
-    return 1;                                                                                                          \
-  }
 
 int
 main() {

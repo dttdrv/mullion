@@ -1,12 +1,8 @@
 # Write masks name the logical channels, not the stored ones.
---- a/src/mullion/mullion_format.cpp
-+++ b/src/mullion/mullion_format.cpp
-@@ -1613,7 +1613,7 @@
-   unsigned stored = 0;
-   for (unsigned i = 0; i < channels.size(); i++)
-     if (mask & (WMTColorWriteMaskRed >> i))
+--- a/src/mullion/mullion_blend.hpp
++++ b/src/mullion/mullion_blend.hpp
+@@ -53,3 +53,3 @@
+     if (mask & (1u << i))
 -      stored |= WMTColorWriteMaskRed >> channels[i];
 +      stored |= WMTColorWriteMaskRed >> i;
    return WMTColorWriteMask(stored);
- }
- 

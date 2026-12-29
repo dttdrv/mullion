@@ -1,9 +1,17 @@
 # a container without RTS0 aborts in an assertions-enabled build
+diff --git a/libs/DXBCParser/DXBCUtils.cpp b/libs/DXBCParser/DXBCUtils.cpp
+index cfdff65..3462a35 100644
 --- a/libs/DXBCParser/DXBCUtils.cpp
 +++ b/libs/DXBCParser/DXBCUtils.cpp
-@@ -209,4 +209,5 @@
-     }
-
+@@ -298,8 +298,10 @@ HRESULT DXBCGetRootSignature(const void *pBlobContainer, const void **ppBlob, UI
+     return hr;
+   }
+   UINT idx = parser.FindNextMatchingBlob(DXBC_RootSignature, 0);
+-  if (idx == DXBC_BLOB_NOT_FOUND)
++  if (idx == DXBC_BLOB_NOT_FOUND) {
 +    assert(0);
      return E_FAIL;
- }
++  }
+   UINT size = parser.GetBlobSize(idx);
+   if (!size)
+     return E_FAIL;

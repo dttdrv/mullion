@@ -27,19 +27,6 @@
 
 namespace mullion {
 
-std::atomic_uint64_t global_texture_seq = {0};
-
-void
-TextureView::incRef() {
-  refcount_.fetch_add(1u, std::memory_order_acquire);
-};
-
-void
-TextureView::decRef() {
-  if (refcount_.fetch_sub(1u, std::memory_order_release) == 1u)
-    delete this;
-};
-
 static constexpr bool
 IsArrayTexture(WMTTextureType type) {
   return type == WMTTextureType1DArray || type == WMTTextureType2DArray ||
@@ -233,24 +220,26 @@ Texture::Texture(
   bytes_per_row_ = bytes_per_row;
 }
 
-Rc<TextureAllocation>
-Texture::allocate(Flags<TextureAllocationFlag> flags, WMTTextureUsage usage) {
-  WMTResourceOptions options = WMTResourceHazardTrackingModeUntracked;
-  WMTTextureInfo info = info_; // copy
+WMTTextureInfo
+Texture::allocationInfo(Flags<TextureAllocationFlag> flags, WMTTextureUsage usage) const {
+  WMTTextureInfo info = info_;
   info.mach_port = 0;
   info.usage = WMTTextureUsage(info.usage | usage);
-  if (flags.test(TextureAllocationFlag::CpuWriteCombined)) {
-    options |= WMTResourceOptionCPUCacheModeWriteCombined;
-  }
-  if (flags.test(TextureAllocationFlag::CpuInvisible)) {
-    options |= WMTResourceStorageModePrivate;
-  }
-  if (flags.test(TextureAllocationFlag::GpuManaged)) {
-    options |= WMTResourceStorageModeManaged;
-  }
-  info.options = options;
+  info.options = WMTResourceHazardTrackingModeUntracked;
+  if (flags.test(TextureAllocationFlag::CpuWriteCombined))
+    info.options |= WMTResourceOptionCPUCacheModeWriteCombined;
+  if (flags.test(TextureAllocationFlag::CpuInvisible))
+    info.options |= WMTResourceStorageModePrivate;
+  if (flags.test(TextureAllocationFlag::GpuManaged))
+    info.options |= WMTResourceStorageModeManaged;
   if (!bytes_per_image_ && !flags.test(TextureAllocationFlag::Shared) && memory::Lossy(device_, info))
     info.usage = WMTTextureUsage(info.usage | WMTTextureUsageLossyCompression);
+  return info;
+}
+
+Rc<TextureAllocation>
+Texture::allocate(Flags<TextureAllocationFlag> flags, WMTTextureUsage usage) {
+  WMTTextureInfo info = allocationInfo(flags, usage);
   if (bytes_per_image_)
     return new TextureAllocation(this, device_, info, bytes_per_row_, bytes_per_image_, flags);
   auto texture = flags.test(TextureAllocationFlag::Shared) ? device_.newSharedTexture(info) : device_.newTexture(info);
@@ -259,21 +248,7 @@ Texture::allocate(Flags<TextureAllocationFlag> flags, WMTTextureUsage usage) {
 
 Rc<TextureAllocation>
 Texture::allocate(Flags<TextureAllocationFlag> flags, WMT::Heap heap, uint64_t heap_offset) {
-  WMTResourceOptions options = WMTResourceHazardTrackingModeUntracked;
-  WMTTextureInfo info = info_; // copy
-  info.mach_port = 0;
-  if (flags.test(TextureAllocationFlag::CpuWriteCombined)) {
-    options |= WMTResourceOptionCPUCacheModeWriteCombined;
-  }
-  if (flags.test(TextureAllocationFlag::CpuInvisible)) {
-    options |= WMTResourceStorageModePrivate;
-  }
-  if (flags.test(TextureAllocationFlag::GpuManaged)) {
-    options |= WMTResourceStorageModeManaged;
-  }
-  info.options = options;
-  if (!bytes_per_image_ && !flags.test(TextureAllocationFlag::Shared) && memory::Lossy(device_, info))
-    info.usage = WMTTextureUsage(info.usage | WMTTextureUsageLossyCompression);
+  WMTTextureInfo info = allocationInfo(flags, WMTTextureUsageUnknown);
   flags.set(TextureAllocationFlag::AllocatedOnHeap);
   return new TextureAllocation(this, heap.newTexture(info, heap_offset), info, flags);
 }
@@ -421,15 +396,6 @@ Texture::rename(Rc<TextureAllocation> &&newAllocation, std::vector<TextureViewRe
   return rename(std::move(newAllocation));
 }
 
-void Texture::incRef(){
-  refcount_.fetch_add(1u, std::memory_order_acquire);
-};
-
-void Texture::decRef(){
-  if (refcount_.fetch_sub(1u, std::memory_order_release) == 1u)
-    delete this;
-};
-
 RenamableTexturePool::RenamableTexturePool(
     Texture *texture, size_t capacity, Flags<TextureAllocationFlag> allocation_flags
 ) :
@@ -437,17 +403,6 @@ RenamableTexturePool::RenamableTexturePool(
     allocations_(capacity, nullptr),
     allocation_flags_(allocation_flags),
     capacity_(capacity) {}
-
-void
-RenamableTexturePool::incRef() {
-  refcount_.fetch_add(1u, std::memory_order_acquire);
-};
-
-void
-RenamableTexturePool::decRef() {
-  if (refcount_.fetch_sub(1u, std::memory_order_release) == 1u)
-    delete this;
-};
 
 Rc<TextureAllocation>
 RenamableTexturePool::getNext(uint64_t frame) {

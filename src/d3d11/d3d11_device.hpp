@@ -9,7 +9,7 @@
 #include "mullion_format.hpp"
 #include "mullion_heartbeat.hpp"
 #include "mullion_memory.hpp"
-#include "mullion_texture.hpp"
+#include "mullion_texture_pool.hpp"
 #include "thread.hpp"
 #include <algorithm>
 #include <atomic>
@@ -17,74 +17,13 @@
 #include <vector>
 
 struct MTL_GRAPHICS_PIPELINE_DESC;
-struct MTL_COMPUTE_PIPELINE_DESC;
 struct IMTLD3D11RasterizerState;
 
 namespace mullion {
 
 class MTLCompiledGraphicsPipeline;
 class MTLCompiledComputePipeline;
-class MTLCompiledGeometryPipeline;
-class MTLCompiledTessellationMeshPipeline;
-
-// render targets released lately, with their memory resident: a texture of the same Metal description made next takes
-// one instead of new memory, which the kernel wires and zeroes at the first submission naming it (5.1 ms a frame for
-// four 4096x4096 RGBA8 targets on an M6, d3d11_perf_probe big_targets). such a texture is zeroed when made all the
-// same (ResourceInitializer::initWithZero), as a new one is. it holds at most a sixteenth of the working set, and no
-// more than 512 MiB, for 2 seconds, left out of QueryVideoMemoryInfo's usage
-class D3D11TexturePool final : public TextureRecycler, public std::enable_shared_from_this<D3D11TexturePool> {
-public:
-  D3D11TexturePool(WMT::Device device, IMTLDXGIAdapter *adapter) : device_(device), adapter_(adapter) {}
-  bool recycle(TextureAllocation *allocation) override;
-  // the latest given back of this description, or none
-  Rc<TextureAllocation> take(const WMTTextureInfo &info);
-  // the working set counts pooled targets too. retry only after releasing some
-  template <typename Make>
-  HRESULT retryWithoutPool(Make &&make) {
-    auto attempt = [&]() -> HRESULT {
-      try {
-        return make();
-      } catch (const std::bad_alloc &) {
-        return E_OUTOFMEMORY;
-      }
-    };
-    HRESULT hr = attempt();
-    if (hr != E_OUTOFMEMORY)
-      return hr;
-    // pressure may already have emptied the pool while Metal still holds its removals
-    const bool drained = drain();
-    if (!heartbeat::CommitRemovals() && !drained)
-      return hr;
-    return attempt();
-  }
-  void
-  age() {
-    uint64_t oldest = oldest_.load(std::memory_order_relaxed);
-    if (oldest && memory::Governing())
-      drain();
-    else if (oldest && GetTickCount64() - oldest > memory::kTexturePoolAge)
-      expire();
-  }
-  // the device goes: nothing more is pooled
-  void close();
-
-private:
-  struct Entry {
-    Rc<TextureAllocation> allocation;
-    uint64_t at;
-  };
-  WMT::Device device_;
-  IMTLDXGIAdapter *adapter_;
-  mullion::mutex mutex_;
-  std::vector<Entry> entries_;
-  uint64_t bytes_ = 0;
-  uint64_t limit_ = 0;
-  bool closed_ = false;
-  std::atomic<uint64_t> oldest_ = 0;
-  bool drain();
-  void expire();
-  void evict(std::vector<Rc<TextureAllocation>> &freed, uint64_t before);
-};
+class Shader;
 
 class MTLD3D11Device : public ID3D11Device5 {
 public:
@@ -102,21 +41,8 @@ public:
 
   virtual WMT::Device STDMETHODCALLTYPE GetMTLDevice() = 0;
 
-  virtual HRESULT CreateGraphicsPipeline(MTL_GRAPHICS_PIPELINE_DESC * pDesc,
-                                         MTLCompiledGraphicsPipeline *
-                                             *ppPipeline) = 0;
-
-  virtual HRESULT CreateComputePipeline(MTL_COMPUTE_PIPELINE_DESC * pDesc,
-                                        MTLCompiledComputePipeline *
-                                            *ppPipeline) = 0;
-
-  virtual HRESULT CreateGeometryPipeline(MTL_GRAPHICS_PIPELINE_DESC * pDesc,
-                                             MTLCompiledGeometryPipeline *
-                                                 *ppPipeline) = 0;
-
-  virtual HRESULT CreateTessellationMeshPipeline(MTL_GRAPHICS_PIPELINE_DESC * pDesc,
-                                             MTLCompiledTessellationMeshPipeline *
-                                                 *ppPipeline) = 0;
+  virtual MTLCompiledGraphicsPipeline *GraphicsPipeline(const MTL_GRAPHICS_PIPELINE_DESC &desc) = 0;
+  virtual MTLCompiledComputePipeline *ComputePipeline(Shader *shader) = 0;
 
   virtual bool IsTraced() = 0;
 
@@ -126,7 +52,7 @@ public:
 
   virtual void CreateCommandList(ID3D11CommandList** pCommandList) = 0;
 
-  virtual FormatCapability GetMTLPixelFormatCapability(WMTPixelFormat Format) = 0;
+  FormatCapabilities format_caps;
 
   virtual IMTLD3D11DeviceContext *GetImmediateContextPrivate() = 0;
 
@@ -144,8 +70,9 @@ public:
   bool FormatViewMovesPending() const { return format_view_pending_.load(std::memory_order_acquire); }
   std::vector<std::pair<Rc<Texture>, Rc<TextureAllocation>>> TakeFormatViewMoves();
 
-  // released render targets (D3D11TexturePool), closed with the device
-  std::shared_ptr<D3D11TexturePool> texture_pool;
+  // released render targets, closed with the device. such a texture is zeroed when made all the same
+  // (ResourceInitializer::initWithZero), as a new one is
+  std::shared_ptr<TexturePool> texture_pool;
   struct TexturePoolClose {
     MTLD3D11Device *device;
     ~TexturePoolClose() {

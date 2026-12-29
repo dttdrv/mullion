@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       smoke:
-        description: "Only build the Mac smoke pair. Enter PR number, head SHA, main SHA and merge tree, separated by spaces."
+        description: "Enter the PR number, head SHA, main SHA and merge tree, then any exact GPU test or performance probe names, separated by spaces."
         type: string
   push:
     branches: [main]
@@ -21,9 +21,9 @@ on:
     - cron: '17 3 */5 * *'
 
 # only pushes to main save compiler caches. let the active run finish and keep just the latest push pending.
-# a new revision of a pull request still cancels its old build
+# a new revision of a pull request still cancels its old build. a smoke request can exceed the group name limit
 concurrency:
-  group: ci-${{ github.event_name }}-${{ github.event.pull_request.number || inputs.smoke || github.ref }}
+  group: ci-${{ github.event_name }}-${{ github.event.pull_request.number || (inputs.smoke && github.run_id) || github.ref }}
   cancel-in-progress: ${{ github.event_name != 'push' || github.ref != 'refs/heads/main' }}
 
 permissions:

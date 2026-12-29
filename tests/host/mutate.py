@@ -454,8 +454,20 @@ void i() { if (use([](int x) { return x + 1; })) { restore(); } }
 
     def test_runner_verdict(self):
         self.assertEqual(tool.verdict("native passed test 0.1 s passed: 0 wrong\n", 0), "passed")
+        self.assertEqual(tool.verdict("native-metal3 passed test 0.1 s passed: 0 wrong\n", 0), "passed")
         self.assertEqual(tool.verdict("native skipped test 0.1 s skipped: unsupported\n", 0), "skipped")
+        self.assertEqual(tool.verdict("native skipped test 0.1 s skipped: unsupported\n", 1), "skipped")
         self.assertEqual(tool.verdict("native failed test 0.1 s failed: wrong bytes\n", 1), "failed")
+        for answer in ["failed: 5 checks, 2 wrong", "failed: 1 wrong results [face0001]", "failed: 4 wrong of 5 checks",
+                       "failed: 2 mismatches over 12 triangles", "failed: 2 mismatching components of 16",
+                       "failed: 2 of 12 checks wrong", "failed: 3 of 8 reads through pipelines are wrong"]:
+            self.assertEqual(tool.verdict(f"native-metal3 failed test 0.1 s {answer}\n", 1), "failed")
+        for answer in ["failed: HLSL did not compile", "exit status -15 after: failed: 1 wrong results",
+                       "failed: 0 wrong results", "still running after 12 s: wrong: 15", "failed: exception 00000005",
+                       "failed: 0 mismatches", "failed: 1 of 3 shaders did not compile", "failed: 2 failure(s)",
+                       "failed: 1 of 2 conversions wrong", "failed: 0 of 0 checks wrong"]:
+            self.assertEqual(tool.verdict(f"native failed test 0.1 s {answer}\n", 1), "inconclusive")
+        self.assertEqual(tool.verdict("native failed test 0.1 s failed: 1 wrong results\n", -15), "error")
         self.assertEqual(tool.verdict("no such test\n", 1), "error")
         self.assertEqual(tool.verdict("native passed test 0.1 s passed\n", 1), "error")
 
@@ -489,6 +501,11 @@ void i() { if (use([](int x) { return x + 1; })) { restore(); } }
                 run.chosen(args)
             args.tests, args.exact = ["test"], False
             self.assertEqual(len(run.chosen(args)), 2)
+            # a smoke archive keeps the executable relative to the build that supplies the test
+            (root / "meson-info/intro-tests.json").write_text(json.dumps([
+                {"name": "test", "cmd": [exe.name, "dxbc"], "suite": []}]))
+            args.build = [root / "libraries", root]
+            self.assertEqual([t["cmd"] for t in run.chosen(args)], [[str(exe.resolve()), "dxbc"]])
             (root / "meson-info/intro-benchmarks.json").write_text(json.dumps([
                 {"name": "test", "cmd": [str(exe), "bench"], "suite": []}]))
             args.benchmark = True
@@ -662,6 +679,39 @@ void i() { if (use([](int x) { return x + 1; })) { restore(); } }
                              {"quiet": "passed", "says": "passed", "skip": "skipped", "crash": "failed",
                               "here": "passed", "wrong": "failed"}, out.getvalue())
 
+    def test_returned_metal_fault(self):
+        import faults
+        import run
+        message = ("Invalid Metal usage: Invalid Acceleration Structure type "
+                   "MTLInstanceAccelerationStructure bound to shader, expected Unknown")
+        passed = "passed: 85770 hits of 457600 rays\npassed: 0 wrong results\n"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            log = root / "log"
+            record = root / "record"
+
+            def answer(lines, status=0):
+                log.write_text(lines)
+                with patch.object(run, "finish", return_value=(status, 1.0)):
+                    verdict, said, _ = run.run([], {}, 1, log)
+                self.assertEqual(verdict, "failed")
+                record.write_text(f"native-metal3 d3d12_rayquery_dxil {run.signature(said, log)} -- repro\n")
+
+            reports = (message + "\n") * 134
+            answer(reports + passed)
+            self.assertEqual(len(faults.wrong_answers(root, record, [], message)), 1)
+            for other in (None, message + "x"):
+                with self.assertRaises(faults.NoAnswer):
+                    faults.wrong_answers(root, record, [], other)
+            for extra, tail, status in [("Device error\n", passed, 0),
+                                        ("wrong: preceding readback\n", passed, 0),
+                                        (message + "x\n", passed, 0),
+                                        ("", passed, 3),
+                                        ("", "failed: 1 wrong results\n", 1)]:
+                answer(reports + extra + tail, status)
+                with self.assertRaises(faults.NoAnswer):
+                    faults.wrong_answers(root, record, [], message)
+
     def test_faults(self):
         # a fault is caught only when its test answers differently than on the unfaulted build, whatever known.txt holds:
         # a test that already fails, and fails the same with the fault, has not caught it. the fault is built from the
@@ -671,47 +721,108 @@ void i() { if (use([](int x) { return x + 1; })) { restore(); } }
             root = Path(tmp).resolve()
             source, breaks = root / "src", root / "src" / "tests" / "breaks"
             breaks.mkdir(parents=True)
-            (source / "meson.build").write_text("project('t', 'c')\nexecutable('value', 'value.c')\n")
-            (source / "value.c").write_text('#include <stdio.h>\nint main(void) { puts("1"); return 0; }\n')
+            (source / "meson.build").write_text("project('t', 'c')\nexe = executable('value', 'value.c')\n"
+                                               "test('t', exe)\ntest('t_dxil', exe, args: ['dxil'])\ntest('u', exe)\n")
+            original = 'int main(void) { puts("wrong: value 1"); puts("failed: 1 wrong results"); return 1; }'
+            (source / "value.c").write_text(f'#include <stdio.h>\n#include <signal.h>\n{original}\n')
             (source / "other.txt").write_text("a\n")
-            value = lambda said: f'--- a/value.c\n+++ b/value.c\n@@ -2 +2 @@\n-int main(void) {{ puts("1"); return 0; }}\n+{said}\n'
-            (breaks / "t.1.patch").write_text("# a value the test sees\n# family 9\n" + value('int main(void) { puts("2"); return 0; }'))
+            value = lambda said: f'--- a/value.c\n+++ b/value.c\n@@ -3 +3 @@\n-{original}\n+{said}\n'
+            (breaks / "t.1.patch").write_text("# family native-metal3\n" + value(original.replace("value 1", "value 2")))
             (breaks / "t.2.patch").write_text("# a change the test does not see\n--- a/other.txt\n+++ b/other.txt\n@@ -1 +1 @@\n-a\n+b\n")
-            (breaks / "t.3.patch").write_text("# made for another source\n" + value("x").replace('"1"', '"3"', 1))
+            (breaks / "t.3.patch").write_text("# made for another source\n" + value("x").replace("value 1", "value 3"))
+            (breaks / "t.4.patch").write_text(value('int main(void) { puts("skipped: unsupported"); return 77; }'))
+            (breaks / "t.5.patch").write_text(value('int main(void) { puts("failed: HLSL did not compile"); return 1; }'))
+            (breaks / "t.6.patch").write_text(value("int main(void) { return 2; }"))
+            wrong = original.replace("value 1", "value 2")
+            (breaks / "t.7.patch").write_text(value(wrong.replace("return 1", "fflush(stdout); raise(SIGTERM); return 1")))
+            (breaks / "t.8.patch").write_text(value(wrong.replace("return 1", 'puts("Device error"); return 1')))
             (breaks / "u.patch").write_text("# does not compile\n" + value("int main(void) {"))
             (breaks / "v.patch").write_text("# its test does not run\n--- a/other.txt\n+++ b/other.txt\n@@ -1 +1 @@\n-a\n+c\n")
             subprocess.run(["meson", "setup", root / "lib", source, "-Dbuildtype=release"], check=True, capture_output=True)
             subprocess.run(["ninja", "-C", root / "lib"], check=True, capture_output=True)
             (root / "tests" / "meson-info").mkdir(parents=True)
-            (root / "tests" / "meson-info" / "intro-tests.json").write_text(json.dumps([{"name": n} for n in ["t", "t_dxil", "v"]]))
+            (root / "tests" / "meson-info" / "intro-tests.json").write_text(json.dumps([{"name": "v"}]))
             calls = root / "calls"
-            # the unfaulted value 1 fails the test, as a known failure would; only another value is a new answer
+            # only Wine is absent. run.py runs the host program and compares the two failures of one count.
             (root / "run.py").write_text(
-                "import subprocess, sys\n"
-                f"a = sys.argv; open({str(calls)!r}, 'a').write(' '.join(a[1:]) + '\\n')\n"
-                "if a[a.index('--exact') + 1] == 'v':\n    sys.exit('no such test')\n"
-                "said = subprocess.run([a[2] + '/value'], capture_output=True, text=True).stdout.strip()\n"
-                "answer = '' if said == '0' else f'9 t failed: {said}'\n"
-                "if '--record' in a:\n    open(a[a.index('--record') + 1], 'w').write(answer + ' -- before\\n' if answer else '')\n"
-                "known = open(a[a.index('--known') + 1]).read() if '--known' in a else ''\n"
-                "print('0 known, each with its cause in known.txt')\n"
-                "if answer and answer + ' -- before' not in known:\n    print('new: ' + answer)\n")
-            faults.SOURCE, faults.RUN = source, root / "run.py"
-            with redirect_stdout(StringIO()) as out:
+                "import os, sys\nfrom pathlib import Path\n"
+                f"sys.path.insert(0, {str(faults.RUN.parent)!r})\nimport run\n"
+                f"with open({str(calls)!r}, 'a') as log: print(*sys.argv[1:], file=log)\n"
+                "run.environment = lambda args: (args.build, None, dict(os.environ))\n"
+                "run.PEAKS = Path(__file__).with_name('peaks.json')\nrun.main()\n")
+            with patch.multiple(faults, SOURCE=source, RUN=root / "run.py"), redirect_stdout(StringIO()) as out:
                 missed = faults.main(["--build", str(root / "lib"), "--build", str(root / "tests"), "--wine", str(root),
-                                      "t", "u", "v"])
-            self.assertEqual(out.getvalue().splitlines(), ["t.1.patch: caught, 9 t failed: 2", "t.2.patch: NOT CAUGHT",
-                                                           "t.3.patch: does not apply", "u.patch: does not build",
-                                                           "v.patch: did not run: no such test"])
-            self.assertEqual(missed, 4)
+                                      "--validate-shaders", "t", "u", "v"])
+            lines = out.getvalue().splitlines()
+            self.assertRegex(lines[0], r"^t\.1\.patch: caught, native-metal3 t failed: 1 wrong results \[[0-9a-f]{8}\]")
+            self.assertEqual(lines[1:3], ["t.2.patch: NOT CAUGHT", "t.3.patch: does not apply"])
+            self.assertEqual(missed, 9, lines)
+            for line, reason in zip(lines[3:8], ["skipped: unsupported", "HLSL did not compile", "exit status 2",
+                                                 "exit status -15", "Device error"]):
+                self.assertIn("no answer", line)
+                self.assertIn(reason, line)
+            self.assertEqual(lines[8:], ["u.patch: does not build", "v.patch: did not run: no such test: v"])
             ran = calls.read_text().splitlines()
-            self.assertEqual(len(ran), 5, ran)
+            self.assertEqual(len(ran), 10, ran)
+            self.assertTrue(all("--fresh" in call and "--validate-shaders" in call and "--record" in call for call in ran), ran)
             self.assertTrue(ran[0].startswith("--build " + str(root / "lib") + " ") and "--record" in ran[0], ran[0])
-            self.assertTrue(ran[1].startswith("--build " + str(root / "lib-fault") + " ") and "--known" in ran[1], ran[1])
+            self.assertTrue(ran[1].startswith("--build " + str(root / "lib-fault") + " "), ran[1])
             self.assertIn("--build " + str(root / "tests"), ran[1])
-            self.assertIn("--family 9 --known", ran[1])
+            self.assertIn("--family native-metal3", ran[1])
             self.assertTrue(ran[1].endswith("--exact t t_dxil"), ran[1])
-            self.assertIn("--family native --record", ran[2])
+            self.assertIn("--family native ", ran[2])
+            with patch.object(faults, "SOURCE", source), self.assertRaisesRegex(SystemExit, "no such fault: typo"):
+                faults.patches(["t", "typo"])
+            with self.assertRaises(SystemExit), redirect_stderr(StringIO()) as errors:
+                faults.main(["--build", str(root / "lib"), "--wine", str(root), "--no-install", "t"])
+            self.assertIn("--no-install", errors.getvalue())
+
+    def test_validation_fault(self):
+        import faults
+        import run
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            log, record = root / "log", root / "answers"
+            usage = "texture usage (0x07) doesn't specify MTLTextureUsagePixelFormatView (0x10)"
+            expected = "Texture View Validation: " + usage
+            assertion = r'Assertion failed: !status && "unix call failed", file src\winemetal\winemetal_thunks.c, line 535'
+            block = "_validateTextureView:748: failed assertion `Texture View Validation\n" + usage + "\n'\n" + assertion
+
+            def answer(lines, status=3):
+                log.write_text(lines)
+                with patch.object(run, "finish", return_value=(status, 1)):
+                    verdict, said, _ = run.run([], {}, 10, log)
+                self.assertEqual(verdict, "failed")
+                self.assertIn(f"exit status {status}", said)
+                record.write_text(f"native(Apple M1) t {run.signature(said, log)} -- what lib said\n")
+
+            answer(block)
+            self.assertIn(expected, record.read_text())
+            with self.assertRaises(faults.NoAnswer):
+                faults.wrong_answers(root, record, [])
+            self.assertTrue(faults.wrong_answers(root, record, [], expected))
+            for lines, status in [(assertion, 3), (block, -15), ("Device error\n" + block, 3),
+                                  (block.replace("0x07", "0x04"), 3), (block.replace("Texture View", "Other"), 3)]:
+                answer(lines, status)
+                with self.assertRaises(faults.NoAnswer):
+                    faults.wrong_answers(root, record, [], expected)
+
+    def test_incomplete_fault_run(self):
+        # an interrupted writer can leave a plausible record, and a completed run can skip just one front end
+        import faults
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            script, record = root / "interrupted.py", root / "answers.txt"
+            answer = "native(Apple M1) t_dxbc failed: 1 wrong results [face0001] -- what lib said\n"
+            script.write_text("import signal, sys\nfrom pathlib import Path\n"
+                              f"Path(sys.argv[sys.argv.index('--record') + 1]).write_text({answer!r})\n"
+                              "signal.raise_signal(signal.SIGTERM)\n")
+            with patch.object(faults, "RUN", script), self.assertRaisesRegex(faults.NoAnswer, "runner exit status -15"):
+                faults.wrong_answers(root, record, [])
+            self.assertFalse(record.exists())
+            record.write_text(answer + "native(Apple M1) t_dxil skipped: no support -- what lib said\n")
+            with self.assertRaisesRegex(faults.NoAnswer, "t_dxil skipped"):
+                faults.wrong_answers(root, record, [])
 
     def test_stop_and_deadline(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -858,6 +969,8 @@ sys.exit(1)
 
 
 if __name__ == "__main__":
+    # the lock tests supply their own. no synthetic job needs the machine's GPU.
+    os.environ.pop("MULLION_TEST_LOCK", None)
     result = unittest.main(exit=False).result
     print("passed: mutation runner" if result.wasSuccessful() else "failed: mutation runner")
     sys.exit(not result.wasSuccessful())

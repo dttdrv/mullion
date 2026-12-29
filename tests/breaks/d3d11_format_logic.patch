@@ -1,13 +1,8 @@
 # use OR instead of XOR in the D3D11 output merger.
-diff --git a/src/d3d11/d3d11_state_object.cpp b/src/d3d11/d3d11_state_object.cpp
---- a/src/d3d11/d3d11_state_object.cpp
-+++ b/src/d3d11/d3d11_state_object.cpp
-@@ -108,7 +108,7 @@ constexpr WMTLogicOperation kLogicOpMap[] = {
-     WMTLogicOperationNoOp,       WMTLogicOperationInvert,
-     WMTLogicOperationAnd,        WMTLogicOperationNand,
-     WMTLogicOperationOr,         WMTLogicOperationNor,
--    WMTLogicOperationXor,        WMTLogicOperationEquiv,
-+    WMTLogicOperationOr,         WMTLogicOperationEquiv,
-     WMTLogicOperationAndReverse, WMTLogicOperationAndInverted,
-     WMTLogicOperationOrReverse,  WMTLogicOperationOrInverted,
- };
+--- a/src/airconv/dxbc_converter.cpp
++++ b/src/airconv/dxbc_converter.cpp
+@@ -421,3 +421,3 @@
+     case D3D12_LOGIC_OP_NOR: r = ir.CreateNot(ir.CreateOr(x, y)); break;
+-    case D3D12_LOGIC_OP_XOR: r = ir.CreateXor(x, y); break;
++    case D3D12_LOGIC_OP_XOR: r = ir.CreateOr(x, y); break;
+     case D3D12_LOGIC_OP_EQUIV: r = ir.CreateNot(ir.CreateXor(x, y)); break;

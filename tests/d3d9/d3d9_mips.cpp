@@ -10,19 +10,9 @@
 // - D3DUSAGE_AUTOGENMIPMAP is valid on a managed texture and holds one level (Wine texture.c d3d9_texture_init;
 //   Wine device.c test_device_create_texture reads GetLevelCount == 1), and a level count past the
 //   chain is D3DERR_INVALIDCALL.
-#include <windows.h>
-#include <d3d9.h>
-#include <wrl/client.h>
-#include <cstdio>
-#include <cstring>
+#include "d3d9_frame.hpp"
 
 using Microsoft::WRL::ComPtr;
-
-#define CHECK(x)                                                                                                       \
-  if (FAILED(x)) {                                                                                                     \
-    printf("failed: %s (line %d)\n", #x, __LINE__);                                                                    \
-    return 1;                                                                                                          \
-  }
 
 namespace {
 
@@ -42,20 +32,18 @@ const D3DCOLOR kWhite = D3DCOLOR_ARGB(0xFF, 0xFF, 0xFF, 0xFF);
 const D3DCOLOR kBlack = D3DCOLOR_ARGB(0xFF, 0x00, 0x00, 0x00);
 
 // fills one level of an uncompressed texture with one colour
-bool
+HRESULT
 fill_solid(IDirect3DTexture9 *texture, UINT level, D3DCOLOR colour) {
   D3DSURFACE_DESC desc{};
-  if (FAILED(texture->GetLevelDesc(level, &desc)))
-    return false;
+  CHECK(texture->GetLevelDesc(level, &desc));
   D3DLOCKED_RECT locked{};
-  if (FAILED(texture->LockRect(level, &locked, nullptr, 0)))
-    return false;
+  CHECK(texture->LockRect(level, &locked, nullptr, 0));
   for (UINT y = 0; y < desc.Height; y++) {
     DWORD *row = (DWORD *)((char *)locked.pBits + (size_t)y * locked.Pitch);
     for (UINT x = 0; x < desc.Width; x++)
       row[x] = colour;
   }
-  return SUCCEEDED(texture->UnlockRect(level));
+  return texture->UnlockRect(level);
 }
 
 // whether one level is one colour, with the mismatches counted
@@ -74,30 +62,17 @@ level_is_solid(IDirect3DTexture9 *texture, UINT level, D3DCOLOR colour, UINT &mi
       if ((row[x] & 0x00FFFFFF) != (colour & 0x00FFFFFF))
         mismatches++;
   }
-  texture->UnlockRect(level);
-  return mismatches == 0;
-}
-
-DWORD
-read_texel(IDirect3DTexture9 *texture, UINT level, UINT x, UINT y) {
-  D3DLOCKED_RECT locked{};
-  if (FAILED(texture->LockRect(level, &locked, nullptr, D3DLOCK_READONLY)))
-    return 0;
-  const DWORD got = ((const DWORD *)((const char *)locked.pBits + (size_t)y * locked.Pitch))[x];
-  texture->UnlockRect(level);
-  return got;
+  return SUCCEEDED(texture->UnlockRect(level)) && mismatches == 0;
 }
 
 // four quadrants of one colour each: a level generated from this has the same four colours, so a generated level
 // says which level it was made from
-bool
+HRESULT
 fill_quadrants(IDirect3DTexture9 *texture, UINT level) {
   D3DSURFACE_DESC desc{};
-  if (FAILED(texture->GetLevelDesc(level, &desc)))
-    return false;
+  CHECK(texture->GetLevelDesc(level, &desc));
   D3DLOCKED_RECT locked{};
-  if (FAILED(texture->LockRect(level, &locked, nullptr, 0)))
-    return false;
+  CHECK(texture->LockRect(level, &locked, nullptr, 0));
   for (UINT y = 0; y < desc.Height; y++) {
     DWORD *row = (DWORD *)((char *)locked.pBits + (size_t)y * locked.Pitch);
     for (UINT x = 0; x < desc.Width; x++) {
@@ -105,7 +80,7 @@ fill_quadrants(IDirect3DTexture9 *texture, UINT level) {
       row[x] = bottom ? (right ? kWhite : kBlue) : (right ? kGreen : kRed);
     }
   }
-  return SUCCEEDED(texture->UnlockRect(level));
+  return texture->UnlockRect(level);
 }
 
 UINT16
@@ -115,15 +90,13 @@ rgb565(D3DCOLOR colour) {
 }
 
 // fills every block of a DXT1 level with one colour, encoded as colour0 with every index 0
-bool
+HRESULT
 fill_dxt1_solid(IDirect3DTexture9 *texture, UINT level, D3DCOLOR colour) {
   D3DSURFACE_DESC desc{};
-  if (FAILED(texture->GetLevelDesc(level, &desc)))
-    return false;
+  CHECK(texture->GetLevelDesc(level, &desc));
   const UINT blocks_x = (desc.Width + 3) / 4, blocks_y = (desc.Height + 3) / 4;
   D3DLOCKED_RECT locked{};
-  if (FAILED(texture->LockRect(level, &locked, nullptr, 0)))
-    return false;
+  CHECK(texture->LockRect(level, &locked, nullptr, 0));
   const UINT16 colour0 = rgb565(colour);
   for (UINT by = 0; by < blocks_y; by++) {
     char *row = (char *)locked.pBits + (size_t)by * locked.Pitch;
@@ -136,7 +109,7 @@ fill_dxt1_solid(IDirect3DTexture9 *texture, UINT level, D3DCOLOR colour) {
       memcpy(block + 4, &indices, sizeof(indices));
     }
   }
-  return SUCCEEDED(texture->UnlockRect(level));
+  return texture->UnlockRect(level);
 }
 
 // whether every block of a DXT1 level names `colour` as its colour0
@@ -160,8 +133,7 @@ level_dxt1_is(IDirect3DTexture9 *texture, UINT level, D3DCOLOR colour, UINT &mis
         mismatches++;
     }
   }
-  texture->UnlockRect(level);
-  return mismatches == 0;
+  return SUCCEEDED(texture->UnlockRect(level)) && mismatches == 0;
 }
 
 } // namespace
@@ -213,15 +185,7 @@ main() {
   CHECK(device->CreateOffscreenPlainSurface(64, 64, D3DFMT_X8R8G8B8, D3DPOOL_SYSTEMMEM, &readback, nullptr));
   ComPtr<IDirect3DSurface9> back_buffer;
   CHECK(device->GetBackBuffer(0, 0, D3DBACKBUFFER_TYPE_MONO, &back_buffer));
-  auto back_pixel = [&](UINT x, UINT y) -> D3DCOLOR {
-    D3DLOCKED_RECT locked{};
-    if (FAILED(device->GetRenderTargetData(back_buffer.Get(), readback.Get())) ||
-        FAILED(readback->LockRect(&locked, nullptr, D3DLOCK_READONLY)))
-      return 0;
-    const DWORD got = ((const DWORD *)((const char *)locked.pBits + (size_t)y * locked.Pitch))[x];
-    readback->UnlockRect();
-    return got;
-  };
+  auto back_pixel = d3d9_test::pixel_reader(device, back_buffer, readback, expect);
   CHECK(device->SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE));
   CHECK(device->SetFVF(kTexturedFVF));
   CHECK(device->SetSamplerState(0, D3DSAMP_MINFILTER, D3DTEXF_POINT));
@@ -232,7 +196,7 @@ main() {
   // a 64 by 64 texture over a 4 by 4 quad: the derivatives select a level well below level 0, so the pixel names the
   // level the GPU sampled. every generated/authored level below 0 is one colour, so the pixel does not depend on which
   // of them the filter picked.
-  auto draw_minified = [&](IDirect3DTexture9 *texture) -> D3DCOLOR {
+  auto draw_minified = [&](IDirect3DTexture9 *texture, D3DCOLOR &colour) -> HRESULT {
     const float left = 16.0f, top = 16.0f, size = 4.0f;
     const TexturedVertex quad[6] = {
         {left, top, 0.0f, 1.0f, kWhite, 0.0f, 0.0f},
@@ -242,12 +206,13 @@ main() {
         {left, top + size, 0.0f, 1.0f, kWhite, 0.0f, 1.0f},
         {left + size, top + size, 0.0f, 1.0f, kWhite, 1.0f, 1.0f},
     };
-    if (FAILED(device->SetTexture(0, texture)) || FAILED(device->Clear(0, nullptr, D3DCLEAR_TARGET, kBlack, 1.0f, 0)) ||
-        FAILED(device->BeginScene()) ||
-        FAILED(device->DrawPrimitiveUP(D3DPT_TRIANGLELIST, 2, quad, sizeof(TexturedVertex))) ||
-        FAILED(device->EndScene()))
-      return 0;
-    return back_pixel((UINT)(left + size / 2), (UINT)(top + size / 2));
+    CHECK(device->SetTexture(0, texture));
+    CHECK(device->Clear(0, nullptr, D3DCLEAR_TARGET, kBlack, 1.0f, 0));
+    CHECK(device->BeginScene());
+    CHECK(device->DrawPrimitiveUP(D3DPT_TRIANGLELIST, 2, quad, sizeof(TexturedVertex)));
+    CHECK(device->EndScene());
+    colour = back_pixel((UINT)(left + size / 2), (UINT)(top + size / 2));
+    return S_OK;
   };
 
   // ---- a managed chain keeps the levels the application authors --------------------------------------------------
@@ -261,17 +226,15 @@ main() {
     CHECK(fill_solid(texture.Get(), 2, kBlue));
     CHECK(fill_solid(texture.Get(), 1, kGreen));
     CHECK(fill_solid(texture.Get(), 0, kRed));
-    UINT mismatches = 0;
-    expect(level_is_solid(texture.Get(), 1, kGreen, mismatches),
+    UINT mismatches[3] = {};
+    expect(level_is_solid(texture.Get(), 1, kGreen, mismatches[0]),
            "unlocking level 0 replaced the authored level 1");
-    expect(level_is_solid(texture.Get(), 2, kBlue, mismatches),
+    expect(level_is_solid(texture.Get(), 2, kBlue, mismatches[1]),
            "unlocking level 0 replaced the authored level 2");
-    expect(level_is_solid(texture.Get(), 3, kWhite, mismatches),
+    expect(level_is_solid(texture.Get(), 3, kWhite, mismatches[2]),
            "unlocking level 0 replaced the authored level 3");
     printf("after level 0: level 1 mismatches %u, level 2 %u, level 3 %u\n",
-           level_is_solid(texture.Get(), 1, kGreen, mismatches) ? 0u : mismatches,
-           level_is_solid(texture.Get(), 2, kBlue, mismatches) ? 0u : mismatches,
-           level_is_solid(texture.Get(), 3, kWhite, mismatches) ? 0u : mismatches);
+           mismatches[0], mismatches[1], mismatches[2]);
 
     // a read-only lock of level 0 has nothing to upload, so it must not generate anything either
     CHECK(fill_solid(texture.Get(), 3, kWhite));
@@ -280,11 +243,11 @@ main() {
     D3DLOCKED_RECT locked{};
     CHECK(texture->LockRect(0, &locked, nullptr, D3DLOCK_READONLY));
     CHECK(texture->UnlockRect(0));
-    expect(level_is_solid(texture.Get(), 1, kGreen, mismatches),
+    expect(level_is_solid(texture.Get(), 1, kGreen, mismatches[0]),
            "a read-only unlock of level 0 replaced the authored level 1");
-    expect(level_is_solid(texture.Get(), 2, kBlue, mismatches),
+    expect(level_is_solid(texture.Get(), 2, kBlue, mismatches[1]),
            "a read-only unlock of level 0 replaced the authored level 2");
-    expect(level_is_solid(texture.Get(), 3, kWhite, mismatches),
+    expect(level_is_solid(texture.Get(), 3, kWhite, mismatches[2]),
            "a read-only unlock of level 0 replaced the authored level 3");
 
     // GenerateMipSubLevels makes the chain out of level 0 on request: the four quadrants of level 0 are the four
@@ -294,10 +257,14 @@ main() {
     CHECK(fill_solid(texture.Get(), 2, kBlack));
     CHECK(fill_solid(texture.Get(), 3, kBlack));
     texture->GenerateMipSubLevels();
-    const DWORD top_left = read_texel(texture.Get(), 1, 1, 1);
-    const DWORD top_right = read_texel(texture.Get(), 1, 2, 1);
-    const DWORD bottom_left = read_texel(texture.Get(), 1, 1, 2);
-    const DWORD bottom_right = read_texel(texture.Get(), 1, 2, 2);
+    CHECK(texture->LockRect(1, &locked, nullptr, D3DLOCK_READONLY));
+    auto texel = [&](UINT x, UINT y) {
+      const auto *row = static_cast<const BYTE *>(locked.pBits) + (size_t)y * locked.Pitch;
+      return reinterpret_cast<const DWORD *>(row)[x];
+    };
+    const DWORD top_left = texel(1, 1), top_right = texel(2, 1);
+    const DWORD bottom_left = texel(1, 2), bottom_right = texel(2, 2);
+    CHECK(texture->UnlockRect(1));
     auto close_to = [](DWORD got, D3DCOLOR want) {
       for (int shift = 0; shift <= 16; shift += 8) {
         const int a = (int)((got >> shift) & 0xFF), b = (int)((want >> shift) & 0xFF);
@@ -344,9 +311,10 @@ main() {
     // every level below 0 is green; level 0 is red. a generated chain would make every lower level red too, and the
     // minified draw would read red instead of the authored green.
     for (UINT level = 1; level < texture->GetLevelCount(); level++)
-      expect(fill_solid(texture.Get(), level, kGreen), "a managed level was not written");
+      expect(SUCCEEDED(fill_solid(texture.Get(), level, kGreen)), "a managed level was not written");
     CHECK(fill_solid(texture.Get(), 0, kRed));
-    const D3DCOLOR authored = draw_minified(texture.Get());
+    D3DCOLOR authored;
+    CHECK(draw_minified(texture.Get(), authored));
     expect((authored & 0x00FFFFFF) == (kGreen & 0x00FFFFFF),
            "a minified draw sampled a level generated from level 0 instead of the authored level");
     printf("minified after level 0: %06lx (green is the authored lower levels)\n", (unsigned long)(authored & 0xFFFFFF));
@@ -357,13 +325,15 @@ main() {
     D3DLOCKED_RECT locked{};
     CHECK(texture->LockRect(0, &locked, nullptr, D3DLOCK_READONLY));
     CHECK(texture->UnlockRect(0));
-    const D3DCOLOR after_read_only = draw_minified(texture.Get());
+    D3DCOLOR after_read_only;
+    CHECK(draw_minified(texture.Get(), after_read_only));
     expect((after_read_only & 0x00FFFFFF) == (kGreen & 0x00FFFFFF),
            "a read-only unlock of level 0 generated the levels below it");
 
     // an explicit GenerateMipSubLevels does generate them, from level 0's red
     texture->GenerateMipSubLevels();
-    const D3DCOLOR generated = draw_minified(texture.Get());
+    D3DCOLOR generated;
+    CHECK(draw_minified(texture.Get(), generated));
     expect((generated & 0x00FFFFFF) == (kRed & 0x00FFFFFF),
            "GenerateMipSubLevels did not make the levels below level 0 from it");
     printf("minified after GenerateMipSubLevels: %06lx (red is generated from level 0)\n",
@@ -377,7 +347,8 @@ main() {
     for (UINT level = 1; level < texture->GetLevelCount(); level++)
       CHECK(fill_dxt1_solid(texture.Get(), level, kGreen));
     CHECK(fill_dxt1_solid(texture.Get(), 0, kRed));
-    const D3DCOLOR compressed = draw_minified(texture.Get());
+    D3DCOLOR compressed;
+    CHECK(draw_minified(texture.Get(), compressed));
     expect((compressed & 0x00FFFFFF) == (kGreen & 0x00FFFFFF),
            "a minified DXT1 draw sampled a level generated from level 0");
     printf("minified DXT1: %06lx\n", (unsigned long)(compressed & 0xFFFFFF));

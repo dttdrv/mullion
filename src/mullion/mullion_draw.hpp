@@ -1,6 +1,7 @@
 #pragma once
 
 #include "mullion_pass.hpp"
+#include "mullion_tessellation.hpp"
 #include <type_traits>
 
 namespace mullion {
@@ -27,6 +28,26 @@ AppendIndirectDraw(auto &heap, WMTPrimitiveType primitive, obj_handle_t argument
   cmd.primitive_type = primitive;
   cmd.indirect_args_buffer = arguments;
   cmd.indirect_args_offset = offset;
+  return cmd;
+}
+
+// a tessellated draw of `groups` patch groups for each of `instances`
+template <bool Indexed>
+auto &
+AppendTessellationDraw(
+    auto &heap, const Tessellation &tessellation, uint64_t arguments_offset, uint32_t groups, uint32_t instances
+) {
+  using Command = std::conditional_t<
+      Indexed, wmtcmd_render_mullion_tessellation_mesh_draw_indexed, wmtcmd_render_mullion_tessellation_mesh_draw>;
+  auto &cmd = RecordCommand<Command>(
+      heap, Indexed ? WMTRenderCommandMullionTessellationMeshDrawIndexed : WMTRenderCommandMullionTessellationMeshDraw
+  );
+  cmd.draw_arguments_offset = arguments_offset;
+  cmd.instance_count = instances;
+  cmd.threads_per_patch = tessellation.threads_per_patch;
+  cmd.patch_per_group = tessellation.patches_per_group();
+  cmd.patch_per_mesh_instance = groups;
+  cmd.parts = tessellation.parts;
   return cmd;
 }
 

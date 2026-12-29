@@ -1,12 +1,14 @@
 # the last bound scissor is treated as absent.
---- a/src/d3d12/d3d12_command_list.cpp
-+++ b/src/d3d12/d3d12_command_list.cpp
-@@ -1393,7 +1393,7 @@ public:
-       LONG width = pass->render_target_width, height = pass->render_target_height;
-       auto metal_scissors = allocator_->AllocateCommandData<WMTScissorRect>(count);
-       for (auto i = 0u; i < count; i++) {
--        if (i < num_scissors && i < num_viewports) {
-+        if (i + 1 < num_scissors && i < num_viewports) {
-           // a viewport scissors to the pixels its floored extents hold (D3D11.3 15.6.1)
-           auto &d3d_rect = scissors[i];
-           auto &viewport = viewports[i];
+diff --git a/src/mullion/mullion_viewport.hpp b/src/mullion/mullion_viewport.hpp
+index f437d73..0818fd2 100644
+--- a/src/mullion/mullion_viewport.hpp
++++ b/src/mullion/mullion_viewport.hpp
+@@ -72,7 +72,7 @@ template <typename Viewport> struct Viewports {
+     };
+     for (uint32_t i = 0; i < metal.size(); i++) {
+       metal[i] = {};
+-      if (i >= set.size() || i >= scissors.size())
++      if (i >= set.size() || i + 1 >= scissors.size())
+         continue;
+       auto &v = set[i];
+       auto &s = scissors[i];

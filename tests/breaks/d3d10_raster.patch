@@ -1,12 +1,12 @@
 # triangle culling ignores CULL_NONE.
---- a/src/d3d11/d3d11_state_object.cpp
-+++ b/src/d3d11/d3d11_state_object.cpp
-@@ -445,7 +445,7 @@
-       cmd.cull_mode = WMTCullModeFront;
-       break;
-     case D3D11_CULL_NONE:
--      cmd.cull_mode = WMTCullModeNone;
-+      cmd.cull_mode = WMTCullModeBack;
-       break;
-     }
- 
+--- a/src/mullion/mullion_state.hpp
++++ b/src/mullion/mullion_state.hpp
+@@ -184,7 +184,7 @@ SetRasterizer(State &state, const auto &desc) {
+   state.fill_mode = unsigned(desc.FillMode) == D3D12_FILL_MODE_SOLID ? WMTTriangleFillModeFill : WMTTriangleFillModeLines;
+   state.cull_mode = unsigned(desc.CullMode) == D3D12_CULL_MODE_BACK    ? WMTCullModeBack
+                     : unsigned(desc.CullMode) == D3D12_CULL_MODE_FRONT ? WMTCullModeFront
+-                                                                       : WMTCullModeNone;
++                                                                       : WMTCullModeBack;
+   // Metal clips or clamps where D3D clips or not (https://github.com/gpuweb/gpuweb/issues/2100#issuecomment-924536243)
+   state.depth_clip_mode = desc.DepthClipEnable ? WMTDepthClipModeClip : WMTDepthClipModeClamp;
+   state.winding = desc.FrontCounterClockwise ? WMTWindingCounterClockwise : WMTWindingClockwise;
