@@ -294,7 +294,9 @@ MTLD3D9StateBlock::read(const StateKey &key, StateValue &value) {
   case StateKey::Material:
     return device->GetMaterial(&value.emplace<D3DMATERIAL9>());
   case StateKey::FVF:
-    return device->GetFVF(&value.emplace<DWORD>());
+    // replaying an inferred format would replace the application's declaration.
+    value.emplace<DWORD>(device->fvf_);
+    return S_OK;
   case StateKey::Declaration:
     return device->GetVertexDeclaration(&value.emplace<ComPtr<IDirect3DVertexDeclaration9>>());
   case StateKey::Stream: {

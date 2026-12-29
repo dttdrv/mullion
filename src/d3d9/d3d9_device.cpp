@@ -130,6 +130,7 @@ MTLD3D9Device::release_device_children() {
   swap_chain_.reset();
   vertex_ring_.reset();
   index_ring_.reset();
+  vertex_readback_ = {};
 }
 
 // The state a Reset loses (Microsoft Learn, IDirect3DDevice9::Reset: "all state information is lost"): the streams and
@@ -144,6 +145,7 @@ MTLD3D9Device::reset_state() {
   release_indices();
   vertex_ring_.reset();
   index_ring_.reset();
+  vertex_readback_ = {};
   // Reset loses the render target set: slot 0 is the new chain's back buffer, taken when the next draw asks for it
   for (UINT at = 0; at < kMaxRenderTargets; at++)
     release_render_target(at);
@@ -751,6 +753,8 @@ MTLD3D9Device::create_backend() {
   d3d11_device_->GetImmediateContext(&context_);
   context_.As(&context1_);
   caps_ = caps_of(adapter_ordinal_, d3d11_device_->GetFeatureLevel());
+  if (behavior_flags_ & D3DCREATE_SOFTWARE_VERTEXPROCESSING)
+    caps_.MaxVertexShaderConst = vertex_constants_.floats.registers();
   if (!supports_samples(d3d11_device_.Get(), to_dxgi_format(present_.BackBufferFormat), present_))
     return D3DERR_NOTAVAILABLE;
 

@@ -17,7 +17,7 @@
 // actual device needs Metal queues. the same checks cover native D9 and 9On12 while the device is lost or replaced.
 // https://learn.microsoft.com/en-us/windows/win32/api/d3d9/nf-d3d9-idirect3d9-checkdeviceformat
 // https://learn.microsoft.com/en-us/windows/win32/api/d3d9/nf-d3d9-idirect3d9-checkdevicemultisampletype
-#include <windows.h>
+#include "d3d9_check.hpp"
 #include "../../src/winemetal/winemetal.h"
 #include <d3d9.h>
 #include <d3d12.h>
@@ -27,12 +27,6 @@
 #include <cstring>
 
 using Microsoft::WRL::ComPtr;
-
-#define CHECK(x)                                                                                                       \
-  if (FAILED(x)) {                                                                                                     \
-    printf("failed: %s (line %d)\n", #x, __LINE__);                                                                    \
-    return 1;                                                                                                          \
-  }
 
 static const DWORD kFVF = D3DFVF_XYZRHW | D3DFVF_DIFFUSE;
 

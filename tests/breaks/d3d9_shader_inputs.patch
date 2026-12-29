@@ -1,0 +1,12 @@
+# read the upper bank of software constants from the lower buffer
+--- a/src/d3d9/d3d9_shader_translator.cpp
++++ b/src/d3d9/d3d9_shader_translator.cpp
+@@ -2996,7 +2996,7 @@
+     );
+     writer_->mov(
+         dxbc::dest_temp(high),
+-        dxbc::src_constant_relative(kFarFloatSlot, 0, row, 0xE4, D3D10_SB_OPERAND_MODIFIER_NONE, 2)
++        dxbc::src_constant_relative(kFloatSlot, 0, row, 0xE4, D3D10_SB_OPERAND_MODIFIER_NONE, 2)
+     );
+     writer_->instruction(
+         D3D10_SB_OPCODE_ILT, false, {dxbc::dest_temp(row, 0x1), dxbc::src_temp(row, 0x00), all(kRows)}

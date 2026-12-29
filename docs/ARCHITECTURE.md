@@ -435,9 +435,11 @@ describe, so this layer holds only what Direct3D 9 does differently.
 - **Fixed function.** A draw without a shader gets a program generated from the state
   ([`d3d9_ff_program.cpp`](../src/d3d9/d3d9_ff_program.cpp)), written as the shader model 2 program a game could have
   made. What only changes a value, such as a light that moves, is a constant, so the program stays the same.
-- **Resources.** A managed texture keeps its bytes in the CPU's memory, where a lock writes them, and the changed part
-  is uploaded ([`d3d9_texture.cpp`](../src/d3d9/d3d9_texture.cpp)). A buffer is either written in place or kept as a
-  copy in the CPU's memory ([`d3d9_buffer.hpp`](../src/d3d9/d3d9_buffer.hpp)). Vertices passed with the draw go through
-  a ring of upload memory.
+- **Resources.** A managed texture keeps a CPU copy and uploads the part a lock changed
+  ([`d3d9_texture.cpp`](../src/d3d9/d3d9_texture.cpp)). A [draw](../src/d3d9/d3d9_device_draw.cpp) reads the streams
+  named by its vertex declaration. Each [vertex or index buffer](../src/d3d9/d3d9_buffer.cpp) tracks whether a draw
+  has read its current allocation. Edits can share that allocation until a draw uses it, even if other draws run in
+  between. After a read, a write must preserve the bytes earlier draws still need. Vertices passed with the draw go
+  through a ring of upload memory.
 - **Presentation.** `Present` and `Reset` keep Direct3D 9's own rules for back buffers over the shared presenter
   ([`d3d9_swapchain.cpp`](../src/d3d9/d3d9_swapchain.cpp)).

@@ -6,10 +6,9 @@ namespace mullion::d3d9 {
 const IID IID_IMTLD3D9Buffer = {0x2f6a5d4c, 0x8b1e, 0x4c07, {0x9a, 0x63, 0x1d, 0x7e, 0x52, 0xb0, 0x8c, 0x45}};
 
 Buffer9Storage::Buffer9Storage(
-    const std::atomic<UINT> &draws, ComPtr<ID3D11Buffer> buffer, const ComPtr<ID3D11DeviceContext> &context, UINT size,
+    ComPtr<ID3D11Buffer> buffer, const ComPtr<ID3D11DeviceContext> &context, UINT size,
     DWORD usage, D3DPOOL pool, D3DFORMAT format
 ) :
-    draws_(draws),
     buffer_(std::move(buffer)),
     size_(size),
     usage_(usage),
@@ -22,18 +21,23 @@ Buffer9Storage::Buffer9Storage(
       return;
     }
   }
-  storage_ = Shadow{.context = context, .bytes = LockBytes(size)};
-}
-
-Buffer9Storage::~Buffer9Storage() {
-  if (shadow_open())
-    open_shadows--;
+  Shadow shadow{.context = context, .bytes = LockBytes(size)};
+  if (pool == D3DPOOL_MANAGED) {
+    if (SUCCEEDED(context.As(&ext)))
+      shadow.managed = std::move(ext);
+    else
+      shadow.managed = LockBytes{};
+  }
+  storage_ = std::move(shadow);
 }
 
 void
 Buffer9Storage::discard_device() {
   buffer_.Reset();
-  std::get<Shadow>(storage_).context.Reset();
+  auto &shadow = std::get<Shadow>(storage_);
+  shadow.context.Reset();
+  if (auto ext = std::get_if<ComPtr<IMTLD3D11ContextExt2>>(&shadow.managed))
+    ext->Reset();
 }
 
 HRESULT
@@ -42,7 +46,12 @@ Buffer9Storage::reset_device(ID3D11Device *device, ID3D11DeviceContext *context)
   D3D11_SUBRESOURCE_DATA data{this->data()};
   if (HRESULT hr = device->CreateBuffer(&desc, &data, &buffer_); FAILED(hr))
     return hr;
-  std::get<Shadow>(storage_).context = context;
+  auto &shadow = std::get<Shadow>(storage_);
+  shadow.context = context;
+  if (auto ext = std::get_if<ComPtr<IMTLD3D11ContextExt2>>(&shadow.managed))
+    if (FAILED(shadow.context.As(ext)))
+      return D3DERR_INVALIDCALL;
+  use_ = Use::Initial;
   return S_OK;
 }
 
@@ -73,25 +82,26 @@ Buffer9Storage::lock(UINT offset, UINT bytes, void **data, DWORD flags) {
   // NOOVERWRITE protects draws since the last lock without it. a read ends that interval.
   const bool appends = mode == D3DLOCK_NOOVERWRITE && lock_ == Lock::Appendable && (usage_ & D3DUSAGE_DYNAMIC);
   if (auto stream = std::get_if<Stream>(&storage_)) {
-    if (!read && !appends && !unread()) {
+    if (!read && !appends && use_ != Use::Writable) {
       auto access = mode == D3DLOCK_DISCARD ? StreamAccess::Discard : StreamAccess::Preserve;
       auto next = stream->context->AcquireStream(buffer_.Get(), access);
       if (!next)
         return D3DERR_INVALIDCALL;
       stream->bytes = next;
-      taken_at_ = draws_;
+      use_ = Use::Writable;
     }
     *data = stream->bytes + offset;
   } else {
     auto &shadow = std::get<Shadow>(storage_);
-    shadow.offset = offset;
-    shadow.count = bytes;
-    shadow.appends = appends;
+    if (!read) {
+      shadow.offset = offset;
+      shadow.count = bytes;
+      if (use_ == Use::Drawn || use_ == Use::Appended)
+        use_ = appends ? Use::Appended : Use::Drawn;
+    }
     *data = shadow.bytes.data() + offset;
   }
   lock_ = read ? Lock::Reading : Lock::Writing;
-  if (shadow_open())
-    open_shadows++;
   return S_OK;
 }
 
@@ -103,38 +113,75 @@ Buffer9Storage::unlock() {
   }
   if (lock_ != Lock::Writing)
     return D3DERR_INVALIDCALL;
-  if (shadow_open()) {
-    if (HRESULT hr = upload(); FAILED(hr))
-      return hr;
-    open_shadows--;
+  if (auto shadow = std::get_if<Shadow>(&storage_)) {
+    if (!shadow->context)
+      return D3DERR_DEVICELOST;
+    // a managed lock commits its own bytes. the first draw and other pools see the whole buffer.
+    if (use_ != Use::Initial) {
+      if (shadow->ranged() || use_ == Use::Appended)
+        if (HRESULT hr = upload(*shadow); FAILED(hr))
+          return hr;
+      // appending does not retire the earlier draws. a later ordinary write still needs a new allocation.
+      if (use_ != Use::Appended)
+        use_ = Use::Writable;
+    }
   }
   lock_ = Lock::Appendable;
   return S_OK;
 }
 
 HRESULT
-Buffer9Storage::upload() {
-  auto &shadow = std::get<Shadow>(storage_);
+Buffer9Storage::upload(Shadow &shadow) {
   if (!shadow.context)
     return D3DERR_DEVICELOST;
-  // the range alone where no draw reads it, or else all of it into another allocation
-  const bool in_place = shadow.appends || unread();
-  const UINT offset = in_place ? shadow.offset : 0;
+  const UINT offset = use_ == Use::Initial ? 0 : shadow.offset;
+  const UINT count = use_ == Use::Initial ? size_ : shadow.count;
+  const char *bytes = shadow.bytes.data();
+  if (auto ext = std::get_if<ComPtr<IMTLD3D11ContextExt2>>(&shadow.managed)) {
+    auto access = count == size_ ? StreamAccess::Discard : StreamAccess::Preserve;
+    char *dst = (*ext)->AcquireStream(buffer_.Get(), use_ == Use::Writable ? StreamAccess::Current : access);
+    if (!dst)
+      return D3DERR_INVALIDCALL;
+    memcpy(dst + offset, bytes + offset, count);
+    return S_OK;
+  }
+  if (auto image = std::get_if<LockBytes>(&shadow.managed)) {
+    if (use_ == Use::Initial)
+      *image = shadow.bytes;
+    else
+      memcpy(image->data() + offset, bytes + offset, count);
+    bytes = image->data();
+  }
+  // the managed image on an older device is already current between two writes without a draw.
+  const bool in_place = use_ == Use::Appended || (shadow.ranged() && use_ == Use::Writable);
+  const auto mode = in_place ? D3D11_MAP_WRITE_NO_OVERWRITE : D3D11_MAP_WRITE_DISCARD;
   D3D11_MAPPED_SUBRESOURCE mapped{};
-  if (FAILED(shadow.context->Map(
-          buffer_.Get(), 0, in_place ? D3D11_MAP_WRITE_NO_OVERWRITE : D3D11_MAP_WRITE_DISCARD, 0, &mapped
-      )))
+  if (FAILED(shadow.context->Map(buffer_.Get(), 0, mode, 0, &mapped)))
     return D3DERR_INVALIDCALL;
-  memcpy(static_cast<char *>(mapped.pData) + offset, shadow.bytes.data() + offset, in_place ? shadow.count : size_);
+  const UINT first = in_place ? offset : 0;
+  memcpy(static_cast<char *>(mapped.pData) + first, bytes + first, in_place ? count : size_);
   shadow.context->Unmap(buffer_.Get(), 0);
-  if (!in_place)
-    taken_at_ = draws_;
   return S_OK;
 }
 
 HRESULT
-Buffer9Storage::upload_open() {
-  return shadow_open() ? upload() : S_OK;
+Buffer9Storage::consume(BufferRead read) {
+  const bool open = lock_ == Lock::Writing;
+  if (!open && use_ == Use::Drawn)
+    return S_OK;
+  if (auto shadow = std::get_if<Shadow>(&storage_)) {
+    if (use_ == Use::Appended) {
+      // a short lock may change other bytes too (Pure Pinball). only this range is current so far.
+      if (!open && read.first >= shadow->offset && read.end <= shadow->offset + shadow->count)
+        return S_OK;
+      use_ = Use::Writable;
+    }
+    if (open || use_ == Use::Initial || (use_ == Use::Writable && !shadow->ranged()))
+      if (HRESULT hr = upload(*shadow); FAILED(hr))
+        return hr;
+  }
+  use_ = Use::Drawn;
+  return S_OK;
 }
 
 // a device that processes vertices in software reads its buffers from system memory: a lock is the same memory each
@@ -147,14 +194,14 @@ memory_of(IDirect3DDevice9 *device, D3DPOOL pool) {
 }
 
 MTLD3D9VertexBuffer::MTLD3D9VertexBuffer(
-    IDirect3DDevice9 *device, const std::atomic<UINT> &draws, ComPtr<ID3D11Buffer> buffer,
+    IDirect3DDevice9 *device, ComPtr<ID3D11Buffer> buffer,
     const ComPtr<ID3D11DeviceContext> &context, UINT size, DWORD usage, D3DPOOL pool, DWORD fvf
 ) :
     device_(device),
     device_ref_(device, true),
     fvf_(fvf),
     pool_(pool),
-    storage_(draws, std::move(buffer), context, size, usage, memory_of(device, pool), D3DFMT_VERTEXDATA) {}
+    storage_(std::move(buffer), context, size, usage, memory_of(device, pool), D3DFMT_VERTEXDATA) {}
 
 HRESULT STDMETHODCALLTYPE
 MTLD3D9VertexBuffer::QueryInterface(REFIID riid, void **object) {
@@ -231,13 +278,13 @@ MTLD3D9VertexBuffer::GetDesc(D3DVERTEXBUFFER_DESC *desc) {
 }
 
 MTLD3D9IndexBuffer::MTLD3D9IndexBuffer(
-    IDirect3DDevice9 *device, const std::atomic<UINT> &draws, ComPtr<ID3D11Buffer> buffer,
+    IDirect3DDevice9 *device, ComPtr<ID3D11Buffer> buffer,
     const ComPtr<ID3D11DeviceContext> &context, UINT size, DWORD usage, D3DPOOL pool, D3DFORMAT format
 ) :
     device_(device),
     device_ref_(device, true),
     pool_(pool),
-    storage_(draws, std::move(buffer), context, size, usage, memory_of(device, pool), format) {}
+    storage_(std::move(buffer), context, size, usage, memory_of(device, pool), format) {}
 
 HRESULT STDMETHODCALLTYPE
 MTLD3D9IndexBuffer::QueryInterface(REFIID riid, void **object) {

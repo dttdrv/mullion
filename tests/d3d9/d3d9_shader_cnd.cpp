@@ -1,18 +1,12 @@
 // contract: cnd selects src1 when the comparison holds and src2 otherwise. ps_1_1 through ps_1_3 compare src0's alpha
 // once for the whole instruction, ps_1_4 compares each component of src0, and the comparison is strictly greater than
 // 0.5 (Microsoft Learn, cnd - ps; Wine visual.c cnd_test, ids 7794-7838).
-#include <windows.h>
+#include "d3d9_check.hpp"
 #include <d3d9.h>
 #include <wrl/client.h>
 #include <cstdio>
 
 using Microsoft::WRL::ComPtr;
-
-#define CHECK(x)                                                                                                       \
-  if (FAILED(x)) {                                                                                                     \
-    printf("failed: %s (line %d)\n", #x, __LINE__);                                                                    \
-    return 1;                                                                                                          \
-  }
 
 static const UINT kClient = 64;
 static const D3DCOLOR kClear = D3DCOLOR_XRGB(0, 0, 255);

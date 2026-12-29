@@ -1,13 +1,16 @@
 #pragma once
 #include "d3d9_common.hpp"
 #include "../d3d11/d3d11_interfaces.hpp"
-#include <atomic>
 #include <variant>
 #include <vector>
 
 namespace mullion::d3d9 {
 
 extern const IID IID_IMTLD3D9Buffer;
+
+struct BufferRead {
+  uint64_t first = 0, end = UINT_MAX;
+};
 
 // what the device asks a buffer for: the D3D11 buffer under it, how many bytes it has, and what it was made as
 struct IMTLD3D9Buffer {
@@ -23,8 +26,8 @@ struct IMTLD3D9Buffer {
   virtual UINT size() = 0;
   virtual DWORD usage() = 0;
   virtual D3DFORMAT format() = 0;
-  // gives a draw what an open lock has written so far
-  virtual HRESULT upload_open() = 0;
+  // make this allocation visible to the draw and protect it from later writes
+  virtual HRESULT consume(BufferRead read) = 0;
 };
 
 class Buffer9Storage {
@@ -34,19 +37,15 @@ public:
     return {length, D3D11_USAGE_DYNAMIC, bind, D3D11_CPU_ACCESS_WRITE, 0, 0};
   }
   Buffer9Storage(
-      const std::atomic<UINT> &draws, ComPtr<ID3D11Buffer> buffer, const ComPtr<ID3D11DeviceContext> &context, UINT size,
+      ComPtr<ID3D11Buffer> buffer, const ComPtr<ID3D11DeviceContext> &context, UINT size,
       DWORD usage, D3DPOOL pool, D3DFORMAT format
   );
-  ~Buffer9Storage();
-
-  // the shadows locked for writing. a draw looks at its buffers only while there is one
-  static inline std::atomic<UINT> open_shadows = 0;
 
   void discard_device();
   HRESULT reset_device(ID3D11Device *device, ID3D11DeviceContext *context);
   HRESULT lock(UINT offset, UINT bytes, void **data, DWORD flags);
   HRESULT unlock();
-  HRESULT upload_open();
+  HRESULT consume(BufferRead read);
 
   ID3D11Buffer *buffer() const {
     return buffer_.Get();
@@ -67,8 +66,8 @@ public:
   }
 
 private:
-  // the draws its device made so far: an allocation is free to write until the first one after it was taken
-  const std::atomic<UINT> &draws_;
+  enum class Use { Initial, Writable, Drawn, Appended };
+  Use use_ = Use::Initial;
   ComPtr<ID3D11Buffer> buffer_;
   UINT size_;
   DWORD usage_ = 0;
@@ -76,9 +75,10 @@ private:
   struct Shadow {
     ComPtr<ID3D11DeviceContext> context;
     LockBytes bytes;
-    // the open lock's range, and whether no draw reads it (D3DLOCK_NOOVERWRITE)
+    // only managed locks limit writes to the requested range. older D3D11 versions need a CPU image.
+    std::variant<std::monostate, ComPtr<IMTLD3D11ContextExt2>, LockBytes> managed;
     UINT offset = 0, count = 0;
-    bool appends = false;
+    bool ranged() const { return managed.index() != 0; }
   };
   struct Stream {
     ComPtr<IMTLD3D11ContextExt2> context;
@@ -87,22 +87,14 @@ private:
   std::variant<Shadow, Stream> storage_;
   enum class Lock { Unlocked, Appendable, Reading, Writing };
   Lock lock_ = Lock::Unlocked;
-  // `draws_` when the current allocation was taken. a new buffer has not been given its bytes yet
-  UINT taken_at_ = draws_ - 1;
 
-  bool unread() const {
-    return taken_at_ == draws_;
-  }
-  bool shadow_open() const {
-    return lock_ == Lock::Writing && std::holds_alternative<Shadow>(storage_);
-  }
-  HRESULT upload();
+  HRESULT upload(Shadow &shadow);
 };
 
 class MTLD3D9VertexBuffer final : private Object9, public IDirect3DVertexBuffer9, public IMTLD3D9Buffer {
 public:
   MTLD3D9VertexBuffer(
-      IDirect3DDevice9 *device, const std::atomic<UINT> &draws, ComPtr<ID3D11Buffer> buffer,
+      IDirect3DDevice9 *device, ComPtr<ID3D11Buffer> buffer,
       const ComPtr<ID3D11DeviceContext> &context, UINT size, DWORD usage, D3DPOOL pool, DWORD fvf
   );
 
@@ -131,8 +123,8 @@ public:
   D3DFORMAT format() override {
     return storage_.format();
   }
-  HRESULT upload_open() override {
-    return storage_.upload_open();
+  HRESULT consume(BufferRead read) override {
+    return storage_.consume(read);
   }
 
   HRESULT STDMETHODCALLTYPE GetDevice(IDirect3DDevice9 **device) override;
@@ -171,7 +163,7 @@ private:
 class MTLD3D9IndexBuffer final : private Object9, public IDirect3DIndexBuffer9, public IMTLD3D9Buffer {
 public:
   MTLD3D9IndexBuffer(
-      IDirect3DDevice9 *device, const std::atomic<UINT> &draws, ComPtr<ID3D11Buffer> buffer,
+      IDirect3DDevice9 *device, ComPtr<ID3D11Buffer> buffer,
       const ComPtr<ID3D11DeviceContext> &context, UINT size, DWORD usage, D3DPOOL pool, D3DFORMAT format
   );
 
@@ -200,8 +192,8 @@ public:
   D3DFORMAT format() override {
     return storage_.format();
   }
-  HRESULT upload_open() override {
-    return storage_.upload_open();
+  HRESULT consume(BufferRead read) override {
+    return storage_.consume(read);
   }
 
   HRESULT STDMETHODCALLTYPE GetDevice(IDirect3DDevice9 **device) override;

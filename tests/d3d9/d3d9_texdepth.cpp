@@ -2,18 +2,12 @@
 // implicit output. A draw with that pixel shader and no vertex shader must be accepted and the depth test must see the
 // value; before the translator emitted the depth output the draw was refused with D3DERR_INVALIDCALL (Wine visual.c
 // texdepth_test, ids 6156-6270). Microsoft Learn, texdepth - ps_1_4; Wine's wined3d shader_glsl_texdepth.
-#include <windows.h>
+#include "d3d9_check.hpp"
 #include <d3d9.h>
 #include <wrl/client.h>
 #include <cstdio>
 
 using Microsoft::WRL::ComPtr;
-
-#define CHECK(x)                                                                                                       \
-  if (FAILED(x)) {                                                                                                     \
-    printf("failed: %s (line %d)\n", #x, __LINE__);                                                                    \
-    return 1;                                                                                                          \
-  }
 
 // a check inside a void lambda: a failure is recorded and the case abandoned, not returned from main
 #define REQUIRE(x)                                                                                                     \

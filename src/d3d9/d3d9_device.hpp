@@ -827,10 +827,7 @@ private:
   };
   StreamSlot streams_[kMaxStreams];
   UINT dirty_streams_ = 0;
-  // read by the buffers' locks (Buffer9Storage)
-  std::atomic<UINT> draws_ = 0;
-  HRESULT upload_open_buffers();
-  void bind_streams();
+  HRESULT bind_streams(BufferRead vertices);
   // stream zero of one draw: what vertex_ring_ was last given
   void bind_ring_vertices(UINT stride);
   void release_stream(UINT stream);
@@ -840,6 +837,12 @@ private:
   void release_indices();
   // the vertices a UP draw carries, and its indices and the triangle list a fan is expanded into
   UploadRing vertex_ring_{D3D11_BIND_VERTEX_BUFFER}, index_ring_{D3D11_BIND_INDEX_BUFFER};
+  // ProcessVertices completes its readback before returning, so every shader can reuse one pair.
+  struct VertexReadback {
+    ComPtr<ID3D11Buffer> output, staging;
+    UINT capacity = 0;
+    HRESULT reserve(ID3D11Device *device, UINT bytes);
+  } vertex_readback_;
   // SetTexture holds a private reference: the application's public count is unchanged (Wine's test_refcount)
   IDirect3DBaseTexture9 *textures_[kTotalTextureStages]{};
   IMTLD3D9Texture *texture_sources_[kTotalTextureStages]{};
