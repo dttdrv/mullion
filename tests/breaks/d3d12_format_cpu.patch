@@ -1,12 +1,14 @@
 # CPU texture writes discard the horizontal destination offset.
+diff --git a/src/d3d12/d3d12_texture.cpp b/src/d3d12/d3d12_texture.cpp
+index e0fb401..f052bbb 100644
 --- a/src/d3d12/d3d12_texture.cpp
 +++ b/src/d3d12/d3d12_texture.cpp
-@@ -419,7 +419,7 @@
-     }
- 
-     storage->current()->texture().replaceRegion(
--        {box.left, box.top, box.front}, {box.right - box.left, box.bottom - box.top, box.back - box.front}, Level,
-+        {0, box.top, box.front}, {box.right - box.left, box.bottom - box.top, box.back - box.front}, Level,
-         Slice, pSrcData, SrcRowPitch, SrcSlicePitch
-     );
+@@ -1118,7 +1118,7 @@ public:
+       return FAIL(E_INVALIDARG);
+     if (region->size.width)
+       region->storage->current()->texture().replaceRegion(
+-          region->origin, region->size, region->level, region->slice, pSrcData, SrcRowPitch,
++          {0, region->origin.y, region->origin.z}, region->size, region->level, region->slice, pSrcData, SrcRowPitch,
+           desc_.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D ? SrcSlicePitch : 0
+       );
      return S_OK;

@@ -23,7 +23,7 @@ struct InputAttribute {
   // TODO: extend patch/control point here
 };
 
-void MetallibWriter::Write(llvm::Module &module, raw_ostream &OS) {
+llvm::Error MetallibWriter::Write(llvm::Module &module, raw_ostream &OS) {
 
   SmallVector<char, 0> public_metadata;
   SmallVector<char, 0> private_metadata;
@@ -32,7 +32,10 @@ void MetallibWriter::Write(llvm::Module &module, raw_ostream &OS) {
   uint32_t fn_count = 0;
 
   // AIR as Metal reads it: LLVM 15's bitcode, with typed pointers. the functions are named by the hash taken below
-  auto bitcode = mullion::air::bitcode::WriteAIRBitcode(module);
+  auto written = mullion::air::bitcode::WriteAIRBitcode(module);
+  if (!written)
+    return written.takeError();
+  auto &bitcode = *written;
 
 #ifdef __APPLE__
   std::array<uint8_t, 32> hash;
@@ -421,6 +424,7 @@ void MetallibWriter::Write(llvm::Module &module, raw_ostream &OS) {
   OS << public_metadata;
   OS << private_metadata;
   OS << bitcode;
+  return llvm::Error::success();
 }
 
 } // namespace mullion::metallib
