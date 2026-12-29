@@ -27,6 +27,7 @@
 #include "llvm/Analysis/LoopInfo.h"
 #include "llvm/IR/Dominators.h"
 #include "llvm/IR/Constants.h"
+#include "llvm/IR/DebugInfo.h"
 #include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/IntrinsicInst.h"
@@ -1854,6 +1855,8 @@ convert_dxil(
   for (auto &G : (*module)->globals())
     if (!G.isDeclaration())
       G.setLinkage(GlobalValue::InternalLinkage);
+  // a DXIL part can keep its debug records, which AIR here has none of
+  StripDebugInfo(**module);
   for (auto &md : make_early_inc_range((*module)->named_metadata()))
     (*module)->eraseNamedMetadata(&md);
   (*module)->setDataLayout(ctx.module.getDataLayout());

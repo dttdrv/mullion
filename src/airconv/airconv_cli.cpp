@@ -401,10 +401,17 @@ int main(int argc, char **argv) {
   if (EmitLLVM) {
     M.print(Out->os(), nullptr, false);
   } else if (EmitMetallib) {
-    mullion::metallib::MetallibWriter writer;
-    writer.Write(M, Out->os());
+    if (auto err = mullion::metallib::MetallibWriter().Write(M, Out->os())) {
+      errs() << toString(std::move(err)) << '\n';
+      return 1;
+    }
   } else {
-    Out->os() << mullion::air::bitcode::WriteAIRBitcode(M);
+    auto bitcode = mullion::air::bitcode::WriteAIRBitcode(M);
+    if (!bitcode) {
+      errs() << toString(bitcode.takeError()) << '\n';
+      return 1;
+    }
+    Out->os() << *bitcode;
   }
 
   // Declare success.

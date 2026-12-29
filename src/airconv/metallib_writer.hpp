@@ -1,5 +1,6 @@
 #pragma once
 #include "llvm/IR/Module.h"
+#include "llvm/Support/Error.h"
 #include <array>
 #include <cstdint>
 
@@ -119,7 +120,8 @@ class MetallibWriter {
 
 public:
   // writes `module`, which is changed first (air_bitcode_writer.hpp)
-  void Write(llvm::Module &module, llvm::raw_ostream &OS);
+  // an error names what in the module AIR has no record for; nothing is written then
+  llvm::Error Write(llvm::Module &module, llvm::raw_ostream &OS);
 };
 
 } // namespace mullion::metallib
