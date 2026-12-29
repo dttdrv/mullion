@@ -209,7 +209,11 @@ the scene and later frames against frame zero. A stable wrong picture fails too.
 These are starting cases. For a change to how offsets and draws share a record, also exercise the last allocation
 in a block and a draw that crosses into the next block. Check the bound data and the pixels in both cases.
 An input test alone can miss this path. [`d3d11_ia_draws`](../tests/d3d11/d3d11_ia_draws.cpp) checks the
-values by stream output and disables rasterization on Direct3D 11.
+values by stream output and disables rasterization on Direct3D 11. For vertex or instance starts near
+`UINT_MAX`, run [`d3d11_primitiveid`](../tests/d3d11/d3d11_primitiveid.cpp) and `d3d12_instances` with
+`--family native-metal3 --validate`. Both check the pixels. A draw can produce the expected pixels
+and still fail Metal's range checks.
+
 Use a [failing control](#7-failing-controls-and-repeats) to show that a wrong offset is detected. Cover the
 [affected ABIs](#2-building-the-tests), [queues](#8-gpu-families) and validation runs separately. The
 `ExecuteIndirect` caveat in 6.1 applies to the Direct3D 12 cases here.
@@ -219,9 +223,17 @@ Use a [failing control](#7-failing-controls-and-repeats) to show that a wrong of
 **7.1 A control fails for the defect.** A failing control runs the same test with the same expectations on the code
 without the change, or with the repaired behaviour deliberately broken in isolation. It reaches the changed operation
 and gives the wrong result the defect causes. A crash or a timeout counts only when it is traced to that defect, and a
-build, compiler, fixture or loader failure does not count: `tests/breaks/<test>[.<n>].patch` is a maintained fault, a
-change to the source that its test must notice. `tests/faults.py` copies the source, applies one, builds it and runs the
-test, and the fault is caught when the test gives an answer it does not give without it.
+build, compiler, fixture or loader failure does not count.
+
+Each `tests/breaks/<test>[.<n>].patch` restores one defect. `tests/faults.py` compares the original and changed
+builds. It counts a new wrong result or the exact Metal diagnostic named after `# validate`. A bare `# validate`
+enables validation on both builds and still requires a new wrong result. A skip, timeout, unexpected crash or
+incomplete run gives no answer.
+
+The [ray query fault](../tests/breaks/d3d12_rayquery.9.patch) can leave every hit intact. It names the
+invalid binding Metal reports, which can repeat for each dispatch. A different diagnostic or an unrelated
+failure in the same run gives no answer. The [NV12 fault](../tests/breaks/d3d12_planar.patch) names a texture
+view assertion that stops the call before readback.
 
 **7.2 Repeat what can vary.** New tests, and tests of timing, lifetime, threading or order, run several times, in fresh
 processes and, where it applies, repeatedly within one process: `--repeat <n>` runs each test that many times, and with
@@ -264,7 +276,7 @@ Wine splits Direct3D 9 across several files. Include the entry point when select
 `--only wine-d3d9:device/test_reset` or `--only wine-d3d9:d3d9ex/test_reset`. They exercise different devices.
 
 **9.3 Coverage and fault scores are measurements, not proof.** Coverage states what was counted and what it was counted
-against. A deliberate fault is caught only when a test gives the wrong answer the fault causes. Faults that survive, do
+against. A deliberate fault needs a [failing control](#7-failing-controls-and-repeats). Faults that survive, do
 not build or give no answer are reported as such: `tests/faults.py <test or patch>` prints for each fault that it was
 caught, was not caught or does not build.
 

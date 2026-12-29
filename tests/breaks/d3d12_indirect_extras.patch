@@ -1,12 +1,14 @@
 # an indexed indirect draw's indices past its view draw nothing
 --- a/src/d3d12/d3d12_command_signature.cpp
 +++ b/src/d3d12/d3d12_command_signature.cpp
-@@ -546,7 +546,7 @@ public:
-           indices();
-           source << "}\n";
-         };
--        extra("rest", [&] { draw("extra", "rest", "command_data.zeros"); });
-+        extra("0", [&] { draw("extra", "rest", "command_data.zeros"); });
-         extra("wrapped_inside", [&] {
-           source << "if (ib32bit) {\n";
-           draw("extra", "wrapped_inside", "reinterpret_cast<device uint *>(ib)");
+@@ -549,7 +549,9 @@
+         set("vertex", VertexBufferBindCount, "contiguous ? &command_data.native : view",
+             SM50_BINDING_INDEX_INDEX_BUFFER);
+         source << "auto type = (primitive_type)command_data.primitive_type;\n"
+-                  "if (!contiguous) cmd.draw_primitives(type, 0, vertices, draw.instance_count, draw.start_instance_location);\n"
++                  "if (!contiguous) {\n"
++                  "if (start >= view->size_in_bytes) return;\n"
++                  "cmd.draw_primitives(type, 0, (view->size_in_bytes - start) / stride, draw.instance_count, draw.start_instance_location); }\n"
+                   "else {\n"
+                   "auto indices = reinterpret_cast<device char *>(view->buffer) + start;\n"
+                   "if (wide) cmd.draw_indexed_primitives(type, vertices, reinterpret_cast<device uint *>(indices), "

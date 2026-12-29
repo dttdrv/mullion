@@ -8,7 +8,8 @@
 // https://learn.microsoft.com/en-us/windows/win32/api/d3d11/ne-d3d11-d3d11_query
 // independently sampled Metal pass time bounds the enclosing query interval from below; CPU time from
 // before submission until all results are ready bounds it from above, on fast and slow GPUs alike. timestamps'
-// unspecified initial value is not compared. the profile run checks that query positions share a command buffer.
+// unspecified initial value is not compared. count the positions in each submission. the first render or
+// compute pass after a GPU wait can submit early. a fresh context must keep all three positions together.
 // "The number of nanoseconds for a point in absolute time or Mach absolute time." (Apple, MTLTimestamp).
 // https://developer.apple.com/documentation/metal/mtltimestamp
 // sample capacity is discovered through Metal; more distinct positions than that exercise rollover. exhaustion
@@ -46,7 +47,7 @@ RWBuffer<uint> result : register(u0);
         (char *(__cdecl *)(const WCHAR *))GetProcAddress(GetModuleHandleA("kernel32.dll"), "wine_get_unix_file_name");
     if (!expect(unix_name != nullptr, "Wine path conversion unavailable"))
       return verdict();
-    for (const char *mode : {"plain", "profile", "exhaust", "profile-exhaust"}) {
+    for (const char *mode : {"plain", "profile", "exhaust", "profile-exhaust", "profile-draw", "profile-dispatch"}) {
       step("seed %u mode %s", seed, mode);
       if (!expect(temporary_directory(temporary, "tsq", directory), "temporary directory unavailable"))
         return verdict();
@@ -135,13 +136,16 @@ RWBuffer<uint> result : register(u0);
     } while (hr == S_FALSE && GetTickCount64() < until);
     return hr;
   };
-  work(immediate.Get());
-  expect(read(device.Get(), immediate.Get(), output.Get()) == expected, "warmup bytes differ");
+  const UINT fresh = strstr(argv[2], "-draw") ? 7 : strstr(argv[2], "-dispatch") ? 8 : 0;
+  if (!fresh) {
+    work(immediate.Get());
+    expect(read(device.Get(), immediate.Get(), output.Get()) == expected, "warmup bytes differ");
+  }
   LARGE_INTEGER frequency;
   QueryPerformanceFrequency(&frequency);
   std::map<std::filesystem::path, std::streamoff> offsets;
   ComPtr<ID3D11Query> failed_query;
-  for (UINT variant = 0; variant < 12; variant++) {
+  for (UINT variant = fresh; variant < (fresh ? fresh + 1 : 12); variant++) {
     if (variant == 5) {
       for (auto samples : held)
         release(samples);
@@ -288,7 +292,7 @@ RWBuffer<uint> result : register(u0);
     if (profile && !exhausted) {
       UINT64 lower = 0;
       std::vector<std::pair<UINT64, UINT64>> passes;
-      bool together = false;
+      std::vector<UINT> positions;
       for (auto &entry : std::filesystem::directory_iterator(argv[3])) {
         if (entry.path().extension() != ".diag")
           continue;
@@ -299,8 +303,10 @@ RWBuffer<uint> result : register(u0);
           std::vector<std::string> fields;
           for (std::string field; std::getline(stream, field, '\t');)
             fields.push_back(field);
-          if (fields.size() == 11 && fields[0] == "cmdbuf")
-            together |= std::stoul(fields[10]) >= work_count + 1;
+          if (fields.size() == 11 && fields[0] == "cmdbuf") {
+            if (UINT sampled = std::stoul(fields[10]))
+              positions.push_back(sampled);
+          }
           if (!fields.empty() && fields[0] == "pass" &&
               ((fields.size() == 9 && fields[4] == (variant == 8 ? "Compute" : "Blit") && !target) ||
                (fields.size() == 11 && fields[4] == "Render" && target))) {
@@ -320,8 +326,11 @@ RWBuffer<uint> result : register(u0);
         }
       expect(lower > 0 && double(values.back() - values.front()) / range.Frequency >= double(lower) / std::nano::den,
              "elapsed is shorter than Metal work %llu ns", lower);
-      if (variant != 1)
-        expect(together, "query positions did not share one command buffer");
+      const std::vector<UINT> together{(work_count + 1) * (replay ? 2u : 1u)};
+      const bool early = !fresh && (variant == 7 || variant == 8) && positions == std::vector<UINT>{2, 1};
+      expect(variant == 1 ? positions == std::vector<UINT>{1, 1} : positions == together || early,
+             "query positions in %zu buffers, first %u, last %u", positions.size(),
+             positions.empty() ? 0 : positions.front(), positions.empty() ? 0 : positions.back());
     }
     expect(read(device.Get(), immediate.Get(), output.Get()) == expected, "work bytes differ");
     if (target) {

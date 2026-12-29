@@ -1,5 +1,5 @@
 # discard the query and scene pointer types when declaring the AIR intrinsics
-# validate
+# validate Invalid Metal usage: Invalid Acceleration Structure type MTLInstanceAccelerationStructure bound to shader, expected Unknown
 # family native-metal3
 --- a/src/airconv/dxil_converter.cpp
 +++ b/src/airconv/dxil_converter.cpp

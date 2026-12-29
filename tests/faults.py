@@ -3,11 +3,10 @@
 
 a fault is tests/breaks/<test>[.<n>].patch: a change to the source that the test must notice. its `# family <f>` lines
 name the families it runs as, the GPU's own when it has none; a `# validate` line runs it, faulted and not, under
-Metal's validation, for a fault that only Metal's own checks see (an access past a buffer's end gives back what was
-written there). the source is copied beside the first build, the patch
-applied, and built with that build's options; run.py then runs the test, every front end of it, on that build. a fault
-is caught when the test then gives an answer it does not give on the first build, unfaulted: an answer it had before
-is not the fault's. a test that stops early without the fault cannot tell a fault from what it stopped at.
+Metal's validation. a diagnostic after `# validate` names the exact assertion or Metal usage error to provoke.
+the source is copied beside the first build, the patch applied, and built with that build's options. run.py runs
+every front end of the test on that build. a fault is caught when the test reports a new wrong result or the
+specified diagnostic. a skip, unexpected crash or incomplete run on either build gives no answer.
 
   faults.py --build <library build> --build <tests build> --wine <wine> [--prefix <prefix>] <test or patch> ...
 """
@@ -31,10 +30,45 @@ def patches(names):
     """the faults the arguments name: a patch file as it is, a test as all of its patches"""
     found = []
     for name in names:
-        found += [Path(name)] if name.endswith(".patch") else sorted(
+        selected = [Path(name)] if name.endswith(".patch") else sorted(
             p for p in (SOURCE / "tests" / "breaks").glob(f"{name}*.patch")
             if re.fullmatch(rf"{re.escape(name)}(\.\d+)?\.patch", p.name))
-    return found or sys.exit("no such fault")
+        if not selected or not all(path.is_file() for path in selected):
+            sys.exit(f"no such fault: {name}")
+        found.extend(selected)
+    return found
+
+
+class NoAnswer(Exception):
+    pass
+
+
+def wrong_answers(build, record, options, validation=None):
+    """run.py records only a complete run. its console also lists skips and setup failures as new."""
+    if not record.exists():
+        out = subprocess.run([sys.executable, RUN, "--build", build, "--fresh", "--record", record, *options],
+                             capture_output=True, text=True)
+        if out.returncode not in (0, 1) or not record.exists():
+            record.unlink(missing_ok=True)
+            reason = out.stderr.strip() or next((line for line in out.stdout.splitlines() if " tests not run: " in line),
+                                                f"incomplete run on {build.name}")
+            if out.returncode not in (0, 1):
+                reason = f"runner exit status {out.returncode}, {reason}"
+            raise NoAnswer("did not run: " + reason)
+    answers = set()
+    for line in record.read_text().splitlines():
+        answer = line.rsplit(" -- ", 1)[0]
+        fields = re.fullmatch(r"(?:native\(.*?\)|native-metal3) \S+ (.+)", answer)
+        said = fields[1] if fields else ""
+        if validation:
+            status = 0 if validation.startswith("Invalid Metal usage: ") else 3
+            caught = said == f"exit status {status} after: Metal validation: {validation}"
+        else:
+            caught = run.wrong_result(said)
+        if not caught:
+            raise NoAnswer(f"no answer on {build.name}: {answer}")
+        answers.add(answer)
+    return answers
 
 
 def setup(library, faulted, source):
@@ -54,7 +88,10 @@ def main(argv=None):
     run.arguments(parser)
     parser.add_argument("faults", nargs="+", help="tests, whose patches all run, or patch files")
     args = parser.parse_args(argv)
-    # the runs it starts install into the copy, never into the Wine itself
+    if args.no_install:
+        parser.error("--no-install would leave the faulted libraries unused")
+    selected = patches(args.faults)
+    # --clone uses the same Wine copy for both builds
     run.cloned(args)
     library = args.build[0].resolve()
     source, faulted = library.with_name(library.name + "-fault-src"), library.with_name(library.name + "-fault")
@@ -62,16 +99,20 @@ def main(argv=None):
                 for t in json.loads(path.read_text())}
     common = [*[a for b in args.build[1:] for a in ("--build", b)], "--wine", args.wine,
               *(["--prefix", args.prefix] if args.prefix else []), *(["--validate"] if args.validate else []),
+              *(["--validate-shaders"] if args.validate_shaders else []),
               *(["--compilers", args.compilers] if args.compilers else [])]
     # what the unfaulted build answers, once per test and families in each run, as the source may have changed since
     answers = library.with_name(library.name + "-fault-answers")
     shutil.rmtree(answers, ignore_errors=True)
     answers.mkdir()
     missed = 0
-    for patch in patches(args.faults):
+    for number, patch in enumerate(selected):
         test = re.sub(r"(\.\d+)?\.patch$", "", patch.name)
-        families = ",".join(re.findall(r"^# family (\S+)", patch.read_text(), re.M) or ["native"])
-        validate = ["--validate"] if re.search(r"^# validate$", patch.read_text(), re.M) and not args.validate else []
+        body = patch.read_text()
+        families = ",".join(re.findall(r"^# family (\S+)", body, re.M) or ["native"])
+        check = re.search(r"^# validate(?: (.+))?$", body, re.M)
+        validate = ["--validate"] if check and not args.validate else []
+        expected = check[1] if check else None
         names = sorted(declared & {test, test + "_dxil", test + "_dxbc"})
         before = answers / f"{test}-{families}{'-validated' if validate else ''}.txt"
         # by content, not times: a file the last fault changed comes back newer than its objects, so it is rebuilt
@@ -86,17 +127,16 @@ def main(argv=None):
         elif not names:
             said = f"no test {test}"
         else:
-            if not before.exists():
-                out = subprocess.run([sys.executable, RUN, "--build", library, *common, *validate, "--family", families,
-                                      "--record", before, "--exact", *names], capture_output=True, text=True)
-            if before.exists():
-                out = subprocess.run([sys.executable, RUN, "--build", faulted, *common, *validate, "--family", families,
-                                      "--known", before, "--fresh", "--exact", *names], capture_output=True, text=True)
-            new = [line[5:] for line in out.stdout.splitlines() if line.startswith("new: ")]
-            if new:
-                print(f"{patch.name}: caught, {new[0]}", flush=True)
-                continue
-            said = "NOT CAUGHT" if " known, each with its cause" in out.stdout else "did not run: " + out.stderr.strip()
+            options = [*common, *validate, "--family", families, "--exact", *names]
+            try:
+                clean = wrong_answers(library, before, options)
+                changed = wrong_answers(faulted, answers / f"{number}.txt", options, expected) - clean
+                if changed:
+                    print(f"{patch.name}: caught, {min(changed)}", flush=True)
+                    continue
+                said = "NOT CAUGHT"
+            except NoAnswer as error:
+                said = str(error)
         missed += 1
         print(f"{patch.name}: {said}", flush=True)
     return missed

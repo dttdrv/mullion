@@ -702,8 +702,8 @@ public:
   
   AllocatedTempBufferSlice allocateTempBuffer1(size_t size, size_t alignment);
 
-  template <bool Profile = false>
-  QueryReadbacks flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId, uint64_t event_seq_id);
+  template <bool Profile, typename CommandBuffer>
+  QueryReadbacks flushCommands(CommandBuffer cmdbuf, uint64_t seqId);
 
   uint64_t currentSeqId() {return seq_id_;}
 
@@ -731,6 +731,11 @@ public:
   Rc<TimestampQuery> *deferred_timestamp_queries = nullptr;
   void sampleTimestamp(Rc<TimestampQuery> &&query);
 
+  void barrierOnQueue(WMT::Metal4CommandBuffer cmdbuf) {
+    cmdbuf.orderAliases();
+    // no encoder may follow it in this command buffer
+    barrier_carried_ = true;
+  }
   void barrierOnQueue(WMT::CommandBuffer cmdbuf) {
     barrier_index_++;
     cmdbuf.encodeSignalEvent(barrier_event_, barrier_index_);
@@ -822,6 +827,11 @@ private:
   
   uint64_t encoder_id_ = kParityLane; // actually important to not start from 0
   std::array<WMT::Reference<WMT::Fence>, kParityLane> fence_pool_;
+  union {
+    std::array<wmtcmd_render_fence_op, 2 * kParityLane> render_fences_;
+    std::array<wmtcmd_compute_fence_op, 2 * kParityLane> compute_fences_;
+    std::array<wmtcmd_blit_fence_op, 2 * kParityLane> blit_fences_;
+  };
   FenceLocalityCheck fence_locality_;
 
   uint64_t seq_id_;
@@ -842,6 +852,7 @@ private:
   std::vector<Rc<VisibilityResultQuery>> pipeline_queries_;
   Rc<Buffer> statistics_page_;
   uint32_t statistics_offset_ = 0;
+  WMT::ComputePipelineState statisticsDispatchPipeline();
   WMT::Reference<WMT::ComputePipelineState> dispatch_statistics_pso_;
   uint64_t visibility_result_size_;
   std::vector<uint64_t> visibility_result_offsets_;
@@ -850,6 +861,7 @@ private:
 
   WMT::Reference<WMT::Event> barrier_event_;
   uint64_t barrier_index_ = 0;
+  bool barrier_carried_ = false;
 
   uint64_t intrapass_barrier_control_bits_ = 0;
 };

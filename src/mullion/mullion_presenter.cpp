@@ -194,6 +194,12 @@ Presenter::encodeCommands(
   if (drawable)
     countPresent(drawable, state.present_id);
   if (!drawable && (!window_target_ || window_target_.width() != width || window_target_.height() != height)) {
+    if constexpr (std::is_same_v<CommandBuffer, WMT::Metal4CommandBuffer>) {
+      if (!window_fence_ && !(window_fence_ = device_.newFence())) {
+        Logger::err("out of memory for window readback fence");
+        return {};
+      }
+    }
     WMTTextureInfo texture_info{};
     texture_info.type = WMTTextureType2D;
     texture_info.pixel_format = state.layer_props.pixel_format;
@@ -234,7 +240,11 @@ Presenter::encodeCommands(
       auto blit = cmdbuf.blitCommandEncoder();
       if (encoder_count)
         (*encoder_count)++;
+      if constexpr (std::is_same_v<CommandBuffer, WMT::Metal4CommandBuffer>)
+        blit.waitForFence(window_fence_);
       blit.encodeCommands((const wmtcmd_blit_nop *)&copy);
+      if constexpr (std::is_same_v<CommandBuffer, WMT::Metal4CommandBuffer>)
+        blit.updateFence(window_fence_);
       blit.endEncoding();
     }
     std::lock_guard lock(window_mutex_);
@@ -284,20 +294,18 @@ Presenter::encodeCommandsToTarget(
     }
   }
   wait_fences(encoder);
-  encoder.setFragmentTexture(backbuffer, 0);
-  encoder.setFragmentTexture(state.gamma_lut, 1);
-
-  encoder.setFragmentBytes(&metadata, sizeof(metadata), 0);
-  // a back buffer as large as the target is read texel for texel, when all of it is presented as it is
-  if (backbuffer.width() == (uint64_t)width && backbuffer.height() == (uint64_t)height &&
-      metadata.presentation.plain()) {
-    encoder.setRenderPipelineState(state.blit);
-  } else {
-    encoder.setRenderPipelineState(state.scale);
-  }
-  encoder.setViewport({0, 0, width, height, 0, 1});
-  encoder.drawPrimitives(WMTPrimitiveTypeTriangle, 0, 3);
+  // Metal 4 can overlap one frame's window readback with either render to the same target.
+  if constexpr (std::is_same_v<CommandBuffer, WMT::Metal4CommandBuffer>)
+    if (window_fence_)
+      encoder.waitForFence(window_fence_, WMTRenderStageFragment);
+  // a complete, untransformed image the size of the target can be read texel for texel.
+  const bool blit = backbuffer.width() == uint64_t(width) && backbuffer.height() == uint64_t(height) &&
+                    metadata.presentation.plain();
+  EncodePresentDraw(encoder, backbuffer, &state.gamma_lut, metadata, blit ? state.blit : state.scale, state.layer_props);
   update_fences(encoder);
+  if constexpr (std::is_same_v<CommandBuffer, WMT::Metal4CommandBuffer>)
+    if (window_fence_)
+      encoder.updateFence(window_fence_, WMTRenderStageFragment);
   encoder.endEncoding();
 }
 

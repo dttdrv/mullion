@@ -415,7 +415,7 @@ MTLD3D12CommandAllocatorImpl::MTLD3D12CommandAllocatorImpl(MTLD3D12Device *pDevi
     MTLD3D12Pageable<MTLD3D12CommandAllocator>(pDevice),
     type_(Type),
     records_(diag::errors ? new GPURecording : nullptr),
-    clear_uav_(device_->GetMTLDevice(), *this),
+    clear_uav_(*this),
     transcode_feedback_(*this),
     clear_rtv_(device_->GetLib(), *this) {}
 
@@ -666,96 +666,55 @@ MTLD3D12CommandAllocatorImpl::EncodeIndirectComputeCommand(IndirectDispatch &dis
 
 IndirectRenderCommandData *
 MTLD3D12CommandAllocatorImpl::EncodeIndirectRenderCommand(
-    MTLD3D12CommandSignature *pCmdSig, MTLD3D12GraphicsPipelineState *pPSO, size_t MaxCount, bool tessellation,
-    bool statistics_cuts, bool runs_max_count, FragmentBindings fragment
+    MTLD3D12CommandSignature *pCmdSig, MTLD3D12GraphicsPipelineState *pPSO, size_t MaxCount, bool mesh_draws,
+    bool statistics_cuts, FragmentBindings fragment
 ) {
-  // for a tessellated, geometry or mesh command (`tessellation`) the resolver leaves an IndirectMeshDraw, and the
-  // caller draws each: mesh commands in indirect command buffers come only with Apple9 GPUs, and one way serves all
-  bool draws = tessellation;
-  WMTIndirectCommandBufferInfo info;
-  info.inherit_buffers = !pCmdSig->BindsBuffers() && !pPSO->bind_vertex_base;
-  info.inherit_pso = 1;
-  info.inherit_cull_mode = 1;
-  info.inherit_fill_mode = 1;
-  info.inherit_front_facing = 1;
-  info.inherit_depth_bias = 1;
-  info.inherit_depth_clip_mode = 1;
-  info.inherit_depth_stencil_state = 1;
-  info.support_color_attachment_mapping = 0;
-  info.support_dynamic_attribute_stride = 0;
-  info.support_ray_tracing = 0;
-  info.type = pCmdSig->CommandType == D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED ? WMTIndirectCommandTypeDrawIndexed
-                                                                                 : WMTIndirectCommandTypeDraw;
-  // a command that binds its own buffers binds a view instanced pipeline's view too: Metal keeps room in every command
-  // for each binding up to the last
-  uint32_t views = pPSO->view_count ? SM50_BINDING_INDEX_VIEW_INSTANCE + 1 : 0;
-  info.max_vertex_buffer_binding = info.inherit_buffers ? 0 : std::max(pCmdSig->VertexBufferBindCount, views);
-  info.max_fragment_buffer_binding =
-      info.inherit_buffers ? 0 : std::max({pCmdSig->FragmentBufferBindCount, views, fragment.count});
-  info.max_object_buffer_binding = 0;
-  info.max_mesh_buffer_binding = 0;
-  info.max_kernel_buffer_binding = 0;
-  info.max_kernel_threadgroup_memory_binding = 0;
-  info.max_object_threadgroup_memory_binding = 0;
-  info.gpu_resource_id = 0;
-
-  // room for kIndexedCommands commands per indexed command of an ordinary pipeline: its draw, and past all the draws,
-  // its extra commands, should it have any (IndirectRenderCommandData::zeros, extras_claimed)
-  const uint64_t each = !tessellation && pCmdSig->CommandType == D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED
-                            ? kIndexedCommands
-                            : 1;
+  // tessellation, geometry and mesh pipelines consume an IndirectMeshDraw per command.
+  // mesh commands in an ICB need Apple9, while this path works across families.
   WMT::IndirectCommandBuffer icb;
-  if (!draws && !(icb = AcquireICB(info, MaxCount * each, WMTResourceStorageModePrivate)))
-    return nullptr;
+  WMTIndirectCommandBufferInfo info{};
+  if (!mesh_draws) {
+    info.inherit_buffers = !pCmdSig->BindsBuffers() && !pPSO->bind_vertex_base;
+    info.inherit_pso = 1;
+    info.inherit_cull_mode = 1;
+    info.inherit_fill_mode = 1;
+    info.inherit_front_facing = 1;
+    info.inherit_depth_bias = 1;
+    info.inherit_depth_clip_mode = 1;
+    info.inherit_depth_stencil_state = 1;
+    info.type = WMTIndirectCommandTypeDraw;
+    if (pCmdSig->CommandType == D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED)
+      info.type = WMTIndirectCommandType(WMTIndirectCommandTypeDrawIndexed | WMTIndirectCommandTypeDraw);
+    if (!info.inherit_buffers) {
+      // Metal reserves room in every command for each binding up to the last.
+      uint32_t views = pPSO->view_count ? SM50_BINDING_INDEX_VIEW_INSTANCE + 1 : 0;
+      info.max_vertex_buffer_binding = std::max(pCmdSig->VertexBufferBindCount, views);
+      info.max_fragment_buffer_binding = std::max({pCmdSig->FragmentBufferBindCount, views, fragment.count});
+    }
+    icb = AcquireICB(info, MaxCount, WMTResourceStorageModePrivate);
+    if (!icb)
+      return nullptr;
+  }
 
   auto [Ptr, Offset] = AllocateGPUHeap(sizeof(IndirectRenderCommandData), 16);
   if (records_)
-    RecordGPUHeap(Ptr, offsetof(IndirectRenderCommandData, execution_range), "indirect draw");
+    RecordGPUHeap(Ptr, sizeof(IndirectRenderCommandData), "indirect draw");
 
-  auto data = reinterpret_cast<IndirectRenderCommandData *>(Ptr);
-
-  data->cmd_buf = draws ? 0 : info.gpu_resource_id;
+  auto data = new (Ptr) IndirectRenderCommandData{};
+  data->cmd_buf = info.gpu_resource_id;
   data->fragment_inputs = fragment.inputs;
   data->max_count = MaxCount;
-
-  {
-    // populated outside
-    data->max_count_buffer = 0;
-    data->argument_buffer = 0;
-    data->rootsig_qwords = 0;
-    data->rootsig_qwords_stride = 0;
-    data->static_samplers = 0;
-    data->vertex_buffer = 0;
-    data->vertex_argbuf_stride = 0;
-    data->primitive_type = 0;
-    data->index_buffer = 0;
-    data->index_buffer_format = {};
-    data->index_buffer_view = 0;
-    data->control_points = 0;
-    data->threads_per_patch = pPSO->threads_per_patch;
-    data->tessellation_parts = pPSO->tessellation_parts;
-    data->vertex_slots = pPSO->slot_mask;
-    data->bind_vertex_base = pPSO->bind_vertex_base;
-    data->geometry_threads = 0;
-    data->geometry_increment = 0;
-    data->geometry_max_warps = 0;
-    data->pixel_statistics = data->statistics = 0;
-    data->statistics_first = data->statistics_step = data->statistics_cut = data->statistics_cuts = 0;
+  data->threads_per_patch = pPSO->threads_per_patch;
+  data->tessellation_parts = pPSO->tessellation_parts;
+  data->vertex_slots = pPSO->slot_mask;
+  data->bind_vertex_base = pPSO->bind_vertex_base;
+  if (pPSO->mesh_shader)
     for (unsigned i = 0; i < 3; i++) {
-      data->object_threads[i] = pPSO->mesh_shader ? pPSO->object_threads[i] : 0;
-      data->mesh_threads[i] = pPSO->mesh_shader ? pPSO->mesh_threads[i] : 0;
+      data->object_threads[i] = pPSO->object_threads[i];
+      data->mesh_threads[i] = pPSO->mesh_threads[i];
     }
-  }
 
-  auto &zeros = *device_->recording.zeros;
-  data->zeros = each > 1 ? gpu_heap_buffer_address_ + zeros.offset : 0;
-  data->zero_count = zeros.length / sizeof(uint16_t);
-  // the resolver's last thread runs the extras an execution claims, and leaves the counts at zero for the next
-  data->extras_claimed = data->extras_done = 0;
-  data->draws = 0;
-  data->rootsig_base = data->vertex_base = 0;
-  data->so_targets = data->so_scratch_size = data->so_invocations = data->so_workloads = data->so_lacked = 0;
-  if (draws) {
+  if (mesh_draws) {
     auto [records, at] = AllocateGPUHeap(MaxCount * sizeof(IndirectMeshDraw), alignof(IndirectMeshDraw));
     memset(records, 0, MaxCount * sizeof(IndirectMeshDraw));
     data->draws = gpu_heap_buffer_address_ + at;
@@ -771,12 +730,10 @@ MTLD3D12CommandAllocatorImpl::EncodeIndirectRenderCommand(
         RenderEncoderData::Omitted{gpu_heap_buffer_, offset, words, render->omitted, scratch};
     return gpu_heap_buffer_address_ + offset;
   };
-  data->omitted = 0;
-  if (draws && !pPSO->threads_per_patch && !pPSO->mesh_shader)
+  if (mesh_draws && !pPSO->threads_per_patch && !pPSO->mesh_shader)
     data->omitted = omitted(false);
-  if (draws && pPSO->stream_output)
+  if (mesh_draws && pPSO->stream_output)
     data->so_lacked = omitted(true);
-  data->most = 0;
   if (diag::errors) {
     auto [words, offset] = AllocateGPUHeap(kMostWords * sizeof(uint32_t), sizeof(uint32_t));
     memset(words, 0, kMostWords * sizeof(uint32_t));
@@ -796,7 +753,7 @@ MTLD3D12CommandAllocatorImpl::EncodeIndirectRenderCommand(
   cmd_argbuf_res.offset = Offset;
   cmd_argbuf_res.index = 30;
 
-  if (!draws) {
+  if (!mesh_draws) {
     auto &cmd_write_icb = EncodeBeforeRender<wmtcmd_compute_useresource>();
     cmd_write_icb.type = WMTComputeCommandUseResource;
     cmd_write_icb.usage = WMTResourceUsageWrite;
@@ -819,7 +776,7 @@ MTLD3D12CommandAllocatorImpl::EncodeIndirectRenderCommand(
   cmd_dispatch_res.type = WMTComputeCommandDispatchThreads;
   cmd_dispatch_res.size = {std::max<size_t>(MaxCount, 1), 1, 1};
 
-  if (draws)
+  if (mesh_draws)
     return data;
 
   auto &cmd_use_icb = RecordCommand<wmtcmd_render_useresource>(*this, WMTRenderCommandUseResource);
@@ -827,23 +784,11 @@ MTLD3D12CommandAllocatorImpl::EncodeIndirectRenderCommand(
   cmd_use_icb.usage = WMTResourceUsageRead;
   cmd_use_icb.resource = icb;
 
-  // Metal 4's shader validation zeroes the loads of a render pass's commands run with a range the GPU reads (#165): a
-  // range known now needs none
-  if (runs_max_count) {
-    auto &cmd = RecordCommand<wmtcmd_render_executecommands>(*this, WMTRenderCommandExecuteCommandsInBuffer);
-    cmd.indirect_command_buffer = icb;
-    cmd.location = 0;
-    cmd.length = MaxCount;
-    return data;
-  }
-
-  auto &cmd =
-      RecordCommand<wmtcmd_render_executecommands_indirect>(*this, WMTRenderCommandExecuteCommandsInBufferIndirect);
+  // inactive slots are empty. a GPU-written range loses inherited bindings under Metal 4 validation (#165).
+  auto &cmd = RecordCommand<wmtcmd_render_executecommands>(*this, WMTRenderCommandExecuteCommandsInBuffer);
   cmd.indirect_command_buffer = icb;
-  cmd.indirect_buffer = gpu_heap_buffer_;
-  cmd.indirect_buffer_offset = Offset + offsetof(IndirectRenderCommandData, execution_range);
-
-
+  cmd.location = 0;
+  cmd.length = MaxCount;
   return data;
 }
 

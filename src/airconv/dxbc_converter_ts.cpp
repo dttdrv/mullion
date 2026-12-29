@@ -417,36 +417,12 @@ convert_dxbc_vertex_hull_shader(
   // (batched_patch_id_start, instance_id, 0)
   uint32_t tg_id_idx = func_signature.DefineInput(air::InputThreadgroupPositionInGrid{});
   func_signature.DefineInput(air::InputMeshGridProperties{});
-  uint32_t draw_argument_idx = func_signature.DefineInput(air::ArgumentBindingBuffer{
-      .buffer_size = {},
-      .location_index = SM50_BINDING_INDEX_DRAW_ARGUMENTS,
-      .array_size = 0,
-      .memory_access = air::MemoryAccess::read,
-      .address_space = air::AddressSpace::constant,
-      .type = is_indexed_draw //
-                  ? air::MSLWhateverStruct{"draw_indexed_arguments", types._mullion_draw_indexed_arguments}
-                  : air::MSLWhateverStruct{"draw_arguments", types._mullion_draw_arguments},
-      .arg_name = "draw_arguments",
-      .raster_order_group = {}
-  });
+  uint32_t draw_argument_idx = DefineDrawArguments(func_signature, types, is_indexed_draw);
 
   auto index_view_type = llvm::StructType::get(context, {types._long, types._int, types._int});
-  uint32_t index_buffer_idx = ~0u;
-  if (is_indexed_draw) {
-    index_buffer_idx = func_signature.DefineInput(air::ArgumentBindingBuffer{
-        .buffer_size = {},
-        .location_index = SM50_BINDING_INDEX_INDEX_BUFFER,
-        .array_size = 0,
-        .memory_access = air::MemoryAccess::read,
-        .address_space = air::AddressSpace::device,
-        .type = index_view ? air::MSLRepresentableType(air::MSLWhateverStruct{
-                                 "index_buffer_view", index_view_type
-                             })
-                : ia_layout->index_buffer_format == 1 ? air::MSLRepresentableType(air::MSLUshort{})
-                                                      : air::MSLRepresentableType(air::MSLUint{}),
-        .raster_order_group = {}
-    });
-  }
+  uint32_t index_buffer_idx = DefineIndexBuffer(
+      func_signature, ia_layout ? ia_layout->index_buffer_format : SM50_INDEX_BUFFER_FORMAT_NONE, index_view_type
+  );
 
   uint32_t templates_idx = ~0u;
   if (parts)
@@ -647,7 +623,7 @@ convert_dxbc_vertex_hull_shader(
     } else if (index_buffer_idx != ~0u) {
       auto start_index = builder.CreateLoad(types._int, argument(2));
       auto index_buffer = function->getArg(index_buffer_idx);
-      auto index_buffer_element_type = ia_layout->index_buffer_format == 1 ? builder.getInt16Ty() : types._int;
+      auto index_buffer_element_type = ia_layout->index_buffer_format == SM50_INDEX_BUFFER_FORMAT_UINT16 ? builder.getInt16Ty() : types._int;
       auto vertex_id = builder.CreateLoad(
           index_buffer_element_type,
           builder.CreateGEP(

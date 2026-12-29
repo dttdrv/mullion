@@ -1538,7 +1538,7 @@ WMTPresentStatistics_get(obj_handle_t statistics, struct WMTPresentStatistics *o
 WINEMETAL_API obj_handle_t
 MTL4CommandBuffer_new(
     obj_handle_t queue, obj_handle_t fence, obj_handle_t event, uint64_t value,
-    struct WMTMetal4BindingCounts bindings
+    struct WMTMetal4BindingLayout bindings
 ) {
   struct unixcall_metal4_new p = {
       .queue = queue, .fence = fence, .event = event, .value = value, .bindings = bindings
@@ -1623,8 +1623,13 @@ MTL4CommandBuffer_orderAliases(obj_handle_t buffer, bool inside) {
 }
 
 WINEMETAL_API void
+MTLCommandBuffer_encodeComputePass(struct WMTComputePassInfo *pass) {
+  UNIX_CALL(WMTUnix_MTLCommandBuffer_encodeComputePass, pass);
+}
+
+WINEMETAL_API void
 MTL4CommandBuffer_encodeComputePass(
-    obj_handle_t buffer, struct WMTSampleBufferAttachmentInfo *samples, const struct wmtcmd_base *const *heads,
+    obj_handle_t buffer, struct WMTSampleBufferAttachmentInfo *samples, const struct WMTConstMemoryPointer *heads,
     const uint32_t *kinds, uint32_t count, bool segment
 ) {
   struct unixcall_metal4_compute_pass p = {.buffer = buffer, .count = count, .segment = segment};

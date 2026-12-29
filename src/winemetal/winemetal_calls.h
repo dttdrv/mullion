@@ -324,7 +324,20 @@
   G(WMTDiagNow, uint64_t, uint64_ret, (void), (), clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW))                          \
   X(CacheWriter_finish)                                                                                                \
   D(MTLCommandBuffer_useResidencySet, obj_obj_noret, (obj_handle_t cmdbuf, obj_handle_t set), (cmdbuf, set),           \
-      [(id<MTLCommandBuffer>)params->handle useResidencySet:(id<MTLResidencySet>)params->arg])
+      [(id<MTLCommandBuffer>)params->handle useResidencySet:(id<MTLResidencySet>)params->arg])                        \
+  D(MTLCommandQueue_removeResidencySet, obj_obj_noret, (obj_handle_t queue, obj_handle_t set), (queue, set),           \
+      [(id<MTLCommandQueue>)params->handle removeResidencySet:(id<MTLResidencySet>)params->arg])                       \
+  D(MTLCommandBuffer_commitAndSignal, obj_obj_uint64_noret,                                                            \
+      (obj_handle_t cmdbuf, obj_handle_t event, uint64_t value), (cmdbuf, event, value), {                             \
+        id<MTLCommandBuffer> commands = (id<MTLCommandBuffer>)params->handle;                                          \
+        [commands encodeSignalEvent:(id<MTLSharedEvent>)params->arg0 value:params->arg1];                              \
+        [commands commit];                                                                                             \
+      })                                                                                                               \
+  D(MTL4CommandBuffer_commitAndSignal, obj_noret, (obj_handle_t buffer), (buffer),                                     \
+      metal4_commit_and_signal(params->handle))                                                                        \
+  G(MTL4CommandBuffer_commitSegment, struct WMTMetal4Segment, obj_segment_ret, (obj_handle_t buffer), (buffer),       \
+      metal4_commit_segment(params->handle))                                                                           \
+  X(MTLCommandBuffer_encodeComputePass)
 
 #define WMT_UNPAREN(...) __VA_ARGS__
 #define WMT_UNIX_CALL_CODE(name, ...) WMTUnix_##name,

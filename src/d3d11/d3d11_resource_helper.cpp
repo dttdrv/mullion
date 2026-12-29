@@ -269,7 +269,7 @@ CreateMTLTextureDescriptorInternal(
     // texture shaders write: only a texture that needs a view in another layout gets it. An R32 view of a 32-bit
     // typeless texture is one (CastsToR32UnorderedAccess), and so is a uint clear's integer view, but for a format
     // whose values hold all its bit patterns, which ClearUnorderedAccessViewUint writes as those values instead
-    // (GetUIntClearWrite's Unorm and Float, as ClearUAV::begin does for Direct3D 12)
+    // (GetUIntClearWrite's Unorm and Float in ClearUAV::texture)
     auto pixel = pDescOut->pixel_format;
     auto write = GetUIntClearWrite(pixel);
     if (CastsToR32UnorderedAccess(Format) ||

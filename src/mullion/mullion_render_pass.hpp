@@ -1,8 +1,134 @@
 #pragma once
 
 #include "mullion_pass.hpp"
+#include <span>
 
 namespace mullion {
+
+// the lists of waits and initial buffer bindings belong to this execution, including on simultaneous replays.
+template <CommandModel Model> class RenderPassCommands {
+  wmtcmd_render_nop head_{WMTRenderCommandNop};
+  WMTMemoryPointer *tail_ = &head_.next;
+  std::span<wmtcmd_render_fence_op> fences_;
+  std::span<wmtcmd_render_setbuffer> bindings_;
+
+  template <typename T>
+  void
+  Append(std::span<T> &slots, T op) {
+    auto &next = slots.front();
+    slots = slots.subspan(1);
+    next = op;
+    tail_->set(&next);
+    tail_ = &next.next;
+  }
+
+public:
+  RenderPassCommands(std::span<wmtcmd_render_fence_op> fences, std::span<wmtcmd_render_setbuffer> bindings) :
+      fences_(fences), bindings_(bindings) {}
+  RenderPassCommands(const RenderPassCommands &) = delete;
+
+  void
+  Wait(WMT::Fence fence, WMTRenderStages stage) {
+    Append(fences_, {WMTRenderCommandWaitForFence, {}, {}, fence.handle, stage});
+  }
+
+  void
+  Bind(WMTRenderCommandType type, WMT::Buffer buffer, uint8_t index) {
+    Append(bindings_, {.type = type, .buffer = buffer, .index = index});
+  }
+
+  const wmtcmd_render_nop *
+  Before(wmtcmd_render_nop *draws) {
+    tail_->set(draws);
+    return &head_;
+  }
+
+  // only the implicit context owns the tail of a single-use pass.
+  void
+  Finish(RenderEncoderData &pass, const auto &pool) requires(Model == CommandModel::Implicit) {
+    tail_ = &pass.cmd_tail->next;
+    assert(!tail_->get());
+    auto update = [&](auto id, WMTRenderStages stage) {
+      Append(fences_, {WMTRenderCommandUpdateFence, {}, {}, pool[id].handle, stage});
+    };
+    pass.fence_update_vertex.forEach(
+        pass.fence_update, [&](auto id) { update(id, WMTRenderStageFragment); },
+        [&](auto id) { update(id, WMTRenderStagePreRaster); }
+    );
+  }
+};
+
+// Metal 4 blits wait and signal across all compute encoder stages.
+template <typename Buffer, typename Pass>
+using ComputeFenceOp = std::conditional_t<
+    std::is_same_v<Buffer, WMT::CommandBuffer> && std::is_same_v<Pass, BlitEncoderData>, wmtcmd_blit_fence_op,
+    wmtcmd_compute_fence_op>;
+
+template <CommandModel Model, typename Buffer, typename Pass, size_t N>
+inline void
+EncodeComputePass(
+    Buffer buffer, WMTSampleBufferAttachmentInfo &sample, Pass &pass, std::span<wmtcmd_compute_setbuffer> bindings,
+    std::array<ComputeFenceOp<Buffer, Pass>, N> &ops, auto waits, auto updates,
+    WMT::String label = {}, bool concurrent = true
+) {
+  constexpr bool copy = std::is_same_v<Pass, BlitEncoderData>;
+  constexpr bool metal4 = std::is_same_v<Buffer, WMT::Metal4CommandBuffer>;
+  static_assert(copy || std::is_same_v<Pass, ComputeEncoderData>);
+  // a label, waits, bindings, the recorded body and signals
+  WMTConstMemoryPointer heads[5];
+  uint32_t kinds[std::size(heads)], count = 0;
+  auto add = [&](const void *head, WMTMetal4Stream kind = WMTMetal4Compute) {
+    heads[count].set(head);
+    if constexpr (metal4)
+      kinds[count] = kind;
+    ++count;
+  };
+  wmtcmd_compute_setlabel name;
+  if constexpr (!copy) {
+    if (label) {
+      name = {.type = WMTComputeCommandSetLabel, .label = label};
+      add(&name);
+    }
+  }
+  unsigned used = 0;
+  auto fences = [&](auto each, auto type) {
+    auto first = used;
+    each([&](WMT::Fence fence) {
+      assert(used < N);
+      auto &op = ops[used];
+      op = {.type = type, .fence = fence.handle};
+      if (used > first)
+        ops[used - 1].next.set(&op);
+      ++used;
+    });
+    if (used != first)
+      add(&ops[first]);
+  };
+  if constexpr (copy && !metal4)
+    fences(waits, WMTBlitCommandWaitForFence);
+  else
+    fences(waits, WMTComputeCommandWaitForFence);
+  if (!bindings.empty())
+    add(bindings.data());
+  add(&pass.cmd_head, copy ? WMTMetal4Blit : WMTMetal4Compute);
+  auto body = count;
+  if constexpr (copy && !metal4)
+    fences(updates, WMTBlitCommandUpdateFence);
+  else
+    fences(updates, WMTComputeCommandUpdateFence);
+
+  auto samples = sample.sample_buffer ? &sample : nullptr;
+  if constexpr (metal4) {
+    bool segment = Model == CommandModel::Explicit && count == body;
+    MTL4CommandBuffer_encodeComputePass(buffer, samples, heads, kinds, count, segment);
+  } else {
+    WMTComputePassInfo info{
+        .buffer = buffer, .samples = {.ptr = samples}, .heads = {.ptr = heads},
+        .type = copy ? WMTBlitPass : concurrent ? WMTConcurrentCompute : WMTSerialCompute, .count = count
+    };
+    MTLCommandBuffer_encodeComputePass(&info);
+  }
+}
 
 inline WMTRenderPassInfo
 BuildRenderPassInfo(const RenderEncoderData &pass) {

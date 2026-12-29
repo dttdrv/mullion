@@ -107,6 +107,7 @@ Put [`mullion.conf`](https://github.com/dttdrv/mullion/blob/main/mullion.conf) i
 |---|---|---|
 | Collect logs | `MULLION_LOG_PATH=<folder>` | Write one log per DLL. Use an existing Windows path. |
 | Trace GPU work | `MULLION_TRACE_GPU=1` | Enable [GPU tracing](docs/tracing.md). |
+| Try the [experimental queue](docs/ARCHITECTURE.md#metal-3-and-metal-4) for Direct3D 9, 10 and 11 | `MULLION_D3D11_METAL4=1` | Request Metal 4 on supported systems. Leave it unset to use Metal 3. |
 | Compare Direct3D 12 queues | `MULLION_D3D12_METAL4=0` | Use Metal 3 on a machine that would otherwise use Metal 4. |
 | Present asynchronously | `MULLION_ASYNC_PRESENT=1` | With VSync off, show the newest completed frame from a separate queue. This can add latency when the GPU limits frame rate. |
 | Let a game choose another renderer | `MULLION_ROUTER_D3D9=0` | Refuse Direct3D 9 device creation. |

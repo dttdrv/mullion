@@ -6,11 +6,12 @@
 // finished with all the preceding workload." (D3D11.3 functional specification, 20.4.3).
 // vertex and index counts include instances: "same set repeated for each Instance" (D3D11.3 8.4 and 8.6).
 // a triangle covers the target, each shader writes its chosen value, and dispatches write that value into a buffer.
-// the profile's common records are D3D12's; cmdbuf adds submission time and counts of passes, presents and timestamps.
+// cmdbuf carries the submission and its counts. a queue event on Metal 4 can commit earlier segments.
 // "Check this value after the waitUntilCompleted() method returns" (Apple, MTLCommandBuffer.gpuStartTime).
 // event-only chunks have no GPU encoder; their clocks may be zero, but every chunk with GPU work must be timed.
 #include "d3d11_test.hpp"
 #include "../../src/winemetal/winemetal.h"
+#include <d3d11_4.h>
 #include <algorithm>
 #include <array>
 #include <charconv>
@@ -218,6 +219,10 @@ static int child(const char *directory, ComPtr<ID3DBlob> vs_code, const ComPtr<I
     context->Unmap(staging.Get(), 0);
     const float red[4] = {1, 0, 0, 1};
     context->ClearRenderTargetView(ms_view.Get(), red);
+    ComPtr<ID3D11Query> signal;
+    D3D11_QUERY_DESC query_desc{D3D11_QUERY_EVENT, 0};
+    CHECK(device->CreateQuery(&query_desc, &signal));
+    context->End(signal.Get());
     context->ResolveSubresource(resolved.Get(), 0, multisampled.Get(), 0, DXGI_FORMAT_R8G8B8A8_UNORM);
     context->CopyResource(color_staging.Get(), resolved.Get());
     CHECK(context->Map(color_staging.Get(), 0, D3D11_MAP_READ, 0, &cleared));
@@ -228,6 +233,9 @@ static int child(const char *directory, ComPtr<ID3DBlob> vs_code, const ComPtr<I
                "resolve missed pixel %u/%u", x, y);
       }
     context->Unmap(color_staging.Get(), 0);
+    BOOL done = FALSE;
+    auto ready = context->GetData(signal.Get(), &done, sizeof(done), D3D11_ASYNC_GETDATA_DONOTFLUSH);
+    expect(ready == S_OK && done, "earlier clear still pending after readback, hr %#lx", ready);
     CHECK(chain->Present(0, DXGI_PRESENT_TEST));
     CHECK(chain->Present(0, 0));
     context->CopyResource(staging.Get(), targets[0].Get());
@@ -248,6 +256,75 @@ static int child(const char *directory, ComPtr<ID3DBlob> vs_code, const ComPtr<I
   context->Unmap(staging.Get(), 0);
   context->ClearState();
   deferred->ClearState();
+  // taking the bridge totals consumes them. use the child with profiling off, after the last readback.
+  if (!GetEnvironmentVariableA("MULLION_DIAG", nullptr, 0)) {
+    step("two draws in one render pass, then Flush1 on the submitted work");
+    ComPtr<ID3D11DeviceContext3> flush;
+    CHECK(context.As(&flush));
+    auto library = GetModuleHandleA("winemetal.dll");
+    auto enable = (decltype(&WMTDiagTimeCalls))GetProcAddress(library, "WMTDiagTimeCalls");
+    auto take = (decltype(&WMTDiagTakeCalls))GetProcAddress(library, "WMTDiagTakeCalls");
+    if (!expect(enable && take, "bridge call counters unavailable"))
+      return verdict();
+    auto completed = CreateEventA(nullptr, FALSE, FALSE, nullptr);
+    if (!expect(completed != nullptr, "completion event creation failed"))
+      return verdict();
+    WMTDiagCall calls[WMTUnixCallCount]{};
+    enable();
+    take(calls, std::size(calls));
+    context->VSSetShader(vs.Get(), nullptr, 0);
+    context->PSSetShader(ps[0].Get(), nullptr, 0);
+    context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    context->RSSetState(raster.Get());
+    context->OMSetRenderTargets(1, views[0].GetAddressOf(), nullptr);
+    auto half = viewport;
+    half.Width /= 2;
+    context->RSSetViewports(1, &half);
+    context->Draw(3, 0);
+    half.TopLeftX = half.Width;
+    context->RSSetViewports(1, &half);
+    context->PSSetShader(ps[1].Get(), nullptr, 0);
+    context->Draw(3, 0);
+    context->Flush();
+    flush->Flush1(D3D11_CONTEXT_TYPE_ALL, completed);
+    auto waited = WaitForSingleObject(completed, 5000);
+    CloseHandle(completed);
+    if (!expect(waited == WAIT_OBJECT_0, "Flush1 after submission returned %#lx", waited))
+      return verdict();
+    take(calls, std::size(calls));
+    auto batches = calls[WMTUnix_MTLRenderCommandEncoder_encodeCommands].count +
+                   calls[WMTUnix_MTL4CommandBuffer_encodeRenderPass].count +
+                   calls[WMTUnix_MTL4CommandEncoder_encodeCommands].count;
+    expect(batches == 1, "two draws in one pass made %llu bridge calls", (unsigned long long)batches);
+    context->CopyResource(staging.Get(), targets[0].Get());
+    CHECK(context->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &mapped));
+    for (UINT y = 0; y < height; y++) {
+      auto row = (const UINT *)((const char *)mapped.pData + y * mapped.RowPitch);
+      for (UINT x = 0; x < width; x++)
+        expect(row[x] == (x < width / 2 ? 1u : 2u), "batched draw missed pixel %u/%u", x, y);
+    }
+    context->Unmap(staging.Get(), 0);
+
+    step("a dispatch and its staging copy each cross the bridge as one list");
+    UINT clear[4]{};
+    context->ClearUnorderedAccessViewUint(uav.Get(), clear);
+    if (!expect(read(device.Get(), context.Get(), output.Get()) == std::vector<uint32_t>{0}, "compute control was not clear"))
+      return verdict();
+    auto view = uav.Get();
+    context->CSSetShader(cs.Get(), nullptr, 0);
+    context->CSSetUnorderedAccessViews(0, 1, &view, nullptr);
+    take(calls, std::size(calls));
+    context->Dispatch(1, 1, 1);
+    auto result = read(device.Get(), context.Get(), output.Get());
+    take(calls, std::size(calls));
+    expect(result == std::vector<uint32_t>{3}, "dispatch or staging copy lost its result");
+    auto lists = calls[WMTUnix_MTLCommandBuffer_encodeComputePass].count +
+                 calls[WMTUnix_MTLComputeCommandEncoder_encodeCommands].count +
+                 calls[WMTUnix_MTLBlitCommandEncoder_encodeCommands].count +
+                 calls[WMTUnix_MTL4CommandBuffer_encodeComputePass].count +
+                 calls[WMTUnix_MTL4CommandEncoder_encodeCommands].count;
+    expect(lists == 2, "one dispatch and its staging copy made %llu command list calls", (unsigned long long)lists);
+  }
   DestroyWindow(window);
   return verdict();
 }
@@ -319,6 +396,7 @@ int main(int argc, char **argv) {
     using Key = std::pair<std::string, UINT64>;
     std::map<Key, std::vector<std::string>> buffers;
     std::map<Key, std::array<UINT64, 4>> calibrations;
+    std::map<Key, std::vector<std::pair<UINT64, UINT64>>> intervals;
     std::vector<std::vector<std::string>> passes, targets, presented;
     std::map<UINT64, UINT64> submissions;
     UINT64 submit_end = 0;
@@ -348,6 +426,16 @@ int main(int argc, char **argv) {
           const bool work = number(row[8]) || number(row[9]) || number(row[10]);
           expect(work ? start > 0 && end > start : start <= end && (start == 0) == (end == 0),
                  "command buffer GPU time does not match its work");
+          intervals[{row[1], number(row[2])}].emplace_back(start, end);
+        } else if (row[0] == "segment" && expect(row.size() == 6, "bad segment row")) {
+          Key key{row[1], number(row[2])};
+          if (!expect(buffers.count(key), "segment has no submission"))
+            continue;
+          auto &chunk = buffers.at(key);
+          auto committed = number(row[3]), start = number(row[4]), end = number(row[5]);
+          expect(number(chunk[7]) <= committed && committed <= number(chunk[3]), "segment outside submission");
+          expect(start && end > start, "empty segment GPU time");
+          intervals[key].emplace_back(start, end);
         } else if (row[0] == "calibration" && expect(row.size() == 7, "bad calibration row")) {
           std::array<UINT64, 4> clock{number(row[3]), number(row[4]), number(row[5]), number(row[6])};
           if (expect(clock[2] > clock[0] && clock[3] > clock[1], "calibration clocks did not advance"))
@@ -454,18 +542,19 @@ int main(int argc, char **argv) {
         expect(number(row[5]) > 0, "empty encoding time");
         encoding[key] += number(row[5]);
         UINT64 gpu = 0;
-        auto finish = number(buffer[6]);
-        const UINT64 rounding =
-            UINT64(std::ceil(std::nextafter(double(finish) / 1e9, std::numeric_limits<double>::infinity()) * 1e9 -
-                             finish)) +
-            1;
+        const auto &parts = intervals.at(key);
         for (size_t i = 7; i < row.size(); i += 2) {
           auto start = number(row[i]), end = number(row[i + 1]);
-          // the calibrations' host times come from a clock of 24 MHz on Apple silicon (mach_absolute_time), so a
-          // stage converted with them may land up to a tick, outside the command buffer's GPU times
-          const UINT64 host_tick = (1000000000 + host_hz - 1) / host_hz;
-          expect(start != ~UINT64(0) && end >= start && host_time(key, start) + rounding + host_tick >= number(buffer[5]) &&
-                     host_time(key, end) <= finish + rounding + host_tick,
+          // allow one tick of the host clock and the rounding of Metal's double timestamps.
+          auto contains = [&](auto part) {
+            auto [begin, finish] = part;
+            const auto rounding = UINT64(std::ceil(
+                std::nextafter(double(finish) / 1e9, std::numeric_limits<double>::infinity()) * 1e9 - finish)) + 1;
+            const UINT64 host_tick = (1000000000 + host_hz - 1) / host_hz;
+            return host_time(key, start) + rounding + host_tick >= begin &&
+                   host_time(key, end) <= finish + rounding + host_tick;
+          };
+          expect(start != ~UINT64(0) && end >= start && std::any_of(parts.begin(), parts.end(), contains),
                  "GPU stage missing or outside command buffer");
           gpu += end - start;
         }
