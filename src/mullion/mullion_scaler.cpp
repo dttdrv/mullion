@@ -6,7 +6,9 @@
 
 namespace mullion {
 
-SpatialScaler::SpatialScaler(WMT::Device device, const WMTFXSpatialScalerInfo &info, bool metal4) {
+SpatialScaler::SpatialScaler(WMT::Device device, const WMTFXSpatialScalerInfo &info, bool metal4) :
+    output_width(info.output_width),
+    output_height(info.output_height) {
   scaler_ = device.newSpatialScaler(info, metal4);
   fence_ = device.newFence();
 };

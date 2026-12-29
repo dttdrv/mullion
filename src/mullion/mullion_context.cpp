@@ -18,7 +18,6 @@
 
 #include "mullion_context.hpp"
 #include "Metal.hpp"
-#include "mullion_async_presenter.hpp"
 #include "mullion_command_queue.hpp"
 #include "mullion_deptrack.hpp"
 #include "mullion_format.hpp"
@@ -1122,7 +1121,7 @@ ArgumentEncodingContext::$$setEncodingContext(uint64_t seq_id) {
 
 template <bool Profile, typename CommandBuffer>
 QueryReadbacks
-ArgumentEncodingContext::flushCommands(CommandBuffer cmdbuf, uint64_t seqId) {
+ArgumentEncodingContext::flushCommands(CommandBuffer cmdbuf, uint64_t seqId, AsyncPresenter::Write &present) {
   constexpr bool metal4 = std::is_same_v<CommandBuffer, WMT::Metal4CommandBuffer>;
   assert(!encoder_current);
   resview_ = {{}};
@@ -1211,7 +1210,7 @@ ArgumentEncodingContext::flushCommands(CommandBuffer cmdbuf, uint64_t seqId) {
         return;
       if (diag::events)
         groups.Enter(cmdbuf, {});
-      cmdbuf = queue_.SplitMetal4(seqId);
+      cmdbuf = queue_.SplitMetal4(seqId, present);
       carry_barrier();
       committed_encoder_count = metal_encoder_count;
     }
@@ -1458,26 +1457,24 @@ ArgumentEncodingContext::flushCommands(CommandBuffer cmdbuf, uint64_t seqId) {
     case EncoderType::Present: {
       auto data = static_cast<PresentData *>(current);
       data->state.layer_props.display_sync_enabled = data->after > 0;
-      auto wait = [&](auto encoder) {
-        data->fence_wait.forEach([&](auto id) { encoder.waitForFence(fence_pool_[id], WMTRenderStageFragment); });
-      };
-      auto update = [&](auto encoder) {
-        data->fence_update.forEach([&](auto id) { encoder.updateFence(fence_pool_[id], WMTRenderStageFragment); });
-      };
+      auto &ops = *::new (&render_fences_) decltype(render_fences_);
+      auto wait = [&](auto add) { data->fence_wait.forEach([&](auto id) { add(fence_pool_[id]); }); };
+      auto update = [&](auto add) { data->fence_update.forEach([&](auto id) { add(fence_pool_[id]); }); };
       if (auto &async = data->async_presenter) {
         // occluded windows have no present encoder. a frame rate limit can pace even interval zero
         if (data->sync_interval == 0 && async->isAsyncEligible(data->after, data->state, false)) {
           if (auto slot = async->acquireSlot(data->state)) {
-            data->presenter->encodeCommandsToTarget(
-                cmdbuf, data->backbuffer, data->state, wait, update, seqId, &metal_encoder_count, slot->texture
-            );
-            if constexpr (metal4) {
-              split();
-              queue_.metal4Queue().signalEvent(async->readyEvent(), slot->ready_serial);
+            if (data->presenter->encodeCommands(
+                    cmdbuf, data->backbuffer, data->state, ops, wait, update, seqId, &metal_encoder_count, slot->texture
+                )) {
+              if constexpr (!metal4)
+                cmdbuf.encodeSignalEvent(async->readyEvent(), slot->ready_serial);
+              // the swap chain commits its chunk at every present
+              assert(!present);
+              present.emplace(std::move(*slot));
             } else {
-              cmdbuf.encodeSignalEvent(async->readyEvent(), slot->ready_serial);
+              ERR("could not create the async frame encoder");
             }
-            async->publishSlot(*slot);
             data->~PresentData();
             break;
           }
@@ -1487,18 +1484,13 @@ ArgumentEncodingContext::flushCommands(CommandBuffer cmdbuf, uint64_t seqId) {
 #ifdef MULLION_DEBUG
       auto t0 = clock::now();
 #endif
-      auto drawable = data->presenter->encodeCommands(
-          cmdbuf, data->backbuffer, data->state, wait, update, seqId, &metal_encoder_count,
-          data->presenter->acquireDrawable(data->state)
+      data->presenter->encodeCommands(
+          cmdbuf, data->backbuffer, data->state, ops, wait, update, seqId, &metal_encoder_count,
+          data->presenter->acquireDrawable(data->state), data->after
       );
 #ifdef MULLION_DEBUG
       frame.drawable_blocking_interval += clock::now() - t0;
 #endif
-      // without a layer, the frame goes to the window through GDI once the command buffer completes
-      if (drawable && data->after > 0)
-        cmdbuf.presentDrawableAfterMinimumDuration(drawable, data->after);
-      else if (drawable)
-        cmdbuf.presentDrawable(drawable);
       data->~PresentData();
       break;
     }
@@ -1599,10 +1591,18 @@ ArgumentEncodingContext::flushCommands(CommandBuffer cmdbuf, uint64_t seqId) {
   return readbacks;
 }
 
-template QueryReadbacks ArgumentEncodingContext::flushCommands<false>(WMT::CommandBuffer, uint64_t);
-template QueryReadbacks ArgumentEncodingContext::flushCommands<true>(WMT::CommandBuffer, uint64_t);
-template QueryReadbacks ArgumentEncodingContext::flushCommands<false>(WMT::Metal4CommandBuffer, uint64_t);
-template QueryReadbacks ArgumentEncodingContext::flushCommands<true>(WMT::Metal4CommandBuffer, uint64_t);
+template QueryReadbacks ArgumentEncodingContext::flushCommands<false>(
+    WMT::CommandBuffer, uint64_t, AsyncPresenter::Write &
+);
+template QueryReadbacks ArgumentEncodingContext::flushCommands<true>(
+    WMT::CommandBuffer, uint64_t, AsyncPresenter::Write &
+);
+template QueryReadbacks ArgumentEncodingContext::flushCommands<false>(
+    WMT::Metal4CommandBuffer, uint64_t, AsyncPresenter::Write &
+);
+template QueryReadbacks ArgumentEncodingContext::flushCommands<true>(
+    WMT::Metal4CommandBuffer, uint64_t, AsyncPresenter::Write &
+);
 
 namespace {
 

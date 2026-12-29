@@ -71,12 +71,19 @@ public:
     encode(buffer, &info, sample.sample_buffer ? &sample : nullptr, &head_.command, update);
   }
 
+  void
+  SingleUse(auto &first, WMTMemoryPointer &last)
+    requires(Model == CommandModel::Implicit)
+  {
+    tail_->set(&first);
+    tail_ = &last;
+    assert(!tail_->get());
+  }
+
   // only the implicit context owns the tail of a single-use pass.
   void
   Finish(RenderEncoderData &pass, const auto &pool) requires(Model == CommandModel::Implicit) {
-    Before(&pass.cmd_head);
-    tail_ = &pass.cmd_tail->next;
-    assert(!tail_->get());
+    SingleUse(pass.cmd_head, pass.cmd_tail->next);
     pass.fence_update_vertex.forEach(
         pass.fence_update, [&](auto id) { Update(pool[id], WMTRenderStageFragment); },
         [&](auto id) { Update(pool[id], WMTRenderStagePreRaster); }

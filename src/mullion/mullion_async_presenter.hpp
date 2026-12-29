@@ -3,6 +3,7 @@
 
 #include "mullion_async_ring.hpp"
 #include "mullion_presenter.hpp"
+#include <concepts>
 #include <functional>
 #include <unordered_map>
 
@@ -19,22 +20,49 @@ public:
 
   bool isAsyncEligible(double after, const Presenter::PresentState &state, bool occluded) const;
 
-  struct Slot : AsyncPresentRing::Slot {
+  // a cancelled producer releases its reservation without advancing the GPU timeline
+  class Slot : public AsyncPresentRing::Slot {
+    friend class AsyncPresenter;
+    Rc<AsyncPresenter> owner_;
+
+    Slot(AsyncPresenter *owner, AsyncPresentRing::Slot slot, WMT::Texture texture) :
+        AsyncPresentRing::Slot(slot), owner_(owner), texture(texture) {}
+
+  public:
     WMT::Texture texture;
+    Slot(Slot &&) = default;
+    ~Slot() {
+      if (owner_)
+        owner_->abortSlot(*this);
+    }
+    template <typename Queue>
+    void
+    publish(WMT::Reference<Queue> &queue) {
+      if constexpr (std::same_as<Queue, WMT::MTL4CommandQueue>)
+        queue.signalEvent(owner_->ready_event_, ready_serial);
+      owner_->publishSlot(*this);
+      owner_ = nullptr;
+    }
   };
 
-  // one ordered producer. the texture is borrowed until publish or abort. signal ready_serial after the write
-  // (Metal 3 command buffer or Metal 4 queue) before publishing. abort only an unsubmitted write
-  std::optional<Slot> acquireSlot(const Presenter::PresentState &state);
+  static bool
+  committed(WMTCommandBufferStatus status) {
+    return status >= WMTCommandBufferStatusCommitted && status <= WMTCommandBufferStatusCompleted;
+  }
+
+  using Write = std::optional<Slot>;
+
+  // Metal 3 signals ready_serial on the writing buffer, Metal 4 on the queue after its commit
+  Write acquireSlot(const Presenter::PresentState &state);
   WMT::SharedEvent
   readyEvent() const {
     return ready_event_;
   }
-  void publishSlot(const Slot &slot);
-  void abortSlot(const Slot &slot);
   void syncBarrier();
 
 private:
+  void publishSlot(const Slot &slot);
+  void abortSlot(const Slot &slot);
   enum class PresentStatus { Committed, Retry, Drop };
 
   void drain(std::unique_lock<mutex> &layer, unsigned count);
@@ -42,7 +70,7 @@ private:
   void releaseTextures();
   WMT::RenderPipelineState pipeline(WMTPixelFormat format);
   void run();
-  PresentStatus present(const AsyncPresentRing::Slot &slot, bool &logged_error);
+  PresentStatus present(AsyncPresentRing::Slot &slot, bool &logged_error);
 
   Rc<Presenter> presenter_;
   Residency residency_;
