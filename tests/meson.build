@@ -45,7 +45,6 @@ if test_d3d12
   configure_file(output: 'feature_levels.hpp', configuration: data)
   subdir('d3d12')
   subdir('dxgi')
-  subdir('perf')
   subdir('compare')
 endif
 test('com_pointer', executable('com_pointer', 'com_pointer.cpp', override_options : ['cpp_std=c++20']))
@@ -57,6 +56,7 @@ subdir('d3d10')
 if is_variable('d3d9_dep')
 subdir('d3d9')
 endif
+subdir('perf')
 # as the library builds NVAPI (src/meson.build)
 if get_option('enable_nvapi')
   subdir('nvapi')

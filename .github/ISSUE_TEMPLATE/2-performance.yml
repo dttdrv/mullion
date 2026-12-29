@@ -5,16 +5,14 @@ body:
   - type: markdown
     attributes:
       value: |
-        One issue covers one problem, after checking that it is not already
-        [reported](https://github.com/dttdrv/mullion/issues). Anything that could not be found out is written as
-        "unknown", and a suspected cause is kept apart from what was seen. [Reporting a
-        problem](https://github.com/dttdrv/mullion/blob/main/CONTRIBUTING.md#1-reporting-a-problem) describes what a
-        report needs.
+        Search [existing issues](https://github.com/dttdrv/mullion/issues) first. Open one report per problem.
+        Write "unknown" for details you cannot find. Check [what to include](https://github.com/dttdrv/mullion/blob/main/CONTRIBUTING.md#1-reporting-a-problem)
+        and remove personal information before posting. Attachments are public.
   - type: input
     id: application
     attributes:
       label: Game or application
-      description: Its name, version or build, and where it came from, such as Steam, another store or a demo.
+      description: Name, version, store and the game's architecture (32-bit x86, x64 or ARM64) if known.
     validations:
       required: true
   - type: textarea
@@ -22,8 +20,8 @@ body:
     attributes:
       label: What happens
       description: >-
-        What was expected, what happened instead, and whether it happens every time. Error messages are given as text.
-        For Direct3D, the version the game was set to use and, if known, the one it used.
+        What did you expect and what happened? How often? Include the selected Direct3D version and the one
+        the game used if known. Say whether the slowdown persists on a second run.
     validations:
       required: true
   - type: textarea
@@ -31,8 +29,8 @@ body:
     attributes:
       label: Steps to reproduce
       description: >-
-        The steps from launch to the problem, with the level, scene, save or action, written for someone who does not
-        know the game.
+        Start at launch. Name the level or save and describe the route, camera movement or action someone
+        unfamiliar with the game can use to reproduce the problem.
     validations:
       required: true
   - type: input
@@ -55,8 +53,8 @@ body:
     attributes:
       label: Wine and installation
       description: >-
-        The stock ARM64 Wine version, the emulator and its version for x64 games, the launcher,
-        how you installed Mullion and any DLL overrides or replacements.
+        Give the Wine or CrossOver version, whether Wine or the bottle is ARM64 or Intel, and the x86 or x64
+        emulator and version if used. Include the launcher, how you installed Mullion and any DLL overrides.
     validations:
       required: true
   - type: textarea
@@ -64,9 +62,8 @@ body:
     attributes:
       label: Settings
       description: >-
-        Game settings and resolution, launch options, [Mullion's
-        options](https://github.com/dttdrv/mullion/wiki/Settings), environment variables, mods and
-        overlays.
+        Preset, resolution, launch options, mods, overlays and environment variables.
+        Include any changes to [Mullion's settings](https://github.com/dttdrv/mullion/blob/main/mullion.conf).
     validations:
       required: true
   - type: textarea
@@ -93,10 +90,10 @@ body:
     attributes:
       label: Logs and files
       description: >-
-        The logs of the run, written with
-        [MULLION_LOG_PATH](https://github.com/dttdrv/mullion/wiki/Settings) and attached as files, a
-        screenshot for a rendering problem, and the crash report for a crash. A file that could not be obtained is
-        named, with the reason. Attachments are public, so they are checked for personal information first.
+        Attach the [logs](https://github.com/dttdrv/mullion/blob/main/docs/DEBUGGING.md#2-collect-and-read-the-logs)
+        and frame times from each run. Include the units and whether the count includes generated frames.
+        Say if you collected extra diagnostics in a separate run.
+        If you could not get a file, say which one and why.
     validations:
       required: true
   - type: input

@@ -1,12 +1,12 @@
 # the back face uses the front read and write masks
---- a/src/d3d12/d3d12_pipeline_graphics.cpp
-+++ b/src/d3d12/d3d12_pipeline_graphics.cpp
-@@ -1421,7 +1421,6 @@
-       };
-       info.front_stencil = face(ds.FrontFace, ds.StencilWriteMask, ds.StencilReadMask);
--      info.back_stencil = face(ds.BackFace, depth_stencil2 ? depth_stencil2->BackFace.StencilWriteMask : ds.StencilWriteMask,
--                               depth_stencil2 ? depth_stencil2->BackFace.StencilReadMask : ds.StencilReadMask);
-+      info.back_stencil = face(ds.BackFace, ds.StencilWriteMask, ds.StencilReadMask);
-       stencil_mode_ = StencilMode::Test;
-       prepare(depth_stencil_);
-       for (auto *side : {&info.front_stencil, &info.back_stencil}) {
+--- a/src/mullion/mullion_state.hpp
++++ b/src/mullion/mullion_state.hpp
+@@ -146,7 +146,7 @@ ToMetalDepthStencil(const auto &desc, uint8_t back_read_mask, uint8_t back_write
+     };
+   };
+   info.front_stencil = face(desc.FrontFace, desc.StencilReadMask, desc.StencilWriteMask);
+-  info.back_stencil = face(desc.BackFace, back_read_mask, back_write_mask);
++  info.back_stencil = face(desc.BackFace, desc.StencilReadMask, desc.StencilWriteMask);
+   return info;
+ }
+ 

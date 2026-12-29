@@ -1,26 +1,28 @@
 #pragma once
+#include "Metal.hpp"
 #include "mullion_command_queue.hpp"
-#include <memory>
+#include <mutex>
 
 namespace mullion {
 
 class Device {
 public:
-  virtual ~Device() {}
+  explicit Device(WMT::Device device);
 
-  virtual WMT::Device device() = 0;
-  virtual CommandQueue& queue() = 0;
-  virtual WMTMetalVersion metalVersion() = 0;
-  virtual uint64_t maxObjectThreadgroups() = 0;
-
+  WMT::Device device() { return device_; }
+  CommandQueue &queue() { return cmd_queue_; }
+  WMTMetalVersion metalVersion() { return metal_version_; }
+  uint64_t maxObjectThreadgroups() { return max_object_threadgroups_; }
   // the most threadgroups a mesh grid may have (MeshGridLimit), asked of the device once, when first needed
-  virtual uint32_t maxMeshThreadgroups() = 0;
-};
+  uint32_t maxMeshThreadgroups();
 
-struct DEVICE_DESC {
-  WMT::Device device;
+private:
+  WMT::Reference<WMT::Device> device_;
+  CommandQueue cmd_queue_;
+  WMTMetalVersion metal_version_;
+  uint64_t max_object_threadgroups_;
+  std::once_flag mesh_grid_asked_;
+  uint32_t max_mesh_threadgroups_ = 0;
 };
-
-std::unique_ptr<Device> CreateMullionDevice(const DEVICE_DESC &desc);
 
 } // namespace mullion

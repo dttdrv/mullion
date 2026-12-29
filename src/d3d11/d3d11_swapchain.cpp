@@ -135,12 +135,13 @@ public:
     // a composition swap chain has no window to take a size of 0 from
     if (!hWnd && (!Width || !Height))
       return DXGI_ERROR_INVALID_CALL;
-    // a view still bound that the application has released is not its reference: Dead Cells and other games of Heaps
-    // release the back buffer's view and resize without unbinding it
-    for (const auto &buffer : backbuffers_)
-      if (buffer->GetPrivateRefCount() > 1 + device_context_->ReleasedViews(buffer.ptr(), false))
-        return DXGI_ERROR_INVALID_CALL;
     if (!backbuffers_.empty()) {
+      // DXGI drops immediate bindings even when the application or a deferred context still holds the view.
+      for (const auto &buffer : backbuffers_)
+        device_context_->UnbindBackBuffer(buffer.ptr(), BackBufferUse::Resize);
+      for (const auto &buffer : backbuffers_)
+        if (buffer->GetPrivateRefCount() > 1)
+          return DXGI_ERROR_INVALID_CALL;
       // queued commands can release their textures; retained command lists cannot (IDXGISwapChain::ResizeBuffers)
       device_context_->WaitUntilGPUIdle();
       for (const auto &buffer : backbuffers_)
@@ -177,14 +178,14 @@ public:
 
     bool sequential =
         desc.SwapEffect == DXGI_SWAP_EFFECT_SEQUENTIAL || desc.SwapEffect == DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
+    // a back buffer can take views of its entire type group (D3D11_FORMAT_SUPPORT_BACK_BUFFER_CAST).
+    const auto usage = CastsAcrossLayouts(desc.Format) != FormatCasts::None
+                           ? WMTTextureUsagePixelFormatView : WMTTextureUsageUnknown;
     std::vector<Com<D3D11ResourceCommon, false>> backbuffers(sequential ? desc.BufferCount : 1);
     for (UINT i = 0; i < backbuffers.size(); i++) {
       Com<D3D11ResourceCommon> buffer;
-      // a back buffer's views may take any format of its type group (D3D11_FORMAT_SUPPORT_BACK_BUFFER_CAST)
       HRESULT hr = mullion::CreateDeviceTexture<tag_texture_2d>(
-          device_.ptr(), &backbuffer_desc, nullptr, reinterpret_cast<ID3D11Texture2D1 **>(&buffer),
-          CastsAcrossLayouts(device_->GetMTLDevice(), desc.Format, false) ? WMTTextureUsagePixelFormatView
-                                                                          : WMTTextureUsageUnknown
+          device_.ptr(), &backbuffer_desc, nullptr, reinterpret_cast<ID3D11Texture2D1 **>(&buffer), usage
       );
       if (FAILED(hr))
         return hr;
@@ -243,12 +244,10 @@ public:
       async_presenter_->syncBarrier();
     if (metalfx_) {
       upscaled_backbuffer_ = std::move(upscaled);
-      metalfx_scaler = std::move(scaler);
+      metalfx_scaler_ = std::move(scaler);
     }
     desc_ = desc;
     backbuffer_desc_ = backbuffer_desc;
-    for (const auto &buffer : backbuffers_)
-      device_context_->ReleasedViews(buffer.ptr(), true);
     backbuffers_ = std::move(backbuffers);
     settings_.Resized();
     screen_.reread();
@@ -279,21 +278,15 @@ public:
     info.color_format = format;
     info.output_format = upscaled->texture()->pixelFormat();
     info.hdr = format == WMTPixelFormatRGBA16Float;
-    scaler = new SpatialScaler(device_->GetMTLDevice(), info);
+    scaler = new SpatialScaler(device_->GetMTLDevice(), info, device_->GetMullionDevice().queue().usesMetal4());
     D3D11_ASSERT(scaler && "otherwise metalfx failed to initialize");
     return S_OK;
   }
 
-  // the layer's size on screen changes after the buffers do (a window going fullscreen is resized by macOS after
-  // ResizeBuffers, which saw its earlier size): the scaler follows it, so the frame is upscaled to what it is shown
-  // at. frames already queued keep the scaler and texture they were given
   void
   FollowLayerSize() {
-    if (!metalfx_scaler || !upscaled_backbuffer_ || backbuffers_.empty())
-      return;
-    UINT width = upscaled_backbuffer_->texture()->width(), height = upscaled_backbuffer_->texture()->height();
-    if (!presenter->upscaleOutputSize(desc_.Width, desc_.Height, width, height) ||
-        (width == upscaled_backbuffer_->texture()->width() && height == upscaled_backbuffer_->texture()->height()))
+    uint32_t width, height;
+    if (!ChangedLayerSize(width, height))
       return;
     Com<D3D11ResourceCommon> upscaled;
     Rc<SpatialScaler> scaler;
@@ -302,26 +295,14 @@ public:
         ))
       return;
     upscaled_backbuffer_ = std::move(upscaled);
-    metalfx_scaler = std::move(scaler);
+    metalfx_scaler_ = std::move(scaler);
     ApplyLayerProps();
   }
-
-  void ApplyLayerProps() {
-    settings_.Update(desc_, fullscreen_desc_.Windowed, hWnd, *presenter);
-    double width = settings_.target_width * scale_factor, height = settings_.target_height * scale_factor;
-    // the target scaled as MetalFX scales the buffer: a window the picture keeps its size in has its own size
-    if (upscaled_backbuffer_) {
-      width = settings_.target_width * double(upscaled_backbuffer_->texture()->width()) / desc_.Width;
-      height = settings_.target_height * double(upscaled_backbuffer_->texture()->height()) / desc_.Height;
-    }
-    if (presenter->changeLayerProperties(desc_.Format, LayerColorSpace(), width, height, desc_.SampleDesc.Count))
-      LayerChanged();
-  };
 
   HRESULT
   PresentFrame(UINT SyncInterval, UINT PresentFlags, const DXGI_PRESENT_PARAMETERS *pPresentParameters) final {
     auto began = diag::profile ? diag::Now() : 0;
-    // the render targets released 2 seconds ago go back (D3D11TexturePool)
+    // the render targets released 2 seconds ago go back (TexturePool)
     if (device_->texture_pool)
       device_->texture_pool->age();
     if (HRESULT hr = ValidatePresent(SyncInterval, PresentFlags); FAILED(hr))
@@ -385,10 +366,6 @@ public:
       }
     };
     device_context_->PrepareFlush();
-    if (async_presenter_ && (window_occluded || hr == DXGI_STATUS_OCCLUDED))
-      device_->GetMullionDevice().queue().CurrentChunk()->emitcc([async = async_presenter_](ArgumentEncodingContext &) {
-        async->syncBarrier();
-      });
     if (hr == DXGI_STATUS_OCCLUDED) {
       // flush commands without presenting, still rotating sequential backbuffers
       if (!(PresentFlags & DXGI_PRESENT_DO_NOT_SEQUENCE))
@@ -427,7 +404,7 @@ public:
     const auto present_id = ++presentation_count_;
     chunk->emitcc([this, vsync_duration, backbuffer = backbuffers_[0]->texture(), eye,
                    upscaled = upscaled_backbuffer_ ? upscaled_backbuffer_->texture() : Rc<Texture>(),
-                   scaler = metalfx_scaler, state = presenter->synchronizeLayerProperties(present_id),
+                   scaler = metalfx_scaler_, state = presenter->synchronizeLayerProperties(present_id),
 #ifdef MULLION_DEBUG
                    recording = std::exchange(cmd_queue.recording, {}),
 #endif
@@ -456,7 +433,7 @@ public:
     });
     if (!(PresentFlags & DXGI_PRESENT_DO_NOT_SEQUENCE)) {
       if (desc_.SwapEffect >= DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL)
-        device_context_->UnbindResource(backbuffers_[0].ptr());
+        device_context_->UnbindBackBuffer(backbuffers_[0].ptr(), BackBufferUse::Present);
       rotate_backbuffers(chunk);
     }
     device_context_->Commit();
@@ -540,7 +517,6 @@ private:
   std::vector<Com<D3D11ResourceCommon, false>> backbuffers_;
 
   Rc<AsyncPresenter> async_presenter_;
-  Rc<SpatialScaler> metalfx_scaler;
   Com<D3D11ResourceCommon> upscaled_backbuffer_;
 };
 

@@ -94,6 +94,16 @@ int main() {
   context->VSSetConstantBuffers(0, 1, constants.GetAddressOf());
   context->PSSetShader(pixel.Get(), nullptr, 0);
 
+  // the IDs positioning each point ignore vertex and instance starts, even
+  // when the input assembler wraps (D3D11.3 8.16, 8.18).
+  struct Draw {
+    bool indirect;
+    UINT first_vertex, first_instance;
+  };
+  const Draw draws[] = {{false, 0, 0},
+                        {true, 0, 0},
+                        {false, UINT32_MAX, 0},
+                        {false, 0, UINT32_MAX}};
   for (auto &c : assembly::cases) {
     UINT per_primitive = c.strip ? c.corners * c.every + 2 * c.first : c.stride;
     // the position and optional scalar cull distance fit the full object warp
@@ -101,14 +111,20 @@ int main() {
     for (UINT primitives : {3u, warp.primitives - 1, warp.primitives, warp.primitives + 1, 2 * warp.primitives + 1})
       for (bool cull : {false, true})
         for (DXGI_FORMAT format : {DXGI_FORMAT_UNKNOWN, DXGI_FORMAT_R16_UINT, DXGI_FORMAT_R32_UINT})
-          for (bool indirect : {false, true})
+          for (auto [indirect, first, base_instance] : draws)
             for (UINT instances : {1u, max_instances})
               for (bool cuts : {false, true}) {
                 bool indexed = format != DXGI_FORMAT_UNKNOWN;
                 if (cuts && (!indexed || !c.strip))
                   continue;
-                step("topology %u, %u primitives, cull %u, index format %u, indirect %u, %u instances, cuts %u",
-                     c.topology, primitives, cull, format, indirect, instances, cuts);
+                if ((first || base_instance) &&
+                    (c.topology != D3D_PRIMITIVE_TOPOLOGY_POINTLIST ||
+                     primitives != 3 || cull || (indexed && first)))
+                  continue;
+                step("topology %u, %u primitives, cull %u, index format %u, "
+                     "indirect %u, %u instances, cuts %u, starts %u %u",
+                     c.topology, primitives, cull, format, indirect, instances,
+                     cuts, first, base_instance);
                 UINT vertices = c.strip ? (primitives - 1) * c.every + per_primitive : primitives * c.stride;
                 Constants values{c.corners,  c.strip, c.stride,
                                  c.first,    c.every, c.first + (primitives + c.corners - 2) * c.every,
@@ -152,14 +168,16 @@ int main() {
                   else
                     context->DrawInstancedIndirect(arguments.Get(), 0);
                 } else if (indexed) {
-                  if (instances == 1)
+                  if (instances == 1 && !base_instance)
                     context->DrawIndexed(count, 0, 0);
                   else
-                    context->DrawIndexedInstanced(count, instances, 0, 0, 0);
-                } else if (instances == 1)
-                  context->Draw(count, 0);
+                    context->DrawIndexedInstanced(count, instances, 0, 0,
+                                                  base_instance);
+                } else if (instances == 1 && !base_instance)
+                  context->Draw(count, first);
                 else
-                  context->DrawInstanced(count, instances, 0, 0);
+                  context->DrawInstanced(count, instances, first,
+                                         base_instance);
                 context->CopyResource(readback.Get(), target.Get());
                 D3D11_MAPPED_SUBRESOURCE mapped;
                 CHECK(context->Map(readback.Get(), 0, D3D11_MAP_READ, 0, &mapped));

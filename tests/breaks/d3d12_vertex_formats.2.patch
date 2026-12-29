@@ -1,12 +1,12 @@
 # append mixed-width vertex elements without their required alignment.
---- a/src/d3d12/d3d12_pipeline_graphics.cpp
-+++ b/src/d3d12/d3d12_pipeline_graphics.cpp
-@@ -199,7 +199,7 @@
-       return E_INVALIDARG;
-     }
-     auto aligned_byte_offset = desc.AlignedByteOffset == D3D11_APPEND_ALIGNED_ELEMENT
--                                   ? align(append_offset[desc.InputSlot], std::min(4u, metal_format.BytesPerTexel))
-+                                   ? align(append_offset[desc.InputSlot], 1u)
-                                    : desc.AlignedByteOffset;
-     append_offset[desc.InputSlot] = aligned_byte_offset + metal_format.BytesPerTexel;
- 
+--- a/src/mullion/mullion_input_layout.hpp
++++ b/src/mullion/mullion_input_layout.hpp
+@@ -47,7 +47,7 @@
+     // unused elements contribute to the next offset, and on D3D11 must also align and step alike (D3D11.3 4.4.6, 8.1.3)
+     auto alignment = std::min(4u, format.BytesPerTexel);
+     auto offset = desc.AlignedByteOffset == D3D11_APPEND_ALIGNED_ELEMENT
+-                      ? align(append_offset[slot], alignment)
++                      ? align(append_offset[slot], 1u)
+                       : desc.AlignedByteOffset;
+     if constexpr (d3d11) {
+       auto prior = previous[slot];

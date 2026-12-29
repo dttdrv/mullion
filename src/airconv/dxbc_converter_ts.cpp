@@ -86,18 +86,15 @@ estimate_payload_size(SM50ShaderInternal *pHullStage, float factor, uint32_t pat
 
 bool
 tessellation_geometry(SM50_SHADER_COMPILATION_ARGUMENT_DATA *pArgs) {
-  SM50_SHADER_PSO_TESSELLATOR_DATA *pso_tess = nullptr;
-  SM50_SHADER_STREAM_OUTPUT_DATA *so = nullptr;
-  return args_get_data<SM50_SHADER_PSO_TESSELLATOR, SM50_SHADER_PSO_TESSELLATOR_DATA>(pArgs, &pso_tess) &&
-         (pso_tess->geometry || args_get_data<SM50_SHADER_STREAM_OUTPUT, SM50_SHADER_STREAM_OUTPUT_DATA>(pArgs, &so));
+  auto pso_tess = argument<SM50_SHADER_PSO_TESSELLATOR>(pArgs);
+  return pso_tess && (pso_tess->geometry || argument<SM50_SHADER_STREAM_OUTPUT>(pArgs));
 }
 
 std::pair<uint32_t, uint32_t>
 mesh_threadgroups_per_workload(
     SM50ShaderInternal *pHullStage, SM50_SHADER_COMPILATION_ARGUMENT_DATA *pArgs, uint32_t factor_int
 ) {
-  SM50_SHADER_PSO_TESSELLATOR_DATA *pso_tess = nullptr;
-  args_get_data<SM50_SHADER_PSO_TESSELLATOR, SM50_SHADER_PSO_TESSELLATOR_DATA>(pArgs, &pso_tess);
+  auto pso_tess = argument<SM50_SHADER_PSO_TESSELLATOR>(pArgs);
   // without a geometry shader, as many as share the workload's primitives
   if (!tessellation_geometry(pArgs))
     return {tessellation_pieces(
@@ -113,8 +110,7 @@ mesh_threadgroups_per_workload(
 
 std::pair<float, uint32_t>
 get_final_maxtessfactor(SM50ShaderInternal *pHullStage, SM50_SHADER_COMPILATION_ARGUMENT_DATA *pArgs) {
-  SM50_SHADER_PSO_TESSELLATOR_DATA *pso_tess = nullptr;
-  args_get_data<SM50_SHADER_PSO_TESSELLATOR, SM50_SHADER_PSO_TESSELLATOR_DATA>(pArgs, &pso_tess);
+  auto pso_tess = argument<SM50_SHADER_PSO_TESSELLATOR>(pArgs);
   return get_final_factor(
       pHullStage->max_tesselation_factor, pHullStage->tessellation_partition,
       pso_tess ? pso_tess->max_potential_tess_factor : UINT32_MAX
@@ -138,9 +134,8 @@ part_domain(SM50ShaderInternal *pHullStage) {
 // workload's primitives, nor where a mesh has no room for a part. the lines of a patch with an inside have no parts
 bool
 tessellation_parts(SM50ShaderInternal *pHullStage, SM50_SHADER_COMPILATION_ARGUMENT_DATA *pArgs, uint32_t factor_int) {
-  SM50_SHADER_PSO_TESSELLATOR_DATA *pso_tess = nullptr;
-  if (!args_get_data<SM50_SHADER_PSO_TESSELLATOR, SM50_SHADER_PSO_TESSELLATOR_DATA>(pArgs, &pso_tess) ||
-      tessellation_geometry(pArgs))
+  auto pso_tess = argument<SM50_SHADER_PSO_TESSELLATOR>(pArgs);
+  if (!pso_tess || tessellation_geometry(pArgs))
     return false;
   auto domain = pHullStage->tessellation_domain;
   auto primitive = pHullStage->tessellator_output_primitive;
@@ -311,22 +306,13 @@ convert_dxbc_vertex_hull_shader(
 
   auto [final_maxtessfactor, factor_int] = get_final_maxtessfactor(pHullStage, pArgs);
 
-  SM50_SHADER_METAL_VERSION metal_version = SM50_SHADER_METAL_310;
-  SM50_SHADER_FLAG shader_flags = {};
-  SM50_SHADER_COMMON_DATA *sm50_common = nullptr;
-  if (args_get_data<SM50_SHADER_COMMON, SM50_SHADER_COMMON_DATA>(pArgs, &sm50_common)) {
-    metal_version = sm50_common->metal_version;
-    shader_flags = sm50_common->flags;
-  }
-  SM50_SHADER_IA_INPUT_LAYOUT_DATA *ia_layout = nullptr;
-  args_get_data<SM50_SHADER_IA_INPUT_LAYOUT, SM50_SHADER_IA_INPUT_LAYOUT_DATA>(pArgs, &ia_layout);
-  SM50_SHADER_ROOT_SIGNATURE_DATA *rootsig = nullptr;
-  args_get_data<SM50_SHADER_ROOT_SIGNATURE, SM50_SHADER_ROOT_SIGNATURE_DATA>(pArgs, &rootsig);
-  SM50_SHADER_ROOT_SIGNATURE_DATA *rootsig_vs = nullptr;
-  args_get_data<SM50_SHADER_ROOT_SIGNATURE2, SM50_SHADER_ROOT_SIGNATURE_DATA>(pArgs, &rootsig_vs);
+  auto options = common_arguments(pArgs);
+  auto ia_layout = argument<SM50_SHADER_IA_INPUT_LAYOUT>(pArgs);
+  auto rootsig = argument<SM50_SHADER_ROOT_SIGNATURE>(pArgs);
+  auto rootsig_vs = argument<SM50_SHADER_ROOT_SIGNATURE2>(pArgs);
 
-  bool is_indexed_draw = ia_layout && ia_layout->index_buffer_format > 0;
-  bool index_view = ia_layout && ia_layout->index_buffer_format == SM50_INDEX_BUFFER_FORMAT_VIEW;
+  auto index_format = ia_layout ? ia_layout->index_buffer_format : SM50_INDEX_BUFFER_FORMAT_NONE;
+  bool index_view = index_format == SM50_INDEX_BUFFER_FORMAT_VIEW;
   // a hull shader may make its control points from nothing, and declare none: the draw then names its patch size
   if (!pHullStage->input_control_point_count && !(index_view && rootsig))
     return llvm::make_error<UnsupportedFeature>("a hull shader without input control points needs its draw's patch size");
@@ -353,21 +339,10 @@ convert_dxbc_vertex_hull_shader(
     }
   }
 
-  auto binding_map = rootsig_vs ? setup_binding_rootsig(
-                                   &vertex_shader_info, func_signature, module, D3D10_SB_VERTEX_SHADER,
-                                   rootsig_vs->bytecode, rootsig_vs->bytecode_length
-                               )
-                             : setup_binding_table2(
-                                   &vertex_shader_info, func_signature, module, SM50_BINDING_INDEX_CONSTANT_BUFFER2,
-                                   SM50_BINDING_INDEX_ARGUMENT_TABLE2
-                               );
+  auto binding_map = setup_binding(&vertex_shader_info, func_signature, module, D3D10_SB_VERTEX_SHADER, rootsig_vs, true);
   if (!binding_map)
     return llvm::make_error<UnsupportedFeature>("invalid root signature or missing resource binding");
-  auto binding_map_hs = rootsig ? setup_binding_rootsig(
-                                      &hull_shader_info, func_signature, module, D3D11_SB_HULL_SHADER,
-                                      rootsig->bytecode, rootsig->bytecode_length
-                                  )
-                                : setup_binding_table2(&hull_shader_info, func_signature, module);
+  auto binding_map_hs = setup_binding(&hull_shader_info, func_signature, module, D3D11_SB_HULL_SHADER, rootsig);
   if (!binding_map_hs)
     return llvm::make_error<UnsupportedFeature>("invalid root signature or missing resource binding");
 
@@ -388,8 +363,7 @@ convert_dxbc_vertex_hull_shader(
 
   uint32_t max_workload_count = get_max_potential_workload_count(factor_int, pHullStage->tessellation_domain, pHullStage->tessellation_partition);
   auto [workload_primitives, geometry_instances] = mesh_threadgroups_per_workload(pHullStage, pArgs, factor_int);
-  SM50_SHADER_PSO_TESSELLATOR_DATA *pso_tess = nullptr;
-  args_get_data<SM50_SHADER_PSO_TESSELLATOR, SM50_SHADER_PSO_TESSELLATOR_DATA>(pArgs, &pso_tess);
+  auto pso_tess = argument<SM50_SHADER_PSO_TESSELLATOR>(pArgs);
   // the most a grid has (tessellation_grids). left out when the device tells no limit, for Metal to apply its own
   uint32_t grid_limit = pso_tess ? pso_tess->max_mesh_threadgroups : 0;
   const auto grids =
@@ -400,8 +374,7 @@ convert_dxbc_vertex_hull_shader(
     func_signature.UseMaxMeshWorkgroupSize(grids.workloads * workload_primitives * grids.instances);
 
   // stream output's place of the object threadgroup's primitives (tessellation_stream_output) is in the payload too
-  SM50_SHADER_STREAM_OUTPUT_DATA *so = nullptr;
-  args_get_data<SM50_SHADER_STREAM_OUTPUT, SM50_SHADER_STREAM_OUTPUT_DATA>(pArgs, &so);
+  auto so = argument<SM50_SHADER_STREAM_OUTPUT>(pArgs);
   if (so && so->single_pass)
     return llvm::make_error<UnsupportedFeature>("one-pass stream output of a tessellated draw");
   bool parts = tessellation_parts(pHullStage, pArgs, factor_int);
@@ -417,36 +390,7 @@ convert_dxbc_vertex_hull_shader(
   // (batched_patch_id_start, instance_id, 0)
   uint32_t tg_id_idx = func_signature.DefineInput(air::InputThreadgroupPositionInGrid{});
   func_signature.DefineInput(air::InputMeshGridProperties{});
-  uint32_t draw_argument_idx = func_signature.DefineInput(air::ArgumentBindingBuffer{
-      .buffer_size = {},
-      .location_index = SM50_BINDING_INDEX_DRAW_ARGUMENTS,
-      .array_size = 0,
-      .memory_access = air::MemoryAccess::read,
-      .address_space = air::AddressSpace::constant,
-      .type = is_indexed_draw //
-                  ? air::MSLWhateverStruct{"draw_indexed_arguments", types._mullion_draw_indexed_arguments}
-                  : air::MSLWhateverStruct{"draw_arguments", types._mullion_draw_arguments},
-      .arg_name = "draw_arguments",
-      .raster_order_group = {}
-  });
-
-  auto index_view_type = llvm::StructType::get(context, {types._long, types._int, types._int});
-  uint32_t index_buffer_idx = ~0u;
-  if (is_indexed_draw) {
-    index_buffer_idx = func_signature.DefineInput(air::ArgumentBindingBuffer{
-        .buffer_size = {},
-        .location_index = SM50_BINDING_INDEX_INDEX_BUFFER,
-        .array_size = 0,
-        .memory_access = air::MemoryAccess::read,
-        .address_space = air::AddressSpace::device,
-        .type = index_view ? air::MSLRepresentableType(air::MSLWhateverStruct{
-                                 "index_buffer_view", index_view_type
-                             })
-                : ia_layout->index_buffer_format == 1 ? air::MSLRepresentableType(air::MSLUshort{})
-                                                      : air::MSLRepresentableType(air::MSLUint{}),
-        .raster_order_group = {}
-    });
-  }
+  PulledDraw draw(func_signature, types, index_format);
 
   uint32_t templates_idx = ~0u;
   if (parts)
@@ -485,8 +429,8 @@ convert_dxbc_vertex_hull_shader(
   auto vertex_stage_end = llvm::BasicBlock::Create(context, "vertex_end", function);
   llvm::IRBuilder<> builder(entry_bb_global);
   llvm::raw_null_ostream nulldbg{};
-  llvm::air::AIRBuilder air(shader_flags, builder, nulldbg);
-  if (shader_flags & SM50_SHADER_FLAG_TOUCH_INDIRECT_BUFFERS) {
+  llvm::air::AIRBuilder air(options.flags, builder, nulldbg);
+  if (options.flags & SM50_SHADER_FLAG_TOUCH_INDIRECT_BUFFERS) {
     binding_map->TouchIndirectBuffers(function, builder);
     // both stages share one root signature in D3D12 and have separate tables in D3D11
     if (!rootsig_vs || !rootsig)
@@ -553,7 +497,7 @@ convert_dxbc_vertex_hull_shader(
     auto max_output_register = max_vs_output_register;
 
     auto epilogue_bb = llvm::BasicBlock::Create(context, "epilogue_vertex", function);
-    setup_metal_version(module, metal_version);
+    setup_metal_version(module, options.metal_version);
 
     auto active = llvm::BasicBlock::Create(context, "active_vertex", function);
 
@@ -574,28 +518,10 @@ convert_dxbc_vertex_hull_shader(
         builder.CreateMul(patch_id, builder.getInt32(pHullStage->input_control_point_count)), control_point_id_in_patch
     );
 
-    // the arguments are read field by field: a draw without indices has one field less, which is never read
-    auto draw_arguments = function->getArg(draw_argument_idx);
-    auto argument = [&](unsigned field) {
-      return builder.CreateStructGEP(
-          is_indexed_draw ? types._mullion_draw_indexed_arguments : types._mullion_draw_arguments, draw_arguments, field
-      );
-    };
-    // with an index buffer view, whether the draw has indices is known only at run time
-    llvm::Value *indexed = builder.getInt1(is_indexed_draw && !index_view), *view = nullptr, *format = nullptr;
-    if (index_view) {
-      view = function->getArg(index_buffer_idx);
-      format = builder.CreateLoad(types._int, builder.CreateStructGEP(index_view_type, view, 2));
-      indexed = builder.CreateICmpNE(format, builder.getInt32(0));
-    }
-    // a field of indexed arguments, which sits one field later than in arguments without indices
-    auto shifted = [&](unsigned field) {
-      return is_indexed_draw ? builder.CreateSelect(indexed, argument(field), argument(field - 1)) : argument(field - 1);
-    };
-
+    draw.load(builder, function);
     llvm::Value *patch_size = pHullStage->input_control_point_count ? (llvm::Value *)builder.getInt32(pHullStage->input_control_point_count)
                                             : builder.CreateLoad(types._int, function->getArg(patch_size_idx));
-    patch_count = builder.CreateUDiv(builder.CreateLoad(types._int, argument(0)), patch_size);
+    patch_count = builder.CreateUDiv(draw.argument(0), patch_size);
 
     resource_map.input = alloca_registers(builder, types._int4, types._float4, max_input_register);
     resource_map.input_element_count = max_input_register;
@@ -612,20 +538,7 @@ convert_dxbc_vertex_hull_shader(
 
     resource_map.output_element_count = max_output_register;
 
-    struct context ctx {
-        .builder = builder,
-        .air = air,
-        .binding = *binding_map,
-        .llvm = context,
-        .module = module,
-        .function = function,
-        .resource = resource_map,
-        .types = types,
-        .pso_sample_mask = 0xffffffff,
-        .shader_type = pVertexStage->shader_type,
-        .metal_version = metal_version,
-        .simd_width = sm50_common ? sm50_common->simd_width : 0,
-    };
+    auto ctx = make_context(builder, air, *binding_map, function, resource_map, types, *pVertexStage, options);
 
     builder.CreateCondBr(
         builder.CreateLogicalAnd(
@@ -639,41 +552,12 @@ convert_dxbc_vertex_hull_shader(
     );
     builder.SetInsertPoint(active);
 
-    if (index_view) {
-      auto index = index_from_view(
-          builder, types, view, format, builder.CreateAdd(builder.CreateLoad(types._int, argument(2)), control_point_index)
-      );
-      resource_map.vertex_id = builder.CreateSelect(indexed, index, control_point_index);
-    } else if (index_buffer_idx != ~0u) {
-      auto start_index = builder.CreateLoad(types._int, argument(2));
-      auto index_buffer = function->getArg(index_buffer_idx);
-      auto index_buffer_element_type = ia_layout->index_buffer_format == 1 ? builder.getInt16Ty() : types._int;
-      auto vertex_id = builder.CreateLoad(
-          index_buffer_element_type,
-          builder.CreateGEP(
-              index_buffer_element_type, index_buffer, {builder.CreateAdd(start_index, control_point_index)}
-          )
-      );
-      resource_map.vertex_id = builder.CreateZExt(vertex_id, types._int);
-    } else {
-      resource_map.vertex_id = control_point_index;
-    }
-
-    resource_map.base_vertex_id = builder.CreateLoad(types._int, shifted(3));
-    resource_map.instance_id = instance_id;
-    resource_map.vertex_id_with_base = builder.CreateAdd(resource_map.vertex_id, resource_map.base_vertex_id);
-    resource_map.base_instance_id = builder.CreateLoad(types._int, shifted(4));
-    resource_map.instance_id_with_base = builder.CreateAdd(resource_map.instance_id, resource_map.base_instance_id);
+    draw.set_vertex(resource_map, draw.index(control_point_index), instance_id);
 
     for (auto &effect : prologue)
       effect(ctx);
-    auto real_entry = convert_basicblocks(pVertexStage->entry(), ctx, epilogue_bb);
-    if (auto err = real_entry.takeError()) {
+    if (auto err = convert_body(pVertexStage->entry(), ctx, epilogue_bb))
       return err;
-    }
-    builder.CreateBr(real_entry.get());
-
-    builder.SetInsertPoint(epilogue_bb);
     run_epilogue(ctx, epilogue);
 
     builder.CreateBr(vertex_stage_end);
@@ -790,30 +674,13 @@ convert_dxbc_vertex_hull_shader(
       );
     }
 
-    struct context ctx {
-        .builder = builder,
-        .air = air,
-        .binding = *binding_map_hs,
-        .llvm = context,
-        .module = module,
-        .function = function,
-        .resource = resource_map,
-        .types = types,
-        .pso_sample_mask = 0xffffffff,
-        .shader_type = pHullStage->shader_type,
-        .metal_version = metal_version,
-    };
+    auto ctx = make_context(builder, air, *binding_map_hs, function, resource_map, types, *pHullStage, options);
     dxbc::Converter dxbc(ctx.air, ctx, ctx.resource);
 
     for (auto &effect : prologue)
       effect(ctx);
-    auto real_entry = convert_basicblocks(pHullStage->entry(), ctx, epilogue_bb);
-    if (auto err = real_entry.takeError()) {
+    if (auto err = convert_body(pHullStage->entry(), ctx, epilogue_bb))
       return err;
-    }
-    builder.CreateBr(real_entry.get());
-
-    builder.SetInsertPoint(epilogue_bb);
 
     /* populate patch constant output */
 
@@ -1056,19 +923,10 @@ convert_dxbc_tesselator_domain_shader(
   auto shader_info = &(pShaderInternal->shader_info);
 
   uint32_t max_output_register = pShaderInternal->max_output_register;
-  SM50_SHADER_GS_PASS_THROUGH_DATA *gs_passthrough = nullptr;
-  bool rasterization_disabled =
-      (args_get_data<SM50_SHADER_GS_PASS_THROUGH, SM50_SHADER_GS_PASS_THROUGH_DATA>(pArgs, &gs_passthrough) &&
-       gs_passthrough->RasterizationDisabled);
-  SM50_SHADER_METAL_VERSION metal_version = SM50_SHADER_METAL_310;
-  SM50_SHADER_FLAG shader_flags = {};
-  SM50_SHADER_COMMON_DATA *sm50_common = nullptr;
-  if (args_get_data<SM50_SHADER_COMMON, SM50_SHADER_COMMON_DATA>(pArgs, &sm50_common)) {
-    metal_version = sm50_common->metal_version;
-    shader_flags = sm50_common->flags;
-  }
-  SM50_SHADER_ROOT_SIGNATURE_DATA *rootsig = nullptr;
-  args_get_data<SM50_SHADER_ROOT_SIGNATURE, SM50_SHADER_ROOT_SIGNATURE_DATA>(pArgs, &rootsig);
+  auto gs_passthrough = argument<SM50_SHADER_GS_PASS_THROUGH>(pArgs);
+  bool rasterization_disabled = gs_passthrough && gs_passthrough->RasterizationDisabled;
+  auto options = common_arguments(pArgs);
+  auto rootsig = argument<SM50_SHADER_ROOT_SIGNATURE>(pArgs);
 
   auto [final_maxtessfactor, factor_int] = get_final_maxtessfactor(pHullStage, pArgs);
 
@@ -1090,11 +948,7 @@ convert_dxbc_tesselator_domain_shader(
   uint32_t view_idx = DefineViewInstance(func_signature, pArgs);
   auto ds_output_handlers = pShaderInternal->mesh_handlers(func_signature, view_idx != ~0u);
 
-  auto binding_map = rootsig ? setup_binding_rootsig(
-                                   shader_info, func_signature, module, D3D11_SB_DOMAIN_SHADER, rootsig->bytecode,
-                                   rootsig->bytecode_length
-                               )
-                             : setup_binding_table2(shader_info, func_signature, module);
+  auto binding_map = setup_binding(shader_info, func_signature, module, D3D11_SB_DOMAIN_SHADER, rootsig);
   if (!binding_map)
     return llvm::make_error<UnsupportedFeature>("invalid root signature or missing resource binding");
 
@@ -1126,8 +980,7 @@ convert_dxbc_tesselator_domain_shader(
 
   // the most vertices a mesh threadgroup makes, which its primitives do not outnumber: its workload's, or those of
   // the primitives it makes of a workload that several share (tessellation_pieces). a part's has its own
-  SM50_SHADER_PSO_TESSELLATOR_DATA *pso_tess = nullptr;
-  args_get_data<SM50_SHADER_PSO_TESSELLATOR, SM50_SHADER_PSO_TESSELLATOR_DATA>(pArgs, &pso_tess);
+  auto pso_tess = argument<SM50_SHADER_PSO_TESSELLATOR>(pArgs);
   uint32_t corners = get_primitive_vertices(pHullStage->tessellator_output_primitive);
   // conservative rasterization of its triangles: each one Metal triangle of its own (conservative_triangle), from
   // corners that wait in threadgroup memory for every thread of the piece
@@ -1239,14 +1092,14 @@ convert_dxbc_tesselator_domain_shader(
   auto real_return = llvm::BasicBlock::Create(context, "real_return", function);
   llvm::IRBuilder<> builder(entry_bb);
   llvm::raw_null_ostream nulldbg{};
-  llvm::air::AIRBuilder air(shader_flags, builder, nulldbg);
+  llvm::air::AIRBuilder air(options.flags, builder, nulldbg);
   air.RasterScale = function->getArg(raster_scale);
   LoadViewInstance(air, function, view_idx, true);
   air.VertexLayers = layers;
   air.VertexViewports = viewports;
 
-  setup_metal_version(module, metal_version);
-  if (shader_flags & SM50_SHADER_FLAG_TOUCH_INDIRECT_BUFFERS)
+  setup_metal_version(module, options.metal_version);
+  if (options.flags & SM50_SHADER_FLAG_TOUCH_INDIRECT_BUFFERS)
     binding_map->TouchIndirectBuffers(function, builder);
   setup_temp_register(shader_info, resource_map, types, module, builder);
   setup_immediate_constant_buffer(shader_info, resource_map, air);
@@ -1281,19 +1134,7 @@ convert_dxbc_tesselator_domain_shader(
       builder.CreateExtractElement(function->getArg(tg_id_idx), 1), builder.getInt32(pieces.primitives)
   );
 
-  struct context ctx {
-      .builder = builder,
-      .air = air,
-      .binding = *binding_map,
-      .llvm = context,
-      .module = module,
-      .function = function,
-      .resource = resource_map,
-      .types = types,
-      .pso_sample_mask = 0xffffffff,
-      .shader_type = pShaderInternal->shader_type,
-      .metal_version = metal_version,
-  };
+  auto ctx = make_context(builder, air, *binding_map, function, resource_map, types, *pShaderInternal, options);
   dxbc::Converter dxbc(ctx.air, ctx, ctx.resource);
 
   // a part's threads keep what it is, and each makes its vertices until they run out
@@ -1397,40 +1238,15 @@ convert_dxbc_tesselator_domain_shader(
   }
 
   auto emit_clip_distances = [&](pvalue vertex) {
-    for (auto x : llvm::enumerate(pShaderInternal->clip_distance_scalars)) {
-      if (x.value().reg >= max_output_register)
-        continue;
-      auto src_ptr = builder.CreateGEP(
-          llvm::ArrayType::get(types._float4, max_output_register), resource_map.output.ptr_float4,
-          {builder.getInt32(0), builder.getInt32(x.value().reg), builder.getInt32(x.value().component)}
-      );
-      auto distance = builder.CreateLoad(types._float, src_ptr);
-      if (clip_varyings)
-        air.CreateSetMeshVertexData(vertex, clip_data + x.index(), distance);
-      else
-        air.CreateSetMeshClipDistance(vertex, builder.getInt32(x.index()), distance);
-    }
+    set_clip_distances(
+        air, pShaderInternal->clip_distance_scalars, resource_map.output, vertex,
+        clip_varyings ? std::optional(clip_data) : std::nullopt
+    );
   };
   emit_clip_distances(vertex_id);
 
   if (behind) {
-    llvm::Value *mine = builder.getInt32(0);
-    for (auto distance : llvm::enumerate(pShaderInternal->cull_distance_scalars)) {
-      auto value = builder.CreateLoad(
-          types._float, builder.CreateGEP(
-                            llvm::ArrayType::get(types._float4, max_output_register), resource_map.output.ptr_float4,
-                            {builder.getInt32(0), builder.getInt32(distance.value().reg),
-                             builder.getInt32(distance.value().component)}
-                        )
-      );
-      // negative, or NaN
-      mine = builder.CreateOr(
-          mine, builder.CreateShl(
-                    builder.CreateZExt(builder.CreateFCmpULT(value, llvm::ConstantFP::get(types._float, 0)), types._int),
-                    distance.index()
-                )
-      );
-    }
+    auto mine = distances_behind(builder, pShaderInternal->cull_distance_scalars, resource_map.output);
     builder.CreateStore(mine, builder.CreateInBoundsGEP(behind->getValueType(), behind, {builder.getInt32(0), vertex_id}));
   }
 
@@ -1499,17 +1315,9 @@ convert_dxbc_tesselator_domain_shader(
         air.CreateSetMeshIndex(vertex, vertex);
       }
       // culled by a distance all three corners are behind, or by clipping
-      pvalue culled = triangle.culled;
-      for (auto &distance : pShaderInternal->cull_distance_scalars) {
-        pvalue all = builder.getTrue();
-        for (uint32_t k = 0; k < 3; k++) {
-          auto value = builder.CreateBitCast(
-              builder.CreateExtractElement(corner_at(p, k, distance.reg), uint64_t(distance.component)), types._float
-          );
-          all = builder.CreateAnd(all, builder.CreateFCmpULT(value, llvm::ConstantFP::get(types._float, 0)));
-        }
-        culled = builder.CreateOr(culled, all);
-      }
+      auto culled = builder.CreateOr(triangle.culled, culled_by_distance(builder, pShaderInternal->cull_distance_scalars, 3, [&](uint32_t k, auto &d) {
+        return builder.CreateBitCast(builder.CreateExtractElement(corner_at(p, k, d.reg), uint64_t(d.component)), types._float);
+      }));
       air.CreateSetMeshPrimitiveID(p, resource_map.patch_id);
       air.CreateSetMeshPrimitiveCulled(p, culled);
     }

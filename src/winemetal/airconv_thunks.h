@@ -1,241 +1,91 @@
-#include "stddef.h"
-#include "airconv_public.h"
-
 #ifndef __WINEMETAL_AIRCONV_THUNKS_H
 #define __WINEMETAL_AIRCONV_THUNKS_H
 
+#include "stddef.h"
+#include "airconv_public.h"
 #include "winemetal_calls.h"
 
+// Every airconv parameter block uses _Alignas(8) fixed-width fields so its layout is identical on arm64,
+// ARM64EC, x86-64, and i386. Only the five SM50Compile* calls need a 32-bit thunk, to convert the guest
+// SM50_SHADER_COMPILATION_ARGUMENT_DATA linked list.
+
 struct sm50_initialize_params {
-  const void *bytecode;
-  size_t bytecode_size;
-  sm50_shader_t *shader;
-  void *reflection;
-  sm50_error_t *error;
-  int ret;
+  _Alignas(8) uint64_t bytecode;
+  _Alignas(8) uint64_t bytecode_size;
+  _Alignas(8) uint64_t shader;
+  _Alignas(8) uint64_t reflection;
+  _Alignas(8) uint64_t error;
+  _Alignas(8) int32_t ret;
 };
 
 struct sm50_destroy_params {
-  sm50_shader_t shader;
+  _Alignas(8) sm50_shader_t shader;
 };
 
 struct sm50_compile_params {
-  sm50_shader_t shader;
-  void *args;
-  const char *func_name;
-  sm50_bitcode_t *bitcode;
-  sm50_error_t *error;
-  int ret;
+  _Alignas(8) sm50_shader_t shader;
+  _Alignas(8) uint64_t args;
+  _Alignas(8) uint64_t func_name;
+  _Alignas(8) uint64_t bitcode;
+  _Alignas(8) uint64_t error;
+  _Alignas(8) int32_t ret;
 };
 
 struct sm50_get_compiled_bitcode_params {
-  sm50_bitcode_t bitcode;
-  struct SM50_COMPILED_BITCODE *data_out;
+  _Alignas(8) sm50_bitcode_t bitcode;
+  _Alignas(8) uint64_t data_out;
 };
 
 struct sm50_destroy_bitcode_params {
-  sm50_bitcode_t bitcode;
+  _Alignas(8) sm50_bitcode_t bitcode;
 };
 
 struct sm50_get_error_message_params {
-  sm50_error_t error;
-  char *buffer;
-  size_t buffer_size;
-  size_t ret_size;
+  _Alignas(8) sm50_error_t error;
+  _Alignas(8) uint64_t buffer;
+  _Alignas(8) uint64_t buffer_size;
+  _Alignas(8) uint64_t ret_size;
 };
 
 struct sm50_free_error_params {
-  sm50_error_t error;
+  _Alignas(8) sm50_error_t error;
 };
 
-struct sm50_compile_geometry_pipeline_vertex_params {
-  sm50_shader_t vertex;
-  sm50_shader_t geometry;
-  void *vertex_args;
-  const char *func_name;
-  sm50_bitcode_t *bitcode;
-  sm50_error_t *error;
-  int ret;
-};
-
-struct sm50_compile_geometry_pipeline_geometry_params {
-  sm50_shader_t vertex;
-  sm50_shader_t geometry;
-  void *geometry_args;
-  const char *func_name;
-  sm50_bitcode_t *bitcode;
-  sm50_error_t *error;
-  int ret;
-};
-
-struct sm50_compile_tessellation_pipeline_hull_params {
-  sm50_shader_t vertex;
-  sm50_shader_t hull;
-  void *hull_args;
-  const char *func_name;
-  sm50_bitcode_t *bitcode;
-  sm50_error_t *error;
-  int ret;
-};
-
-struct sm50_compile_tessellation_pipeline_domain_params {
-  sm50_shader_t hull;
-  sm50_shader_t domain;
-  void *domain_args;
-  const char *func_name;
-  sm50_bitcode_t *bitcode;
-  sm50_error_t *error;
-  int ret;
+// two stages Metal runs as one pipeline: args belong to the one that is compiled
+struct sm50_compile_pair_params {
+  _Alignas(8) sm50_shader_t first;
+  _Alignas(8) sm50_shader_t second;
+  _Alignas(8) uint64_t args;
+  _Alignas(8) uint64_t func_name;
+  _Alignas(8) uint64_t bitcode;
+  _Alignas(8) uint64_t error;
+  _Alignas(8) int32_t ret;
 };
 
 struct sm50_get_arguments_info_params {
-  sm50_shader_t shader;
-  struct MTL_SM50_SHADER_ARGUMENT *constant_buffers;
-  struct MTL_SM50_SHADER_ARGUMENT *arguments;
+  _Alignas(8) sm50_shader_t shader;
+  _Alignas(8) uint64_t constant_buffers;
+  _Alignas(8) uint64_t arguments;
 };
-
-#if defined(__LP64__) || defined(_WIN64)
-#define COMPATIBLE_STRUCT32(stru, size) _Static_assert(sizeof(struct stru##32) == size, "incompatible struct size");
-#else
-#define COMPATIBLE_STRUCT32(stru, size) _Static_assert(sizeof(struct stru) == size, "incompatible struct size");
-#endif
-
-struct sm50_initialize_params32 {
-  uint32_t bytecode;
-  unsigned int bytecode_size;
-  uint32_t shader;
-  uint32_t reflection;
-  uint32_t error;
-  int ret;
-};
-
-COMPATIBLE_STRUCT32(sm50_initialize_params, 24)
-
-struct sm50_compile_params32 {
-  sm50_shader_t shader;
-  uint32_t args;
-  uint32_t func_name;
-  uint32_t bitcode;
-  uint32_t error;
-  int ret;
-};
-
-COMPATIBLE_STRUCT32(sm50_compile_params, 32)
-
-struct sm50_get_compiled_bitcode_params32 {
-  sm50_bitcode_t bitcode;
-  uint32_t data_out;
-};
-
-COMPATIBLE_STRUCT32(sm50_get_compiled_bitcode_params, 16)
-
-struct sm50_get_error_message_params32 {
-  sm50_error_t error;
-  uint32_t buffer;
-  uint32_t buffer_size;
-  uint32_t ret_size;
-};
-
-COMPATIBLE_STRUCT32(sm50_get_error_message_params, 24)
-
-struct sm50_compile_geometry_pipeline_vertex_params32 {
-  sm50_shader_t vertex;
-  sm50_shader_t geometry;
-  uint32_t vertex_args;
-  uint32_t func_name;
-  uint32_t bitcode;
-  uint32_t error;
-  int ret;
-};
-
-COMPATIBLE_STRUCT32(sm50_compile_geometry_pipeline_vertex_params, 40)
-
-struct sm50_compile_geometry_pipeline_geometry_params32 {
-  sm50_shader_t vertex;
-  sm50_shader_t geometry;
-  uint32_t geometry_args;
-  uint32_t func_name;
-  uint32_t bitcode;
-  uint32_t error;
-  int ret;
-};
-
-COMPATIBLE_STRUCT32(sm50_compile_geometry_pipeline_geometry_params, 40)
-
-struct sm50_compile_tessellation_pipeline_hull_params32 {
-  sm50_shader_t vertex;
-  sm50_shader_t hull;
-  uint32_t hull_args;
-  uint32_t func_name;
-  uint32_t bitcode;
-  uint32_t error;
-  int ret;
-};
-
-COMPATIBLE_STRUCT32(sm50_compile_tessellation_pipeline_hull_params, 40)
-
-struct sm50_compile_tessellation_pipeline_domain_params32 {
-  sm50_shader_t hull;
-  sm50_shader_t domain;
-  uint32_t domain_args;
-  uint32_t func_name;
-  uint32_t bitcode;
-  uint32_t error;
-  int ret;
-};
-
-COMPATIBLE_STRUCT32(sm50_compile_tessellation_pipeline_domain_params, 40)
 
 struct sm50_get_ray_shader_params {
-  sm50_shader_t shader;
-  char *name;
-  size_t name_size;
-  struct SM50_RAY_SHADER_INFO *info;
-  uint32_t index;
-  int ret;
+  _Alignas(8) sm50_shader_t shader;
+  _Alignas(8) uint64_t name;
+  _Alignas(8) uint64_t name_size;
+  _Alignas(8) uint64_t info;
+  _Alignas(8) uint32_t index;
+  _Alignas(8) int32_t ret;
 };
-
-struct sm50_get_ray_shader_params32 {
-  sm50_shader_t shader;
-  uint32_t name;
-  uint32_t name_size;
-  uint32_t info;
-  uint32_t index;
-  int ret;
-};
-
-COMPATIBLE_STRUCT32(sm50_get_ray_shader_params, 32)
 
 struct sm50_compile_ray_dispatcher_params {
-  const struct SM50_RAY_DISPATCHED_SHADER *shaders;
-  sm50_bitcode_t *bitcode;
-  sm50_error_t *error;
-  uint32_t dispatcher;
-  uint32_t shader_count;
-  uint32_t table;
-  uint32_t metal_version;
-  int ret;
+  _Alignas(8) uint64_t shaders;
+  _Alignas(8) uint64_t bitcode;
+  _Alignas(8) uint64_t error;
+  _Alignas(8) uint32_t dispatcher;
+  _Alignas(8) uint32_t shader_count;
+  _Alignas(8) uint32_t table;
+  _Alignas(8) uint32_t metal_version;
+  _Alignas(8) int32_t ret;
 };
-
-struct sm50_compile_ray_dispatcher_params32 {
-  uint32_t shaders;
-  uint32_t bitcode;
-  uint32_t error;
-  uint32_t dispatcher;
-  uint32_t shader_count;
-  uint32_t table;
-  uint32_t metal_version;
-  int ret;
-};
-
-COMPATIBLE_STRUCT32(sm50_compile_ray_dispatcher_params, 32)
-
-struct sm50_get_arguments_info_params32 {
-  sm50_shader_t shader;
-  uint32_t constant_buffers;
-  uint32_t arguments;
-};
-
-COMPATIBLE_STRUCT32(sm50_get_arguments_info_params, 16)
 
 #endif

@@ -9,12 +9,8 @@
 // the sequential swap effect makes "DXGI persist the contents of the back buffer after you call" Present1
 // (Microsoft, DXGI_SWAP_EFFECT_SEQUENTIAL,
 // https://learn.microsoft.com/windows/win32/api/dxgi/ne-dxgi-dxgi_swap_effect).
-#include "d3d11_test.hpp"
-#include <algorithm>
-#include <filesystem>
-#include <fstream>
+#include "d3d11_encoder_trace.hpp"
 #include <iterator>
-#include <tuple>
 
 static constexpr UINT width = 8, height = 4;
 static const char hlsl[] = R"hlsl(
@@ -189,6 +185,7 @@ child(ComPtr<ID3DBlob> vs_code, ComPtr<ID3DBlob> ps_code, ComPtr<ID3DBlob> cs_co
   const float red_clear[] = {1, 0, 0, 1};
   context->ClearRenderTargetView(rtv, red_clear);
   context->ClearRenderTargetView(ms_view.Get(), clear);
+  context->End(event.Get());
   context->ResolveSubresource(target.Get(), 0, multisampled.Get(), 0, desc.Format);
   pixels(target.Get(), green);
 
@@ -230,86 +227,17 @@ main(int argc, char **argv) {
   if (argc > 1)
     return child(vs, ps, cs, gs, hs, ds);
 
-  char temporary[MAX_PATH], directory[MAX_PATH], exe[MAX_PATH];
-  GetTempPathA(sizeof(temporary), temporary);
-  GetModuleFileNameA(nullptr, exe, sizeof(exe));
-  struct Setting { bool trace, errors; };
-  const Setting settings[] = {{false, false}, {false, true}, {true, false}, {true, true}};
-  for (auto setting : settings) {
-    step("trace=%u, errors=%u", setting.trace, setting.errors);
-    CHECK(temporary_directory(temporary, "enc", directory) ? S_OK : E_FAIL);
-    SetEnvironmentVariableA("MULLION_LOG_PATH", directory);
-    SetEnvironmentVariableA("MULLION_LOG_LEVEL", "info");
-    SetEnvironmentVariableA("MULLION_TRACE_ENCODERS", setting.trace ? "1" : nullptr);
-    SetEnvironmentVariableA("MULLION_D3D12_GPU_ERRORS", setting.errors ? "1" : nullptr);
-    SetEnvironmentVariableA("MULLION_DIAG", nullptr);
-    std::string command = std::string("\"") + exe + "\" child";
-    STARTUPINFOA startup{sizeof(startup)};
-    PROCESS_INFORMATION process{};
-    CHECK(CreateProcessA(exe, command.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &startup, &process)
-              ? S_OK : E_FAIL);
-    auto waited = WaitForSingleObject(process.hProcess, 60000);
-    if (waited != WAIT_OBJECT_0) {
-      TerminateProcess(process.hProcess, 1);
-      WaitForSingleObject(process.hProcess, 60000);
+  // a present submits the frame before it waits for a drawable, so its encoder starts a new command buffer.
+  constexpr ExpectedEncoder expected[] = {
+      {"render", 0, 4}, {"render", 2, 1}, {"render", 0, 1}, {"render", 0, 4, 4}, {"render", 0, 4, 0, 4},
+      {"clear", 0, 0}, {"clear", 0, 0}, {"clear", 0, 0}, {"clear", 1, 0}, {"resolve", 2, 0},
+      {"clear", 0, 0}, {"present", 0, 1},
+  };
+  for (bool tracing : {false, true})
+    for (bool errors : {false, true}) {
+      step("trace=%u, errors=%u", tracing, errors);
+      SetEnvironmentVariableA("MULLION_D3D12_GPU_ERRORS", errors ? "1" : nullptr);
+      check_encoder_trace(width, height, std::span(expected).first(tracing ? std::size(expected) : 0));
     }
-    expect(waited == WAIT_OBJECT_0, "child timed out");
-    DWORD status = 1;
-    GetExitCodeProcess(process.hProcess, &status);
-    CloseHandle(process.hThread);
-    CloseHandle(process.hProcess);
-    expect(status == 0, "child failed with %lu", status);
-    struct Pass { const char *kind; UINT index, draws, geometry = 0, tessellation = 0; };
-    const Pass expected[] = {{"render", 0, 4}, {"render", 2, 1}, {"render", 0, 1},
-                             {"render", 0, 4, 4}, {"render", 0, 4, 0, 4},
-                             {"clear", 0, 0}, {"clear", 0, 0}, {"clear", 0, 0}, {"clear", 1, 0}, {"resolve", 2, 0},
-                             {"clear", 0, 0}, {"present", 1, 1}};
-    size_t count = 0;
-    unsigned long long draw_chunk = 0;
-    struct Record {
-      unsigned long long seq;
-      UINT index, width, height, draws, geometry, tessellation;
-      char kind[16];
-    };
-    std::vector<Record> records;
-    for (auto &entry : std::filesystem::directory_iterator(directory)) {
-      std::ifstream file(entry.path());
-      for (std::string line; std::getline(file, line);) {
-        const std::string prefix = "info:  encoder ";
-        if (!line.starts_with(prefix))
-          continue;
-        auto &record = records.emplace_back();
-        int end = 0;
-        auto text = line.substr(prefix.size());
-        expect(sscanf(text.c_str(), "%15s %llu.%u: %ux%u, %u draws (%u geometry, %u tessellation)%n", record.kind,
-                      &record.seq, &record.index, &record.width, &record.height, &record.draws, &record.geometry,
-                      &record.tessellation, &end) == 8 && end == int(text.size()),
-               "invalid trace: %s", line.c_str());
-      }
-    }
-    std::sort(records.begin(), records.end(), [](auto &a, auto &b) {
-      return std::tie(a.seq, a.index) < std::tie(b.seq, b.index);
-    });
-    for (auto &record : records) {
-      if (expect(setting.trace && count < std::size(expected), "unexpected encoder %s", record.kind)) {
-        auto pass = expected[count];
-        expect(!strcmp(record.kind, pass.kind) && record.index == pass.index && record.draws == pass.draws &&
-                   record.geometry == pass.geometry && record.tessellation == pass.tessellation,
-               "wrong encoder at %zu: %s %llu.%u with %u draws", count, record.kind, record.seq, record.index,
-               record.draws);
-        expect(record.width == width && record.height == height, "wrong size: %ux%u", record.width, record.height);
-        expect(record.seq != 0, "invalid command buffer sequence");
-        if (!count)
-          draw_chunk = record.seq;
-        if (count < 2)
-          expect(record.seq == draw_chunk, "draws unexpectedly split into different command buffers");
-        if (count == 2)
-          expect(record.seq > draw_chunk, "draw after staging readback did not start a new command buffer");
-      }
-      count++;
-    }
-    expect(count == (setting.trace ? std::size(expected) : 0), "got %zu render traces", count);
-    std::filesystem::remove_all(directory);
-  }
   return verdict();
 }

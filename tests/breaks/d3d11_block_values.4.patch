@@ -1,10 +1,10 @@
 # decode unsigned BC6H through the signed endpoint and unquantization path.
-diff --git a/src/mullion/mullion_format.cpp b/src/mullion/mullion_format.cpp
 --- a/src/mullion/mullion_format.cpp
 +++ b/src/mullion/mullion_format.cpp
-@@ -1096,4 +1096,4 @@
-   case DXGI_FORMAT_BC6H_UF16: {
--    description.PixelFormat = WMTPixelFormatBC6H_RGBUfloat;
-+    description.PixelFormat = WMTPixelFormatBC6H_RGBFloat;
-     description.Flag = MTL_DXGI_FORMAT_BC;
-     description.BlockSize = 16;
+@@ -525,5 +525,5 @@
+   formats[DXGI_FORMAT_BC5_SNORM] = block(WMTPixelFormatBC5_RGSnorm);
+   formats[DXGI_FORMAT_BC6H_TYPELESS] = block(WMTPixelFormatBC6H_RGBUfloat, typeless);
+-  formats[DXGI_FORMAT_BC6H_UF16] = block(WMTPixelFormatBC6H_RGBUfloat);
++  formats[DXGI_FORMAT_BC6H_UF16] = block(WMTPixelFormatBC6H_RGBFloat);
+   formats[DXGI_FORMAT_BC6H_SF16] = block(WMTPixelFormatBC6H_RGBFloat);
+   formats[DXGI_FORMAT_BC7_TYPELESS] = block(WMTPixelFormatBC7_RGBAUnorm, typeless);

@@ -1,9 +1,10 @@
 # add the base vertex to the shader vertex ID instead of removing it.
 diff --git a/src/airconv/dxbc_converter.cpp b/src/airconv/dxbc_converter.cpp
+index 7713d11..0fe40d4 100644
 --- a/src/airconv/dxbc_converter.cpp
 +++ b/src/airconv/dxbc_converter.cpp
-@@ -1609,7 +1609,7 @@
-     resource_map.base_vertex_id = builder.CreateLoad(types._int, resource_map.base_vertex_id);
+@@ -1735,7 +1735,7 @@ llvm::Error convert_dxbc_vertex_shader(
+   }
    resource_map.instance_id_with_base = function->getArg(instance_idx);
    resource_map.base_instance_id = function->getArg(base_instance_idx);
 -  resource_map.vertex_id = builder.CreateSub(

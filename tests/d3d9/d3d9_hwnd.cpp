@@ -3,19 +3,13 @@
 // chain. After the window is gone, Present and GDI presentation (dxgi.presentThroughGDI) must not dereference a
 // null macdrv win_data. On i386 the GDI present path copies into guest-addressable pages (mullion_presenter.cpp).
 // https://learn.microsoft.com/en-us/windows/win32/api/d3d9/nf-d3d9-idirect3d9-createdevice
-#include <windows.h>
+#include "d3d9_check.hpp"
 #include <d3d9.h>
 #include <wrl/client.h>
 #include <cstdio>
 #include <cstring>
 
 using Microsoft::WRL::ComPtr;
-
-#define CHECK(x)                                                                                                       \
-  if (FAILED(x)) {                                                                                                     \
-    printf("failed: %s (line %d)\n", #x, __LINE__);                                                                    \
-    return 1;                                                                                                          \
-  }
 
 int
 main() {

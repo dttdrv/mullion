@@ -415,7 +415,7 @@ MTLD3D12CommandAllocatorImpl::MTLD3D12CommandAllocatorImpl(MTLD3D12Device *pDevi
     MTLD3D12Pageable<MTLD3D12CommandAllocator>(pDevice),
     type_(Type),
     records_(diag::errors ? new GPURecording : nullptr),
-    clear_uav_(device_->GetMTLDevice(), *this),
+    clear_uav_(*this),
     transcode_feedback_(*this),
     clear_rtv_(device_->GetLib(), *this) {}
 
@@ -558,27 +558,26 @@ MTLD3D12CommandAllocatorImpl::EncodeComputeResolver(MTLD3D12CommandSignature *pC
   auto data = new (Ptr) IndirectComputeCommandData{};
   data->max_count = MaxCount;
 
-  pCmdSig->BindResolver(EncodeComputeCommand<wmtcmd_compute_setpso>());
+  pCmdSig->BindResolver(RecordCommand<wmtcmd_compute_setpso>(*this, WMTComputeCommandSetPSO));
   if (device_->NamesPasses())
     device_->NamePass(encoder_current, "indirect resolver", pCmdSig->resolver);
 
-  auto &cmd_argbuf_res = EncodeComputeCommand<wmtcmd_compute_setbuffer>();
-  cmd_argbuf_res.type = WMTComputeCommandSetBuffer;
+  auto &cmd_argbuf_res = RecordCommand<wmtcmd_compute_setbuffer>(*this, WMTComputeCommandSetBuffer);
   cmd_argbuf_res.buffer = gpu_heap_buffer_;
   cmd_argbuf_res.offset = Offset;
   cmd_argbuf_res.index = 30;
 
-  auto &cmd_dispatch_res = EncodeComputeCommand<wmtcmd_compute_dispatch>();
-  cmd_dispatch_res.type = WMTComputeCommandDispatchThreads;
+  auto &cmd_dispatch_res = RecordCommand<wmtcmd_compute_dispatch>(*this, WMTComputeCommandDispatchThreads);
   cmd_dispatch_res.size = {std::max<size_t>(MaxCount, 1), 1, 1};
   OrderDispatches();
   return data;
 }
 
-// small buffers share size classes. from the device pool's entire budget up, reserve exactly the commands needed
+// small buffers share size classes. from half the device pool's budget up, where the class would take all of it, reserve
+// exactly the commands needed and share the buffer among a list's passes
 WMT::IndirectCommandBuffer
 MTLD3D12CommandAllocatorImpl::AcquireICB(WMTIndirectCommandBufferInfo &info, uint64_t count, WMTResourceOptions options) {
-  const bool large = count >= MTLD3D12Device::IndirectCommandBuffers::kCommands;
+  const bool large = count > MTLD3D12Device::IndirectCommandBuffers::kCommands / 2;
   const uint64_t capacity = large ? count : std::bit_ceil(std::max<uint64_t>(count, 1));
   WMTIndirectCommandBufferInfo kind = info;
   kind.padding_bits = 0;
@@ -642,8 +641,7 @@ MTLD3D12CommandAllocatorImpl::EncodeIndirectComputeCommand(IndirectDispatch &dis
   if (!icb)
     return nullptr;
 
-  auto &cmd_use_icb = EncodeComputeCommand<wmtcmd_compute_useresource>();
-  cmd_use_icb.type = WMTComputeCommandUseResource;
+  auto &cmd_use_icb = RecordCommand<wmtcmd_compute_useresource>(*this, WMTComputeCommandUseResource);
   cmd_use_icb.usage = WMTResourceUsageRead | WMTResourceUsageWrite;
   cmd_use_icb.resource = icb;
 
@@ -654,10 +652,10 @@ MTLD3D12CommandAllocatorImpl::EncodeIndirectComputeCommand(IndirectDispatch &dis
   data->tgsize_z = pPSO->threadgroup_size.depth;
 
   // the generated commands inherit the application's pipeline after the resolver's barrier
-  auto &binding = EncodeComputeCommand<wmtcmd_compute_setpso>();
+  auto &binding = RecordCommand<wmtcmd_compute_setpso>(*this, WMTComputeCommandSetPSO);
 
-  auto &cmd = EncodeComputeCommand<wmtcmd_compute_executecommands_indirect>();
-  cmd.type = WMTComputeCommandExecuteCommandsInBufferIndirect;
+  auto &cmd =
+      RecordCommand<wmtcmd_compute_executecommands_indirect>(*this, WMTComputeCommandExecuteCommandsInBufferIndirect);
   cmd.indirect_command_buffer = icb;
   cmd.indirect_buffer = gpu_heap_buffer_;
   cmd.indirect_buffer_offset = reinterpret_cast<char *>(data) - static_cast<char *>(gpu_heap_) +
@@ -669,96 +667,55 @@ MTLD3D12CommandAllocatorImpl::EncodeIndirectComputeCommand(IndirectDispatch &dis
 
 IndirectRenderCommandData *
 MTLD3D12CommandAllocatorImpl::EncodeIndirectRenderCommand(
-    MTLD3D12CommandSignature *pCmdSig, MTLD3D12GraphicsPipelineState *pPSO, size_t MaxCount, bool tessellation,
-    bool statistics_cuts, bool runs_max_count, FragmentBindings fragment
+    MTLD3D12CommandSignature *pCmdSig, MTLD3D12GraphicsPipelineState *pPSO, size_t MaxCount, bool mesh_draws,
+    bool statistics_cuts, bool counted, FragmentBindings fragment
 ) {
-  // for a tessellated, geometry or mesh command (`tessellation`) the resolver leaves an IndirectMeshDraw, and the
-  // caller draws each: mesh commands in indirect command buffers come only with Apple9 GPUs, and one way serves all
-  bool draws = tessellation;
-  WMTIndirectCommandBufferInfo info;
-  info.inherit_buffers = !pCmdSig->BindsBuffers() && !pPSO->bind_vertex_base;
-  info.inherit_pso = 1;
-  info.inherit_cull_mode = 1;
-  info.inherit_fill_mode = 1;
-  info.inherit_front_facing = 1;
-  info.inherit_depth_bias = 1;
-  info.inherit_depth_clip_mode = 1;
-  info.inherit_depth_stencil_state = 1;
-  info.support_color_attachment_mapping = 0;
-  info.support_dynamic_attribute_stride = 0;
-  info.support_ray_tracing = 0;
-  info.type = pCmdSig->CommandType == D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED ? WMTIndirectCommandTypeDrawIndexed
-                                                                                 : WMTIndirectCommandTypeDraw;
-  // a command that binds its own buffers binds a view instanced pipeline's view too: Metal keeps room in every command
-  // for each binding up to the last
-  uint32_t views = pPSO->view_count ? SM50_BINDING_INDEX_VIEW_INSTANCE + 1 : 0;
-  info.max_vertex_buffer_binding = info.inherit_buffers ? 0 : std::max(pCmdSig->VertexBufferBindCount, views);
-  info.max_fragment_buffer_binding =
-      info.inherit_buffers ? 0 : std::max({pCmdSig->FragmentBufferBindCount, views, fragment.count});
-  info.max_object_buffer_binding = 0;
-  info.max_mesh_buffer_binding = 0;
-  info.max_kernel_buffer_binding = 0;
-  info.max_kernel_threadgroup_memory_binding = 0;
-  info.max_object_threadgroup_memory_binding = 0;
-  info.gpu_resource_id = 0;
-
-  // room for kIndexedCommands commands per indexed command of an ordinary pipeline: its draw, and past all the draws,
-  // its extra commands, should it have any (IndirectRenderCommandData::zeros, extras_claimed)
-  const uint64_t each = !tessellation && pCmdSig->CommandType == D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED
-                            ? kIndexedCommands
-                            : 1;
+  // tessellation, geometry and mesh pipelines consume an IndirectMeshDraw per command.
+  // mesh commands in an ICB need Apple9, while this path works across families.
   WMT::IndirectCommandBuffer icb;
-  if (!draws && !(icb = AcquireICB(info, MaxCount * each, WMTResourceStorageModePrivate)))
-    return nullptr;
+  WMTIndirectCommandBufferInfo info{};
+  if (!mesh_draws) {
+    info.inherit_buffers = !pCmdSig->BindsBuffers() && !pPSO->bind_vertex_base;
+    info.inherit_pso = 1;
+    info.inherit_cull_mode = 1;
+    info.inherit_fill_mode = 1;
+    info.inherit_front_facing = 1;
+    info.inherit_depth_bias = 1;
+    info.inherit_depth_clip_mode = 1;
+    info.inherit_depth_stencil_state = 1;
+    info.type = WMTIndirectCommandTypeDraw;
+    if (pCmdSig->CommandType == D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED)
+      info.type = WMTIndirectCommandType(WMTIndirectCommandTypeDrawIndexed | WMTIndirectCommandTypeDraw);
+    if (!info.inherit_buffers) {
+      // Metal reserves room in every command for each binding up to the last.
+      uint32_t views = pPSO->view_count ? SM50_BINDING_INDEX_VIEW_INSTANCE + 1 : 0;
+      info.max_vertex_buffer_binding = std::max(pCmdSig->VertexBufferBindCount, views);
+      info.max_fragment_buffer_binding = std::max({pCmdSig->FragmentBufferBindCount, views, fragment.count});
+    }
+    icb = AcquireICB(info, MaxCount, WMTResourceStorageModePrivate);
+    if (!icb)
+      return nullptr;
+  }
 
   auto [Ptr, Offset] = AllocateGPUHeap(sizeof(IndirectRenderCommandData), 16);
   if (records_)
     RecordGPUHeap(Ptr, offsetof(IndirectRenderCommandData, execution_range), "indirect draw");
 
-  auto data = reinterpret_cast<IndirectRenderCommandData *>(Ptr);
-
-  data->cmd_buf = draws ? 0 : info.gpu_resource_id;
+  auto data = new (Ptr) IndirectRenderCommandData{};
+  data->cmd_buf = info.gpu_resource_id;
   data->fragment_inputs = fragment.inputs;
   data->max_count = MaxCount;
-
-  {
-    // populated outside
-    data->max_count_buffer = 0;
-    data->argument_buffer = 0;
-    data->rootsig_qwords = 0;
-    data->rootsig_qwords_stride = 0;
-    data->static_samplers = 0;
-    data->vertex_buffer = 0;
-    data->vertex_argbuf_stride = 0;
-    data->primitive_type = 0;
-    data->index_buffer = 0;
-    data->index_buffer_format = {};
-    data->index_buffer_view = 0;
-    data->control_points = 0;
-    data->threads_per_patch = pPSO->threads_per_patch;
-    data->tessellation_parts = pPSO->tessellation_parts;
-    data->vertex_slots = pPSO->slot_mask;
-    data->bind_vertex_base = pPSO->bind_vertex_base;
-    data->geometry_threads = 0;
-    data->geometry_increment = 0;
-    data->geometry_max_warps = 0;
-    data->pixel_statistics = data->statistics = 0;
-    data->statistics_first = data->statistics_step = data->statistics_cut = data->statistics_cuts = 0;
+  data->threads_per_patch = pPSO->tessellation.threads_per_patch;
+  data->tessellation_parts = pPSO->tessellation.parts;
+  data->vertex_slots = pPSO->slot_mask;
+  data->bind_vertex_base = pPSO->bind_vertex_base;
+  if (pPSO->mesh_shader)
     for (unsigned i = 0; i < 3; i++) {
-      data->object_threads[i] = pPSO->mesh_shader ? pPSO->object_threads[i] : 0;
-      data->mesh_threads[i] = pPSO->mesh_shader ? pPSO->mesh_threads[i] : 0;
+      data->object_threads[i] = pPSO->object_threads[i];
+      data->mesh_threads[i] = pPSO->mesh_threads[i];
     }
-  }
 
-  auto &zeros = *device_->recording.zeros;
-  data->zeros = each > 1 ? gpu_heap_buffer_address_ + zeros.offset : 0;
-  data->zero_count = zeros.length / sizeof(uint16_t);
-  // the resolver's last thread runs the extras an execution claims, and leaves the counts at zero for the next
-  data->extras_claimed = data->extras_done = 0;
-  data->draws = 0;
-  data->rootsig_base = data->vertex_base = 0;
-  data->so_targets = data->so_scratch_size = data->so_invocations = data->so_workloads = data->so_lacked = 0;
-  if (draws) {
+  if (mesh_draws) {
     auto [records, at] = AllocateGPUHeap(MaxCount * sizeof(IndirectMeshDraw), alignof(IndirectMeshDraw));
     memset(records, 0, MaxCount * sizeof(IndirectMeshDraw));
     data->draws = gpu_heap_buffer_address_ + at;
@@ -774,12 +731,10 @@ MTLD3D12CommandAllocatorImpl::EncodeIndirectRenderCommand(
         RenderEncoderData::Omitted{gpu_heap_buffer_, offset, words, render->omitted, scratch};
     return gpu_heap_buffer_address_ + offset;
   };
-  data->omitted = 0;
-  if (draws && !pPSO->threads_per_patch && !pPSO->mesh_shader)
+  if (mesh_draws && !pPSO->tessellation.threads_per_patch && !pPSO->mesh_shader)
     data->omitted = omitted(false);
-  if (draws && pPSO->stream_output)
+  if (mesh_draws && pPSO->stream_output)
     data->so_lacked = omitted(true);
-  data->most = 0;
   if (diag::errors) {
     auto [words, offset] = AllocateGPUHeap(kMostWords * sizeof(uint32_t), sizeof(uint32_t));
     memset(words, 0, kMostWords * sizeof(uint32_t));
@@ -799,7 +754,7 @@ MTLD3D12CommandAllocatorImpl::EncodeIndirectRenderCommand(
   cmd_argbuf_res.offset = Offset;
   cmd_argbuf_res.index = 30;
 
-  if (!draws) {
+  if (!mesh_draws) {
     auto &cmd_write_icb = EncodeBeforeRender<wmtcmd_compute_useresource>();
     cmd_write_icb.type = WMTComputeCommandUseResource;
     cmd_write_icb.usage = WMTResourceUsageWrite;
@@ -822,45 +777,39 @@ MTLD3D12CommandAllocatorImpl::EncodeIndirectRenderCommand(
   cmd_dispatch_res.type = WMTComputeCommandDispatchThreads;
   cmd_dispatch_res.size = {std::max<size_t>(MaxCount, 1), 1, 1};
 
-  if (draws)
+  if (mesh_draws)
     return data;
 
-  auto &cmd_use_icb = EncodeRenderCommand<wmtcmd_render_useresource>();
-  cmd_use_icb.type = WMTRenderCommandUseResource;
+  auto &cmd_use_icb = RecordCommand<wmtcmd_render_useresource>(*this, WMTRenderCommandUseResource);
   cmd_use_icb.stages = WMTRenderStageVertex;
   cmd_use_icb.usage = WMTResourceUsageRead;
   cmd_use_icb.resource = icb;
 
-  // Metal 4's shader validation zeroes the loads of a render pass's commands run with a range the GPU reads (#165): a
-  // range known now needs none
-  if (runs_max_count) {
-    auto &cmd = EncodeRenderCommand<wmtcmd_render_executecommands>();
-    cmd.type = WMTRenderCommandExecuteCommandsInBuffer;
+  // Metal 4's shader validation cannot follow a range the GPU writes (#165): one known now needs none
+  if (counted) {
+    auto &cmd =
+        RecordCommand<wmtcmd_render_executecommands_indirect>(*this, WMTRenderCommandExecuteCommandsInBufferIndirect);
     cmd.indirect_command_buffer = icb;
-    cmd.location = 0;
-    cmd.length = MaxCount;
+    cmd.indirect_buffer = gpu_heap_buffer_;
+    cmd.indirect_buffer_offset = Offset + offsetof(IndirectRenderCommandData, execution_range);
     return data;
   }
-
-  auto &cmd = EncodeRenderCommand<wmtcmd_render_executecommands_indirect>();
-  cmd.type = WMTRenderCommandExecuteCommandsInBufferIndirect;
+  auto &cmd = RecordCommand<wmtcmd_render_executecommands>(*this, WMTRenderCommandExecuteCommandsInBuffer);
   cmd.indirect_command_buffer = icb;
-  cmd.indirect_buffer = gpu_heap_buffer_;
-  cmd.indirect_buffer_offset = Offset + offsetof(IndirectRenderCommandData, execution_range);
-
-
+  cmd.location = 0;
+  cmd.length = MaxCount;
   return data;
 }
 
 template <>
 WMT::Reference<WMT::ComputePipelineState>
-SimpleCommandContext<MTLD3D12CommandAllocatorImpl>::getComputePipeline(std::string name) {
+PassRecorder<MTLD3D12CommandAllocatorImpl>::getComputePipeline(std::string name) {
   return ctx.device_->GetLib().ComputePipeline(name);
 }
 
 template <>
 void
-SimpleCommandContext<MTLD3D12CommandAllocatorImpl>::startComputePass() {
+PassRecorder<MTLD3D12CommandAllocatorImpl>::startComputePass() {
   if (ctx.share_compute_ && ctx.encoder_current && ctx.encoder_current->type == EncoderType::Compute) {
     ctx.OrderDispatches();
     return;
@@ -875,7 +824,7 @@ SimpleCommandContext<MTLD3D12CommandAllocatorImpl>::startComputePass() {
 
 template <>
 void
-SimpleCommandContext<MTLD3D12CommandAllocatorImpl>::endPass() {
+PassRecorder<MTLD3D12CommandAllocatorImpl>::endPass() {
   if (ctx.share_compute_ && ctx.encoder_current && ctx.encoder_current->type == EncoderType::Compute) {
     ctx.OrderDispatches();
     return;
@@ -885,7 +834,7 @@ SimpleCommandContext<MTLD3D12CommandAllocatorImpl>::endPass() {
 
 template <>
 void
-SimpleCommandContext<MTLD3D12CommandAllocatorImpl>::startBlitPass() {
+PassRecorder<MTLD3D12CommandAllocatorImpl>::startBlitPass() {
   auto blit = ctx.AllocatePass<BlitEncoderData>();
   blit->type = EncoderType::Blit;
   blit->cmd_head.type = WMTBlitCommandNop;
@@ -893,92 +842,12 @@ SimpleCommandContext<MTLD3D12CommandAllocatorImpl>::startBlitPass() {
   blit->cmd_tail = (wmtcmd_base *)&blit->cmd_head;
 }
 
-template <>
-void
-SimpleCommandContext<MTLD3D12CommandAllocatorImpl>::setComputeBuffer(
-    uint32_t index, WMT::Buffer buffer, uint64_t offset, WMTComputeCommandType type
-) {
-  auto &cmd = ctx.EncodeComputeCommand<wmtcmd_compute_setbuffer>();
-  cmd.type = type;
-  cmd.buffer = buffer;
-  cmd.offset = offset;
-  cmd.index = index;
-}
-
-template <>
-void
-SimpleCommandContext<MTLD3D12CommandAllocatorImpl>::setComputePSO(WMT::ComputePipelineState pso, WMTSize tgsize) {
-  auto &setpso = ctx.EncodeComputeCommand<wmtcmd_compute_setpso>();
-  setpso.type = WMTComputeCommandSetPSO;
-  setpso.pso = pso;
-  setpso.threadgroup_size = tgsize;
-}
-
-template <>
-void
-SimpleCommandContext<MTLD3D12CommandAllocatorImpl>::dispatch(WMTSize size) {
-  auto &dispatch = ctx.EncodeComputeCommand<wmtcmd_compute_dispatch>();
-  dispatch.type = WMTComputeCommandDispatchThreads;
-  dispatch.size = size;
-}
-
-template <>
-void
-SimpleCommandContext<MTLD3D12CommandAllocatorImpl>::setComputeTexture(
-    uint32_t index, const Rc<Texture> &texture, uint64_t viewId, int flags
-) {
-  auto &dst_ = texture->view(viewId);
-  auto &settex = ctx.EncodeComputeCommand<wmtcmd_compute_settexture>();
-  settex.type = WMTComputeCommandSetTexture;
-  settex.texture = dst_.texture;
-  settex.index = index;
-}
-
-template <>
-void
-SimpleCommandContext<MTLD3D12CommandAllocatorImpl>::setComputeTexelBuffer(
-    uint32_t index, const Rc<Buffer> &buffer, uint64_t viewId, int flags, uint64_t &first
-) {
-  auto [dst_, texel] = buffer->view_(viewId, buffer->current(), first);
-  first = texel;
-  auto &settexbuf = ctx.EncodeComputeCommand<wmtcmd_compute_settexture>();
-  settexbuf.type = WMTComputeCommandSetTexture;
-  settexbuf.texture = dst_.texture;
-  settexbuf.index = index;
-}
-
-template <>
-void
-SimpleCommandContext<MTLD3D12CommandAllocatorImpl>::setComputeBuffer(
-    uint32_t index, const Rc<Buffer> &buffer, uint64_t offset, uint32_t length, int flags
-) {
-  auto dst_ = buffer->current();
-  auto &setbuf = ctx.EncodeComputeCommand<wmtcmd_compute_setbuffer>();
-  setbuf.type = WMTComputeCommandSetBuffer;
-  setbuf.buffer = dst_->buffer();
-  setbuf.index = index;
-  setbuf.offset = 0; // the `offset` and `length` parameter of this function are just for (potential) hazard tracking,
-                     // which we don't need here
-}
-
-template <>
-void *
-SimpleCommandContext<MTLD3D12CommandAllocatorImpl>::setComputeBytes(uint32_t index, uint32_t length) {
-  auto &setmeta = ctx.EncodeComputeCommand<wmtcmd_compute_setbytes>();
-  setmeta.type = WMTComputeCommandSetBytes;
-  void *temp = ctx.AllocateCPUHeap(length, 16);
-  setmeta.bytes.set(temp);
-  setmeta.length = length;
-  setmeta.index = index;
-  return temp;
-}
-
 bool
 MTLD3D12CommandAllocatorImpl::CopyD24(
     bool to_float, WMT::Buffer src, uint64_t src_offset, UINT src_pitch, WMT::Buffer dst,
     uint64_t dst_offset, UINT dst_pitch, WMTSize size
 ) {
-  SimpleCommandContext<MTLD3D12CommandAllocatorImpl> ctx{*this};
+  PassRecorder<MTLD3D12CommandAllocatorImpl> ctx{*this};
   auto &pso = d24_copy_pso_[to_float];
   if (!pso)
     pso = ctx.getComputePipeline(to_float ? "cs_unpack_d24" : "cs_pack_d24");
@@ -1003,7 +872,7 @@ wmtcmd_compute_dispatch *
 MTLD3D12CommandAllocatorImpl::CopyWords(
     WMT::Buffer src, uint64_t src_offset, WMT::Buffer dst, uint64_t dst_offset, uint64_t words
 ) {
-  SimpleCommandContext<MTLD3D12CommandAllocatorImpl> ctx{*this};
+  PassRecorder<MTLD3D12CommandAllocatorImpl> ctx{*this};
   if (!copy_words_pso_)
     copy_words_pso_ = ctx.getComputePipeline("cs_copy_words");
   if (!copy_words_pso_) {
@@ -1022,7 +891,7 @@ MTLD3D12CommandAllocatorImpl::CopyWords(
 
 template <>
 void
-SimpleCommandContext<MTLD3D12CommandAllocatorImpl>::startRenderPass() {
+PassRecorder<MTLD3D12CommandAllocatorImpl>::startRenderPass() {
   ctx.InvalidateCurrentPass();
   auto render = ctx.AllocatePass<RenderEncoderData>();
   render->type = EncoderType::Render;
@@ -1033,135 +902,9 @@ SimpleCommandContext<MTLD3D12CommandAllocatorImpl>::startRenderPass() {
   render->default_raster_sample_count = 1;
 }
 
-template <>
-void
-SimpleCommandContext<MTLD3D12CommandAllocatorImpl>::setColorAttachment(
-    uint32_t index, const Rc<Texture> &texture, uint64_t viewId, uint32_t depth_plane
-) {
-  auto encoder = static_cast<RenderEncoderData *>(ctx.encoder_current);
-  encoder->colors[index].attachment = texture->view(viewId);
-  encoder->colors[index].depth_plane = depth_plane;
-  encoder->colors[index].load_action = WMTLoadActionLoad;
-  encoder->colors[index].store_action = WMTStoreActionStore;
-  encoder->render_target_count = std::max<uint32_t>(encoder->render_target_count, index + 1);
-  encoder->render_target_width = std::min<uint32_t>(encoder->render_target_width, texture->width(viewId));
-  encoder->render_target_height = std::min<uint32_t>(encoder->render_target_height, texture->height(viewId));
-  encoder->render_target_array_length = texture->textureType() == WMTTextureType3D
-                                            ? (texture->depth(viewId) - depth_plane)
-                                            : texture->arrayLength(viewId);
-  encoder->default_raster_sample_count = texture->sampleCount();
-}
-
-template <>
-void
-SimpleCommandContext<MTLD3D12CommandAllocatorImpl>::setDepthStencilAttachment(
-    const Rc<Texture> &texture, uint64_t viewId, uint32_t dsv_flag
-) {
-  auto encoder = static_cast<RenderEncoderData *>(ctx.encoder_current);
-  if (dsv_flag & 1) {
-    encoder->depth.attachment = texture->view(viewId);
-    encoder->depth.load_action = WMTLoadActionLoad;
-    encoder->depth.store_action = WMTStoreActionStore;
-  }
-  if (dsv_flag & 2) {
-    encoder->stencil.attachment = texture->view(viewId);
-    encoder->stencil.load_action = WMTLoadActionLoad;
-    encoder->stencil.store_action = WMTStoreActionStore;
-  }
-  encoder->dsv_planar_flags = dsv_flag;
-  encoder->render_target_width = std::min<uint32_t>(encoder->render_target_width, texture->width(viewId));
-  encoder->render_target_height = std::min<uint32_t>(encoder->render_target_height, texture->height(viewId));
-  encoder->render_target_array_length = texture->arrayLength(viewId);
-  encoder->default_raster_sample_count = texture->sampleCount();
-}
-
-template <>
-void
-SimpleCommandContext<MTLD3D12CommandAllocatorImpl>::setRenderPSO(WMT::RenderPipelineState pso) {
-  auto &cmd = ctx.EncodeRenderCommand<wmtcmd_render_setpso>();
-  cmd.type = WMTRenderCommandSetPSO;
-  cmd.pso = pso;
-}
-
-template <>
-void
-SimpleCommandContext<MTLD3D12CommandAllocatorImpl>::setViewport(WMTViewport viewport) {
-  auto &cmd = ctx.EncodeRenderCommand<wmtcmd_render_setviewport>();
-  cmd.type = WMTRenderCommandSetViewport;
-  cmd.viewport = viewport;
-}
-
-template <>
-void
-SimpleCommandContext<MTLD3D12CommandAllocatorImpl>::setDepthStencilState(WMT::DepthStencilState dsso) {
-  auto &cmd = ctx.EncodeRenderCommand<wmtcmd_render_setdepthstencilstate>();
-  cmd.type = WMTRenderCommandSetDepthStencilState;
-  cmd.depth_stencil_state = dsso;
-}
-
-template <>
-void
-SimpleCommandContext<MTLD3D12CommandAllocatorImpl>::setScissorRect(WMTScissorRect rect) {
-  // Metal wants a scissor within the pass
-  auto encoder = static_cast<RenderEncoderData *>(ctx.encoder_current);
-  rect.x = std::min<uint64_t>(rect.x, encoder->render_target_width);
-  rect.y = std::min<uint64_t>(rect.y, encoder->render_target_height);
-  rect.width = std::min<uint64_t>(rect.width, encoder->render_target_width - rect.x);
-  rect.height = std::min<uint64_t>(rect.height, encoder->render_target_height - rect.y);
-  auto &cmd = ctx.EncodeRenderCommand<wmtcmd_render_setscissorrect>();
-  cmd.type = WMTRenderCommandSetScissorRect;
-  cmd.scissor_rect = rect;
-}
-
-template <>
-void
-SimpleCommandContext<MTLD3D12CommandAllocatorImpl>::setStencilReference(uint8_t stencil_ref) {
-  auto &cmd = ctx.EncodeRenderCommand<wmtcmd_render_setstencilref>();
-  cmd.type = WMTRenderCommandSetStencilRef;
-  cmd.stencil_ref = cmd.back_stencil_ref = stencil_ref;
-}
-
-template <>
-void
-SimpleCommandContext<MTLD3D12CommandAllocatorImpl>::setFragmentTexture(
-    uint32_t index, const Rc<Texture> &texture, uint64_t viewId
-) {
-  auto &settex = ctx.EncodeRenderCommand<wmtcmd_render_settexture>();
-  settex.type = WMTRenderCommandSetFragmentTexture;
-  settex.texture = texture->view(viewId).texture;
-  settex.index = index;
-}
-
-template <>
-void *
-SimpleCommandContext<MTLD3D12CommandAllocatorImpl>::setFragmentBytes(uint32_t index, uint32_t length) {
-  auto &setmeta = ctx.EncodeRenderCommand<wmtcmd_render_setbytes>();
-  setmeta.type = WMTRenderCommandSetFragmentBytes;
-  void *temp = ctx.AllocateCPUHeap(length, 16);
-  setmeta.bytes.set(temp);
-  setmeta.length = length;
-  setmeta.index = index;
-  return temp;
-}
-
-template <>
-void
-SimpleCommandContext<MTLD3D12CommandAllocatorImpl>::draw(
-    WMTPrimitiveType primitive, uint32_t vertex_start, uint32_t vertex_count, int32_t base_instance,
-    uint32_t instance_count
-) {
-  auto &draw = ctx.EncodeRenderCommand<wmtcmd_render_draw>();
-  draw.type = WMTRenderCommandDraw;
-  draw.primitive_type = primitive;
-  draw.vertex_start = vertex_start;
-  draw.vertex_count = vertex_count;
-  draw.base_instance = base_instance;
-  draw.instance_count = instance_count;
-}
-
 void
 MTLD3D12CommandAllocatorImpl::SyncPlanes(const Rc<Texture> &texture, UINT first, UINT count, bool to_samples) {
-  SimpleCommandContext<MTLD3D12CommandAllocatorImpl> ctx{*this};
+  PassRecorder<MTLD3D12CommandAllocatorImpl> ctx{*this};
   auto &planes = texture->planes;
   auto format = MTLGetTexelBitsFormat(texture->pixelFormat());
   // where Metal has half of D3D's samples, each of its samples stands for two (RasterSampleCount)

@@ -26,7 +26,7 @@
 #include "mullion_resource_initializer.hpp"
 #include "util_env.hpp"
 #include "mullion_shared_texture.hpp"
-#include "util_env.hpp"
+#include "mullion_texture_info.hpp"
 #include "com/com_pointer.hpp"
 
 namespace mullion {
@@ -47,8 +47,7 @@ SmallResourceEstimate(const D3D12_RESOURCE_DESC &Desc, const MTL_DXGI_FORMAT_DES
 // Metal views a color texture as any color format of its size (makeTextureView), the rest as their own family: a
 // compressed texture's casts across families are its twins' (MTLD3D12Texture::MakeTwins), and any other format Metal
 // has no view of is refused. `Layouts`: some format of the list needs Metal's format view, which costs the texture its
-// lossless compression. an sRGB twin never does, and Apple10's GPUs read and write a compressed texture right as any
-// format of its type family without it, but not as another family's (RGBA8 as R32 or RG16)
+// lossless compression. linear and sRGB views of the same layout need no extra usage.
 static HRESULT
 CheckCastableFormats(
     WMT::Device Device, DXGI_FORMAT Format, std::span<const DXGI_FORMAT> Castable, bool &Layouts
@@ -65,6 +64,9 @@ CheckCastableFormats(
                           MTL_DXGI_FORMAT_EMULATED_LINEAR_DEPTH_STENCIL)) &&
            desc.PlanarCount <= 1 && !DepthStencilPlanarFlags(pixel(desc));
   };
+  const bool own_blocks = own.Flag & MTL_DXGI_FORMAT_BC;
+  const bool own_color = color(own);
+  const auto family = DXGIFormatType(Format);
   for (auto format : Castable) {
     if (format == Format)
       continue;
@@ -72,13 +74,15 @@ CheckCastableFormats(
         other.PlanarCount > 1 || other.BytesPerTexel != own.BytesPerTexel ||
         ((other.Flag & MTL_DXGI_FORMAT_BC) && !(own.Flag & MTL_DXGI_FORMAT_BC)))
       return FAIL(E_INVALIDARG);
-    bool colors = color(own) && color(other);
-    if (DXGIFormatType(format) != DXGIFormatType(Format) && !colors && !(own.Flag & MTL_DXGI_FORMAT_BC)) {
+    const bool same_family = DXGIFormatType(format) == family;
+    if (own_blocks && !same_family)
+      continue; // a separate texture holds these views (MakeTwins)
+    const bool direct = own_blocks || (own_color && color(other));
+    if (!same_family && !direct) {
       WARN("CheckCastableFormats: Metal has no view of format ", Format, " as ", format);
       return FAIL(E_INVALIDARG);
     }
-    Layouts |= colors && Forget_sRGB(pixel(other)) != Forget_sRGB(pixel(own)) &&
-               (DXGIFormatType(format) != DXGIFormatType(Format) || !Device.supportsFamily(WMTGPUFamilyApple10));
+    Layouts |= direct && Forget_sRGB(pixel(other)) != Forget_sRGB(pixel(own));
   }
   return S_OK;
 }
@@ -119,7 +123,7 @@ ApplyPlacedTextureUsage(
   if (!Device->GetMTLDevice().supportsFamily(WMTGPUFamilyApple9) &&
       Info.sample_count == 1 && !(Format.Flag & MTL_DXGI_FORMAT_BC) &&
       !DepthStencilPlanarFlags(pixel) &&
-      any_bit_set(Device->GetMTLPixelFormatCapability(Info.pixel_format) & FormatCapability::Color) &&
+      any_bit_set(Device->format_caps[Info.pixel_format] & FormatCapability::Color) &&
       !(Info.usage & WMTTextureUsageShaderWrite) &&
       (has_srgb_twin || !Castable.empty()))
     Info.usage = WMTTextureUsage(Info.usage | WMTTextureUsagePixelFormatView);
@@ -158,7 +162,8 @@ PopulateWMTTextureInfo(
       Desc.DepthOrArraySize > slices)
     return FAIL(E_INVALIDARG);
 
-  if (Format.Flag & MTL_DXGI_FORMAT_VIDEO_PLANAR) {
+  const bool video_planar = Format.Flag & MTL_DXGI_FORMAT_VIDEO_PLANAR;
+  if (video_planar) {
     if (Desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D ||
         ((Desc.Width | Desc.Height) & 1) || Desc.MipLevels != 1 || Desc.SampleDesc.Count != 1 ||
         Desc.SampleDesc.Quality || Desc.Layout != D3D12_TEXTURE_LAYOUT_UNKNOWN ||
@@ -174,28 +179,9 @@ PopulateWMTTextureInfo(
                      D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)))
     return FAIL(E_INVALIDARG);
 
-  if (Desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) {
-    switch (Format.PixelFormat) {
-    case WMTPixelFormatR32Uint:
-    case WMTPixelFormatR32Sint:
-    case WMTPixelFormatR32Float:
-      InfoOut.pixel_format = WMTPixelFormatDepth32Float;
-      break;
-    case WMTPixelFormatR16Uint:
-    case WMTPixelFormatR16Sint:
-    case WMTPixelFormatR16Float:
-    case WMTPixelFormatR16Unorm:
-    case WMTPixelFormatR16Snorm:
-      InfoOut.pixel_format = WMTPixelFormatDepth16Unorm;
-      break;
-    default:
-      break;
-    }
-  }
-
-  // a stencil view's format is not one Metal makes textures in: the texture is the depth stencil one it is a view of
-  if (ORIGINAL_FORMAT(InfoOut.pixel_format) == WMTPixelFormatX32_Stencil8)
-    InfoOut.pixel_format = WMTPixelFormatDepth32Float_Stencil8;
+  if (Desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)
+    InfoOut.pixel_format = DepthFormat(InfoOut.pixel_format);
+  InfoOut.pixel_format = StoredFormat(InfoOut.pixel_format);
 
   // a format makes the textures its row names (Microsoft Learn, "Format support for Direct3D Feature Level 12.0
   // hardware": Texture1D, Texture2D, Texture3D)
@@ -210,23 +196,10 @@ PopulateWMTTextureInfo(
   switch (Desc.Dimension) {
   default:
     return FAIL(E_INVALIDARG);
-  case D3D12_RESOURCE_DIMENSION_TEXTURE1D: {
-    InfoOut.width = Desc.Width;
-    InfoOut.height = 1;
-    InfoOut.depth = 1;
-    InfoOut.array_length = Desc.DepthOrArraySize;
-    if (Desc.DepthOrArraySize > 1)
-      InfoOut.type = WMTTextureType2DArray;
-    else
-      InfoOut.type = WMTTextureType2D;
-    InfoOut.sample_count = 1;
+  case D3D12_RESOURCE_DIMENSION_TEXTURE1D:
+    DescribePlanes(InfoOut, Device->GetMTLDevice(), Desc.Width, 1, Desc.DepthOrArraySize, 1);
     break;
-  }
-  case D3D12_RESOURCE_DIMENSION_TEXTURE2D: {
-    InfoOut.width = Desc.Width;
-    InfoOut.height = Desc.Height;
-    InfoOut.depth = 1;
-    InfoOut.array_length = Desc.DepthOrArraySize;
+  case D3D12_RESOURCE_DIMENSION_TEXTURE2D:
     if (Desc.SampleDesc.Count != 1 || Desc.SampleDesc.Quality) {
       D3D12_FEATURE_DATA_MULTISAMPLE_QUALITY_LEVELS quality{Desc.Format, Desc.SampleDesc.Count};
       if (FAILED(Device->CheckFeatureSupport(D3D12_FEATURE_MULTISAMPLE_QUALITY_LEVELS, &quality, sizeof(quality))) ||
@@ -236,30 +209,13 @@ PopulateWMTTextureInfo(
            Desc.SampleDesc.Quality != DXGI_CENTER_MULTISAMPLE_QUALITY_PATTERN))
         return FAIL(E_INVALIDARG);
     }
-    if (Desc.SampleDesc.Count > 1) {
-      if (Desc.DepthOrArraySize > 1)
-        InfoOut.type = WMTTextureType2DMultisampleArray;
-      else
-        InfoOut.type = WMTTextureType2DMultisample;
-      InfoOut.sample_count = RasterSampleCount(Device->GetMTLDevice(), Desc.SampleDesc.Count);
-    } else {
-      if (Desc.DepthOrArraySize > 1)
-        InfoOut.type = WMTTextureType2DArray;
-      else
-        InfoOut.type = WMTTextureType2D;
-      InfoOut.sample_count = 1;
-    }
+    DescribePlanes(
+        InfoOut, Device->GetMTLDevice(), Desc.Width, Desc.Height, Desc.DepthOrArraySize, Desc.SampleDesc.Count
+    );
     break;
-  }
-  case D3D12_RESOURCE_DIMENSION_TEXTURE3D: {
-    InfoOut.width = Desc.Width;
-    InfoOut.height = Desc.Height;
-    InfoOut.depth = Desc.DepthOrArraySize;
-    InfoOut.array_length = 1;
-    InfoOut.type = WMTTextureType3D;
-    InfoOut.sample_count = 1;
+  case D3D12_RESOURCE_DIMENSION_TEXTURE3D:
+    DescribeVolume(InfoOut, Desc.Width, Desc.Height, Desc.DepthOrArraySize);
     break;
-  }
   }
 
   InfoOut.width /= Format.SubsampleWidth;
@@ -275,11 +231,15 @@ PopulateWMTTextureInfo(
   WMTTextureUsage Usage = ORIGINAL_FORMAT(InfoOut.pixel_format) == WMTPixelFormatDepth32Float_Stencil8
                               ? WMTTextureUsagePixelFormatView : WMTTextureUsageUnknown;
   // a shader can write either view of a declared format list, or the first view can follow a recorded upload.
-  // both must address the same storage. linear/sRGB pairs alone need no extra usage.
-  if ((Format.Flag & MTL_DXGI_FORMAT_EMULATED_RGB32) || CastableLayouts ||
-      (!Device->GetMTLDevice().supportsFamily(WMTGPUFamilyApple10) && (Format.Flag & MTL_DXGI_FORMAT_TYPELESS) &&
-       !DepthStencilPlanarFlags(WMTPixelFormat(ORIGINAL_FORMAT(InfoOut.pixel_format))) &&
-       CastsAcrossLayouts(Device->GetMTLDevice(), Desc.Format, false)))
+  // both must address the same storage. each NV12 plane also takes UNORM and UINT views.
+  // the format list supplies the cast targets when present (VulkanOn12, Format List Casting).
+  if (Castable.empty() && !DepthStencilPlanarFlags(WMTPixelFormat(ORIGINAL_FORMAT(InfoOut.pixel_format)))) {
+    const auto casts = CastsAcrossLayouts(Desc.Format);
+    CastableLayouts = (Format.Flag & MTL_DXGI_FORMAT_TYPELESS)
+                          ? casts != FormatCasts::None
+                          : casts == FormatCasts::FullyTyped && Device->fully_typed_casts;
+  }
+  if ((Format.Flag & MTL_DXGI_FORMAT_EMULATED_RGB32) || CastableLayouts || video_planar)
     Usage |= WMTTextureUsagePixelFormatView;
   if (Desc.Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL))
     Usage |= WMTTextureUsageRenderTarget;
@@ -291,20 +251,7 @@ PopulateWMTTextureInfo(
     if (MTLGetTexelBitsFormat(pixel) != pixel)
       Usage |= WMTTextureUsagePixelFormatView;
   } else if (Desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) {
-    Usage |= WMTTextureUsageShaderRead | WMTTextureUsageShaderWrite;
-    // an R32 view of the texture is a view in another layout (CastsToR32UnorderedAccess)
-    if (CastsToR32UnorderedAccess(Desc.Format))
-      Usage |= WMTTextureUsagePixelFormatView;
-    // and so does a uint clear of a format whose values cannot hold all its bit patterns (GetUIntClearWrite). no
-    // unordered access view is sRGB, so an sRGB texture's are its linear twin's: judged as the twin, the two keep the
-    // same compression, which a game aliasing them in a heap needs: Metal shows a texture's writes through another
-    // placed over it only where the two agree in it (d3d12_alias_srgb)
-    auto pixel = Forget_sRGB(WMTPixelFormat(ORIGINAL_FORMAT(InfoOut.pixel_format)));
-    if (GetUIntClearWrite(pixel) == UIntClearWrite::IntegerView && MTLGetUnsignedIntegerFormat(pixel) != pixel)
-      Usage |= WMTTextureUsagePixelFormatView;
-    // Metal runs a shader's atomic functions only on a texture made for them
-    if (any_bit_set(Device->GetMTLPixelFormatCapability(InfoOut.pixel_format) & FormatCapability::Atomic))
-      Usage |= WMTTextureUsageShaderAtomic;
+    Usage |= UnorderedAccessUsage(Device->format_caps, Desc.Format, InfoOut.pixel_format);
   }
   // a resolve reads its source's samples in a shader, whatever the resource allows the application's; and so does the
   // depth bounds test of a GPU without one its depth (d3d12_command_list.cpp, DepthBoundsSamples)
@@ -313,7 +260,7 @@ PopulateWMTTextureInfo(
     Usage |= WMTTextureUsageShaderRead;
   // and renders its destination, which D3D12 lets be any single-sampled texture of a format that resolves
   if (InfoOut.type == WMTTextureType2D || InfoOut.type == WMTTextureType2DArray)
-    if (any_bit_set(Device->GetMTLPixelFormatCapability(InfoOut.pixel_format) & FormatCapability::Color))
+    if (any_bit_set(Device->format_caps[InfoOut.pixel_format] & FormatCapability::Color))
       Usage |= WMTTextureUsageRenderTarget;
   // and a kernel decodes sampler feedback into any single-sampled 2D texture of the transcode format, whatever its
   // flags (Sampler Feedback, "General semantics" of transcoding)
@@ -352,7 +299,7 @@ PopulateWMTTextureInfo(
       // asked for by itself, was decided with its texture
       if (Plane != ~0u)
         return S_OK;
-      if (!(Format.Flag & MTL_DXGI_FORMAT_VIDEO_PLANAR)) {
+      if (!video_planar) {
         if (SmallResourceEstimate(Desc, Format) > D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT)
           return E_INVALIDARG;
         return S_OK;
@@ -362,12 +309,8 @@ PopulateWMTTextureInfo(
       info_one_slice.mipmap_level_count = 1;
       info_one_slice.array_length = 1;
       auto size_and_align = Device->GetMTLDevice().heapTextureSizeAndAlign(info_one_slice);
-      MTL_DXGI_FORMAT_DESC chroma;
-      MTLQueryDXGIFormat(Device->GetMTLDevice(), Desc.Format, chroma, 1);
-      info_one_slice.width /= chroma.SubsampleWidth;
-      info_one_slice.height /= chroma.SubsampleHeight;
-      info_one_slice.pixel_format = chroma.PixelFormat;
-      auto chroma_size = Device->GetMTLDevice().heapTextureSizeAndAlign(info_one_slice);
+      auto chroma = ChromaInfo(Device->GetMTLDevice(), Desc.Format, info_one_slice);
+      auto chroma_size = Device->GetMTLDevice().heapTextureSizeAndAlign(chroma);
       if (align(size_and_align.size, chroma_size.align) + chroma_size.size > D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT)
         return E_INVALIDARG;
     }
@@ -400,25 +343,6 @@ WithinSlices(UINT first, UINT count, UINT length) {
   return first < length && count <= length - first;
 }
 
-// A shared texture's object, as Direct3D 11 makes one (mullion_shared_texture.hpp): the carrier, a file mapping named
-// after the share's id, holds the share's identity, and every handle of the share is a handle to it. The texture holds
-// it, and the name the share was published under, for as long as it lives.
-struct D3D12TextureShare {
-  SharedTextureData data{};
-  HANDLE named_mapping = nullptr;
-  SharedTextureCarrier *carrier = nullptr;
-  HANDLE published_name = nullptr;
-
-  ~D3D12TextureShare() {
-    if (carrier)
-      UnmapViewOfFile(carrier);
-    if (named_mapping)
-      CloseHandle(named_mapping);
-    if (published_name)
-      CloseHandle(published_name);
-  }
-};
-
 // the Direct3D 11 description of a Direct3D 12 texture, which is what a share records, so that Direct3D 11 opens a
 // texture Direct3D 12 shared ("You can share a resource between Direct3D 11 and Direct3D 12", ID3D12Device::
 // CreateSharedHandle)
@@ -432,14 +356,7 @@ SharedDesc11(const D3D12_RESOURCE_DESC &desc) {
   out.Format = desc.Format;
   out.SampleDesc = desc.SampleDesc;
   out.Usage = D3D11_USAGE_DEFAULT;
-  if (!(desc.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE))
-    out.BindFlags |= D3D11_BIND_SHADER_RESOURCE;
-  if (desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET)
-    out.BindFlags |= D3D11_BIND_RENDER_TARGET;
-  if (desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)
-    out.BindFlags |= D3D11_BIND_DEPTH_STENCIL;
-  if (desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
-    out.BindFlags |= D3D11_BIND_UNORDERED_ACCESS;
+  out.BindFlags = BindFlagsOf(desc.Flags);
   out.MiscFlags = D3D11_RESOURCE_MISC_SHARED | D3D11_RESOURCE_MISC_SHARED_NTHANDLE;
   return out;
 }
@@ -456,14 +373,7 @@ SharedDesc12(const D3D11_TEXTURE2D_DESC1 &desc) {
   out.Format = desc.Format;
   out.SampleDesc = desc.SampleDesc;
   out.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
-  if (desc.BindFlags & D3D11_BIND_RENDER_TARGET)
-    out.Flags |= D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
-  if (desc.BindFlags & D3D11_BIND_DEPTH_STENCIL)
-    out.Flags |= D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
-  if (desc.BindFlags & D3D11_BIND_UNORDERED_ACCESS)
-    out.Flags |= D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
-  if (!(desc.BindFlags & D3D11_BIND_SHADER_RESOURCE))
-    out.Flags |= D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE;
+  out.Flags = ResourceFlagsOf(desc.BindFlags);
   return out;
 }
 
@@ -491,56 +401,10 @@ class MTLD3D12Texture : public MTLD3D12Pageable<MTLD3D12Resource> {
   // ("A placed resource object holds a reference on the heap it is created on", ID3D12Device::CreateHeap)
   Com<MTLD3D12Heap, false> heap_;
   bool initialized_ = false;
-  // what a pooled allocation is: its description and size, and the allocation itself, which goes back to the pool
-  // only while the texture still has it
-  WMTTextureInfo pool_info_{};
-  uint64_t pool_size_ = 0;
-  TextureAllocation *pool_allocation_ = nullptr;
   uint64_t target_clear_ = 0;
 
-  // a committed texture on a shared heap, or one opened from a share: the share's object
-  std::unique_ptr<D3D12TextureShare> share_;
-
-  // Makes the texture a share: its Metal allocation's port registered under a unique name, and the share's object
-  // holding that name and the texture's description, which every handle of the share is a handle to.
-  HRESULT
-  CreateShare() {
-    auto allocation = texture->current();
-    if (!allocation || !allocation->machPort) {
-      ERR("D3D12Texture: a shared texture has no Metal port");
-      return E_FAIL;
-    }
-    auto share = std::make_unique<D3D12TextureShare>();
-    memcpy(share->data.tag, shared_texture_tag, sizeof(shared_texture_tag));
-    share->data.share_id = MakeShareId();
-    MakeUniqueSharedName(share->data.mach_port_name);
-    share->data.dimension = D3D11_RESOURCE_DIMENSION_TEXTURE2D;
-    share->data.desc.desc2d = SharedDesc11(desc_);
-    // "Access ... Currently the only value this parameter accepts is GENERIC_ALL" (ID3D12Device::CreateSharedHandle):
-    // a share Direct3D 12 made is open for reading and writing to a Direct3D 11 that opens it by name
-    share->data.granted_access = DXGI_SHARED_RESOURCE_READ | DXGI_SHARED_RESOURCE_WRITE;
-    if (!WMTBootstrapRegister(share->data.mach_port_name, allocation->texture().handle, allocation->machPort)) {
-      ERR("D3D12Texture: failed to register a shared texture's Metal port");
-      return E_FAIL;
-    }
-    ShareMappingName(share->data.share_id, share->data.mapping_name);
-    share->named_mapping = CreateFileMappingA(
-        INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, sizeof(SharedTextureCarrier), share->data.mapping_name
-    );
-    if (!share->named_mapping || GetLastError() == ERROR_ALREADY_EXISTS) {
-      ERR("D3D12Texture: failed to make the share's object: ", GetLastError());
-      return E_FAIL;
-    }
-    share->carrier = static_cast<SharedTextureCarrier *>(
-        MapViewOfFile(share->named_mapping, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(SharedTextureCarrier))
-    );
-    if (!share->carrier)
-      return E_FAIL;
-    memset(share->carrier, 0, sizeof(SharedTextureCarrier));
-    share->carrier->data = share->data;
-    share_ = std::move(share);
-    return S_OK;
-  }
+  // a committed texture on a shared heap, or one opened from a share
+  Rc<TextureShare> share_;
 
 public:
   MTLD3D12Texture(MTLD3D12Device *pDevice) : MTLD3D12Pageable<MTLD3D12Resource>(pDevice) {}
@@ -597,8 +461,7 @@ public:
       // gives the format sparse tiles
       uint32_t support1, support2;
       if (FAILED(MTLQueryDXGIFormatSupport(
-              device_->GetMTLDevice(), desc_.Format,
-              [this](WMTPixelFormat f) { return device_->GetMTLPixelFormatCapability(f); }, support1, support2
+              device_->GetMTLDevice(), desc_.Format, device_->format_caps, support1, support2
           )) ||
           !(support2 & D3D11_FORMAT_SUPPORT2_TILED)) {
         ERR("D3D12Texture: format ", desc_.Format, " is not tiled");
@@ -626,16 +489,17 @@ public:
         return FAIL(E_INVALIDARG);
       Flags<TextureAllocationFlag> flags = {};
       // a committed texture the CPU never reaches is private: Metal keeps its contents compressed from the start, where
-      // a shared texture is so only once the GPU writes it (a placed texture has its heap's storage mode). below Apple9
-      // a new private compressed texture reads sentinel texels before its first write, not zeros: a committed one that
-      // must be zeroed stays shared there, unless uncompressed, lossy or shared across processes (private only)
+      // a shared texture is so only once the GPU writes it (a placed texture has its heap's storage mode). below
+      // Apple10 a new private compressed texture reads sentinel texels before its first write, not zeros: a committed
+      // one that must be zeroed stays shared there, unless uncompressed, lossy or shared across processes (private
+      // only)
       WMTTextureInfo private_info = texture_info;
       private_info.options = WMTResourceStorageModePrivate;
       const bool zeroed_compressed_private =
           !pHeap && !pTexture && !(HeapFlags & (D3D12_HEAP_FLAG_CREATE_NOT_ZEROED | D3D12_HEAP_FLAG_SHARED)) &&
           !(texture_info.usage & WMTTextureUsagePixelFormatView) &&
           !memory::Lossy(device_->GetMTLDevice(), private_info) &&
-          !device_->GetMTLDevice().supportsFamily(WMTGPUFamilyApple9);
+          !device_->GetMTLDevice().supportsFamily(WMTGPUFamilyApple10);
       if ((!pHeap && !pTexture && !IsCpuVisibleHeap(pHeapProps) && !zeroed_compressed_private) ||
           (pHeap && pHeap->private_storage))
         flags.set(TextureAllocationFlag::CpuInvisible);
@@ -681,8 +545,7 @@ public:
                           ((HeapFlags & D3D12_HEAP_FLAG_CREATE_NOT_ZEROED) || target) &&
                           !(desc_.Flags & D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS);
       pooled = pooled && device_->GetMTLDevice().heapTextureSizeAndAlign(texture_info).size >= memory::kPoolMinBytes;
-      uint64_t reused_size = 0;
-      Rc<TextureAllocation> reused = pooled ? device_->TakePooledTexture(texture_info, reused_size) : nullptr;
+      Rc<TextureAllocation> reused = pooled ? device_->texture_pool->take(texture_info) : nullptr;
       // a pooled allocation is in the residency set still
       const bool resident = bool(reused);
       if (reused) {
@@ -693,19 +556,11 @@ public:
                         : pHeap ? storage->allocate(flags, pHeap->heap, offset) : storage->allocate(flags));
       if (!storage->current()->texture())
         return FAIL(E_OUTOFMEMORY);
-      if (pooled) {
-        // compression can make the allocation smaller than the heap estimate
-        pool_info_ = texture_info;
-        pool_size_ = resident ? reused_size : storage->current()->texture().allocatedSize();
-        if (pool_size_ < memory::kPoolMinBytes)
-          pool_size_ = 0;
-        pool_allocation_ = storage->current();
-      } else
-        pool_size_ = 0;
+      if (pooled && !resident)
+        TexturePool::describe(*storage->current(), texture_info);
       if (!resident)
         device_->RegisterResidency(storage->current()->texture());
-      storage->centered = desc_.SampleDesc.Quality == DXGI_CENTER_MULTISAMPLE_QUALITY_PATTERN;
-      storage->paired = texture_info.sample_count < desc_.SampleDesc.Count;
+      DescribeSamples(*storage, desc_.SampleDesc);
       if (pHeap || Reserved)
         storage->storage = Texture::Storage::Aliasable;
       else if (private_committed && desc_.Flags == D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET &&
@@ -733,7 +588,9 @@ public:
     }
     if ((format.Flag & MTL_DXGI_FORMAT_BC) && FAILED(hr = MakeTwins(pTexture, format)))
       return hr;
-    if (shared && FAILED(CreateShare()))
+    // "Access ... Currently the only value this parameter accepts is GENERIC_ALL" (ID3D12Device::CreateSharedHandle):
+    // a share Direct3D 12 made is open for reading and writing to a Direct3D 11 that opens it by name
+    if (shared && !(share_ = TextureShare::create(*texture, SharedDesc11(desc_), GENERIC_ALL)))
       return FAIL(E_FAIL);
     // a queue may capture the texture as soon as the clear is visible
     if (clear && !(target_clear_ = device_->QueueTargetClear(texture.ptr())))
@@ -896,8 +753,7 @@ public:
     return S_OK;
   }
 
-  // Opens a share another texture made, from Direct3D 12, Direct3D 11 or another process: its Metal texture from the
-  // registered port, and the share's object held through `carried` or its name.
+  // Opens a share another texture made, from Direct3D 12, Direct3D 11 or another process: with `carried`, a handle of it.
   HRESULT
   InitializeShared(const SharedTextureData &data, HANDLE carried) try {
     desc_ = SharedDesc12(data.desc.desc2d);
@@ -916,38 +772,14 @@ public:
       desc_.MipLevels = texture_info.mipmap_level_count;
     desc_.Alignment = desc_.SampleDesc.Count > 1 ? D3D12_DEFAULT_MSAA_RESOURCE_PLACEMENT_ALIGNMENT
                                                  : D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
-    mach_port_t mach_port = 0;
-    if (!WMTBootstrapLookUp(data.mach_port_name, &mach_port)) {
-      ERR("D3D12Texture: a shared texture's Metal port is gone");
-      return FAIL(E_INVALIDARG);
-    }
-    WMT::SharedNameHold hold(data.mach_port_name);
+    share_ = TextureShare::join(data, carried);
     Rc<Texture> storage = new Texture(texture_info, device_->GetMTLDevice());
-    auto allocation = storage->import(mach_port);
-    if (!allocation || !allocation->texture())
-      return FAIL(E_FAIL);
-    hold.keep(allocation->texture().handle);
-    storage->rename(std::move(allocation));
+    if (HRESULT hr = share_->import(*storage); FAILED(hr))
+      return FAIL(hr);
     device_->RegisterResidency(storage->current()->texture());
-    storage->centered = desc_.SampleDesc.Quality == DXGI_CENTER_MULTISAMPLE_QUALITY_PATTERN;
-    storage->paired = texture_info.sample_count < desc_.SampleDesc.Count;
+    DescribeSamples(*storage, desc_.SampleDesc);
     texture = std::move(storage);
 
-    auto share = std::make_unique<D3D12TextureShare>();
-    share->data = data;
-    // the share's object, by its name, or the caller's handle where no name resolves it
-    share->named_mapping = OpenFileMappingA(FILE_MAP_ALL_ACCESS, FALSE, data.mapping_name);
-    if (!share->named_mapping && carried)
-      DuplicateHandle(
-          GetCurrentProcess(), carried, GetCurrentProcess(), &share->named_mapping, 0, FALSE, DUPLICATE_SAME_ACCESS
-      );
-    if (share->named_mapping)
-      share->carrier = static_cast<SharedTextureCarrier *>(
-          MapViewOfFile(share->named_mapping, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(SharedTextureCarrier))
-      );
-    if (share->carrier && share->carrier->data.published_name[0])
-      share->published_name = OpenFileMappingW(FILE_MAP_READ, FALSE, share->carrier->data.published_name);
-    share_ = std::move(share);
     initialized_ = true;
     return S_OK;
   } catch (const std::bad_alloc &) {
@@ -956,7 +788,7 @@ public:
 
   HRESULT
   CreateSharedHandle(const SECURITY_ATTRIBUTES *attributes, DWORD access, const WCHAR *name, HANDLE *handle) override {
-    if (!share_ || !share_->named_mapping)
+    if (!share_)
       return E_NOTIMPL;
     // "Currently the only value this parameter accepts is GENERIC_ALL" (ID3D12Device::CreateSharedHandle, Access)
     if (access != GENERIC_ALL)
@@ -964,55 +796,21 @@ public:
     // "The name is limited to MAX_PATH characters" (ID3D12Device::CreateSharedHandle, Name)
     if (name && wcslen(name) > MAX_PATH)
       return E_INVALIDARG;
-    // a name is published as a mapping of the share's identity, as Direct3D 11 does (d3d11_texture_device.cpp), so
-    // that OpenSharedHandleByName and OpenSharedResourceByName find the share: "Creation fails if the name is already
-    // used" (IDXGIResource1::CreateSharedHandle)
-    if (name && !share_->published_name && share_->carrier) {
-      swprintf(share_->carrier->data.published_name, MAX_PATH + 1, L"%s", name);
-      swprintf(share_->data.published_name, MAX_PATH + 1, L"%s", name);
-      SECURITY_ATTRIBUTES internal = {sizeof(internal), nullptr, FALSE};
-      if (attributes)
-        internal = *attributes;
-      internal.bInheritHandle = FALSE;
-      HANDLE published =
-          CreateFileMappingW(INVALID_HANDLE_VALUE, &internal, PAGE_READWRITE, 0, sizeof(SharedTextureData), name);
-      if (!published)
-        return E_FAIL;
-      if (GetLastError() == ERROR_ALREADY_EXISTS) {
-        CloseHandle(published);
-        return DXGI_ERROR_NAME_ALREADY_EXISTS;
-      }
-      void *view = MapViewOfFile(published, FILE_MAP_WRITE, 0, 0, sizeof(SharedTextureData));
-      if (!view) {
-        CloseHandle(published);
-        return E_FAIL;
-      }
-      memcpy(view, &share_->data, sizeof(SharedTextureData));
-      UnmapViewOfFile(view);
-      share_->published_name = published;
-    }
-    // a handle to the share's own object, inherited or not as the caller asked
-    BOOL inherit = attributes ? attributes->bInheritHandle : FALSE;
-    if (!DuplicateHandle(
-            GetCurrentProcess(), share_->named_mapping, GetCurrentProcess(), handle, 0, inherit, DUPLICATE_SAME_ACCESS
-        ))
-      return E_FAIL;
-    return S_OK;
+    return share_->createHandle(attributes, access, name, handle);
   }
 
   ~MTLD3D12Texture() {
     if (!texture)
       return;
-    const bool pool = initialized_ && pool_size_ && texture->current() == pool_allocation_;
     auto clear = target_clear_ ? device_->ReleaseTargetClear(target_clear_) : 0;
-    auto retire = [device = device_, texture = std::move(texture), views = std::move(block_views_), pool,
-                   info = pool_info_, size = pool_size_, clear]() mutable {
+    auto retire = [device = device_, texture = std::move(texture), views = std::move(block_views_), clear,
+                   pooled = initialized_]() mutable {
       if (clear)
         device->RetireTargetClear(clear);
       views.reset();
       if (texture->planes)
         device->UnregisterResidency(texture->planes->current()->texture());
-      if (pool && device->PoolTexture(info, Rc<TextureAllocation>(texture->current()), size))
+      if (auto allocation = texture->current(); pooled && allocation->recycle_size && device->texture_pool->recycle(allocation))
         return;
       for (auto storage = texture.ptr(); storage; storage = storage->chroma.ptr())
         if (storage->current())
@@ -1067,53 +865,61 @@ public:
     return 0;
   };
 
+  // the texels a CPU copy of `box` (null is all) of a subresource moves
+  struct CpuRegion {
+    Texture *storage;
+    WMTOrigin origin;
+    WMTSize size; // empty where the box is
+    uint32_t level, slice;
+  };
+
+  std::optional<CpuRegion>
+  LocateCpuRegion(UINT subresource, const D3D12_BOX *box) const {
+    if ((desc_.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) || desc_.SampleDesc.Count != 1 ||
+        (desc_.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D && desc_.MipLevels > 1) || !IsCpuVisibleHeap(&heap_props_))
+      return std::nullopt;
+    CpuRegion region;
+    uint32_t plane;
+    DecomposeSubresource(desc_, subresource, &region.level, &region.slice, &plane);
+    MTL_DXGI_FORMAT_DESC format;
+    if (FAILED(MTLQueryDXGIFormat(device_->GetMTLDevice(), desc_.Format, format)) ||
+        !std::has_single_bit(format.BytesPerTexel) || plane >= format.PlanarCount ||
+        (plane && !(format.Flag & MTL_DXGI_FORMAT_VIDEO_PLANAR)))
+      return std::nullopt;
+    region.storage = texture->plane(plane);
+    const UINT width = std::max(1u, region.storage->width() >> region.level),
+               height = std::max(1u, region.storage->height() >> region.level);
+    // D3D11.3 19.5.1 defines BC regions in full 4-texel blocks, including the physical extent of small mips.
+    const UINT block = format.Flag & MTL_DXGI_FORMAT_BC ? 4 : 1;
+    D3D12_BOX whole = GetResourceExtent(desc_, region.level);
+    whole.right = align(width, block);
+    whole.bottom = align(height, block);
+    D3D12_BOX part = box ? *box : whole;
+    if (!IsD3D12BoxInBounds(part, whole))
+      return std::nullopt;
+    region.origin = {part.left, part.top, part.front};
+    if (part.left == part.right || part.top == part.bottom || part.front == part.back) {
+      region.size = {};
+      return region;
+    }
+    if ((part.left | part.right | part.top | part.bottom) & (block - 1))
+      return std::nullopt;
+    region.size = {std::min(part.right, width) - part.left, std::min(part.bottom, height) - part.top, part.back - part.front};
+    return region;
+  }
+
   virtual HRESULT STDMETHODCALLTYPE
   WriteToSubresource(
       UINT DstSubresource, const D3D12_BOX *pDstBox, const void *pSrcData, UINT SrcRowPitch, UINT SrcSlicePitch
   ) {
-    if (desc_.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE3D)
-      SrcSlicePitch = 0;
-    if ((desc_.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) || desc_.SampleDesc.Count != 1 ||
-        (desc_.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D && desc_.MipLevels > 1))
+    auto region = LocateCpuRegion(DstSubresource, pDstBox);
+    if (!region)
       return FAIL(E_INVALIDARG);
-    uint32_t Level = 0, Slice = 0, Plane = 0;
-    DecomposeSubresource(desc_, DstSubresource, &Level, &Slice, &Plane);
-    MTL_DXGI_FORMAT_DESC Format;
-    if (FAILED(MTLQueryDXGIFormat(device_->GetMTLDevice(), desc_.Format, Format)) ||
-        !std::has_single_bit(Format.BytesPerTexel))
-      return FAIL(E_INVALIDARG);
-    if (Plane >= Format.PlanarCount || (Plane && !(Format.Flag & MTL_DXGI_FORMAT_VIDEO_PLANAR)) ||
-        !IsCpuVisibleHeap(&heap_props_))
-      return FAIL(E_INVALIDARG);
-    auto storage = texture->plane(Plane);
-    D3D12_BOX full_box = GetResourceExtent(desc_, Level);
-    full_box.right = std::max(1u, storage->width() >> Level);
-    full_box.bottom = std::max(1u, storage->height() >> Level);
-    // D3D11.3 19.5.1 defines BC regions in full 4-texel blocks, including the physical extent of small mips.
-    constexpr UINT block_width = 4;
-    if (Format.Flag & MTL_DXGI_FORMAT_BC) {
-      full_box.right = align(full_box.right, block_width);
-      full_box.bottom = align(full_box.bottom, block_width);
-    }
-    D3D12_BOX box = pDstBox ? *pDstBox : full_box;
-
-    if (!IsD3D12BoxInBounds(box, full_box))
-      return FAIL(E_INVALIDARG);
-
-    if (box.left == box.right || box.top == box.bottom || box.front == box.back)
-      return S_OK;
-
-    if (Format.Flag & MTL_DXGI_FORMAT_BC) {
-      if ((box.left | box.right | box.top | box.bottom) & (block_width - 1))
-        return FAIL(E_INVALIDARG);
-      box.right = std::min(box.right, std::max(1u, storage->width() >> Level));
-      box.bottom = std::min(box.bottom, std::max(1u, storage->height() >> Level));
-    }
-
-    storage->current()->texture().replaceRegion(
-        {box.left, box.top, box.front}, {box.right - box.left, box.bottom - box.top, box.back - box.front}, Level,
-        Slice, pSrcData, SrcRowPitch, SrcSlicePitch
-    );
+    if (region->size.width)
+      region->storage->current()->texture().replaceRegion(
+          region->origin, region->size, region->level, region->slice, pSrcData, SrcRowPitch,
+          desc_.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D ? SrcSlicePitch : 0
+      );
     return S_OK;
   };
 
@@ -1121,49 +927,14 @@ public:
   ReadFromSubresource(
       void *pDstData, UINT DstRowPitch, UINT DstSlicePitch, UINT SrcSubresource, const D3D12_BOX *pSrcBox
   ) {
-    if (desc_.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE3D)
-      DstSlicePitch = 0;
-    if ((desc_.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) || desc_.SampleDesc.Count != 1 ||
-        (desc_.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D && desc_.MipLevels > 1))
+    auto region = LocateCpuRegion(SrcSubresource, pSrcBox);
+    if (!region)
       return FAIL(E_INVALIDARG);
-    uint32_t Level = 0, Slice = 0, Plane = 0;
-    DecomposeSubresource(desc_, SrcSubresource, &Level, &Slice, &Plane);
-    MTL_DXGI_FORMAT_DESC Format;
-    if (FAILED(MTLQueryDXGIFormat(device_->GetMTLDevice(), desc_.Format, Format)) ||
-        !std::has_single_bit(Format.BytesPerTexel))
-      return FAIL(E_INVALIDARG);
-    if (Plane >= Format.PlanarCount || (Plane && !(Format.Flag & MTL_DXGI_FORMAT_VIDEO_PLANAR)) ||
-        !IsCpuVisibleHeap(&heap_props_))
-      return FAIL(E_INVALIDARG);
-    auto storage = texture->plane(Plane);
-    D3D12_BOX full_box = GetResourceExtent(desc_, Level);
-    full_box.right = std::max(1u, storage->width() >> Level);
-    full_box.bottom = std::max(1u, storage->height() >> Level);
-    // D3D11.3 19.5.1 defines BC regions in full 4-texel blocks, including the physical extent of small mips.
-    constexpr UINT block_width = 4;
-    if (Format.Flag & MTL_DXGI_FORMAT_BC) {
-      full_box.right = align(full_box.right, block_width);
-      full_box.bottom = align(full_box.bottom, block_width);
-    }
-    D3D12_BOX box = pSrcBox ? *pSrcBox : full_box;
-
-    if (!IsD3D12BoxInBounds(box, full_box))
-      return FAIL(E_INVALIDARG);
-
-    if (box.left == box.right || box.top == box.bottom || box.front == box.back)
-      return S_OK;
-
-    if (Format.Flag & MTL_DXGI_FORMAT_BC) {
-      if ((box.left | box.right | box.top | box.bottom) & (block_width - 1))
-        return FAIL(E_INVALIDARG);
-      box.right = std::min(box.right, std::max(1u, storage->width() >> Level));
-      box.bottom = std::min(box.bottom, std::max(1u, storage->height() >> Level));
-    }
-
-    storage->current()->texture().getBytes(
-        {box.left, box.top, box.front}, {box.right - box.left, box.bottom - box.top, box.back - box.front}, Level,
-        Slice, pDstData, DstRowPitch, DstSlicePitch
-    );
+    if (region->size.width)
+      region->storage->current()->texture().getBytes(
+          region->origin, region->size, region->level, region->slice, pDstData, DstRowPitch,
+          desc_.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D ? DstSlicePitch : 0
+      );
     return S_OK;
   };
 
@@ -1178,65 +949,127 @@ public:
     return S_OK;
   };
 
-  // whether mips [mip, mip + mips) and array slices [slice, slice + slices) are the texture's, a count of ~0u being
-  // the rest. a view of others is refused: Metal has no such view to make, and the fields a view keeps them in are
-  // narrower than the description's
+  // `view` of the mips [mip, mip + mips) and array slices [slice, slice + slices), a count of ~0u being the rest. a view
+  // of others than the texture has is refused: Metal has no such view to make, and the fields are narrower than the
+  // description's
   bool
-  Holds(UINT mip, UINT mips, UINT slice = 0, UINT slices = 1) const {
+  Cover(TextureViewDescriptor &view, UINT mip, UINT mips, UINT slice = 0, UINT slices = 1) const {
     const UINT levels = desc_.MipLevels,
                layers = desc_.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D ? 1 : desc_.DepthOrArraySize;
-    return mip < levels && (mips == ~0u || (mips && mips <= levels - mip)) && slices &&
-           WithinSlices(slice, slices == ~0u ? layers - slice : slices, layers);
+    if (mip >= levels || slice >= layers)
+      return false;
+    mips = mips == ~0u ? levels - mip : mips;
+    slices = slices == ~0u ? layers - slice : slices;
+    if (!mips || mips > levels - mip || !slices || slices > layers - slice)
+      return false;
+    view.firstMiplevel = mip;
+    view.miplevelCount = mips;
+    view.firstArraySlice = slice;
+    view.arraySize = slices;
+    return true;
   }
 
-  // a view in `format` of `size` slices from `first` of the planes, which `texture` becomes
+  // the part of the texture a render target or depth view that is not of a volume attaches. both number their
+  // dimensions in the same order from `First`, and a description of 1D begins as the one of 2D does
+  template <auto First, typename Desc>
+  bool
+  CoverAttachment(TextureViewDescriptor &view, const Desc &desc, MTL_RENDER_TARGET_DESC &target) const {
+    static_assert(D3D12_RTV_DIMENSION_TEXTURE2DMSARRAY - D3D12_RTV_DIMENSION_TEXTURE1D == 5 &&
+                  D3D12_DSV_DIMENSION_TEXTURE2DMSARRAY - D3D12_DSV_DIMENSION_TEXTURE1D == 5);
+    bool covered = false;
+    switch (UINT(desc.ViewDimension) - First) {
+    case 0: // TEXTURE1D
+    case 2: // TEXTURE2D
+      view.type = WMTTextureType2D; // FIXME: lowering to 2d array
+      return Cover(view, desc.Texture2D.MipSlice, 1);
+    case 4: // TEXTURE2DMS
+      view.type = WMTTextureType2DMultisample; // FIXME: lowering to 2d array
+      return Cover(view, 0, 1);
+    case 1: // TEXTURE1DARRAY
+    case 3: // TEXTURE2DARRAY
+      view.type = WMTTextureType2DArray;
+      covered = Cover(view, desc.Texture2DArray.MipSlice, 1, desc.Texture2DArray.FirstArraySlice, desc.Texture2DArray.ArraySize);
+      break;
+    case 5: // TEXTURE2DMSARRAY
+      view.type = WMTTextureType2DMultisampleArray;
+      covered = Cover(view, 0, 1, desc.Texture2DMSArray.FirstArraySlice, desc.Texture2DMSArray.ArraySize);
+      break;
+    }
+    target.RenderTargetArrayLength = view.arraySize;
+    return covered;
+  }
+
+  // the planes, which `texture` becomes, of the slices `view` covers
   static TextureViewKey
-  PlanesView(Texture *&texture, WMTPixelFormat format, UINT first, UINT size) {
+  PlanesView(Texture *&texture, const TextureViewDescriptor &view) {
     texture = texture->planes.ptr();
-    TextureViewDescriptor desc;
-    desc.format = format;
-    desc.type = WMTTextureType2DArray;
-    desc.firstMiplevel = 0;
-    desc.miplevelCount = 1;
-    desc.firstArraySlice = first * texture->plane_count;
-    desc.arraySize = size * texture->plane_count;
-    return texture->createView(desc);
+    TextureViewDescriptor planes = view;
+    planes.type = WMTTextureType2DArray;
+    planes.firstArraySlice = view.firstArraySlice * texture->plane_count;
+    planes.arraySize = view.arraySize * texture->plane_count;
+    return texture->createView(planes);
+  }
+
+  template <typename Desc>
+  HRESULT
+  DescribeView(const Desc *given, Desc &desc, MTL_DXGI_FORMAT_DESC &format) const {
+    if (given) {
+      desc = *given;
+      if (desc.Format == DXGI_FORMAT_UNKNOWN)
+        desc.Format = desc_.Format;
+    } else if (HRESULT hr = ExtractEntireResourceViewDescription(desc_, &desc); FAILED(hr)) {
+      return hr;
+    }
+    return MTLQueryDXGIFormat(device_->GetMTLDevice(), desc.Format, format);
+  }
+
+  // the plane of a 2D view, the only ones that name one
+  template <auto Texture2D, auto Texture2DArray, typename Desc>
+  static std::optional<UINT>
+  PlaneOf(const Desc &desc) {
+    if (desc.ViewDimension == Texture2D)
+      return desc.Texture2D.PlaneSlice;
+    if (desc.ViewDimension == Texture2DArray)
+      return desc.Texture2DArray.PlaneSlice;
+    return std::nullopt;
+  }
+
+  // the texture a view in `format` is of, null if there is no such view, and the blocks it is of instead (MakeView)
+  struct Viewed {
+    Texture *texture;
+    const std::vector<Rc<Texture>> *blocks = nullptr;
+  };
+
+  Viewed
+  SelectViewed(std::optional<UINT> plane, DXGI_FORMAT format, bool casts) const {
+    Viewed viewed{texture->plane(plane.value_or(0))};
+    if (texture->chroma) {
+      if (plane.value_or(0) >= 2 || (plane.value_or(0) ? format != DXGI_FORMAT_R8G8_UNORM && format != DXGI_FORMAT_R8G8_UINT
+                                                      : format != DXGI_FORMAT_R8_UNORM && format != DXGI_FORMAT_R8_UINT))
+        return {};
+    } else if (!casts) {
+      return {};
+    }
+    viewed.blocks = SelectBlockView(viewed.texture, format);
+    if (viewed.blocks && !plane)
+      return {};
+    return viewed;
   }
 
   virtual HRESULT STDMETHODCALLTYPE
   CreateShaderResourceView(const D3D12_SHADER_RESOURCE_VIEW_DESC *pDesc, D3D12_CPU_DESCRIPTOR_HANDLE Descriptor) {
-    HRESULT hr;
     D3D12_SHADER_RESOURCE_VIEW_DESC ViewDesc;
-    if (!pDesc) {
-      hr = ExtractEntireResourceViewDescription(desc_, &ViewDesc);
-      if (FAILED(hr))
-        return hr;
-    } else {
-      ViewDesc = *pDesc;
-      if (ViewDesc.Format == DXGI_FORMAT_UNKNOWN)
-        ViewDesc.Format = desc_.Format;
-    }
-
-    auto [Heap, Index] = GetShaderVisibleDescriptorHeap(device_, Descriptor);
-    UINT plane = ViewDesc.ViewDimension == D3D12_SRV_DIMENSION_TEXTURE2D ? ViewDesc.Texture2D.PlaneSlice
-                 : ViewDesc.ViewDimension == D3D12_SRV_DIMENSION_TEXTURE2DARRAY
-                     ? ViewDesc.Texture2DArray.PlaneSlice : 0;
-    auto texture = this->texture->plane(plane);
-    if (this->texture->chroma) {
-      if (plane >= 2 || (plane ? ViewDesc.Format != DXGI_FORMAT_R8G8_UNORM && ViewDesc.Format != DXGI_FORMAT_R8G8_UINT
-                              : ViewDesc.Format != DXGI_FORMAT_R8_UNORM && ViewDesc.Format != DXGI_FORMAT_R8_UINT))
-        return FAIL(E_INVALIDARG);
-    }
-    TextureViewKey View = texture->fullView;
-
-    TextureViewDescriptor view_descriptor;
     MTL_DXGI_FORMAT_DESC metal_format;
-    hr = MTLQueryDXGIFormat(device_->GetMTLDevice(), ViewDesc.Format, metal_format);
-    if (FAILED(hr) || (!this->texture->chroma && !Views(ViewDesc.Format)))
-      return FAILED(hr) ? hr : FAIL(E_INVALIDARG);
-    auto blocks = SelectBlockView(texture, ViewDesc.Format);
-    if (blocks && ViewDesc.ViewDimension != D3D12_SRV_DIMENSION_TEXTURE2D && ViewDesc.ViewDimension != D3D12_SRV_DIMENSION_TEXTURE2DARRAY)
+    HRESULT hr = DescribeView(pDesc, ViewDesc, metal_format);
+    if (FAILED(hr))
+      return hr;
+    auto [Heap, Index] = GetShaderVisibleDescriptorHeap(device_, Descriptor);
+    const auto plane = PlaneOf<D3D12_SRV_DIMENSION_TEXTURE2D, D3D12_SRV_DIMENSION_TEXTURE2DARRAY>(ViewDesc);
+    auto [texture, blocks] = SelectViewed(plane, ViewDesc.Format, Views(ViewDesc.Format));
+    if (!texture)
       return FAIL(E_INVALIDARG);
+    TextureViewKey View;
+    TextureViewDescriptor view_descriptor;
 
     view_descriptor.format = EncodeComponentMapping(ViewDesc.Shader4ComponentMapping, metal_format.PixelFormat);
     if (texture->pixelFormat() == WMTPixelFormatDepth32Float || texture->pixelFormat() == WMTPixelFormatDepth16Unorm) {
@@ -1260,159 +1093,69 @@ public:
 
     FLOAT ResourceMinLODClamp = 0;
 
+    const bool multisample = ViewDesc.ViewDimension == D3D12_SRV_DIMENSION_TEXTURE2DMS ||
+                             ViewDesc.ViewDimension == D3D12_SRV_DIMENSION_TEXTURE2DMSARRAY;
+    bool covered = false;
     switch (ViewDesc.ViewDimension) {
-    case D3D12_SRV_DIMENSION_TEXTURE1D: {
+    case D3D12_SRV_DIMENSION_TEXTURE1D:
       view_descriptor.type = WMTTextureType2DArray; // as every declaration reads it (lowering_texture_to_array)
-      if (!Holds(ViewDesc.Texture1D.MostDetailedMip, ViewDesc.Texture1D.MipLevels))
-        return FAIL(E_INVALIDARG);
-      view_descriptor.firstMiplevel = ViewDesc.Texture1D.MostDetailedMip;
-      if (ViewDesc.Texture1D.MipLevels == ~0u)
-        view_descriptor.miplevelCount = desc_.MipLevels - ViewDesc.Texture1D.MostDetailedMip;
-      else
-        view_descriptor.miplevelCount = ViewDesc.Texture1D.MipLevels;
-      view_descriptor.firstArraySlice = 0;
-      view_descriptor.arraySize = 1;
-      View = texture->createView(view_descriptor);
+      covered = Cover(view_descriptor, ViewDesc.Texture1D.MostDetailedMip, ViewDesc.Texture1D.MipLevels);
       ResourceMinLODClamp = ViewDesc.Texture1D.ResourceMinLODClamp;
       break;
-    }
-    case D3D12_SRV_DIMENSION_TEXTURE1DARRAY: {
+    case D3D12_SRV_DIMENSION_TEXTURE1DARRAY:
       view_descriptor.type = WMTTextureType2DArray;
-      if (!Holds(ViewDesc.Texture1DArray.MostDetailedMip, ViewDesc.Texture1DArray.MipLevels, ViewDesc.Texture1DArray.FirstArraySlice, ViewDesc.Texture1DArray.ArraySize))
-        return FAIL(E_INVALIDARG);
-      view_descriptor.firstMiplevel = ViewDesc.Texture1DArray.MostDetailedMip;
-      if (ViewDesc.Texture1DArray.MipLevels == ~0u)
-        view_descriptor.miplevelCount = desc_.MipLevels - ViewDesc.Texture1DArray.MostDetailedMip;
-      else
-        view_descriptor.miplevelCount = ViewDesc.Texture1DArray.MipLevels;
-      view_descriptor.firstArraySlice = ViewDesc.Texture1DArray.FirstArraySlice;
-      if (ViewDesc.Texture1DArray.ArraySize == ~0u)
-        view_descriptor.arraySize = desc_.DepthOrArraySize - ViewDesc.Texture1DArray.FirstArraySlice;
-      else
-        view_descriptor.arraySize = ViewDesc.Texture1DArray.ArraySize;
-      View = texture->createView(view_descriptor);
+      covered = Cover(view_descriptor, ViewDesc.Texture1DArray.MostDetailedMip, ViewDesc.Texture1DArray.MipLevels,
+                      ViewDesc.Texture1DArray.FirstArraySlice, ViewDesc.Texture1DArray.ArraySize);
       ResourceMinLODClamp = ViewDesc.Texture1DArray.ResourceMinLODClamp;
       break;
-    }
-    case D3D12_SRV_DIMENSION_TEXTURE2D: {
+    case D3D12_SRV_DIMENSION_TEXTURE2D:
       view_descriptor.type = WMTTextureType2DArray; // as every declaration reads it (lowering_texture_to_array)
-      if (!Holds(ViewDesc.Texture2D.MostDetailedMip, ViewDesc.Texture2D.MipLevels))
-        return FAIL(E_INVALIDARG);
-      view_descriptor.firstMiplevel = ViewDesc.Texture2D.MostDetailedMip;
-      if (ViewDesc.Texture2D.MipLevels == ~0u)
-        view_descriptor.miplevelCount = desc_.MipLevels - ViewDesc.Texture2D.MostDetailedMip;
-      else
-        view_descriptor.miplevelCount = ViewDesc.Texture2D.MipLevels;
-      view_descriptor.firstArraySlice = 0;
-      view_descriptor.arraySize = 1;
-      if (FAILED(hr = MakeView(texture, View, view_descriptor, blocks)))
-        return hr;
+      covered = Cover(view_descriptor, ViewDesc.Texture2D.MostDetailedMip, ViewDesc.Texture2D.MipLevels);
       ResourceMinLODClamp = ViewDesc.Texture2D.ResourceMinLODClamp;
       break;
-    }
-    case D3D12_SRV_DIMENSION_TEXTURE2DARRAY: {
+    case D3D12_SRV_DIMENSION_TEXTURE2DARRAY:
       view_descriptor.type = WMTTextureType2DArray;
-      if (!Holds(ViewDesc.Texture2DArray.MostDetailedMip, ViewDesc.Texture2DArray.MipLevels, ViewDesc.Texture2DArray.FirstArraySlice, ViewDesc.Texture2DArray.ArraySize))
-        return FAIL(E_INVALIDARG);
-      view_descriptor.firstMiplevel = ViewDesc.Texture2DArray.MostDetailedMip;
-      if (ViewDesc.Texture2DArray.MipLevels == ~0u)
-        view_descriptor.miplevelCount = desc_.MipLevels - ViewDesc.Texture2DArray.MostDetailedMip;
-      else
-        view_descriptor.miplevelCount = ViewDesc.Texture2DArray.MipLevels;
-      view_descriptor.firstArraySlice = ViewDesc.Texture2DArray.FirstArraySlice;
-      if (ViewDesc.Texture2DArray.ArraySize == ~0u)
-        view_descriptor.arraySize = desc_.DepthOrArraySize - ViewDesc.Texture2DArray.FirstArraySlice;
-      else
-        view_descriptor.arraySize = ViewDesc.Texture2DArray.ArraySize;
-      if (FAILED(hr = MakeView(texture, View, view_descriptor, blocks)))
-        return hr;
+      covered = Cover(view_descriptor, ViewDesc.Texture2DArray.MostDetailedMip, ViewDesc.Texture2DArray.MipLevels,
+                      ViewDesc.Texture2DArray.FirstArraySlice, ViewDesc.Texture2DArray.ArraySize);
       ResourceMinLODClamp = ViewDesc.Texture2DArray.ResourceMinLODClamp;
       break;
-    }
-    case D3D12_SRV_DIMENSION_TEXTURECUBE: {
+    case D3D12_SRV_DIMENSION_TEXTURECUBE:
       view_descriptor.type = WMTTextureTypeCube; // FIXME: lowering to cube array
-      if (!Holds(ViewDesc.TextureCube.MostDetailedMip, ViewDesc.TextureCube.MipLevels, 0, 6))
-        return FAIL(E_INVALIDARG);
-      view_descriptor.firstMiplevel = ViewDesc.TextureCube.MostDetailedMip;
-      if (ViewDesc.TextureCube.MipLevels == ~0u)
-        view_descriptor.miplevelCount = desc_.MipLevels - ViewDesc.TextureCube.MostDetailedMip;
-      else
-        view_descriptor.miplevelCount = ViewDesc.TextureCube.MipLevels;
-      view_descriptor.firstArraySlice = 0;
-      view_descriptor.arraySize = 6;
-      View = texture->createView(view_descriptor);
+      covered = Cover(view_descriptor, ViewDesc.TextureCube.MostDetailedMip, ViewDesc.TextureCube.MipLevels, 0, 6);
       ResourceMinLODClamp = ViewDesc.TextureCube.ResourceMinLODClamp;
       break;
-    }
     case D3D12_SRV_DIMENSION_TEXTURECUBEARRAY: {
-      view_descriptor.type = WMTTextureTypeCubeArray;
-      if (!Holds(ViewDesc.TextureCubeArray.MostDetailedMip, ViewDesc.TextureCubeArray.MipLevels, ViewDesc.TextureCubeArray.First2DArrayFace, ViewDesc.TextureCubeArray.NumCubes == ~0u ? ~0u : ViewDesc.TextureCubeArray.NumCubes * 6))
-        return FAIL(E_INVALIDARG);
-      view_descriptor.firstMiplevel = ViewDesc.TextureCubeArray.MostDetailedMip;
-      if (ViewDesc.TextureCubeArray.MipLevels == ~0u)
-        view_descriptor.miplevelCount = desc_.MipLevels - ViewDesc.TextureCubeArray.MostDetailedMip;
-      else
-        view_descriptor.miplevelCount = ViewDesc.TextureCubeArray.MipLevels;
       // the cubes from the face the view starts at: as many as asked, or the whole ones that are left
-      const UINT faces = 6;
-      view_descriptor.firstArraySlice = ViewDesc.TextureCubeArray.First2DArrayFace;
-      if (ViewDesc.TextureCubeArray.NumCubes == ~0u)
-        view_descriptor.arraySize = (desc_.DepthOrArraySize - ViewDesc.TextureCubeArray.First2DArrayFace) / faces * faces;
-      else
-        view_descriptor.arraySize = ViewDesc.TextureCubeArray.NumCubes * faces;
-      View = texture->createView(view_descriptor);
-      ResourceMinLODClamp = ViewDesc.TextureCubeArray.ResourceMinLODClamp;
+      const auto &cubes = ViewDesc.TextureCubeArray;
+      const UINT count = cubes.NumCubes == ~0u ? (desc_.DepthOrArraySize - cubes.First2DArrayFace) / 6 : cubes.NumCubes;
+      view_descriptor.type = WMTTextureTypeCubeArray;
+      covered = count <= desc_.DepthOrArraySize / 6u &&
+                Cover(view_descriptor, cubes.MostDetailedMip, cubes.MipLevels, cubes.First2DArrayFace, count * 6);
+      ResourceMinLODClamp = cubes.ResourceMinLODClamp;
       break;
     }
-    case D3D12_SRV_DIMENSION_TEXTURE2DMS: {
-      if (texture->planes) {
-        View = PlanesView(texture, view_descriptor.format, 0, 1);
-        break;
-      }
+    case D3D12_SRV_DIMENSION_TEXTURE2DMS:
       view_descriptor.type = texture->sampleCount() == 1 ? WMTTextureType2D : WMTTextureType2DMultisample;
-      view_descriptor.firstMiplevel = 0;
-      view_descriptor.miplevelCount = 1;
-      view_descriptor.firstArraySlice = 0;
-      view_descriptor.arraySize = 1;
-      View = texture->createView(view_descriptor);
+      covered = Cover(view_descriptor, 0, 1);
       break;
-    }
-    case D3D12_SRV_DIMENSION_TEXTURE2DMSARRAY: {
-      if (!Holds(0, 1, ViewDesc.Texture2DMSArray.FirstArraySlice, ViewDesc.Texture2DMSArray.ArraySize))
-        return FAIL(E_INVALIDARG);
-      auto first = ViewDesc.Texture2DMSArray.FirstArraySlice;
-      auto size = ViewDesc.Texture2DMSArray.ArraySize == ~0u ? desc_.DepthOrArraySize - first
-                                                             : ViewDesc.Texture2DMSArray.ArraySize;
-      if (texture->planes) {
-        View = PlanesView(texture, view_descriptor.format, first, size);
-        break;
-      }
+    case D3D12_SRV_DIMENSION_TEXTURE2DMSARRAY:
       view_descriptor.type = texture->sampleCount() == 1 ? WMTTextureType2DArray : WMTTextureType2DMultisampleArray;
-      view_descriptor.firstMiplevel = 0;
-      view_descriptor.miplevelCount = 1;
-      view_descriptor.firstArraySlice = first;
-      view_descriptor.arraySize = size;
-      View = texture->createView(view_descriptor);
+      covered = Cover(view_descriptor, 0, 1, ViewDesc.Texture2DMSArray.FirstArraySlice, ViewDesc.Texture2DMSArray.ArraySize);
       break;
-    }
-    case D3D12_SRV_DIMENSION_TEXTURE3D: {
+    case D3D12_SRV_DIMENSION_TEXTURE3D:
       view_descriptor.type = WMTTextureType3D;
-      if (!Holds(ViewDesc.Texture3D.MostDetailedMip, ViewDesc.Texture3D.MipLevels))
-        return FAIL(E_INVALIDARG);
-      view_descriptor.firstMiplevel = ViewDesc.Texture3D.MostDetailedMip;
-      if (ViewDesc.Texture3D.MipLevels == ~0u)
-        view_descriptor.miplevelCount = desc_.MipLevels - ViewDesc.Texture3D.MostDetailedMip;
-      else
-        view_descriptor.miplevelCount = ViewDesc.Texture3D.MipLevels;
-      view_descriptor.firstArraySlice = 0;
-      view_descriptor.arraySize = 1;
-      View = texture->createView(view_descriptor);
+      covered = Cover(view_descriptor, ViewDesc.Texture3D.MostDetailedMip, ViewDesc.Texture3D.MipLevels);
       ResourceMinLODClamp = ViewDesc.Texture3D.ResourceMinLODClamp;
       break;
-    }
     default:
-      return FAIL(E_INVALIDARG);
+      break;
     }
+    if (!covered)
+      return FAIL(E_INVALIDARG);
+    if (multisample && texture->planes)
+      View = PlanesView(texture, view_descriptor);
+    else if (FAILED(hr = MakeView(texture, View, view_descriptor, blocks)))
+      return hr;
 
     // into the view's mip numbering, keeping the fraction (D3D12_TEX2D_SRV: a clamp of 0.5 is not 0)
     ResourceMinLODClamp -= view_descriptor.firstMiplevel;
@@ -1423,9 +1166,7 @@ public:
       ResourceMinLODClamp = view_descriptor.miplevelCount;
 
     return Heap->AddShaderResourceView(
-        Index, texture, View, ResourceMinLODClamp, BorderColorRange(metal_format),
-        ViewDesc.ViewDimension == D3D12_SRV_DIMENSION_TEXTURE2DMS ||
-            ViewDesc.ViewDimension == D3D12_SRV_DIMENSION_TEXTURE2DMSARRAY
+        Index, texture, View, ResourceMinLODClamp, BorderColorRange(metal_format), multisample
     );
   };
 
@@ -1433,173 +1174,96 @@ public:
   CreateUnorderedAccessView(
       ID3D12Resource *pCounter, const D3D12_UNORDERED_ACCESS_VIEW_DESC *pDesc, D3D12_CPU_DESCRIPTOR_HANDLE Descriptor
   ) {
-    HRESULT hr;
     D3D12_UNORDERED_ACCESS_VIEW_DESC ViewDesc;
-    if (!pDesc) {
-      hr = ExtractEntireResourceViewDescription(desc_, &ViewDesc);
-      if (FAILED(hr))
-        return hr;
-    } else {
-      ViewDesc = *pDesc;
-      if (ViewDesc.Format == DXGI_FORMAT_UNKNOWN)
-        ViewDesc.Format = desc_.Format;
-    }
-
-    auto [Heap, Index] = GetShaderVisibleDescriptorHeap(device_, Descriptor);
-    UINT plane = ViewDesc.ViewDimension == D3D12_UAV_DIMENSION_TEXTURE2D ? ViewDesc.Texture2D.PlaneSlice
-                 : ViewDesc.ViewDimension == D3D12_UAV_DIMENSION_TEXTURE2DARRAY
-                     ? ViewDesc.Texture2DArray.PlaneSlice : 0;
-    auto texture = this->texture->plane(plane);
-    if (this->texture->chroma) {
-      if (plane >= 2 || (plane ? ViewDesc.Format != DXGI_FORMAT_R8G8_UNORM && ViewDesc.Format != DXGI_FORMAT_R8G8_UINT
-                              : ViewDesc.Format != DXGI_FORMAT_R8_UNORM && ViewDesc.Format != DXGI_FORMAT_R8_UINT))
-        return FAIL(E_INVALIDARG);
-    }
-    TextureViewKey View = texture->fullView;
-    UINT FirstWSlice = 0, WSize = 0; // the W range of a 3D view
-
-    TextureViewDescriptor view_descriptor;
     MTL_DXGI_FORMAT_DESC metal_format;
-    hr = MTLQueryDXGIFormat(device_->GetMTLDevice(), ViewDesc.Format, metal_format);
+    HRESULT hr = DescribeView(pDesc, ViewDesc, metal_format);
+    if (FAILED(hr))
+      return hr;
+    auto [Heap, Index] = GetShaderVisibleDescriptorHeap(device_, Descriptor);
+    const auto plane = PlaneOf<D3D12_UAV_DIMENSION_TEXTURE2D, D3D12_UAV_DIMENSION_TEXTURE2DARRAY>(ViewDesc);
     const bool r32 = ViewDesc.Format == DXGI_FORMAT_R32_UINT || ViewDesc.Format == DXGI_FORMAT_R32_SINT ||
                      ViewDesc.Format == DXGI_FORMAT_R32_FLOAT;
-    if (FAILED(hr) || !(desc_.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) ||
-        (!this->texture->chroma && !Views(ViewDesc.Format) && !(r32 && CastsToR32UnorderedAccess(desc_.Format)))) {
+    auto [texture, blocks] = SelectViewed(
+        plane, ViewDesc.Format, Views(ViewDesc.Format) || (r32 && CastsToR32UnorderedAccess(desc_.Format))
+    );
+    if (!texture || !(desc_.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)) {
       WARN("CreateUnorderedAccessView: format ", ViewDesc.Format, ", dimension ", ViewDesc.ViewDimension,
            " of a texture of format ", desc_.Format, ", flags ", desc_.Flags);
-      return FAILED(hr) ? hr : FAIL(E_INVALIDARG);
-    }
-    auto blocks = SelectBlockView(texture, ViewDesc.Format);
-    if (blocks && ViewDesc.ViewDimension != D3D12_UAV_DIMENSION_TEXTURE2D && ViewDesc.ViewDimension != D3D12_UAV_DIMENSION_TEXTURE2DARRAY)
       return FAIL(E_INVALIDARG);
+    }
+    TextureViewKey View;
+    UINT FirstWSlice = 0, WSize = 0; // the W range of a 3D view
+    TextureViewDescriptor view_descriptor;
 
     view_descriptor.format = metal_format.PixelFormat;
 
+    bool covered = false, planes = false;
     switch (ViewDesc.ViewDimension) {
-    case D3D12_UAV_DIMENSION_TEXTURE1D: {
+    case D3D12_UAV_DIMENSION_TEXTURE1D:
       view_descriptor.type = WMTTextureType2DArray; // as every declaration reads it (lowering_texture_to_array)
-      if (!Holds(ViewDesc.Texture1D.MipSlice, 1))
-        return FAIL(E_INVALIDARG);
-      view_descriptor.firstMiplevel = ViewDesc.Texture1D.MipSlice;
-      view_descriptor.miplevelCount = 1;
-      view_descriptor.firstArraySlice = 0;
-      view_descriptor.arraySize = 1;
-      View = texture->createView(view_descriptor);
+      covered = Cover(view_descriptor, ViewDesc.Texture1D.MipSlice, 1);
       break;
-    }
-    case D3D12_UAV_DIMENSION_TEXTURE2D: {
+    case D3D12_UAV_DIMENSION_TEXTURE1DARRAY:
+      view_descriptor.type = WMTTextureType2DArray;
+      covered = Cover(view_descriptor, ViewDesc.Texture1DArray.MipSlice, 1,
+                      ViewDesc.Texture1DArray.FirstArraySlice, ViewDesc.Texture1DArray.ArraySize);
+      break;
+    case D3D12_UAV_DIMENSION_TEXTURE2D:
       view_descriptor.type = WMTTextureType2DArray; // as every declaration reads it (lowering_texture_to_array)
-      if (!Holds(ViewDesc.Texture2D.MipSlice, 1))
-        return FAIL(E_INVALIDARG);
-      view_descriptor.firstMiplevel = ViewDesc.Texture2D.MipSlice;
-      view_descriptor.miplevelCount = 1;
-      view_descriptor.firstArraySlice = 0;
-      view_descriptor.arraySize = 1;
-      if (FAILED(hr = MakeView(texture, View, view_descriptor, blocks)))
-        return hr;
+      covered = Cover(view_descriptor, ViewDesc.Texture2D.MipSlice, 1);
       break;
-    }
-    case D3D12_UAV_DIMENSION_TEXTURE1DARRAY: {
+    case D3D12_UAV_DIMENSION_TEXTURE2DARRAY:
       view_descriptor.type = WMTTextureType2DArray;
-      if (!Holds(ViewDesc.Texture1DArray.MipSlice, 1, ViewDesc.Texture1DArray.FirstArraySlice, ViewDesc.Texture1DArray.ArraySize))
-        return FAIL(E_INVALIDARG);
-      view_descriptor.firstMiplevel = ViewDesc.Texture1DArray.MipSlice;
-      view_descriptor.miplevelCount = 1;
-      view_descriptor.firstArraySlice = ViewDesc.Texture1DArray.FirstArraySlice;
-      if (ViewDesc.Texture1DArray.ArraySize == ~0u)
-        view_descriptor.arraySize = desc_.DepthOrArraySize - ViewDesc.Texture1DArray.FirstArraySlice;
-      else
-        view_descriptor.arraySize = ViewDesc.Texture1DArray.ArraySize;
-      View = texture->createView(view_descriptor);
+      covered = Cover(view_descriptor, ViewDesc.Texture2DArray.MipSlice, 1,
+                      ViewDesc.Texture2DArray.FirstArraySlice, ViewDesc.Texture2DArray.ArraySize);
       break;
-    }
-    case D3D12_UAV_DIMENSION_TEXTURE2DARRAY: {
-      view_descriptor.type = WMTTextureType2DArray;
-      if (!Holds(ViewDesc.Texture2DArray.MipSlice, 1, ViewDesc.Texture2DArray.FirstArraySlice, ViewDesc.Texture2DArray.ArraySize))
-        return FAIL(E_INVALIDARG);
-      view_descriptor.firstMiplevel = ViewDesc.Texture2DArray.MipSlice;
-      view_descriptor.miplevelCount = 1;
-      view_descriptor.firstArraySlice = ViewDesc.Texture2DArray.FirstArraySlice;
-      if (ViewDesc.Texture2DArray.ArraySize == ~0u)
-        view_descriptor.arraySize = desc_.DepthOrArraySize - ViewDesc.Texture2DArray.FirstArraySlice;
-      else
-        view_descriptor.arraySize = ViewDesc.Texture2DArray.ArraySize;
-      if (FAILED(hr = MakeView(texture, View, view_descriptor, blocks)))
-        return hr;
-      break;
-    }
     case UAV_DIMENSION_TEXTURE2DMS:
+      planes = true;
+      covered = texture->planes && Cover(view_descriptor, 0, 1);
+      break;
     case UAV_DIMENSION_TEXTURE2DMSARRAY: {
-      if (!texture->planes)
-        return FAIL(E_INVALIDARG);
-      UINT first = 0, size = 1;
-      if (ViewDesc.ViewDimension == UAV_DIMENSION_TEXTURE2DMSARRAY) {
-        auto &array = reinterpret_cast<const TEX2DMS_ARRAY_UAV &>(ViewDesc.Texture2D);
-        if (!Holds(0, 1, array.FirstArraySlice, array.ArraySize))
-          return FAIL(E_INVALIDARG);
-        first = array.FirstArraySlice;
-        size = array.ArraySize == ~0u ? desc_.DepthOrArraySize - first : array.ArraySize;
-      }
-      View = PlanesView(texture, view_descriptor.format, first, size);
+      const auto array = std::bit_cast<TEX2DMS_ARRAY_UAV>(ViewDesc.Texture2D);
+      planes = true;
+      covered = texture->planes && Cover(view_descriptor, 0, 1, array.FirstArraySlice, array.ArraySize);
       break;
     }
     case D3D12_UAV_DIMENSION_TEXTURE3D: {
       view_descriptor.type = WMTTextureType3D;
-      if (!Holds(ViewDesc.Texture3D.MipSlice, 1))
-        return FAIL(E_INVALIDARG);
-      view_descriptor.firstMiplevel = ViewDesc.Texture3D.MipSlice;
-      view_descriptor.miplevelCount = 1;
-      view_descriptor.firstArraySlice = 0;
-      view_descriptor.arraySize = 1;
-      View = texture->createView(view_descriptor);
-      auto depth = std::max(desc_.DepthOrArraySize >> ViewDesc.Texture3D.MipSlice, 1);
+      if (!Cover(view_descriptor, ViewDesc.Texture3D.MipSlice, 1))
+        break;
+      const UINT depth = std::max(desc_.DepthOrArraySize >> ViewDesc.Texture3D.MipSlice, 1);
       FirstWSlice = ViewDesc.Texture3D.FirstWSlice;
       WSize = ViewDesc.Texture3D.WSize == ~0u ? depth - FirstWSlice : ViewDesc.Texture3D.WSize;
-      if (!WSize || !WithinSlices(FirstWSlice, WSize, depth))
-        return FAIL(E_INVALIDARG);
+      covered = WSize && WithinSlices(FirstWSlice, WSize, depth);
       break;
     }
     default:
-      return FAIL(E_INVALIDARG);
+      break;
     }
+    if (!covered)
+      return FAIL(E_INVALIDARG);
+    if (planes)
+      View = PlanesView(texture, view_descriptor);
+    else if (FAILED(hr = MakeView(texture, View, view_descriptor, blocks)))
+      return hr;
 
     return Heap->AddUnorderedAccessView(Index, texture, View, FirstWSlice, WSize);
   };
 
   virtual HRESULT STDMETHODCALLTYPE
   CreateRenderTargetView(const D3D12_RENDER_TARGET_VIEW_DESC *pDesc, D3D12_CPU_DESCRIPTOR_HANDLE Descriptor) {
-    HRESULT hr;
     D3D12_RENDER_TARGET_VIEW_DESC ViewDesc;
-    if (!pDesc) {
-      hr = ExtractEntireResourceViewDescription(desc_, &ViewDesc);
-      if (FAILED(hr))
-        return hr;
-    } else {
-      ViewDesc = *pDesc;
-      if (ViewDesc.Format == DXGI_FORMAT_UNKNOWN)
-        ViewDesc.Format = desc_.Format;
-    }
-
-    auto [Heap, Index] = GetRenderTargetHeap(device_, Descriptor);
-    UINT plane = ViewDesc.ViewDimension == D3D12_RTV_DIMENSION_TEXTURE2D ? ViewDesc.Texture2D.PlaneSlice
-                 : ViewDesc.ViewDimension == D3D12_RTV_DIMENSION_TEXTURE2DARRAY
-                     ? ViewDesc.Texture2DArray.PlaneSlice : 0;
-    auto texture = this->texture->plane(plane);
-    if (this->texture->chroma) {
-      if (plane >= 2 || (plane ? ViewDesc.Format != DXGI_FORMAT_R8G8_UNORM && ViewDesc.Format != DXGI_FORMAT_R8G8_UINT
-                              : ViewDesc.Format != DXGI_FORMAT_R8_UNORM && ViewDesc.Format != DXGI_FORMAT_R8_UINT))
-        return FAIL(E_INVALIDARG);
-    }
-    TextureViewKey View = texture->fullView;
-
-    TextureViewDescriptor view_descriptor;
     MTL_DXGI_FORMAT_DESC metal_format;
-    hr = MTLQueryDXGIFormat(device_->GetMTLDevice(), ViewDesc.Format, metal_format);
-    if (FAILED(hr) || (!this->texture->chroma && !Views(ViewDesc.Format)))
-      return FAILED(hr) ? hr : FAIL(E_INVALIDARG);
-    auto blocks = SelectBlockView(texture, ViewDesc.Format);
-    if (blocks && ViewDesc.ViewDimension != D3D12_RTV_DIMENSION_TEXTURE2D && ViewDesc.ViewDimension != D3D12_RTV_DIMENSION_TEXTURE2DARRAY)
+    HRESULT hr = DescribeView(pDesc, ViewDesc, metal_format);
+    if (FAILED(hr))
+      return hr;
+    auto [Heap, Index] = GetRenderTargetHeap(device_, Descriptor);
+    const auto plane = PlaneOf<D3D12_RTV_DIMENSION_TEXTURE2D, D3D12_RTV_DIMENSION_TEXTURE2DARRAY>(ViewDesc);
+    auto [texture, blocks] = SelectViewed(plane, ViewDesc.Format, Views(ViewDesc.Format));
+    if (!texture || (plane.value_or(0) && !this->texture->chroma))
       return FAIL(E_INVALIDARG);
+    TextureViewKey View;
+    TextureViewDescriptor view_descriptor;
 
     // a swizzled view is read only: an attachment stores the channels as they are (RenderTargetChannels)
     view_descriptor.format = WMTPixelFormat(ORIGINAL_FORMAT(metal_format.PixelFormat));
@@ -1609,113 +1273,22 @@ public:
     RenderTargetDesc.RenderTargetArrayLength = 0;
     RenderTargetDesc.Flags = 0;
 
-    switch (ViewDesc.ViewDimension) {
-    case D3D12_RTV_DIMENSION_TEXTURE1D: {
-      view_descriptor.type = WMTTextureType2D; // FIXME: lowering to 2d array
-      if (!Holds(ViewDesc.Texture1D.MipSlice, 1))
-        return FAIL(E_INVALIDARG);
-      view_descriptor.firstMiplevel = ViewDesc.Texture1D.MipSlice;
-      view_descriptor.miplevelCount = 1;
-      view_descriptor.firstArraySlice = 0;
-      view_descriptor.arraySize = 1;
-      View = texture->createView(view_descriptor);
-      break;
-    }
-    case D3D12_RTV_DIMENSION_TEXTURE1DARRAY: {
-      view_descriptor.type = WMTTextureType2DArray;
-      if (!Holds(ViewDesc.Texture1DArray.MipSlice, 1, ViewDesc.Texture1DArray.FirstArraySlice, ViewDesc.Texture1DArray.ArraySize))
-        return FAIL(E_INVALIDARG);
-      view_descriptor.firstMiplevel = ViewDesc.Texture1DArray.MipSlice;
-      view_descriptor.miplevelCount = 1;
-      view_descriptor.firstArraySlice = ViewDesc.Texture1DArray.FirstArraySlice;
-      view_descriptor.arraySize = ViewDesc.Texture1DArray.ArraySize == ~0u
-                                      ? texture->arrayLength() - ViewDesc.Texture1DArray.FirstArraySlice
-                                      : ViewDesc.Texture1DArray.ArraySize;
-      if (!WithinSlices(view_descriptor.firstArraySlice, view_descriptor.arraySize, texture->arrayLength()))
-        return FAIL(E_INVALIDARG);
-      RenderTargetDesc.RenderTargetArrayLength = view_descriptor.arraySize;
-      View = texture->createView(view_descriptor);
-      break;
-    }
-    case D3D12_RTV_DIMENSION_TEXTURE2D: {
-      if (ViewDesc.Texture2D.PlaneSlice && !this->texture->chroma)
-        return FAIL(E_INVALIDARG);
-      view_descriptor.type = WMTTextureType2D; // FIXME: lowering to 2d array
-      if (!Holds(ViewDesc.Texture2D.MipSlice, 1))
-        return FAIL(E_INVALIDARG);
-      view_descriptor.firstMiplevel = ViewDesc.Texture2D.MipSlice;
-      view_descriptor.miplevelCount = 1;
-      view_descriptor.firstArraySlice = 0;
-      view_descriptor.arraySize = 1;
-      if (FAILED(hr = MakeView(texture, View, view_descriptor, blocks)))
-        return hr;
-      break;
-    }
-    case D3D12_RTV_DIMENSION_TEXTURE2DARRAY: {
-      if (ViewDesc.Texture2DArray.PlaneSlice && !this->texture->chroma)
-        return FAIL(E_INVALIDARG);
-      view_descriptor.type = WMTTextureType2DArray;
-      if (!Holds(ViewDesc.Texture2DArray.MipSlice, 1, ViewDesc.Texture2DArray.FirstArraySlice, ViewDesc.Texture2DArray.ArraySize))
-        return FAIL(E_INVALIDARG);
-      view_descriptor.firstMiplevel = ViewDesc.Texture2DArray.MipSlice;
-      view_descriptor.miplevelCount = 1;
-      view_descriptor.firstArraySlice = ViewDesc.Texture2DArray.FirstArraySlice;
-      view_descriptor.arraySize = ViewDesc.Texture2DArray.ArraySize == ~0u
-                                      ? texture->arrayLength() - ViewDesc.Texture2DArray.FirstArraySlice
-                                      : ViewDesc.Texture2DArray.ArraySize;
-      if (!WithinSlices(view_descriptor.firstArraySlice, view_descriptor.arraySize, texture->arrayLength()))
-        return FAIL(E_INVALIDARG);
-      RenderTargetDesc.RenderTargetArrayLength = view_descriptor.arraySize;
-      if (FAILED(hr = MakeView(texture, View, view_descriptor, blocks)))
-        return hr;
-      break;
-    }
-    case D3D12_RTV_DIMENSION_TEXTURE2DMS: {
-      view_descriptor.type = WMTTextureType2DMultisample; // FIXME: lowering to 2d array
-      view_descriptor.firstMiplevel = 0;
-      view_descriptor.miplevelCount = 1;
-      view_descriptor.firstArraySlice = 0;
-      view_descriptor.arraySize = 1;
-      View = texture->createView(view_descriptor);
-      break;
-    }
-    case D3D12_RTV_DIMENSION_TEXTURE2DMSARRAY: {
-      view_descriptor.type = WMTTextureType2DMultisampleArray;
-      view_descriptor.firstMiplevel = 0;
-      view_descriptor.miplevelCount = 1;
-      if (!Holds(0, 1, ViewDesc.Texture2DMSArray.FirstArraySlice, ViewDesc.Texture2DMSArray.ArraySize))
-        return FAIL(E_INVALIDARG);
-      view_descriptor.firstArraySlice = ViewDesc.Texture2DMSArray.FirstArraySlice;
-      view_descriptor.arraySize = ViewDesc.Texture2DMSArray.ArraySize == ~0u
-                                      ? texture->arrayLength() - ViewDesc.Texture2DMSArray.FirstArraySlice
-                                      : ViewDesc.Texture2DMSArray.ArraySize;
-      if (!WithinSlices(view_descriptor.firstArraySlice, view_descriptor.arraySize, texture->arrayLength()))
-        return FAIL(E_INVALIDARG);
-      RenderTargetDesc.RenderTargetArrayLength = view_descriptor.arraySize;
-      View = texture->createView(view_descriptor);
-      break;
-    }
-    case D3D12_RTV_DIMENSION_TEXTURE3D: {
+    if (ViewDesc.ViewDimension == D3D12_RTV_DIMENSION_TEXTURE3D) {
       view_descriptor.type = WMTTextureType3D;
-      if (!Holds(ViewDesc.Texture3D.MipSlice, 1))
+      if (!Cover(view_descriptor, ViewDesc.Texture3D.MipSlice, 1))
         return FAIL(E_INVALIDARG);
-      view_descriptor.firstMiplevel = ViewDesc.Texture3D.MipSlice;
-      view_descriptor.miplevelCount = 1;
-      view_descriptor.firstArraySlice = 0;
-      view_descriptor.arraySize = 1;
       // -1 is the W slices from FirstWSlice to the end of the mip (D3D12_TEX3D_RTV)
-      auto ArraySize = std::max<UINT16>(desc_.DepthOrArraySize >> ViewDesc.Texture3D.MipSlice, 1);
+      const UINT depth = std::max(desc_.DepthOrArraySize >> ViewDesc.Texture3D.MipSlice, 1);
       RenderTargetDesc.DepthPlane = ViewDesc.Texture3D.FirstWSlice;
       RenderTargetDesc.RenderTargetArrayLength =
-          ViewDesc.Texture3D.WSize == ~0u ? ArraySize - ViewDesc.Texture3D.FirstWSlice : ViewDesc.Texture3D.WSize;
-      if (!WithinSlices(ViewDesc.Texture3D.FirstWSlice, RenderTargetDesc.RenderTargetArrayLength, ArraySize))
+          ViewDesc.Texture3D.WSize == ~0u ? depth - ViewDesc.Texture3D.FirstWSlice : ViewDesc.Texture3D.WSize;
+      if (!WithinSlices(ViewDesc.Texture3D.FirstWSlice, RenderTargetDesc.RenderTargetArrayLength, depth))
         return FAIL(E_INVALIDARG);
-      View = texture->createView(view_descriptor);
-      break;
-    }
-    default:
+    } else if (!CoverAttachment<D3D12_RTV_DIMENSION_TEXTURE1D>(view_descriptor, ViewDesc, RenderTargetDesc)) {
       return FAIL(E_INVALIDARG);
     }
+    if (FAILED(hr = MakeView(texture, View, view_descriptor, blocks)))
+      return hr;
 
     RenderTargetDesc.Texture = texture;
     RenderTargetDesc.View = View;
@@ -1730,27 +1303,16 @@ public:
   CreateDepthStencilView(const D3D12_DEPTH_STENCIL_VIEW_DESC *pDesc, D3D12_CPU_DESCRIPTOR_HANDLE Descriptor) {
     if (texture->chroma)
       return FAIL(E_INVALIDARG);
-    HRESULT hr;
     D3D12_DEPTH_STENCIL_VIEW_DESC ViewDesc;
-    if (!pDesc) {
-      hr = ExtractEntireResourceViewDescription(desc_, &ViewDesc);
-      if (FAILED(hr))
-        return hr;
-    } else {
-      ViewDesc = *pDesc;
-      if (ViewDesc.Format == DXGI_FORMAT_UNKNOWN)
-        ViewDesc.Format = desc_.Format;
-    }
-
-    auto [Heap, Index] = GetRenderTargetHeap(device_, Descriptor);
-    TextureViewKey View = texture->fullView;
-
-    TextureViewDescriptor view_descriptor;
     MTL_DXGI_FORMAT_DESC metal_format;
-    hr = MTLQueryDXGIFormat(device_->GetMTLDevice(), ViewDesc.Format, metal_format);
-    if (FAILED(hr) || !(desc_.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) ||
+    HRESULT hr = DescribeView(pDesc, ViewDesc, metal_format);
+    if (FAILED(hr))
+      return hr;
+    if (!(desc_.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) ||
         DXGIFormatType(ViewDesc.Format) != DXGIFormatType(desc_.Format))
-      return FAILED(hr) ? hr : FAIL(E_INVALIDARG);
+      return FAIL(E_INVALIDARG);
+    auto [Heap, Index] = GetRenderTargetHeap(device_, Descriptor);
+    TextureViewDescriptor view_descriptor;
     view_descriptor.format = metal_format.PixelFormat;
 
     MTL_RENDER_TARGET_DESC RenderTargetDesc;
@@ -1760,92 +1322,11 @@ public:
     RenderTargetDesc.DepthFormat = ViewDesc.Format;
     RenderTargetDesc.Format = view_descriptor.format;
 
-    switch (ViewDesc.ViewDimension) {
-    case D3D12_DSV_DIMENSION_TEXTURE1D: {
-      view_descriptor.type = WMTTextureType2D; // FIXME: lowering to 2d array
-      if (!Holds(ViewDesc.Texture1D.MipSlice, 1))
-        return FAIL(E_INVALIDARG);
-      view_descriptor.firstMiplevel = ViewDesc.Texture1D.MipSlice;
-      view_descriptor.miplevelCount = 1;
-      view_descriptor.firstArraySlice = 0;
-      view_descriptor.arraySize = 1;
-      View = texture->createView(view_descriptor);
-      break;
-    }
-    case D3D12_DSV_DIMENSION_TEXTURE1DARRAY: {
-      view_descriptor.type = WMTTextureType2DArray;
-      if (!Holds(ViewDesc.Texture1DArray.MipSlice, 1, ViewDesc.Texture1DArray.FirstArraySlice, ViewDesc.Texture1DArray.ArraySize))
-        return FAIL(E_INVALIDARG);
-      view_descriptor.firstMiplevel = ViewDesc.Texture1DArray.MipSlice;
-      view_descriptor.miplevelCount = 1;
-      view_descriptor.firstArraySlice = ViewDesc.Texture1DArray.FirstArraySlice;
-      view_descriptor.arraySize = ViewDesc.Texture1DArray.ArraySize == ~0u
-                                      ? texture->arrayLength() - ViewDesc.Texture1DArray.FirstArraySlice
-                                      : ViewDesc.Texture1DArray.ArraySize;
-      if (!WithinSlices(view_descriptor.firstArraySlice, view_descriptor.arraySize, texture->arrayLength()))
-        return FAIL(E_INVALIDARG);
-      RenderTargetDesc.RenderTargetArrayLength = view_descriptor.arraySize;
-      View = texture->createView(view_descriptor);
-      break;
-    }
-    case D3D12_DSV_DIMENSION_TEXTURE2D: {
-      view_descriptor.type = WMTTextureType2D; // FIXME: lowering to 2d array
-      if (!Holds(ViewDesc.Texture2D.MipSlice, 1))
-        return FAIL(E_INVALIDARG);
-      view_descriptor.firstMiplevel = ViewDesc.Texture2D.MipSlice;
-      view_descriptor.miplevelCount = 1;
-      view_descriptor.firstArraySlice = 0;
-      view_descriptor.arraySize = 1;
-      View = texture->createView(view_descriptor);
-      break;
-    }
-    case D3D12_DSV_DIMENSION_TEXTURE2DARRAY: {
-      view_descriptor.type = WMTTextureType2DArray;
-      if (!Holds(ViewDesc.Texture2DArray.MipSlice, 1, ViewDesc.Texture2DArray.FirstArraySlice, ViewDesc.Texture2DArray.ArraySize))
-        return FAIL(E_INVALIDARG);
-      view_descriptor.firstMiplevel = ViewDesc.Texture2DArray.MipSlice;
-      view_descriptor.miplevelCount = 1;
-      view_descriptor.firstArraySlice = ViewDesc.Texture2DArray.FirstArraySlice;
-      view_descriptor.arraySize = ViewDesc.Texture2DArray.ArraySize == ~0u
-                                      ? texture->arrayLength() - ViewDesc.Texture2DArray.FirstArraySlice
-                                      : ViewDesc.Texture2DArray.ArraySize;
-      if (!WithinSlices(view_descriptor.firstArraySlice, view_descriptor.arraySize, texture->arrayLength()))
-        return FAIL(E_INVALIDARG);
-      RenderTargetDesc.RenderTargetArrayLength = view_descriptor.arraySize;
-      View = texture->createView(view_descriptor);
-      break;
-    }
-    case D3D12_DSV_DIMENSION_TEXTURE2DMS: {
-      view_descriptor.type = WMTTextureType2DMultisample; // FIXME: lowering to 2d array
-      view_descriptor.firstMiplevel = 0;
-      view_descriptor.miplevelCount = 1;
-      view_descriptor.firstArraySlice = 0;
-      view_descriptor.arraySize = 1;
-      View = texture->createView(view_descriptor);
-      break;
-    }
-    case D3D12_DSV_DIMENSION_TEXTURE2DMSARRAY: {
-      view_descriptor.type = WMTTextureType2DMultisampleArray;
-      view_descriptor.firstMiplevel = 0;
-      view_descriptor.miplevelCount = 1;
-      if (!Holds(0, 1, ViewDesc.Texture2DMSArray.FirstArraySlice, ViewDesc.Texture2DMSArray.ArraySize))
-        return FAIL(E_INVALIDARG);
-      view_descriptor.firstArraySlice = ViewDesc.Texture2DMSArray.FirstArraySlice;
-      view_descriptor.arraySize = ViewDesc.Texture2DMSArray.ArraySize == ~0u
-                                      ? texture->arrayLength() - ViewDesc.Texture2DMSArray.FirstArraySlice
-                                      : ViewDesc.Texture2DMSArray.ArraySize;
-      if (!WithinSlices(view_descriptor.firstArraySlice, view_descriptor.arraySize, texture->arrayLength()))
-        return FAIL(E_INVALIDARG);
-      RenderTargetDesc.RenderTargetArrayLength = view_descriptor.arraySize;
-      View = texture->createView(view_descriptor);
-      break;
-    }
-    default:
+    if (!CoverAttachment<D3D12_DSV_DIMENSION_TEXTURE1D>(view_descriptor, ViewDesc, RenderTargetDesc))
       return FAIL(E_INVALIDARG);
-    }
 
     RenderTargetDesc.Texture = texture.ptr();
-    RenderTargetDesc.View = View;
+    RenderTargetDesc.View = texture->createView(view_descriptor);
     RenderTargetDesc.Width = std::max<uint32_t>(1u, texture->width() >> view_descriptor.firstMiplevel);
     RenderTargetDesc.Height = std::max<uint32_t>(1u, texture->height() >> view_descriptor.firstMiplevel);
 
@@ -1971,14 +1452,6 @@ CreateCommittedTexture(
   return texture->QueryInterface(riid, ppResource);
 }
 
-static bool
-SameTexture(const WMTTextureInfo &a, const WMTTextureInfo &b) {
-  return a.pixel_format == b.pixel_format && a.width == b.width && a.height == b.height && a.depth == b.depth &&
-         a.array_length == b.array_length && a.type == b.type && a.mipmap_level_count == b.mipmap_level_count &&
-         a.sample_count == b.sample_count && a.usage == b.usage && a.options == b.options &&
-         a.placement_sparse_page_size == b.placement_sparse_page_size;
-}
-
 uint64_t
 MTLD3D12Device::QueueTargetClear(Texture *texture) {
   std::lock_guard lock(target_lock_);
@@ -2078,106 +1551,14 @@ MTLD3D12Device::ClearTargets(uint64_t through) {
   return {target_event_, targets_submitted_};
 }
 
-Rc<TextureAllocation>
-MTLD3D12Device::TakePooledTexture(const WMTTextureInfo &info, uint64_t &size) {
-  if (!texture_pool_oldest_.load(std::memory_order_relaxed))
-    return nullptr;
-  std::lock_guard<mullion::mutex> lock(texture_pool_lock_);
-  // the latest given back, as the one an application releasing and making a set of targets again wants
-  for (auto entry = texture_pool_.rbegin(); entry != texture_pool_.rend(); entry++)
-    if (SameTexture(entry->info, info)) {
-      Rc<TextureAllocation> allocation = std::move(entry->allocation);
-      size = entry->size;
-      texture_pool_bytes_ -= entry->size;
-      PooledMemory(-int64_t(entry->size));
-      texture_pool_.erase(std::next(entry).base());
-      texture_pool_oldest_.store(texture_pool_.empty() ? 0 : texture_pool_.front().at, std::memory_order_relaxed);
-      return allocation;
-    }
-  return nullptr;
-}
-
-bool
-MTLD3D12Device::PoolTexture(const WMTTextureInfo &info, Rc<TextureAllocation> &&allocation, uint64_t size) {
-  if (memory::Governing())
-    return false;
-  std::vector<Rc<TextureAllocation>> freed;
-  {
-    std::lock_guard<mullion::mutex> lock(texture_pool_lock_);
-    if (!texture_pool_limit_)
-      texture_pool_limit_ = memory::TexturePoolLimit(GetMTLDevice());
-    if (size > texture_pool_limit_)
-      return false;
-    try {
-      if (texture_pool_bytes_ + size > texture_pool_limit_)
-        freed.reserve(texture_pool_.size());
-      texture_pool_.emplace_back(info, std::move(allocation), size, std::max<uint64_t>(GetTickCount64(), 1));
-    } catch (const std::bad_alloc &) {
-      return false;
-    }
-    const auto previous = texture_pool_bytes_;
-    texture_pool_bytes_ += size;
-    while (texture_pool_bytes_ > texture_pool_limit_) {
-      texture_pool_bytes_ -= texture_pool_.front().size;
-      freed.push_back(std::move(texture_pool_.front().allocation));
-      texture_pool_.pop_front();
-    }
-    PooledMemory(int64_t(texture_pool_bytes_) - int64_t(previous));
-    texture_pool_oldest_.store(texture_pool_.front().at, std::memory_order_relaxed);
-  }
-  for (auto &allocation : freed)
-    UnregisterResidency(allocation->texture());
-  return true;
-}
-
-void
-MTLD3D12Device::AgeTexturePool(uint64_t age) {
-  std::vector<Rc<TextureAllocation>> freed;
-  decltype(texture_pool_) drained;
-  {
-    std::lock_guard<mullion::mutex> lock(texture_pool_lock_);
-    if (texture_pool_.empty())
-      return;
-    const auto previous = texture_pool_bytes_;
-    if (age) {
-      const auto now = GetTickCount64();
-      try {
-        while (!texture_pool_.empty() && now - texture_pool_.front().at > age) {
-          freed.push_back(std::move(texture_pool_.front().allocation));
-          texture_pool_bytes_ -= texture_pool_.front().size;
-          texture_pool_.pop_front();
-        }
-      } catch (const std::bad_alloc &) {
-        age = 0;
-      }
-    }
-    // a retry or a failed partial eviction must not allocate to release the remaining textures
-    if (!age) {
-      drained.swap(texture_pool_);
-      texture_pool_bytes_ = 0;
-    }
-    PooledMemory(-int64_t(previous - texture_pool_bytes_));
-    texture_pool_oldest_.store(texture_pool_.empty() ? 0 : texture_pool_.front().at, std::memory_order_relaxed);
-  }
-  for (auto &allocation : freed)
-    UnregisterResidency(allocation->texture());
-  for (auto &entry : drained)
-    UnregisterResidency(entry.allocation->texture());
-}
-
 HRESULT
 OpenSharedTexture(MTLD3D12Device *pDevice, HANDLE handle, REFIID riid, void **ppResource) {
   if (!env::metalVR())
     return S_FALSE;
   SharedTextureData data{};
-  void *view = handle ? MapViewOfFile(handle, FILE_MAP_READ, 0, 0, sizeof(SharedTextureData)) : nullptr;
-  if (!view)
+  if (!TextureShare::read(handle, data))
     return S_FALSE;
-  memcpy(&data, view, sizeof(data));
-  UnmapViewOfFile(view);
-  if (memcmp(data.tag, shared_texture_tag, sizeof(shared_texture_tag)))
-    return S_FALSE;
-  if (data.mach_port_name[sizeof(data.mach_port_name) - 1] || data.dimension != D3D11_RESOURCE_DIMENSION_TEXTURE2D)
+  if (data.dimension != D3D11_RESOURCE_DIMENSION_TEXTURE2D)
     return E_INVALIDARG;
   auto texture = Com(new MTLD3D12Texture(pDevice));
   HRESULT hr = texture->InitializeShared(data, handle);

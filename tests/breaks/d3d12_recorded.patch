@@ -1,54 +1,57 @@
 # a GPU blit overwrites an encoded indirect draw after rendering, leaving its commands and addresses intact
 --- a/src/d3d12/d3d12_command_queue.cpp
 +++ b/src/d3d12/d3d12_command_queue.cpp
-@@ -275,6 +275,7 @@
- 
+@@ -1066,6 +1066,7 @@
+
    std::shared_ptr<GPURecordTotals> record_totals_;
    std::shared_ptr<GPURecordChecks> own_checks_;
 +  bool record_fault_written_ = false;
- 
+
    struct InflightCommandBuffer {
      WMT::Reference<MetalCommandBuffer> cmdbuf{};
-@@ -1137,6 +1138,29 @@
-           encoder.encodeCommands(&data->cmd_head);
-           encoder.updateFence(fence_, WMTRenderStageFragment);
-           encoder.endEncoding();
-+          if (!record_fault_written_ && data->most) {
-+            record_fault_written_ = true;
-+            wmtcmd_blit_fillbuffer fill{};
-+            fill.type = WMTBlitCommandFillBuffer;
-+            fill.buffer = device_->recording.buffer;
-+            fill.offset = reinterpret_cast<const char *>(data->most->call) -
-+                          static_cast<const char *>(device_->recording.arguments.base) +
-+                          offsetof(IndirectRenderCommandData, zero_count);
-+            fill.length = sizeof(IndirectRenderCommandData::zero_count);
-+            auto overwrite = cmdbuf.blitCommandEncoder();
-+            if constexpr (!Metal4)
-+              overwrite.waitForFence(fence_);
-+            wmtcmd_blit_nop head{};
-+            head.type = WMTBlitCommandNop;
-+            head.next.set(&fill);
-+            overwrite.encodeCommands(&head);
-+            if constexpr (!Metal4)
-+              overwrite.updateFence(fence_);
-+            if constexpr (Metal4)
-+              overwrite.endSegment();
-+            else
-+              overwrite.endEncoding();
+@@ -2532,6 +2533,32 @@
+       }
+       if (!keep) {
+         batch.Encode(cmdbuf, render_pass_info, attachment, sync.update);
++        if (record_totals_ && !record_fault_written_ && data->most) {
++          record_fault_written_ = true;
++          wmtcmd_blit_fillbuffer fill{};
++          fill.type = WMTBlitCommandFillBuffer;
++          {
++            std::lock_guard<mullion::mutex> lock(device_->recording.mutex);
++            fill.buffer = device_->recording.buffers.back().buffer;
 +          }
-           break;
-         }
-         case EncoderType::Blit: {
++          fill.offset = reinterpret_cast<const char *>(data->most->call) -
++                        static_cast<const char *>(device_->recording.arguments.base) +
++                        offsetof(IndirectRenderCommandData, max_count);
++          fill.length = sizeof(uint32_t);
++          auto overwrite = cmdbuf.blitCommandEncoder();
++          if constexpr (!Metal4)
++            overwrite.waitForFence(sync.update);
++          wmtcmd_blit_nop head{};
++          head.type = WMTBlitCommandNop;
++          head.next.set(&fill);
++          overwrite.encodeCommands(&head);
++          if constexpr (!Metal4)
++            overwrite.updateFence(sync.update);
++          if constexpr (Metal4)
++            overwrite.endSegment();
++          else
++            overwrite.endEncoding();
++        }
+         break;
+       }
+       open.update = sync.update;
 --- a/src/d3d12/d3d12_command_allocator.cpp
 +++ b/src/d3d12/d3d12_command_allocator.cpp
-@@ -89,6 +89,18 @@
+@@ -91,6 +91,18 @@
    std::lock_guard<mullion::mutex> lock(Totals->mutex);
    if (std::exchange(Checks->checked, true))
      return;
 +  for (auto &snapshot : Checks->snapshots) {
 +    if (strcmp(snapshot.record.kind, "indirect draw"))
 +      continue;
-+    const size_t offset = offsetof(IndirectRenderCommandData, zero_count);
++    const size_t offset = offsetof(IndirectRenderCommandData, max_count);
 +    uint32_t encoded, value;
 +    memcpy(&encoded, snapshot.bytes.data() + offset, sizeof(encoded));
 +    memcpy(&value, snapshot.record.bytes + offset, sizeof(value));

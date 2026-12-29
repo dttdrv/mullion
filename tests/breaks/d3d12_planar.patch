@@ -1,0 +1,11 @@
+# allocate the NV12 planes for normalized views alone and try to sample them as integers
+# validate Texture View Validation: texture usage (0x07) doesn't specify MTLTextureUsagePixelFormatView (0x10)
+--- a/src/d3d12/d3d12_texture.cpp
++++ b/src/d3d12/d3d12_texture.cpp
+@@ -283,5 +283,5 @@
+                           : casts == FormatCasts::FullyTyped && Device->fully_typed_casts;
+   }
+-  if ((Format.Flag & MTL_DXGI_FORMAT_EMULATED_RGB32) || CastableLayouts || video_planar)
++  if ((Format.Flag & MTL_DXGI_FORMAT_EMULATED_RGB32) || CastableLayouts)
+     Usage |= WMTTextureUsagePixelFormatView;
+   if (Desc.Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL))

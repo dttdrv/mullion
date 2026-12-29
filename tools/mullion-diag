@@ -15,7 +15,8 @@ target records describe binding, slot, Metal texture, width, height, Metal forma
 pipeline identities in D3D11 are process-local Metal handles; Tile runs count tile dispatches.
 indirect vertex/index totals are unavailable.
 calibration records pair Metal's CPU and GPU clocks before and after each command buffer; pass timestamps are
-converted to host nanoseconds with those pairs. older records without calibration retain their nanosecond times.
+converted to host nanoseconds with those pairs. a stage outside its calibration is unsampled. older records
+without calibration retain their nanosecond times.
 bridge totals cover the intervals recorded at presents; the trailing frame has no bridge totals.
 buffer records give creation time, Metal handle and length for each successful BufferAllocation creation, including
 heap and sparse buffers. resource_buffers counts these events in their creation frame, including the trailing one;
@@ -78,12 +79,25 @@ class Pass:
         clock = [int(sample) for sample in clock]
         if len(clock) % 2:
             raise ValueError("pass has an unpaired stage timestamp")
+        self.stage_count = len(clock) // 2
         self.stages = [(start, end) for start, end in zip(clock[::2], clock[1::2])
-                       if NO_SAMPLE not in (start, end) and NOT_WRITTEN not in (start, end)]
+                       if NOT_WRITTEN < start <= end < NO_SAMPLE]
         self.gpu = sum(end - start for start, end in self.stages)
 
     def what(self):
         return ", ".join(map(short_name, self.pipelines)) or f"(no pipeline: {self.kind})"
+
+    @property
+    def unsampled(self):
+        return self.stage_count - len(self.stages)
+
+    def stage_times(self):
+        labels = []
+        if self.stages:
+            labels.append(", ".join(ms(end - start) for start, end in self.stages) + " ms")
+        if self.unsampled:
+            labels.append(f"{self.unsampled} unsampled")
+        return ", ".join(labels)
 
 
 class Record:
@@ -93,6 +107,7 @@ class Record:
         self.targets = defaultdict(list)
         self.events = {}
         self.resource_buffers, self.offsets, self.statistics = [], [], []
+        self.executions = []
         # (thread, work, start, end) of Mullion's spans, and (thread, start, end) of the waits threads made
         self.threads, self.waited = [], []
         calibrations = {}
@@ -103,7 +118,12 @@ class Record:
                     self.calls[int(rest[0])] = rest[1].lstrip("_")
                 elif kind == "cmdbuf":
                     queue, number, *times = rest
-                    self.cmdbufs[queue, int(number)] = tuple(map(int, times))
+                    times = tuple(map(int, times))
+                    self.cmdbufs[queue, int(number)] = times
+                    self.executions.append((times[0], times[2], times[3]))
+                elif kind == "segment":
+                    queue, number, commit, start, end = rest
+                    self.executions.append((int(commit), int(start), int(end)))
                 elif kind == "calibration":
                     queue, number, *clock = rest
                     cpu0, gpu0, cpu1, gpu1 = map(int, clock)
@@ -144,7 +164,10 @@ class Record:
         if calibrations:
             for p in self.passes:
                 clock = calibrations[p.queue, p.cmdbuf]
-                p.stages = [(cpu_time(a, clock), cpu_time(b, clock)) for a, b in p.stages]
+                # a counter can still contain the last user's timestamps. the calibration brackets all
+                # segments of a split submission, whereas cmdbuf's GPU interval covers only the last.
+                _, first, _, last = clock
+                p.stages = [(cpu_time(a, clock), cpu_time(b, clock)) for a, b in p.stages if first <= a and b <= last]
                 p.gpu = sum(b - a for a, b in p.stages)
         self.frames.sort()
 
@@ -239,6 +262,7 @@ def frame_rows(record):
         row.update(frame=n, resource_buffers=buffers[n],
                    since=record.frames[n] - record.frames[n - 1] if 0 < n < len(record.frames) else None,
                    passes=len(selected), gpu_sum=sum(p.gpu for p in selected),
+                   unsampled=sum(p.unsampled for p in selected),
                    gpu_clock=union(stage for p in selected for stage in p.stages),
                    draws=sum(p.draws for p in selected), vertices=sum(p.vertices for p in selected),
                    indices=sum(p.indices for p in selected), waits=None)
@@ -271,7 +295,7 @@ def timeline(record):
     # Metal's host clock to the frames' (a Wine's QueryPerformanceCounter): what each frame read of both
     offset = statistics.median(record.offsets)
     ran = sorted((start + offset, end + offset, committed)
-                 for committed, completed, start, end, *_ in record.cmdbufs.values() if end > start)
+                 for committed, start, end in record.executions if end > start)
     encoding = merged((began, began + took) for kind, of, began, took, calls in record.spans
                       if kind in ("execute", "encode"))
     starts = [start for start, _ in encoding]
@@ -426,8 +450,12 @@ def report(record, top=15, frame=None):
     if any(work == "drawable" for work, *_ in record.spans):
         keys += ("drawable",)
         times.add("drawable")
+    rows = frame_rows(record)
+    if any(row["unsampled"] for row in rows):
+        print("GPU pass totals cover sampled stages only. unsampled counts missing or invalid timestamp pairs.")
+        keys += ("unsampled",)
     print("  " + " ".join(f"{key:>10}" for key in keys))
-    for row in frame_rows(record):
+    for row in rows:
         print("  " + " ".join(f"{ms(row[key]) if key in times else row[key]:>10}" for key in keys))
     passes = record.passes_in(frame)
     table("GPU time by kind of pass", [(time, f"{kind}: {count} passes")
@@ -451,7 +479,7 @@ def report(record, top=15, frame=None):
     table("GPU time by application event (an event includes those in it)",
           [(time, f"{name}: {count} passes") for name, (time, count) in events.items()], top)
     table("GPU time by pass", [(p.gpu, f"queue {p.queue} command buffer {p.cmdbuf} pass {p.number} {p.kind} "
-                               f"[{', '.join(ms(end - start) for start, end in p.stages)} ms] {p.what()}: "
+                               f"[{p.stage_times()}] {p.what()}: "
                                f"{p.draws} {'dispatches' if p.kind == 'Compute' else 'draws'}, "
                                f"{p.tile_dispatches} tile dispatches, {p.vertices} vertices, {p.indices} indices; "
                                f"CPU encoding {ms(p.encoding)} ms; "

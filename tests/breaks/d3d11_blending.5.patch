@@ -2,12 +2,7 @@
 # family native
 --- a/src/d3d11/d3d11_context_impl.cpp
 +++ b/src/d3d11/d3d11_context_impl.cpp
-@@ -3524,7 +3524,6 @@
-     const float *factor = BlendFactor ? BlendFactor : ones;
-     if (memcmp(state_.OutputMerger.BlendFactor, factor, sizeof(float[4]))) {
-       memcpy(state_.OutputMerger.BlendFactor, factor, sizeof(float[4]));
+@@ -2935,3 +2935,2 @@
+       memcpy(om.BlendFactor, factor, sizeof(om.BlendFactor));
 -      dirty_state.set(DirtyState::BlendFactorAndStencilRef);
      }
-     if (state_.OutputMerger.SampleMask != SampleMask) {
-       state_.OutputMerger.SampleMask = SampleMask;
-

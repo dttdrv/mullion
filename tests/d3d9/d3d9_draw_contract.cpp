@@ -22,21 +22,11 @@
 // - D3DRS_SCISSORTESTENABLE clips every draw to SetScissorRect's rectangle, intersected with the viewport; the
 //   rectangle cannot name a pixel outside the target, GetScissorRect gives back what was set, and with the test off
 //   the scissor clips nothing (Microsoft Learn, SetScissorRect, D3DRS_SCISSORTESTENABLE).
-#include <windows.h>
-#include <d3d9.h>
+#include "d3d9_frame.hpp"
 #include <d3d11.h>
 #include <dxgi1_2.h>
-#include <wrl/client.h>
-#include <cstdio>
-#include <cstring>
 
 using Microsoft::WRL::ComPtr;
-
-#define CHECK(x)                                                                                                       \
-  if (FAILED(x)) {                                                                                                     \
-    printf("failed: %s (line %d)\n", #x, __LINE__);                                                                    \
-    return 1;                                                                                                          \
-  }
 
 struct PreTransformedVertex {
   float x, y, z, rhw;
@@ -92,18 +82,9 @@ main() {
   CHECK(device->CreateOffscreenPlainSurface(client, client, D3DFMT_X8R8G8B8, D3DPOOL_SYSTEMMEM, &readback, nullptr));
 
   // the pixel at `x, y` of the back buffer, read back into the system-memory surface
-  auto pixel = [&](UINT x, UINT y) -> D3DCOLOR {
-    ComPtr<IDirect3DSurface9> back_buffer;
-    D3DLOCKED_RECT locked{};
-    if (FAILED(device->GetBackBuffer(0, 0, D3DBACKBUFFER_TYPE_MONO, &back_buffer)) ||
-        FAILED(device->GetRenderTargetData(back_buffer.Get(), readback.Get())) ||
-        FAILED(readback->LockRect(&locked, nullptr, D3DLOCK_READONLY)))
-      return 0;
-    const DWORD *row = (const DWORD *)((const char *)locked.pBits + (size_t)y * locked.Pitch);
-    const D3DCOLOR got = row[x] & 0x00FFFFFF;
-    readback->UnlockRect();
-    return got;
-  };
+  ComPtr<IDirect3DSurface9> back_buffer;
+  CHECK(device->GetBackBuffer(0, 0, D3DBACKBUFFER_TYPE_MONO, &back_buffer));
+  auto pixel = d3d9_test::pixel_reader(device, back_buffer, readback, expect);
 
   // a triangle this device draws under its default states, and the frame it is checked in: clockwise on the screen,
   // which is the way round the device's default cull mode (D3DCULL_CCW) draws a face
@@ -117,8 +98,12 @@ main() {
   CHECK(vertex_buffer->Lock(0, 0, &data, D3DLOCK_DISCARD));
   memcpy(data, vertices, sizeof(vertices));
   CHECK(vertex_buffer->Unlock());
-  CHECK(device->SetFVF(kPreTransformedFVF));
   CHECK(device->SetStreamSource(0, vertex_buffer.Get(), 0, sizeof(PreTransformedVertex)));
+  // Wine device.c test_draw_primitive binds a stream before the device has seen any FVF or declaration.
+  CHECK(device->BeginScene());
+  expect(device->DrawPrimitive(D3DPT_TRIANGLELIST, 0, 1) == D3DERR_INVALIDCALL, "a draw without a declaration succeeded");
+  CHECK(device->EndScene());
+  CHECK(device->SetFVF(kPreTransformedFVF));
 
   // a draw of no primitives: no error, and no pixels
   CHECK(device->Clear(0, nullptr, D3DCLEAR_TARGET, kClear, 1.0f, 0));
@@ -199,8 +184,13 @@ main() {
     UINT offset = 1, stride = 1;
     expect(SUCCEEDED(device->GetStreamSource(0, &stream, &offset, &stride)) && !stream && offset == 0 && stride == 0,
            "DrawPrimitiveUP did not clear stream 0");
-    expect(device->DrawPrimitive(D3DPT_TRIANGLELIST, 0, 1) == D3DERR_INVALIDCALL,
-           "a draw after DrawPrimitiveUP used the stream it should have cleared");
+    // Wine device.c test_draw_primitive records success once a declaration is set.
+    CHECK(device->Clear(0, nullptr, D3DCLEAR_TARGET, kClear, 1.0f, 0));
+    CHECK(device->BeginScene());
+    expect(device->DrawPrimitive(D3DPT_TRIANGLELIST, 0, 1) == D3D_OK,
+           "a declared draw after DrawPrimitiveUP was refused");
+    CHECK(device->EndScene());
+    expect(pixel(40, 40) == (kClear & 0x00FFFFFF), "the draw reused the user pointer or the previous binding");
     CHECK(device->SetStreamSource(0, vertex_buffer.Get(), 0, sizeof(PreTransformedVertex)));
   }
 
@@ -397,7 +387,9 @@ main() {
   // source; the draw after the stream is bound again is drawn
   {
     D3DPRESENT_PARAMETERS reset = present;
+    back_buffer.Reset();
     CHECK(device->Reset(&reset));
+    CHECK(device->GetBackBuffer(0, 0, D3DBACKBUFFER_TYPE_MONO, &back_buffer));
     ComPtr<IDirect3DVertexBuffer9> bound;
     UINT offset = 1, stride = 1;
     CHECK(device->GetStreamSource(0, &bound, &offset, &stride));
@@ -432,13 +424,51 @@ main() {
   expect(device->SetStreamSourceFreq(1, 1) == S_OK, "stream 1 refused a non-instancing setting");
   expect(device->SetStreamSourceFreq(16, 1) == D3DERR_INVALIDCALL, "a stream past MaxStreams took a setting");
 
-  // no stream source: nothing to draw from
+  // a declaration can take all the triangle's data from stream 1.
   CHECK(device->SetStreamSource(0, nullptr, 0, 0));
   CHECK(device->SetIndices(nullptr));
-  expect(device->DrawPrimitive(D3DPT_TRIANGLELIST, 0, 1) == D3DERR_INVALIDCALL, "a draw with no stream source drew");
+  const D3DVERTEXELEMENT9 layout[] = {
+      {1, 0, D3DDECLTYPE_FLOAT3, 0, D3DDECLUSAGE_POSITION, 0},
+      {1, 12, D3DDECLTYPE_D3DCOLOR, 0, D3DDECLUSAGE_COLOR, 0},
+      D3DDECL_END(),
+  };
+  struct Vertex {
+    float x, y, z;
+    D3DCOLOR colour;
+  };
+  const Vertex triangle[] = {{-0.8f, 0.8f, 0.5f, kTriangle},
+                             {0.6f, 0.8f, 0.5f, kTriangle},
+                             {-0.8f, -0.6f, 0.5f, kTriangle}};
+  ComPtr<IDirect3DVertexDeclaration9> declaration;
+  ComPtr<IDirect3DVertexBuffer9> stream;
+  CHECK(device->CreateVertexDeclaration(layout, &declaration));
+  CHECK(device->CreateVertexBuffer(sizeof(triangle), 0, 0, D3DPOOL_DEFAULT, &stream, nullptr));
+  CHECK(stream->Lock(0, 0, &data, 0));
+  memcpy(data, triangle, sizeof(triangle));
+  CHECK(stream->Unlock());
+  CHECK(device->SetVertexDeclaration(declaration.Get()));
+  CHECK(device->SetStreamSource(1, stream.Get(), 0, sizeof(Vertex)));
+  CHECK(device->SetRenderState(D3DRS_LIGHTING, FALSE));
+  CHECK(device->Clear(0, nullptr, D3DCLEAR_TARGET, kClear, 1.0f, 0));
+  CHECK(device->BeginScene());
+  expect(device->DrawPrimitive(D3DPT_TRIANGLELIST, 0, 1) == D3D_OK, "a draw from stream one was refused");
+  CHECK(device->EndScene());
+  expect(pixel(40, 40) == (kTriangle & 0x00FFFFFF) && pixel(160, 160) == (kClear & 0x00FFFFFF),
+         "the triangle drawn from stream one is missing or covers the background");
+  CHECK(device->SetStreamSource(1, nullptr, 0, 0));
+  CHECK(device->Clear(0, nullptr, D3DCLEAR_TARGET, kClear, 1.0f, 0));
+  CHECK(device->BeginScene());
+  expect(device->DrawPrimitive(D3DPT_TRIANGLELIST, 0, 1) == D3D_OK, "a declared draw with no stream source was refused");
+  CHECK(device->EndScene());
+  expect(pixel(40, 40) == (kClear & 0x00FFFFFF), "a draw reused detached stream one");
   expect(device->DrawIndexedPrimitive(D3DPT_TRIANGLELIST, 0, 0, 3, 0, 1) == S_OK,
          "an indexed draw with no index buffer was refused (Wine device.c test_draw_primitive)");
+  CHECK(device->SetVertexDeclaration(nullptr));
+  CHECK(device->BeginScene());
+  expect(device->DrawPrimitive(D3DPT_TRIANGLELIST, 0, 1) == D3DERR_INVALIDCALL, "a draw reused the removed declaration");
+  CHECK(device->EndScene());
 
+  back_buffer.Reset();
   device.Reset();
   d3d9.Reset();
   DestroyWindow(window);

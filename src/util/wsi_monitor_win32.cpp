@@ -119,8 +119,4 @@ bool getCurrentDisplayMode(HMONITOR hMonitor, WsiMode *pMode) {
   return retrieveDisplayMode(hMonitor, ENUM_CURRENT_SETTINGS, pMode);
 }
 
-bool getDesktopDisplayMode(HMONITOR hMonitor, WsiMode *pMode) {
-  return retrieveDisplayMode(hMonitor, ENUM_REGISTRY_SETTINGS, pMode);
-}
-
 } // namespace mullion::wsi

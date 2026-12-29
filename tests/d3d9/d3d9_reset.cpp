@@ -12,19 +12,13 @@
 // - a fullscreen Reset is DXGI's SetFullscreenState (then Reset back to windowed); a multisampled chain that is not a
 //   discard chain, a swap effect that is not one and a format this build has none are refused and leave the chain as it
 //   was (the FLIP, COPY and multisampled chains that are accepted are tests/d3d9/d3d9_chain.cpp's).
-#include <windows.h>
+#include "d3d9_check.hpp"
 #include <d3d9.h>
 #include <wrl/client.h>
 #include <cstdio>
 #include <cstring>
 
 using Microsoft::WRL::ComPtr;
-
-#define CHECK(x)                                                                                                       \
-  if (FAILED(x)) {                                                                                                     \
-    printf("failed: %s (line %d)\n", #x, __LINE__);                                                                    \
-    return 1;                                                                                                          \
-  }
 
 struct Vertex {
   float x, y, z, rhw;

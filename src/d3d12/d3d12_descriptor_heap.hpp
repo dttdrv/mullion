@@ -19,22 +19,14 @@
 #pragma once
 #include "d3d12.h"
 #include "mullion_buffer.hpp"
+#include "mullion_clear_regions.hpp"
 #include "mullion_texture.hpp"
 #include <bit>
 #include <cstdint>
 
-#if UINTPTR_MAX == 0xffffffffffffffffULL
-#define MULLION_USE_EMBEDDED_HEAP_POINTER
-#endif
-
 namespace mullion {
 
 struct EMBEDDED_DESCRIPTOR_HANDLE {
-#ifndef MULLION_USE_EMBEDDED_HEAP_POINTER
-  SIZE_T Tag        : 5;
-  SIZE_T Descriptor : 20;
-  SIZE_T Heap       : 7;
-#else
   // a heap is aligned to a page and a user address has 47 bits, which leaves the heap's bits; consecutive
   // descriptors' handles differ in the bits above the low ones, and the descriptor's index has the rest
   static constexpr unsigned kIncrementBits = 5, kAddressBits = 47,
@@ -55,7 +47,6 @@ struct EMBEDDED_DESCRIPTOR_HANDLE {
     Heap = (SIZE_T)heap >> (kAddressBits - kHeapBits);
     Descriptor = index;
   }
-#endif
 
   EMBEDDED_DESCRIPTOR_HANDLE(D3D12_CPU_DESCRIPTOR_HANDLE Handle) {
     union {
@@ -113,9 +104,7 @@ struct UAVTexelBufferCPUStorage {
 
 struct UAVBufferCPUStorage {
   Buffer *buffer;
-  uint64_t byteOffset;
-  UINT byteLength;
-  UINT elementCount;
+  BufferClearRange range;
 };
 
 // only UAV clears read CPU metadata. copies of all other views use the shader's own descriptor.
@@ -151,7 +140,7 @@ public:
   virtual HRESULT AddUnorderedAccessView(UINT Index, Buffer *Buffer, BufferViewKey View, BufferSlice Slice) = 0;
 
   virtual HRESULT AddUnorderedAccessView(
-      UINT Index, Buffer *UAVBuffer, BufferSlice Slice, Buffer *Counter, UINT CounterOffsetInBytes
+      UINT Index, Buffer *UAVBuffer, BufferClearRange Range, Buffer *Counter, UINT CounterOffsetInBytes
   ) = 0;
 
   virtual HRESULT AddShaderResourceView(UINT Index, Buffer *Buffer, BufferViewKey View, BufferSlice Slice) = 0;

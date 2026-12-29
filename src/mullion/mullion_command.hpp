@@ -18,77 +18,6 @@
 
 namespace mullion {
 
-// binds a draw's counters, which a kernel zeroed before the pass; the first draw of a block makes the buffer resident.
-// `bind(type, buffer, offset)` sets a buffer at SM50_BINDING_INDEX_PIPELINE_STATISTICS, and the mesh stage gets it only
-// where the pipeline has one (`mesh`): a draw's counters cost a command less without
-template <typename Emit, typename Bind>
-void EncodePipelineStatisticsBinding(Emit emit, Bind bind, obj_handle_t buffer, uint64_t offset, bool first_in_block,
-                                     bool mesh) {
-  if (first_in_block) {
-    auto &resource = emit.template operator()<wmtcmd_render_useresource>();
-    resource.type = WMTRenderCommandUseResource;
-    resource.resource = buffer;
-    resource.usage = WMTResourceUsageRead | WMTResourceUsageWrite;
-    resource.stages = WMTRenderStageVertex | WMTRenderStageMesh | WMTRenderStageFragment;
-  }
-  bind(WMTRenderCommandSetFragmentBuffer, buffer, offset);
-  if (mesh)
-    bind(WMTRenderCommandSetMeshBuffer, buffer, offset);
-}
-
-template <typename Emit>
-void EncodePipelineStatisticsDraw(Emit emit, WMT::RenderPipelineState count, WMT::RenderPipelineState restore,
-                                  WMT::Buffer arguments, uint64_t offset, WMT::Buffer result, uint64_t result_offset,
-                                  WMT::RenderPipelineState scan = {}, uint32_t scanners = 0) {
-  auto &resource = emit.template operator()<wmtcmd_render_useresource>();
-  resource.type = WMTRenderCommandUseResource;
-  resource.resource = result;
-  resource.usage = WMTResourceUsageRead | WMTResourceUsageWrite;
-  resource.stages = WMTRenderStageVertex | WMTRenderStageMesh | WMTRenderStageFragment;
-  auto &pipeline = emit.template operator()<wmtcmd_render_setpso>();
-  pipeline.type = WMTRenderCommandSetPSO;
-  pipeline.pso = count;
-  auto &input = emit.template operator()<wmtcmd_render_setbuffer>();
-  input.type = WMTRenderCommandSetVertexBuffer;
-  input.buffer = arguments;
-  input.offset = offset;
-  input.index = kCustomBufferArgumentIndex0;
-  auto &draw = emit.template operator()<wmtcmd_render_draw>();
-  draw.type = WMTRenderCommandDraw;
-  draw.primitive_type = WMTPrimitiveTypePoint;
-  draw.vertex_start = draw.base_instance = 0;
-  draw.vertex_count = draw.instance_count = 1;
-  auto &zeroed = emit.template operator()<wmtcmd_render_memory_barrier>();
-  zeroed.type = WMTRenderCommandMemoryBarrier;
-  zeroed.scope = WMTBarrierScopeBuffers;
-  zeroed.stages_after = WMTRenderStageVertex;
-  zeroed.stages_before = WMTRenderStageVertex | WMTRenderStageMesh | WMTRenderStageFragment;
-  if (scan) {
-    auto &strip_pipeline = emit.template operator()<wmtcmd_render_setpso>();
-    strip_pipeline.type = WMTRenderCommandSetPSO;
-    strip_pipeline.pso = scan;
-    auto &strips = emit.template operator()<wmtcmd_render_draw>();
-    strips.type = WMTRenderCommandDraw;
-    strips.primitive_type = WMTPrimitiveTypePoint;
-    strips.vertex_start = strips.base_instance = 0;
-    strips.vertex_count = scanners;
-    strips.instance_count = 1;
-  }
-  auto &pixel = emit.template operator()<wmtcmd_render_setbuffer>();
-  pixel.type = WMTRenderCommandSetFragmentBuffer;
-  pixel.buffer = result;
-  pixel.offset = result_offset;
-  pixel.index = SM50_BINDING_INDEX_PIPELINE_STATISTICS;
-  auto &geometry = emit.template operator()<wmtcmd_render_setbuffer>();
-  geometry.type = WMTRenderCommandSetMeshBuffer;
-  geometry.buffer = result;
-  geometry.offset = result_offset;
-  geometry.index = SM50_BINDING_INDEX_PIPELINE_STATISTICS;
-  auto &previous = emit.template operator()<wmtcmd_render_setpso>();
-  previous.type = WMTRenderCommandSetPSO;
-  previous.pso = restore;
-}
-
 // Metal clips a triangle that reaches 1.5 past its viewport's center, in normalized coordinates, into pieces, and on
 // their seams runs a pixel shader once for each piece. D3D allows that (D3D11.3 15.4), but applications draw past the
 // viewport as if it never happened, a full-screen triangle reaches 3. so Metal's viewports are made larger about their
@@ -278,47 +207,6 @@ RasterizeAsLines(State &state) {
   state.winding = WMTWindingCounterClockwise;
 }
 
-// the target the pixel shader blends itself (SM50_SHADER_BLEND), with Metal's blending off for it, where Metal's
-// blender keeps other results than D3D's: a UINT target's logic op (D3D11.3 17.7), which Metal offers only
-// privately and saturates where D3D keeps the channel's bits. a float target's blending is Metal's blender's,
-// which costs the pixel shader no read of its target and keeps the tile's own blending, at the price of D3D's
-// NaNs and signed zeros through the weights (17.5: Metal's rewritten equation drops a Zero weight's product,
-// folds a weight both sides share, and reverse subtracts complementary weights into -0). `desc` is a D3D11 or
-// D3D12 render target blend description, whose members and values agree
-
-template <typename Desc>
-inline SM50_SHADER_BLEND
-ShaderBlend(WMTColorAttachmentBlendInfo &color, const Desc &desc, bool logic) {
-  // a format without alpha reads its destination alpha as 1 into the blender (D3D11.3 19.3.4), where Metal reads the
-  // channel it stores the format with; SourceAlphaSaturated is min(As, 1 - Ad) for color and 1 for alpha
-  if (GET_SWIZZLE_ALPHA(color.pixel_format) == WMTTextureSwizzleOne)
-    for (auto [factor, saturated] : {std::pair{&color.src_rgb_blend_factor, WMTBlendFactorZero},
-                                     {&color.dst_rgb_blend_factor, WMTBlendFactorZero},
-                                     {&color.src_alpha_blend_factor, WMTBlendFactorOne},
-                                     {&color.dst_alpha_blend_factor, WMTBlendFactorOne}})
-      *factor = *factor == WMTBlendFactorDestinationAlpha             ? WMTBlendFactorOne
-                : *factor == WMTBlendFactorOneMinusDestinationAlpha ? WMTBlendFactorZero
-                : *factor == WMTBlendFactorSourceAlphaSaturated     ? saturated
-                                                                    : *factor;
-  SM50_SHADER_BLEND blend{};
-  auto format = WMTPixelFormat(ORIGINAL_FORMAT(color.pixel_format));
-  bool integer = IsIntegerFormat(format);
-  if (logic && integer) {
-    WMTClearColor high{FLT_MAX, FLT_MAX, FLT_MAX, FLT_MAX};
-    SanitizeRTVClearColor(format, high);
-    blend.logic = true;
-    blend.logic_op = desc.LogicOp;
-    for (auto [bits, value] : {std::pair{&blend.bits[0], high.r}, {&blend.bits[1], high.g}, {&blend.bits[2], high.b},
-                               {&blend.bits[3], high.a}})
-      *bits = std::bit_width(uint64_t(value));
-  } else {
-    // a float target blends on Metal's blender (see above)
-    return blend;
-  }
-  color.blending_enabled = false;
-  return blend;
-}
-
 struct TileBarrierPSOKey {
   WMTPixelFormat color_formats[8];
   unsigned raster_sample_count;
@@ -436,141 +324,11 @@ private:
 
 class EmulatedCommandContext {
   friend class CommandQueue;
+  friend class ArgumentEncodingContext;
 public:
   EmulatedCommandContext(WMT::Device device, InternalCommandLibrary &lib, ArgumentEncodingContext &ctx);
 
-  void
-  ClearBufferUint(
-      WMT::Buffer buffer, uint64_t byte_offset, uint64_t elements_uint, const std::array<uint32_t, 4> &value
-  ) {
-    setComputePipelineState(clear_buffer_uint_pipeline, {32, 1, 1});
-    setComputeBuffer(buffer, byte_offset, 0);
-    setComputeBytes(value.data(), 16, 1);
-    setComputeBytes(&elements_uint, 4, 2);
-    dispatchThreads({elements_uint, 1, 1});
-  }
-
   void CopyUint(WMT::Buffer src, uint64_t src_offset, WMT::Buffer dst, uint64_t dst_offset);
-
-  void
-  ClearTextureBufferUint(WMT::Texture texture, uint32_t offset, uint32_t size, const std::array<uint32_t, 4> &value) {
-    setComputePipelineState(clear_texture_buffer_uint_pipeline, {32, 1, 1});
-    setComputeTexture(texture, 0);
-    struct CLEAR_UINT_DATA {
-      const std::array<uint32_t, 4> value;
-      uint32_t offset;
-      uint32_t size;
-      uint32_t padding[2];
-    } data {value, offset, size};
-    setComputeBytes(&data, sizeof(data), 1);
-    dispatchThreads({size, 1, 1});
-  }
-
-  void
-  ClearBufferFloat(
-      WMT::Buffer buffer, uint64_t byte_offset, uint64_t elements_uint, const std::array<float, 4> &value
-  ) {
-    // just reinterpret float as uint
-    setComputePipelineState(clear_buffer_uint_pipeline, {32, 1, 1});
-    setComputeBuffer(buffer, byte_offset, 0);
-    setComputeBytes(value.data(), 16, 1);
-    setComputeBytes(&elements_uint, 4, 2);
-    dispatchThreads({elements_uint, 1, 1});
-  }
-
-  void
-  ClearTextureBufferFloat(WMT::Texture texture, uint32_t offset, uint32_t size, const std::array<float, 4> &value) {
-    setComputePipelineState(clear_texture_buffer_float_pipeline, {32, 1, 1});
-    struct CLEAR_FLOAT_DATA {
-      const std::array<float, 4> value;
-      uint32_t offset;
-      uint32_t size;
-      uint32_t padding[2];
-    } data {value, offset, size};
-    setComputeTexture(texture, 0);
-    setComputeBytes(&data, sizeof(data), 1);
-    dispatchThreads({size, 1, 1});
-  }
-
-  void
-  ClearTexture2DUint(WMT::Texture texture, const std::array<uint32_t, 4> &value) {
-    setComputePipelineState(clear_texture_2d_uint_pipeline, {8, 4, 1});
-    setComputeTexture(texture, 0);
-    setComputeBytes(value.data(), 16, 1);
-    dispatchThreads({texture.width(), texture.height(), 1});
-  }
-
-  void
-  ClearTexture2DFloat(WMT::Texture texture, const std::array<float, 4> &value) {
-    setComputePipelineState(clear_texture_2d_float_pipeline, {8, 4, 1});
-    setComputeTexture(texture, 0);
-    setComputeBytes(value.data(), 16, 1);
-    dispatchThreads({texture.width(), texture.height(), 1});
-  }
-
-  void
-  ClearTexture2DArrayUint(WMT::Texture texture, const std::array<uint32_t, 4> &value) {
-    setComputePipelineState(clear_texture_2d_array_uint_pipeline, {8, 4, 1});
-    setComputeTexture(texture, 0);
-    setComputeBytes(value.data(), 16, 1);
-    dispatchThreads({texture.width(), texture.height(), texture.arrayLength()});
-  }
-
-  void
-  ClearTexture2DArrayFloat(WMT::Texture texture, const std::array<float, 4> &value) {
-    setComputePipelineState(clear_texture_2d_array_float_pipeline, {8, 4, 1});
-    setComputeTexture(texture, 0);
-    setComputeBytes(value.data(), 16, 1);
-    dispatchThreads({texture.width(), texture.height(), texture.arrayLength()});
-  }
-
-  void
-  ClearTexture3DFloat(
-      WMT::Texture texture, const std::array<float, 4> &value, uint32_t firstSlice, uint32_t sliceCount
-  ) {
-    setComputePipelineState(clear_texture_3d_float_pipeline, {8, 4, 1});
-    setComputeTexture(texture, 0);
-    setComputeBytes(value.data(), 16, 1);
-    setComputeBytes(&firstSlice, sizeof(firstSlice), 2);
-    dispatchThreads({texture.width(), texture.height(), sliceCount});
-  }
-
-  void
-  ClearTexture3DUint(
-      WMT::Texture texture, const std::array<uint32_t, 4> &value, uint32_t firstSlice, uint32_t sliceCount
-  ) {
-    setComputePipelineState(clear_texture_3d_uint_pipeline, {8, 4, 1});
-    setComputeTexture(texture, 0);
-    setComputeBytes(value.data(), 16, 1);
-    setComputeBytes(&firstSlice, sizeof(firstSlice), 2);
-    dispatchThreads({texture.width(), texture.height(), sliceCount});
-  }
-
-  void
-  MarshalGSDispatchArguments(WMT::RenderCommandEncoder encoder, WMT::Buffer commands, uint32_t commands_offset) {
-    encoder.setRenderPipelineState(gs_draw_arguments_marshal);
-    encoder.setVertexBuffer(commands, commands_offset, kCustomBufferArgumentIndex0);
-    encoder.drawPrimitives(WMTPrimitiveTypePoint, 0, 1);
-    encoder.setVertexBuffer({}, 0, kCustomBufferArgumentIndex0);
-  }
-
-  void
-  MarshalDrawAutoArguments(WMT::RenderCommandEncoder encoder, WMT::Buffer commands, uint32_t commands_offset) {
-    encoder.setRenderPipelineState(draw_auto_arguments_marshal);
-    encoder.setVertexBuffer(commands, commands_offset, kCustomBufferArgumentIndex0);
-    encoder.drawPrimitives(WMTPrimitiveTypePoint, 0, 1);
-    encoder.setVertexBuffer({}, 0, kCustomBufferArgumentIndex0);
-  }
-
-  void
-  MarshalTSDispatchArguments(WMT::RenderCommandEncoder encoder, WMT::Buffer commands, uint32_t commands_offset) {
-    encoder.setRenderPipelineState(ts_draw_arguments_marshal);
-    encoder.setVertexBuffer(commands, commands_offset, kCustomBufferArgumentIndex0);
-    encoder.drawPrimitives(WMTPrimitiveTypePoint, 0, 1);
-    encoder.setVertexBuffer({}, 0, kCustomBufferArgumentIndex0);
-  }
-
-  uint32_t SIMDWidth() const { return clear_buffer_uint_pipeline.threadExecutionWidth(); }
 
 private:
   void setComputePipelineState(WMT::ComputePipelineState state, const WMTSize &threadgroup_size);
@@ -579,27 +337,8 @@ private:
 
   void setComputeBuffer(WMT::Buffer buffer, uint64_t offset, uint8_t index);
 
-  void setComputeTexture(WMT::Texture texture, uint8_t index);
-
-  void setComputeBytes(const void *buf, uint64_t length, uint8_t index);
-
   ArgumentEncodingContext &ctx;
-  WMT::Reference<WMT::ComputePipelineState> clear_texture_1d_uint_pipeline;
-  WMT::Reference<WMT::ComputePipelineState> clear_texture_1d_array_uint_pipeline;
-  WMT::Reference<WMT::ComputePipelineState> clear_texture_2d_uint_pipeline;
-  WMT::Reference<WMT::ComputePipelineState> clear_texture_2d_array_uint_pipeline;
-  WMT::Reference<WMT::ComputePipelineState> clear_texture_3d_uint_pipeline;
-  WMT::Reference<WMT::ComputePipelineState> clear_texture_buffer_uint_pipeline;
-  WMT::Reference<WMT::ComputePipelineState> clear_buffer_uint_pipeline;
-  WMT::Reference<WMT::ComputePipelineState> clear_texture_1d_float_pipeline;
-  WMT::Reference<WMT::ComputePipelineState> clear_texture_1d_array_float_pipeline;
-  WMT::Reference<WMT::ComputePipelineState> clear_texture_2d_float_pipeline;
-  WMT::Reference<WMT::ComputePipelineState> clear_texture_2d_array_float_pipeline;
-  WMT::Reference<WMT::ComputePipelineState> clear_texture_3d_float_pipeline;
-  WMT::Reference<WMT::ComputePipelineState> clear_texture_buffer_float_pipeline;
-
-  WMT::Reference<WMT::RenderPipelineState> gs_draw_arguments_marshal;
-  WMT::Reference<WMT::RenderPipelineState> ts_draw_arguments_marshal;
+  WMT::Reference<WMT::RenderPipelineState> mesh_dispatch_marshal;
   WMT::Reference<WMT::RenderPipelineState> draw_auto_arguments_marshal;
 };
 
@@ -626,21 +365,6 @@ private:
   WMT::Reference<WMT::RenderPipelineState> pso_copy_d32s8_;
   WMT::Reference<WMT::ComputePipelineState> pso_copy_to_buffer_d24s8_;
   WMT::Reference<WMT::ComputePipelineState> pso_copy_to_buffer_d32s8_;
-};
-
-class MTLFXMVScaleContext {
-public:
-  MTLFXMVScaleContext(WMT::Device device, InternalCommandLibrary &lib, ArgumentEncodingContext &ctx);
-
-  void dispatch(
-      const Rc<Texture> &dilated, TextureViewKey view_dilated, const Rc<Texture> &downscaled,
-      TextureViewKey view_downscaled, float mv_scale_x, float mv_scale_y
-  );
-
-private:
-  ArgumentEncodingContext &ctx_;
-  WMT::Device device_;
-  WMT::Reference<WMT::ComputePipelineState> pso_downscale_dilated_mv_;
 };
 
 constexpr auto kBarrierTileSize = 16;

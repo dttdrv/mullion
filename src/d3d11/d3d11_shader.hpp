@@ -19,12 +19,6 @@ struct MTL_COMPILED_SHADER {
   WMT::Function Function;
 };
 
-// a shader blend is its bytes, which have no padding
-inline bool
-operator==(const SM50_SHADER_BLEND &a, const SM50_SHADER_BLEND &b) {
-  return !memcmp(&a, &b, sizeof(a));
-}
-
 namespace mullion {
 class Shader;
 };
@@ -128,25 +122,7 @@ struct ShaderVariantVertex {
 
 struct ShaderVariantPixel {
   using this_type = ShaderVariantPixel;
-  uint32_t sample_mask;
-  bool dual_source_blending;
-  bool disable_depth_output;
-  bool pipeline_statistics = false;
-  bool alpha_to_coverage = false;
-  bool centered_samples = false;
-  bool single_raster_sample = false;
-  uint8_t paired_samples = 0;
-  uint32_t clip_distances = 0;
-  // a target-independent rasterizer's samples, and whether it rasterizes hulls (SM50_SHADER_PSO_PIXEL_SHADER_DATA)
-  uint32_t forced_samples = 0;
-  bool forced_hull = false;
-  bool unorm24_depth = false;
-  // its lines are SM50_SHADER_PSO_GEOMETRY_SHADER_DATA's diamond_lines, its triangles' depth bias its depth_bias
-  bool diamond_lines = false;
-  bool depth_bias = false;
-  bool late_tests = false;
-  std::array<uint32_t, std::size(SM50_SHADER_PSO_PIXEL_SHADER_DATA{}.pixel_formats)> pixel_formats{};
-  std::array<SM50_SHADER_BLEND, std::size(SM50_SHADER_PSO_PIXEL_SHADER_DATA{}.blend)> blend{};
+  SM50_PIXEL_SHADER_STATE state{};
   uint32_t omitted_sampler_emulations = 0;
   bool operator==(const this_type &rhs) const = default;
 };
@@ -309,25 +285,8 @@ public:
                                                       SM50_SHADER_FLAG_NO_COMPARE_POINT_ZERO |
                                                       SM50_SHADER_FLAG_NO_BIASED_ANISO;
 
-  CompiledShader *
-  get_pixel_shader(ShaderVariantPixel variant, std::span<const WMTPixelFormat> formats, IMTLD3D11BlendState *blend,
-                   uint32_t sampler_emulations) {
-    variant.omitted_sampler_emulations = kPixelSamplerEmulations & ~sampler_emulations;
-    variant.pixel_formats = PixelShaderOutputFormats(reflection().PixelShader, formats, variant.dual_source_blending);
-    WMTRenderPipelineBlendInfo targets{};
-    for (unsigned i = 0; i < formats.size(); i++)
-      targets.colors[i].pixel_format = formats[i];
-    variant.blend = blend->SetupMetalPipelineDescriptor(&targets, formats.size(), reflection().PSValidRenderTargets);
-    // the pixel shader makes the coverage where Metal does not (IMTLD3D11BlendState::SetupMetalPipelineDescriptor)
-    variant.alpha_to_coverage &= !reflection().PixelShader.HasCoverageOutput && !formats.empty() &&
-                                 (IsIntegerFormat(WMTPixelFormat(ORIGINAL_FORMAT(formats[0]))) || variant.blend[0].blend);
-    return get_shader(variant);
-  }
   virtual const Sha1Digest& sha1() = 0;
   virtual void dump() = 0;
-
-  virtual WMT::Reference<WMT::DispatchData> find_cached_variant(Sha1Digest &key) = 0;
-  virtual void update_cached_variant(Sha1Digest &key, WMT::DispatchData data) = 0;
 };
 
 template <typename Variant>

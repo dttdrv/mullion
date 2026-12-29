@@ -76,11 +76,8 @@ private:
   Rc<CounterAllocation> tryAllocate(uint32_t initial_value);
 };
 
-class Counter {
+class Counter : public RcObject<Counter> {
 public:
-  void incRef();
-  void decRef();
-
   operator bool() const {
     return bool(current_);
   }
@@ -89,7 +86,6 @@ private:
   friend class CounterPool;
 
   Rc<CounterAllocation> current_;
-  std::atomic<uint32_t> refcount_ = {0u};
 };
 
 class CounterPool {

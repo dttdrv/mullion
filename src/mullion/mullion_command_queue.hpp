@@ -24,6 +24,7 @@
 #include "mullion_capture.hpp"
 #include "mullion_command.hpp"
 #include "mullion_command_list.hpp"
+#include "mullion_submission.hpp"
 #include "mullion_context.hpp"
 #include "mullion_diag.hpp"
 #include "mullion_counter.hpp"
@@ -35,10 +36,12 @@
 #include "thread.hpp"
 #include "util_cpu_fence.hpp"
 #include <atomic>
+#include <concepts>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <span>
+#include <variant>
 
 namespace mullion {
 
@@ -106,8 +109,12 @@ public:
     list_enc.record(*this, std::forward<F>(func));
   }
 
+  template <typename CommandBuffer>
   void
-  encode(WMT::CommandBuffer cmdbuf, ArgumentEncodingContext &enc, const bool &cancelled) {
+  encode(
+      const WMT::Reference<CommandBuffer> &buffer, ArgumentEncodingContext &enc, const bool &cancelled,
+      AsyncPresenter::Write &present
+  ) {
     enc.$$setEncodingContext(chunk_id);
 #ifdef MULLION_DEBUG
     auto t0 = clock::now();
@@ -118,8 +125,9 @@ public:
 #ifdef MULLION_DEBUG
     auto t1 = clock::now();
 #endif
-    readback = diag::profile ? enc.flushCommands<true>(cmdbuf, chunk_id, chunk_event_id)
-                            : enc.flushCommands<false>(cmdbuf, chunk_id, chunk_event_id);
+    CommandBuffer cmdbuf = buffer;
+    readback = diag::profile ? enc.flushCommands<true>(cmdbuf, chunk_id, present)
+                             : enc.flushCommands<false>(cmdbuf, chunk_id, present);
 #ifdef MULLION_DEBUG
     enc.frame.command_buffer_count++;
     enc.frame.encode_prepare_interval += t1 - t0;
@@ -143,8 +151,6 @@ public:
 
 private:
   CommandQueue *queue;
-  WMT::Reference<WMT::CommandBuffer> attached_cmdbuf;
-  
   CommandList<ArgumentEncodingContext> list_enc;
   AllocationRefTracking ref_tracker;
 
@@ -160,18 +166,17 @@ public:
     readback = {};
     list_enc.reset();
     ref_tracker.clear();
-    attached_cmdbuf = nullptr;
   }
 };
 
 class CommandQueue {
 
 private:
-  void CommitChunkInternal(CommandChunk &chunk, uint64_t seq);
+  template <typename Backend>
+  void EncodingThread(Backend &backend);
 
-  uint32_t EncodingThread();
-
-  uint32_t WaitForFinishThread();
+  template <typename Backend>
+  void WaitForFinishThread(Backend &backend);
 
   CpuFence ready_for_encode{1}; // we start from 1, so 0 is always coherent
   CpuFence ready_for_commit{1};
@@ -179,16 +184,13 @@ private:
   uint64_t observed_event_ = 0;
   // the GPU has finished a chunk, and its results are published
   CpuFence cpu_coherent;
-  // the chunk's commands are destroyed too, with the references they held: its slot and their memory are free
-  CpuFence retired_;
   CpuFence frame_latency_fence_;
   std::atomic_bool stopped;
   std::atomic_bool draining_ = false;
   uint64_t drain_last_seq_ = 0;
   bool encoding_cancelled_ = false;
 
-  std::array<CommandChunk, kCommandChunkCount> chunks;
-  uint64_t encoder_seq = 1;
+  SubmissionRing<CommandChunk, kCommandChunkCount> chunks;
   uint64_t frame_count = 0;
   uint64_t awaited_until_frame_ = 0;
   // DXGI's default (IDXGIDevice1::SetMaximumFrameLatency)
@@ -205,16 +207,21 @@ private:
   mullion::thread encodeThread;
   mullion::thread finishThread;
   WMT::Device device;
-  WMT::Reference<WMT::CommandQueue> commandQueue;
+  struct Metal3 : SubmissionQueue<false> {
+    static constexpr uint64_t frequency = 1'000'000'000;
+    std::array<WMT::Reference<Buffer>, kCommandChunkCount> buffers;
+  };
+  struct Metal4 : SubmissionQueue<true> {
+    WMT::Reference<WMT::Fence> fence;
+    uint64_t frequency;
+    std::array<WMT::Reference<Buffer>, kCommandChunkCount> buffers;
+  };
+  std::variant<Metal3, Metal4> backend_;
 
   obj_handle_t shared_event_listener;
   mullion::thread event_listener_thread;
 
   friend class CommandChunk;
-  uint64_t
-  GetNextEncoderId() {
-    return encoder_seq++;
-  }
 
   RingBumpState<StagingBufferBlockAllocator, kCommandChunkGPUHeapSize> staging_allocator;
   RingBumpState<GpuPrivateBufferBlockAllocator> copy_temp_allocator;
@@ -237,6 +244,24 @@ public:
 
   CommandQueue(WMT::Device device);
 
+  bool
+  usesMetal4() const {
+    return std::holds_alternative<Metal4>(backend_);
+  }
+
+  WMT::MTL4CommandQueue
+  metal4Queue() {
+    return std::get<Metal4>(backend_).queue;
+  }
+
+  uint64_t
+  metal4Frequency() const {
+    return std::get<Metal4>(backend_).frequency;
+  }
+
+  // commits what the chunk being encoded has so far, and begins the command buffer of the rest
+  WMT::Metal4CommandBuffer SplitMetal4(uint64_t seq, AsyncPresenter::Write &present);
+
   ~CommandQueue();
 
   std::function<void()> device_failed;
@@ -255,7 +280,7 @@ public:
   }
 
   void OnCompletion(uint64_t seq, std::function<void()> &&action) {
-    auto &completed = chunks[seq % kCommandChunkCount].completed;
+    auto &completed = chunks[seq].completed;
     completed = [previous = std::move(completed), action = std::move(action)] {
       if (previous)
         previous();
@@ -266,7 +291,7 @@ public:
 
   CommandChunk *
   CurrentChunk() {
-    return &chunks[CurrentSeqId() % kCommandChunkCount];
+    return &chunks[CurrentSeqId()];
   };
 
   uint64_t
@@ -376,7 +401,7 @@ public:
   void
   WaitRetired(uint64_t seq) {
     WaitCPUFence(seq);
-    retired_.wait(seq);
+    chunks.retired.wait(seq);
   }
 
   UploadSlice
@@ -413,7 +438,7 @@ public:
   void *
   AllocateCommandData(size_t size, size_t alignment) {
     return cpu_command_allocator.allocate(size, alignment, [this] {
-      return std::pair{CurrentSeqId(), retired_.signaledValue()};
+      return std::pair{CurrentSeqId(), chunks.retired.signaledValue()};
     });
   }
 

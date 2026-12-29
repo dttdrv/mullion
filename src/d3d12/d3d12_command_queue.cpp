@@ -27,7 +27,9 @@
 #include "d3d12_command_allocator.hpp"
 #include "d3d12_device.hpp"
 #include "mullion_async_presenter.hpp"
+#include "mullion_render_pass.hpp"
 #include "mullion_scaler.hpp"
+#include "mullion_submission.hpp"
 #include "d3d12_pageable.hpp"
 #include "dxgi_interfaces.h"
 #include "dxgi_frame_latency.hpp"
@@ -95,14 +97,13 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
 
   D3D12_COMMAND_QUEUE_DESC desc_;
 
-  using MetalCommandBuffer = std::conditional_t<Metal4, WMT::Metal4CommandBuffer, WMT::CommandBuffer>;
-  using MetalCommandQueue = std::conditional_t<Metal4, WMT::MTL4CommandQueue, WMT::CommandQueue>;
-  WMT::Reference<MetalCommandQueue> queue_;
+  using MetalCommandBuffer = typename SubmissionQueue<Metal4>::Buffer;
+  SubmissionQueue<Metal4> submit_;
   // Metal 4: an event that reaches a command buffer's sequence number once its work is done, where something waits for
   // that: a Signal has the queue signal it. a signal costs the GPU some 17 us (slot_events_), so no commit does. shared
   // with a Signal behind a closed gate, which can open after the queue is gone
   struct Completion {
-    WMT::Reference<MetalCommandQueue> queue;
+    WMT::Reference<typename SubmissionQueue<Metal4>::Queue> queue;
     WMT::Reference<WMT::SharedEvent> event;
     // the highest number signaled, which only grows: a later one's signal covers those before it
     std::atomic<uint64_t> signaled = 0;
@@ -274,14 +275,24 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
 
   // an encoder that waits for all work before it: fence_ and the current group's passes, which waited for the group
   // before. it updates fence_, which then stands for them all
-  template <typename Wait>
   void
-  WaitAll(Wait &&wait) {
+  PendingWaits(auto &&wait) {
     wait(WMT::Fence(fence_));
     for (unsigned i = 0; i < group_count_; i++)
       wait(WMT::Fence(group_fences_[group_half_ * kGroupPasses + i]));
+  }
+
+  void
+  ConsumeWaits() {
     group_count_ = previous_count_ = older_count_ = inherited_count_ = 0;
   }
+
+  void
+  WaitAll(auto &&wait) {
+    PendingWaits(wait);
+    ConsumeWaits();
+  }
+
   CaptureState capture_;
   // a Signal and a timestamp resolve wait here for a command buffer the completion thread is done with
   std::shared_ptr<Reached> retired_ = std::make_shared<Reached>();
@@ -840,7 +851,7 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
     if (unsettled_.empty())
       return;
     if constexpr (Metal4) {
-      auto counts = queue_.feedbackCounts();
+      auto counts = submit_.queue.feedbackCounts();
       if (counts.received == feedback_received_ && (!wait || counts.errors == feedback_errors_))
         return;
       feedback_received_ = counts.received;
@@ -897,7 +908,7 @@ public:
   void
   Outlast(const std::shared_ptr<void> &kept) {
     std::lock_guard<mullion::mutex> lock(held_mutex_);
-    if (held_.empty() && !gate_->closed && !inflight_cmdbuf_count_.load())
+    if (held_.empty() && !gate_->closed && !InFlight())
       return;
     // consecutive releases follow the same work and need only one wait
     if (held_.empty() || !std::holds_alternative<Releases>(held_.back()))
@@ -914,7 +925,7 @@ private:
     for (auto queue : queues_)
       if (queue->device_ == device_)
         text += str::format(text.empty() ? "" : ", ", queue == this ? "this " : "", queue, " ",
-                            queue->inflight_cmdbuf_count_.load(), " in flight");
+                            queue->InFlight(), " in flight");
     return text;
   }
 
@@ -1018,10 +1029,10 @@ private:
       if constexpr (Metal4) {
         scope.inflight->mapping = [this, update = std::move(update)](MetalCommandBuffer marker) mutable {
           // order the resource-state stage against both neighbours. each wait follows its signal on this queue.
-          queue_.signalEvent(mapped_, ++mapping_value_);
-          queue_.waitForEvent(mapped_, mapping_value_);
-          update(queue_);
-          queue_.signalEvent(mapped_, ++mapping_value_);
+          submit_.queue.signalEvent(mapped_, ++mapping_value_);
+          submit_.queue.waitForEvent(mapped_, mapping_value_);
+          update(submit_.queue);
+          submit_.queue.signalEvent(mapped_, ++mapping_value_);
           marker.encodeWaitForEvent(mapped_, mapping_value_);
         };
         scope.End();
@@ -1061,7 +1072,6 @@ private:
   }
 
   std::atomic_uint64_t inflight_cmdbuf_seq_ = 1;
-  std::atomic_uint64_t inflight_cmdbuf_count_ = 0;
   std::atomic_uint64_t inflight_cmdbuf_stop_ = 0;
 
   std::shared_ptr<GPURecordTotals> record_totals_;
@@ -1125,7 +1135,15 @@ private:
   // the path of the queue's open events, which only its held work changes and reads (BeginEvent)
   std::string queue_events_;
 
-  std::array<InflightCommandBuffer, kCommandQueueSize> inflight_cmdbuf_pool_;
+  SubmissionRing<InflightCommandBuffer, kCommandQueueSize> submissions_;
+  // Outlast includes the slot the producer has reserved but not yet published.
+  std::atomic_uint64_t reserved_{0};
+
+  uint64_t
+  InFlight() const {
+    auto completed = submissions_.retired.signaledValue();
+    return reserved_.load() - completed;
+  }
   mullion::thread inflight_cmdbuf_wait_thread_;
 
   // a command buffer that does not complete stops the queue with no error from Metal: a thread reports the one the
@@ -1163,7 +1181,7 @@ private:
         continue;
       }
       watched_seq_ = 0;
-      auto &inflight = inflight_cmdbuf_pool_[seq % kCommandQueueSize];
+      auto &inflight = submissions_[seq];
       std::string encoders;
       for (auto count : inflight.encoders)
         encoders += std::to_string(count) + " ";
@@ -1198,7 +1216,7 @@ private:
       wait_while(inflight_cmdbuf_seq_, internal_seq, std::memory_order_acquire);
       if (inflight_cmdbuf_stop_.load() == internal_seq)
         break;
-      auto &inflight = inflight_cmdbuf_pool_[internal_seq % kCommandQueueSize];
+      auto &inflight = submissions_[internal_seq];
 
       for (auto *gate = inflight.gate.get(); gate; gate = gate->before.get())
         gate->Retire();
@@ -1208,8 +1226,7 @@ private:
           inflight.latency->release();
         inflight = {};
         retired_->Reach(internal_seq);
-        inflight_cmdbuf_count_.fetch_sub(1, std::memory_order_release);
-        inflight_cmdbuf_count_.notify_one();
+        submissions_.retired.advance();
         internal_seq++;
         continue;
       }
@@ -1316,7 +1333,7 @@ private:
           // the profile's clock is nanoseconds, the queries' the queue's frequency
           for (uint32_t i = 0; i < pass.count; i++) {
             auto time = pass.first == ~0u ? ~uint64_t(0) : clock[i + 1 == pass.count ? pass.last : pass.first + i];
-            line += str::format('\t', time == ~uint64_t(0) ? time : Rescale(time, kGPUTimestampFrequency, timestamp_frequency_));
+            line += str::format('\t', diag::TimestampSamples::Nanoseconds(time, timestamp_frequency_));
           }
           lines += line + '\n';
           if (!pass.event.empty())
@@ -1385,8 +1402,7 @@ private:
       SettleFeedback(false);
       retired_->Reach(internal_seq);
 
-      inflight_cmdbuf_count_.fetch_sub(1, std::memory_order_release);
-      inflight_cmdbuf_count_.notify_one();
+      submissions_.retired.advance();
 
       internal_seq++;
     }
@@ -1406,23 +1422,21 @@ private:
 
     // a slot is the scope's from here to its retirement: it is waited for and counted under the lock, so two
     // submitters never pass one free slot, and counted before the completion thread hears of it. `encoded` is a
-    // command buffer of the queue's encoded already (Metal 3), which the slot then has
+    // command buffer encoded by a worker, with alias ordering already applied
     void
     Start(WMT::Reference<MetalCommandBuffer> encoded = {}) {
-      wait_while(queue->inflight_cmdbuf_count_, kCommandQueueSize, std::memory_order_acquire);
-      queue->inflight_cmdbuf_count_.fetch_add(1, std::memory_order_relaxed);
       auto seq = queue->inflight_cmdbuf_seq_.load(std::memory_order_relaxed);
-      inflight = &queue->inflight_cmdbuf_pool_[seq % kCommandQueueSize];
+      queue->submissions_.waitForSlot(seq);
+      queue->reserved_.store(seq);
+      inflight = &queue->submissions_[seq];
       pool = WMT::MakeAutoreleasePool();
+      const bool needs_alias_ordering = Metal4 && !encoded && queue->order_aliases_;
+      inflight->cmdbuf = encoded ? std::move(encoded) : queue->submit_.Begin(seq);
       if constexpr (Metal4) {
-        const bool needs_alias_ordering = !encoded && queue->order_aliases_;
-        inflight->cmdbuf = encoded ? std::move(encoded) : queue->NewCommandBuffer(seq);
         if (!inflight->cmdbuf)
           queue->device_->LoseDevice();
         else if (needs_alias_ordering)
           inflight->cmdbuf.orderAliases();
-      } else {
-        inflight->cmdbuf = encoded ? std::move(encoded) : queue->queue_.commandBuffer();
       }
       if (queue->profile_) {
         auto &buffer = queue->profile_->buffers[seq % kCommandQueueSize];
@@ -1490,19 +1504,18 @@ private:
         queue->readback_seq_ = queue->inflight_cmdbuf_seq_.load(std::memory_order_relaxed);
     }
 
-    WMT::Reference<MetalCommandBuffer>
+    // a caller that needs the buffer after publication holds it before End. otherwise the slot owns it alone.
+    void
     End() {
       // a failed allocation still owns a slot and its lists until the preceding buffers have retired
-      auto ended = inflight->cmdbuf;
       inflight->gate = queue->gate_;
-      if (ended)
-        CommitBuffer(ended);
+      if (inflight->cmdbuf)
+        CommitBuffer(inflight->cmdbuf);
       inflight = nullptr;
       queue->waited_ = false;
       queue->inflight_cmdbuf_seq_.fetch_add(1, std::memory_order_release);
       queue->inflight_cmdbuf_seq_.notify_one();
       pool = nullptr;
-      return ended;
     }
 
     // what follows sees memory the work so far reached through aliased addresses (a reserved buffer's tiles and a
@@ -1529,7 +1542,8 @@ private:
     // in memory is then there. false when the queue ended behind that Wait
     bool
     Settle() {
-      auto ended = End();
+      auto ended = inflight->cmdbuf;
+      End();
       if (!ended)
         return false;
       wait_while(queue->gate_->closed, true);
@@ -1548,17 +1562,6 @@ private:
   CommittingScope
   StartCommitting() {
     return CommittingScope(this, std::unique_lock(mutex_commit_));
-  }
-
-  // a Metal 4 command buffer for the slot of sequence number `seq`, which completion_'s event reaches after its work;
-  // the global residency set is attached once at queue level (addResidencySet) rather than per command buffer
-  WMT::Reference<MetalCommandBuffer>
-  NewCommandBuffer(uint64_t seq) {
-    return WMT::Reference<MetalCommandBuffer>(MTL4CommandBuffer_new(
-        queue_, fence_, completion_->event, seq,
-        {kCustomBufferArgumentIndex0 + 1, D3D12_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT,
-         D3D12_COMMONSHADER_SAMPLER_SLOT_COUNT}
-    ));
   }
 
 public:
@@ -1632,17 +1635,24 @@ public:
     desc_.NodeMask = 1; // typically 1 GPU only
 
     auto metal_device = device_->GetMTLDevice();
+    fence_ = metal_device.newFence();
+    if (!fence_)
+      return E_FAIL;
     if constexpr (Metal4) {
-      queue_ = metal_device.newMTL4CommandQueue();
       completion_ = std::make_shared<Completion>();
-      completion_->queue = queue_;
       completion_->event = metal_device.newSharedEvent();
       if (!completion_->event)
         return E_OUTOFMEMORY;
+      submit_.Create(
+          metal_device, fence_, completion_->event,
+          {kCustomBufferArgumentIndex0 + 1, D3D12_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT,
+           D3D12_COMMONSHADER_SAMPLER_SLOT_COUNT, WMTMetal4SharedRaster}
+      );
+      completion_->queue = submit_.queue;
       timestamp_frequency_ = MTLDevice_queryTimestampFrequency(metal_device);
     } else {
-      // the slots' command buffers, and those encoded ahead of them on the encoding threads
-      queue_ = metal_device.newCommandQueue(kCommandQueueSize + kMaxEncodeThreads);
+      // the submission slots and the buffers encoded ahead of them by the workers
+      submit_.Create(metal_device, kCommandQueueSize + kMaxEncodeThreads);
       alias_event_ = metal_device.newSharedEvent();
       if (!alias_event_)
         return E_OUTOFMEMORY;
@@ -1650,12 +1660,11 @@ public:
           if (!(event = metal_device.newSharedEvent()))
             return E_OUTOFMEMORY;
     }
-    if (!queue_)
+    if (!submit_.queue)
       return FAIL(E_FAIL);
-    queue_.addResidencySet(device_->GetGlobalResidencySet());
+    submit_.SetDeviceResidency(device_->GetGlobalResidencySet());
     gate_->device = device_;
 
-    fence_ = metal_device.newFence();
     for (auto &fence : group_fences_)
       if (!(fence = metal_device.newFence()))
         return E_FAIL;
@@ -2111,9 +2120,6 @@ public:
           break;
         }
         case EncoderType::Upscale: {
-          // MetalFX after all the work before it, and the work after it after MetalFX: an encoder that waits for
-          // the queue's fences updates the scaler's, which MetalFX waits for and updates, and one that waits for that
-          // updates the queue's (as the D3D11 context's scaler boundaries)
           auto data = static_cast<UpscaleEncoderData *>(current);
           WMT::Fence scaler_fence = data->temporal   ? data->temporal->fence()
                                     : data->spatial  ? data->spatial->fence()
@@ -2121,33 +2127,31 @@ public:
                                                      : data->interpolator->fence();
           if (diag::trace_encoders)
             scope.inflight->physical[WMTMetal4Blit] += 2;
-          auto begin = cmdbuf.blitCommandEncoder();
-          WaitAll([&](WMT::Fence fence) { begin.waitForFence(fence); });
-          begin.updateFence(scaler_fence);
-          begin.endEncoding();
-          if (data->temporal) {
-            cmdbuf.encodeTemporalScale(
-                data->temporal->scaler(), data->color, data->output, data->depth, data->motion, data->exposure,
-                data->reactive, scaler_fence, data->props
-            );
-          } else if (data->spatial) {
-            cmdbuf.encodeSpatialScale(
-                data->spatial->scaler(), data->color, data->output, scaler_fence, data->content_width,
-                data->content_height
-            );
-          } else if (data->denoised) {
-            auto args = data->denoise;
-            args.fence = scaler_fence.handle;
-            cmdbuf.encodeDenoisedScale(data->denoised->scaler(), args);
-          } else {
-            auto args = data->interpolate;
-            args.fence = scaler_fence.handle;
-            cmdbuf.encodeFrameInterpolation(data->interpolator->interpolator(), args);
-          }
-          auto end = cmdbuf.blitCommandEncoder();
-          end.waitForFence(scaler_fence);
-          end.updateFence(WMT::Fence(fence_));
-          end.endEncoding();
+          EncodeScaler(
+              scaler_fence, [&](bool) { return cmdbuf.blitCommandEncoder(); },
+              [&](auto add) { WaitAll(add); }, [&](auto add) { add(WMT::Fence(fence_)); },
+              [&] {
+                if (data->temporal) {
+                  cmdbuf.encodeTemporalScale(
+                      data->temporal->scaler(), data->color, data->output, data->depth, data->motion, data->exposure,
+                      data->reactive, scaler_fence, data->props
+                  );
+                } else if (data->spatial) {
+                  cmdbuf.encodeSpatialScale(
+                      data->spatial->scaler(), data->color, data->output, scaler_fence, data->content_width,
+                      data->content_height
+                  );
+                } else if (data->denoised) {
+                  auto args = data->denoise;
+                  args.fence = scaler_fence.handle;
+                  cmdbuf.encodeDenoisedScale(data->denoised->scaler(), args);
+                } else {
+                  auto args = data->interpolate;
+                  args.fence = scaler_fence.handle;
+                  cmdbuf.encodeFrameInterpolation(data->interpolator->interpolator(), args);
+                }
+              }
+          );
           break;
         }
         case EncoderType::ResolveTimestamps: {
@@ -2380,6 +2384,25 @@ public:
         encoder.updateFence(sync.update);
       encoder.endEncoding();
     };
+    auto waits = [&](auto add) {
+      for (unsigned i = 0; i < sync.wait_count; ++i)
+        add(sync.waits[i]);
+    };
+    auto updates = [&](auto add) {
+      if (sync.update.handle)
+        add(sync.update);
+    };
+    auto compute_batch = [&]<typename Pass>(
+        Pass &pass, std::span<wmtcmd_compute_setbuffer> bindings = {}, WMT::String label = {}
+    ) {
+      std::array<ComputeFenceOp<MetalCommandBuffer, Pass>, std::tuple_size_v<decltype(sync.waits)> + 1> ops;
+      bool concurrent = false;
+      if constexpr (!Metal4 && std::is_same_v<Pass, ComputeEncoderData>)
+        concurrent = DispatchesOverlap(reinterpret_cast<const wmtcmd_base *>(&pass.cmd_head));
+      EncodeComputePass<CommandModel::Explicit>(
+          cmdbuf, attachment, pass, bindings, ops, waits, updates, label, concurrent
+      );
+    };
     switch (current->type) {
     case EncoderType::Clear:
     case EncoderType::Render: {
@@ -2406,58 +2429,12 @@ public:
         draw(open.encoder, open.depth_bounds ? reinterpret_cast<const wmtcmd_render_nop *>(&full) : &data->cmd_head);
         break;
       }
-      WMTRenderPassInfo render_pass_info;
-      WMT::InitializeRenderPassInfo(render_pass_info);
-      {
-        for (unsigned i = 0; i < std::size(render_pass_info.colors); i++) {
-          auto &color_data = data->colors[i];
-          if (!color_data.attachment)
-            continue;
-          auto &color_info = render_pass_info.colors[i];
-          color_info.texture = color_data.attachment.texture();
-          color_info.load_action = color_data.load_action;
-          color_info.store_action = color_data.store_action;
-          color_info.level = color_data.level;
-          color_info.slice = color_data.slice;
-          color_info.depth_plane = color_data.depth_plane;
-          color_info.clear_color = color_data.clear_color;
-          color_info.resolve_texture = color_data.resolve_attachment.texture();
-          color_info.resolve_level = color_data.resolve_level;
-          color_info.resolve_slice = color_data.resolve_slice;
-          color_info.resolve_depth_plane = color_data.resolve_depth_plane;
-        }
-        if (data->depth.attachment) {
-          auto &depth_info = render_pass_info.depth;
-          auto &depth_data = data->depth;
-          depth_info.texture = depth_data.attachment.texture();
-          depth_info.load_action = depth_data.load_action;
-          depth_info.store_action = depth_data.store_action;
-          depth_info.level = depth_data.level;
-          depth_info.slice = depth_data.slice;
-          depth_info.depth_plane = depth_data.depth_plane;
-          depth_info.clear_depth = depth_data.clear_depth;
-        }
-        if (data->stencil.attachment) {
-          auto &stencil_info = render_pass_info.stencil;
-          auto &stencil_data = data->stencil;
-          stencil_info.texture = stencil_data.attachment.texture();
-          stencil_info.load_action = stencil_data.load_action;
-          stencil_info.store_action = stencil_data.store_action;
-          stencil_info.level = stencil_data.level;
-          stencil_info.slice = stencil_data.slice;
-          stencil_info.depth_plane = stencil_data.depth_plane;
-          stencil_info.clear_stencil = stencil_data.clear_stencil;
-        }
-        render_pass_info.default_raster_sample_count = data->default_raster_sample_count;
-        render_pass_info.programmed_samples = data->programmed_samples;
-        std::ranges::copy(data->sample_positions, render_pass_info.sample_positions);
-        render_pass_info.render_target_array_length = data->render_target_array_length;
-        render_pass_info.render_target_width = data->render_target_width;
-        render_pass_info.render_target_height = data->render_target_height;
-        render_pass_info.visibility_buffer = data->visibility_buffer;
-        // a slot is zero until the one pass that counts in it does (VisibilitySlot)
-        render_pass_info.visibility_accumulate = true;
-      }
+      auto render_pass_info = BuildRenderPassInfo(*data);
+      render_pass_info.programmed_samples = data->programmed_samples;
+      std::ranges::copy(data->sample_positions, render_pass_info.sample_positions);
+      render_pass_info.visibility_buffer = data->visibility_buffer;
+      // a slot is zero until the one pass that counts in it does (VisibilitySlot)
+      render_pass_info.visibility_accumulate = true;
       // its work before it, and that of the passes that go on in it
       auto befores = [&](auto &&each) {
         auto pass = data;
@@ -2530,51 +2507,29 @@ public:
       std::array<wmtcmd_render_fence_op, std::tuple_size_v<decltype(sync.waits)> + 1 +
                                              std::tuple_size_v<decltype(sync.pixels)>>
           waits;
-      wmtcmd_render_nop head{WMTRenderCommandNop};
-      auto *tail = &head.next;
-      unsigned waited = 0;
-      auto wait_for = [&](WMT::Fence fence, WMTRenderStages stages) {
-        auto &op = waits[waited++];
-        op = {WMTRenderCommandWaitForFence, {}, {}, fence.handle, stages};
-        tail->set(&op);
-        tail = &op.next;
-      };
-      for (unsigned i = 0; i < sync.wait_count; i++)
-        wait_for(sync.waits[i], WMTRenderStagePreRaster);
-      if (before_any && sync.update.handle)
-        wait_for(sync.update, WMTRenderStagePreRaster);
-      for (unsigned i = 0; i < sync.pixel_count; i++)
-        wait_for(sync.pixels[i], WMTRenderStageFragment);
       static constexpr WMTRenderCommandType stages[] = {
           WMTRenderCommandSetVertexBuffer, WMTRenderCommandSetFragmentBuffer, WMTRenderCommandSetObjectBuffer,
           WMTRenderCommandSetMeshBuffer
       };
       wmtcmd_render_setbuffer bindings[std::size(stages)];
+      RenderPassCommands<CommandModel::Explicit> batch(waits, bindings);
+      for (unsigned i = 0; i < sync.wait_count; i++)
+        batch.Wait(sync.waits[i], WMTRenderStagePreRaster);
+      if (before_any && sync.update.handle)
+        batch.Wait(sync.update, WMTRenderStagePreRaster);
+      for (unsigned i = 0; i < sync.pixel_count; i++)
+        batch.Wait(sync.pixels[i], WMTRenderStageFragment);
       if (sparse_mappings) {
         inflight.sparse_mappings = sparse_mappings;
-        // Metal 4 binds the vertex and fragment stages' buffers together
-        for (unsigned i = Metal4; i < std::size(stages); i++) {
-          auto &op = bindings[i];
-          op = {.type = stages[i], .buffer = sparse_mappings, .index = kSparseBufferArgumentIndex};
-          tail->set(&op);
-          tail = &op.next;
-        }
+        // the D12 Metal 4 layout shares the vertex and fragment table
+        for (unsigned i = Metal4; i < std::size(stages); i++)
+          batch.Bind(stages[i], sparse_mappings, kSparseBufferArgumentIndex);
       }
-      tail->set(&data->cmd_head);
+      auto commands = batch.Before(&data->cmd_head);
 
-      const bool labelled = current->type == EncoderType::Clear || record_totals_ || trace::Heavy(trace::Pass);
-      if constexpr (Metal4)
-        if (!keep && !labelled) {
-          MTL4CommandBuffer_encodeRenderPass(
-              cmdbuf, &render_pass_info, attachment.sample_buffer ? &attachment : nullptr, &head, sync.update
-          );
-          break;
-        }
-      auto encoder = attachment.sample_buffer ? cmdbuf.renderCommandEncoder(render_pass_info, attachment)
-                                              : cmdbuf.renderCommandEncoder(render_pass_info);
       if (current->type == EncoderType::Clear)
-        encoder.setLabel(WMT::String::string("ClearPass", WMTUTF8StringEncoding));
-      else if (labelled) {
+        batch.Label(WMT::String::string("ClearPass", WMTUTF8StringEncoding));
+      else if (record_totals_ || trace::Heavy(trace::Pass)) {
         auto label = "render " + device_->PassName(current, !profile_);
         if (trace::Heavy(trace::Pass))
           TRACE_IN(Pass, "queue ", this, ": ", label);
@@ -2583,77 +2538,47 @@ public:
           for (auto most = data->most; most; most = most->next)
             inflight.most.emplace_back(label, most);
         }
-        encoder.setLabel(WMT::String::string(label.c_str(), WMTUTF8StringEncoding));
+        batch.Label(WMT::String::string(label.c_str(), WMTUTF8StringEncoding));
+      }
+      if (!keep) {
+        batch.Encode(cmdbuf, render_pass_info, attachment, sync.update);
+        break;
       }
       open.update = sync.update;
-      if (keep)
-        open.encoder = encoder;
-      draw(encoder, &head);
+      open.encoder = attachment.sample_buffer ? cmdbuf.renderCommandEncoder(render_pass_info, attachment)
+                                              : cmdbuf.renderCommandEncoder(render_pass_info);
+      draw(open.encoder, commands);
       break;
     }
     case EncoderType::Blit: {
       auto data = static_cast<BlitEncoderData *>(current);
       if (diag::trace_encoders)
         inflight.physical[WMTMetal4Blit]++;
-      if constexpr (Metal4) {
-        cmdbuf.encodeComputePass(
-            attachment.sample_buffer ? &attachment : nullptr, sync.waits, sync.wait_count,
-            std::array{std::pair<const void *, uint32_t>(&data->cmd_head, WMTMetal4Blit)}, sync.update
-        );
-        break;
-      }
-      auto encoder = attachment.sample_buffer ? cmdbuf.blitCommandEncoderWithSampleBuffers(&attachment, 1)
-                                              : cmdbuf.blitCommandEncoder();
-      wait(encoder);
-      encoder.encodeCommands(&data->cmd_head);
-      end(encoder);
+      compute_batch(*data);
       break;
     }
     case EncoderType::Compute: {
       auto data = static_cast<ComputeEncoderData *>(current);
       if (diag::trace_encoders)
         inflight.physical[WMTMetal4Compute]++;
-      // Metal 4: a pass with no label is one call of the bridge's (encodeComputePass)
-      if constexpr (Metal4)
-        if (!record_totals_ && !trace::Heavy(trace::Pass)) {
-          wmtcmd_compute_setbuffer binding{};
-          bool bind = sparse_mappings || data->rays;
-          if (bind) {
-            inflight.sparse_mappings = sparse_mappings;
-            binding.type = WMTComputeCommandSetBuffer;
-            binding.buffer = sparse_mappings ? sparse_mappings.handle : device_->GetNullBufferHandle();
-            binding.index = kSparseBufferArgumentIndex;
-          }
-          cmdbuf.encodeComputePass(
-              attachment.sample_buffer ? &attachment : nullptr, sync.waits, sync.wait_count,
-              std::array{std::pair<const void *, uint32_t>(bind ? &binding : nullptr, WMTMetal4Compute),
-                         std::pair<const void *, uint32_t>(&data->cmd_head, WMTMetal4Compute)},
-              sync.update
-          );
-          break;
-        }
-      bool concurrent = DispatchesOverlap(reinterpret_cast<const wmtcmd_base *>(&data->cmd_head));
-      auto encoder = attachment.sample_buffer ? cmdbuf.computeCommandEncoder(attachment, concurrent)
-                                              : cmdbuf.computeCommandEncoder(concurrent);
+      wmtcmd_compute_setbuffer binding{};
+      bool bind = sparse_mappings || data->rays;
+      if (bind) {
+        inflight.sparse_mappings = sparse_mappings;
+        binding.type = WMTComputeCommandSetBuffer;
+        binding.buffer = sparse_mappings ? sparse_mappings.handle : device_->GetNullBufferHandle();
+        binding.index = kSparseBufferArgumentIndex;
+      }
+      WMT::String name;
       if (record_totals_ || trace::Heavy(trace::Pass)) {
         auto label = "compute " + device_->PassName(current, !profile_);
         if (trace::Heavy(trace::Pass))
           TRACE_IN(Pass, "queue ", this, ": ", label);
         if (record_totals_)
           SnapshotGPURecords(records, current, label, inflight.records);
-        encoder.setLabel(WMT::String::string(label.c_str(), WMTUTF8StringEncoding));
+        name = WMT::String::string(label.c_str(), WMTUTF8StringEncoding);
       }
-      wait(encoder);
-      if (sparse_mappings || data->rays) {
-        inflight.sparse_mappings = sparse_mappings;
-        wmtcmd_compute_setbuffer binding{};
-        binding.type = WMTComputeCommandSetBuffer;
-        binding.buffer = sparse_mappings ? sparse_mappings.handle : device_->GetNullBufferHandle();
-        binding.index = kSparseBufferArgumentIndex;
-        encoder.encodeCommands(reinterpret_cast<const wmtcmd_compute_nop *>(&binding));
-      }
-      encoder.encodeCommands(&data->cmd_head);
-      end(encoder);
+      compute_batch(*data, {&binding, bind ? 1u : 0u}, name);
       break;
     }
     case EncoderType::ComputeParts: {
@@ -2704,25 +2629,13 @@ public:
     }
     case EncoderType::Resolve: {
       auto data = static_cast<ResolveEncoderData *>(current);
-
-      WMTRenderPassInfo info;
-      WMT::InitializeRenderPassInfo(info);
-      info.colors[0].texture = data->src.texture();
-      info.colors[0].load_action = WMTLoadActionLoad;
-      info.colors[0].store_action = WMTStoreActionStoreAndMultisampleResolve;
-      info.colors[0].resolve_texture = data->dst.texture();
-
       if (diag::trace_encoders)
         inflight.physical[WMTMetal4Render]++;
-      auto encoder = attachment.sample_buffer ? cmdbuf.renderCommandEncoder(info, attachment)
-                                              : cmdbuf.renderCommandEncoder(info);
-      for (unsigned i = 0; i < sync.wait_count; i++)
-        encoder.waitForFence(sync.waits[i], WMTRenderStageFragment);
-      encoder.setLabel(WMT::String::string("ResolvePass", WMTUTF8StringEncoding));
-      if (sync.update.handle)
-        encoder.updateFence(sync.update, WMTRenderStageFragment);
-      encoder.endEncoding();
-
+      std::array<wmtcmd_render_fence_op, std::tuple_size_v<decltype(sync.waits)> + 1> ops;
+      EncodeAttachmentPass<CommandModel::Explicit>(
+          cmdbuf, BuildRenderPassInfo(*data), attachment, WMT::String::string("ResolvePass", WMTUTF8StringEncoding),
+          ops, waits, updates
+      );
       break;
     }
     case EncoderType::Settle:
@@ -2779,7 +2692,7 @@ public:
     auto parts = unsigned(std::min<uint64_t>({EncodeThreads(), commands / std::max<uint64_t>(kChunkCommands, 1), passes.size()}));
     // where each part begins, and the end: not inside a render pass that goes on in the next list's first, and none of
     // less than a thread is given, as beside one pass with nearly all the run's commands
-    std::vector<size_t> bounds{0};
+    small_vector<size_t, kMaxEncodeThreads + 1> bounds{0};
     uint64_t sum = 0, begun = 0;
     bool going = false;
     for (size_t i = 0; i + 1 < passes.size() && bounds.size() < parts; i++) {
@@ -2805,9 +2718,10 @@ public:
     // timestamps samples into a buffer of its own, taken without waiting: the parts hold theirs until all are encoded,
     // so one that waited could wait for another's. where none is free the queue's thread encodes the run, waiting for
     // one as it does alone
-    std::vector<InflightCommandBuffer> own(parts);
+    std::vector<InflightCommandBuffer> own(parts - 1);
+    auto slot = [&](unsigned k) -> InflightCommandBuffer & { return k ? own[k - 1] : *scope.inflight; };
     for (unsigned k = 0; k < parts; k++) {
-      auto &samples = (k ? own[k] : *scope.inflight).samples;
+      auto &samples = slot(k).samples;
       if (!samples &&
           std::any_of(
               passes.begin() + bounds[k], passes.begin() + bounds[k + 1], [](auto &pass) { return pass.data->stamps; }
@@ -2832,11 +2746,9 @@ public:
       if (pass->type == EncoderType::Render)
         going = keeps(passes[i]);
     }
-    std::vector<WMT::Reference<MetalCommandBuffer>> buffers(parts);
-    buffers[0] = scope.inflight->cmdbuf;
     // whether each part begins after an aliasing barrier that no encoder has taken yet: one a part ends with is the
     // next part's, as OrderAliases carries it to the next command buffer. the last's is the queue's after them
-    std::vector<bool> carried(parts + 1);
+    std::array<bool, kMaxEncodeThreads + 1> carried;
     carried[0] = order_aliases_;
     const bool mapped = device_->SparseTilesMapped() || device_->ImportedAliases();
     for (unsigned k = 0; k < parts; k++) {
@@ -2848,34 +2760,30 @@ public:
           carried[k + 1] = false;
     }
     // a part's command buffer is the slot's after the one before, which commits it next
+    const uint64_t first = Metal4 ? inflight_cmdbuf_seq_.load(std::memory_order_relaxed) : 0;
     for (unsigned k = 1; k < parts; k++) {
-      if constexpr (Metal4) {
-        buffers[k] = NewCommandBuffer(inflight_cmdbuf_seq_.load(std::memory_order_relaxed) + k);
-        // each part's encoders run apart from the first part's, so each orders aliased memory itself
-        if ((order_aliases_ || carried[k]) && buffers[k])
-          buffers[k].orderAliases();
-      } else {
-        buffers[k] = queue_.commandBuffer();
-      }
-      if (!buffers[k]) {
+      auto &buffer = slot(k).cmdbuf;
+      buffer = submit_.Begin(first + k);
+      if (!buffer) {
         device_->LoseDevice();
         return Parts::Lost;
+      }
+      if constexpr (Metal4) {
+        // each part's encoders run apart from the first part's, so each orders aliased memory itself
+        if (order_aliases_ || carried[k])
+          buffer.orderAliases();
       }
     }
     // the parts the encoding threads have yet to finish, under the lock
     unsigned left = parts - 1;
     std::atomic<bool> lost = false;
-    // the application's events open on each part's command buffer: the first part's are the slot's, and each later
-    // part's become the slot's with its command buffer
-    std::vector<diag::DebugGroups> groups(parts);
     auto part = [&](unsigned k) {
-      auto &inflight = k ? own[k] : *scope.inflight;
+      auto &inflight = slot(k);
       OpenPass render;
-      auto &open = k ? groups[k] : scope.inflight->groups;
       for (auto i = bounds[k]; i < bounds[k + 1] && !lost; i++) {
         auto [pass, list] = passes[i];
         if (diag::events && !render.encoder.handle)
-          open.Enter(buffers[k], queue_events_ + (pass->event_path ? pass->event_path : ""));
+          inflight.groups.Enter(inflight.cmdbuf, queue_events_ + (pass->event_path ? pass->event_path : ""));
         auto following = list < joins.size() ? joins.subspan(list) : std::span<const ListJoin>{};
         WMTSampleBufferAttachmentInfo attachment{};
         if (pass->stamps)
@@ -2883,7 +2791,7 @@ public:
         if (pass->type == EncoderType::ResolveTimestamps)
           ReadBack(inflight, static_cast<const ResolveTimestampsData *>(pass));
         else if (!EncodePass(
-                     buffers[k], pass, attachment, sparse_mappings, inflight, nullptr, syncs[i], render, following
+                     inflight.cmdbuf, pass, attachment, sparse_mappings, inflight, nullptr, syncs[i], render, following
                  ))
           lost = true;
       }
@@ -2915,12 +2823,13 @@ public:
       if (sparse_mappings)
         scope.inflight->sparse_mappings = sparse_mappings;
       if (k + 1 < parts) {
+        auto &next = slot(k + 1);
         scope.End();
-        scope.Start(std::move(buffers[k + 1]));
-        scope.inflight->groups = std::move(groups[k + 1]);
-        scope.inflight->samples = std::move(own[k + 1].samples);
-        scope.inflight->sampled = std::move(own[k + 1].sampled);
-        scope.inflight->resolves = std::move(own[k + 1].resolves);
+        scope.Start(std::move(next.cmdbuf));
+        scope.inflight->groups = std::move(next.groups);
+        scope.inflight->samples = std::move(next.samples);
+        scope.inflight->sampled = std::move(next.sampled);
+        scope.inflight->resolves = std::move(next.resolves);
       }
     }
     return lost ? Parts::Lost : Parts::Encoded;
@@ -3117,7 +3026,7 @@ private:
     // work. a value no such Signal has given yet closes the gate, which that Signal opens the same way once it is
     // committed (Follow), or the CPU once it sees the value
     if constexpr (Metal4) {
-      auto open = [gate, queue = queue_](const MTLD3D12Fence::Following &first) mutable {
+      auto open = [gate, queue = submit_.queue](const MTLD3D12Fence::Following &first) mutable {
         gate->OpenOnGPU(first, [&](auto &signal, uint64_t number) { queue.waitForEvent(signal, number); });
       };
       std::unique_lock<mullion::mutex> lock(fence->following_mutex);
@@ -3160,7 +3069,7 @@ public:
         if (held_stop_)
           return;
         if constexpr (Metal4)
-          gate->Install([this](auto &signal, uint64_t number) { queue_.waitForEvent(signal, number); });
+          gate->Install([this](auto &signal, uint64_t number) { submit_.queue.waitForEvent(signal, number); });
         if (waited_)
           gate->before = std::move(gate_);
         gate_ = gate;
@@ -3347,16 +3256,14 @@ public:
     };
     bool try_async = async_presenter && dump_frames.empty() && !gate_closed() &&
                      async_presenter->isAsyncEligible(after, state, occluded);
-    std::optional<AsyncPresenter::Slot> slot;
-    if (try_async)
-      slot = async_presenter->acquireSlot(state);
+    auto slot = try_async ? async_presenter->acquireSlot(state) : std::nullopt;
 
     WMT::Reference<WMT::MetalDrawable> acquired;
     auto acquire_drawable = [&] {
-      if (async_presenter)
-        async_presenter->syncBarrier();
       if (occluded || !presenter->hasLayer())
         return;
+      if (async_presenter)
+        async_presenter->syncBarrier();
       auto pool = WMT::MakeAutoreleasePool();
       acquired = presenter->acquireDrawable(state);
     };
@@ -3366,7 +3273,6 @@ public:
     std::unique_lock lock(mutex_commit_);
     if (slot && gate_->closed.load(std::memory_order_acquire)) {
       // a concurrent Wait won the lock. encodeCommands needs a drawable, and the gate could defer a slot's signal.
-      async_presenter->abortSlot(*slot);
       slot.reset();
       lock.unlock();
       acquire_drawable();
@@ -3375,11 +3281,8 @@ public:
     auto scope = CommittingScope(this, std::move(lock));
     auto &cmdbuf = scope.inflight->cmdbuf;
     if constexpr (Metal4)
-      if (!cmdbuf) {
-        if (slot)
-          async_presenter->abortSlot(*slot);
+      if (!cmdbuf)
         return device_->RemovedReason();
-      }
     if (profile_)
       diag::Frame(device_->GetMTLDevice(), profile_->id, inflight_cmdbuf_seq_.load());
 
@@ -3426,15 +3329,10 @@ public:
     if (slot) {
       // the gate is open. End commits the write and keeps the lock through the queue signal on Metal 4.
       // Metal 4 can report WMTCommandBufferStatusError (5) before submission if commit options allocation fails.
-      auto ended = scope.End();
-      const auto status = ended.status();
-      if (status >= WMTCommandBufferStatusCommitted && status <= WMTCommandBufferStatusCompleted) {
-        if constexpr (Metal4)
-          queue_.signalEvent(async_presenter->readyEvent(), slot->ready_serial);
-        async_presenter->publishSlot(*slot);
-      } else {
-        async_presenter->abortSlot(*slot);
-      }
+      auto ended = scope.inflight->cmdbuf;
+      scope.End();
+      if (AsyncPresenter::committed(ended.status()))
+        slot->publish(submit_.queue);
     }
     return S_OK;
   }
@@ -3443,7 +3341,7 @@ public:
   EncodePresent(
       CommittingScope &scope, Presenter *presenter, WMT::Texture source, const Presenter::PresentState &state,
       double after, SpatialScaler *scaler, WMT::Texture upscaled, WMT::MetalDrawable acquired,
-      const std::optional<AsyncPresenter::Slot> &slot
+      AsyncPresenter::Write &slot
   ) {
     auto &cmdbuf = scope.inflight->cmdbuf;
     // MetalFX: the shown view, upscaled after all the work before it, and presented from `upscaled` once the scaler
@@ -3458,29 +3356,29 @@ public:
     }
 
     unsigned present_encoders = 0;
-    auto wait_fences = [&](auto encoder) {
-      WaitAll([&](WMT::Fence fence) { encoder.waitForFence(fence, WMTRenderStageFragment); });
+    // group plus queue wait, scaler wait, queue update and the two window fences
+    std::array<wmtcmd_render_fence_op, kGroupPasses + 5> ops;
+    auto wait_fences = [&](auto add) {
+      PendingWaits(add);
       if (scaler && upscaled)
-        encoder.waitForFence(scaler->fence(), WMTRenderStageFragment);
+        add(scaler->fence());
     };
-    auto update_fences = [&](auto encoder) { encoder.updateFence(fence_, WMTRenderStageFragment); };
-    if (slot) {
-      presenter->encodeCommandsToTarget(
-          MetalCommandBuffer(cmdbuf), source, state, wait_fences, update_fences, inflight_cmdbuf_seq_.load(),
-          diag::trace_encoders ? &present_encoders : nullptr, slot->texture
+    auto update_fences = [&](auto add) { add(fence_); };
+    auto render = [&](auto surface) {
+      return presenter->encodeCommands(
+          MetalCommandBuffer(cmdbuf), source, state, ops, wait_fences, update_fences, inflight_cmdbuf_seq_.load(),
+          diag::trace_encoders ? &present_encoders : nullptr, surface, after
       );
-    } else {
-      auto drawable = presenter->encodeCommands(
-          MetalCommandBuffer(cmdbuf), source, state, wait_fences, update_fences, inflight_cmdbuf_seq_.load(),
-          diag::trace_encoders ? &present_encoders : nullptr, acquired
-      );
-      if (!drawable)
-        scope.inflight->completed = [presenter = Rc(presenter), after] { presenter->drawToWindow(after); };
-      else if (after > 0)
-        cmdbuf.presentDrawableAfterMinimumDuration(drawable, after);
-      else
-        cmdbuf.presentDrawable(drawable);
+    };
+    // only a successful pass makes fence_ stand for the preceding group.
+    if (slot ? render(slot->texture) : render(acquired))
+      ConsumeWaits();
+    else if (slot) {
+      ERR("could not create the async frame encoder");
+      slot.reset();
     }
+    if (!presenter->hasLayer())
+      scope.inflight->completed = [presenter = Rc(presenter), after] { presenter->drawToWindow(after); };
     if (diag::trace_encoders && present_encoders) {
       scope.inflight->physical[WMTMetal4Render]++;
       scope.inflight->physical[WMTMetal4Blit] += present_encoders - 1;
@@ -3503,7 +3401,7 @@ AgeCommandQueuePools(MTLD3D12Device *device, bool drain) {
   std::lock_guard lock(Queue::queues_mutex_);
   for (auto queue : Queue::queues_)
     if (queue->device_ == device)
-      MTL4CommandQueue_agePools(queue->queue_, drain);
+      MTL4CommandQueue_agePools(queue->submit_.queue, drain);
 }
 
 void

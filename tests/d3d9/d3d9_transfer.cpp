@@ -7,19 +7,13 @@
 // - UpdateTexture copies a SYSTEMMEM texture's levels into a default-pool texture of the same format, size and level
 //   count, each level as the application authored it; a level count that differs, a default-pool source, a managed
 //   destination and one texture named as both are refused.
-#include <windows.h>
+#include "d3d9_check.hpp"
 #include <d3d9.h>
 #include <wrl/client.h>
 #include <cstdio>
 #include <cstring>
 
 using Microsoft::WRL::ComPtr;
-
-#define CHECK(x)                                                                                                       \
-  if (FAILED(x)) {                                                                                                     \
-    printf("failed: %s (line %d)\n", #x, __LINE__);                                                                    \
-    return 1;                                                                                                          \
-  }
 
 // one pixel of a surface, read back through a system-memory surface of the surface's own size and format: B, G, R, A
 static bool read_pixel(IDirect3DDevice9 *device, IDirect3DSurface9 *surface, UINT x, UINT y, BYTE pixel[4]) {
@@ -214,8 +208,7 @@ main() {
            "UpdateTexture took a managed destination");
   }
 
-  // A dynamic texture: its levels are the bytes the application maps, DISCARD throwing the level away and NOOVERWRITE
-  // promising not to touch pixels the GPU may still read; a read-only lock is refused, as D3D9 refuses one
+  // a dynamic texture in the default pool is lockable, including for reading (IDirect3DTexture9::LockRect).
   {
     ComPtr<IDirect3DTexture9> dynamic_texture;
     CHECK(device->CreateTexture(8, 8, 1, D3DUSAGE_DYNAMIC, D3DFMT_A8R8G8B8, D3DPOOL_DEFAULT, &dynamic_texture,
@@ -225,8 +218,9 @@ main() {
     expect((dynamic_desc.Usage & D3DUSAGE_DYNAMIC) != 0, "a dynamic texture's level does not say it is dynamic");
 
     D3DLOCKED_RECT mapping{};
-    expect(dynamic_texture->LockRect(0, &mapping, nullptr, D3DLOCK_READONLY) == D3DERR_INVALIDCALL,
-           "a dynamic texture took a read-only lock");
+    expect(dynamic_texture->LockRect(0, &mapping, nullptr, D3DLOCK_DISCARD | D3DLOCK_READONLY) ==
+               D3DERR_INVALIDCALL,
+           "a dynamic texture took DISCARD and READONLY at once");
     CHECK(dynamic_texture->LockRect(0, &mapping, nullptr, D3DLOCK_DISCARD));
     for (UINT y = 0; y < 8; y++)
       for (UINT x = 0; x < 8; x++) {
@@ -238,6 +232,10 @@ main() {
       }
     CHECK(dynamic_texture->UnlockRect(0));
     expect(dynamic_texture->UnlockRect(0) == S_OK, "a dynamic texture refused to unlock a level twice");
+    CHECK(dynamic_texture->LockRect(0, &mapping, nullptr, D3DLOCK_READONLY));
+    const BYTE *mapped = static_cast<const BYTE *>(mapping.pBits) + 2 * mapping.Pitch + 2 * sizeof(DWORD);
+    expect(is_colour(mapped, 10, 20, 30) && mapped[3] == 255, "the read lock did not see the discarded write");
+    CHECK(dynamic_texture->UnlockRect(0));
 
     ComPtr<IDirect3DSurface9> dynamic_level;
     CHECK(dynamic_texture->GetSurfaceLevel(0, &dynamic_level));

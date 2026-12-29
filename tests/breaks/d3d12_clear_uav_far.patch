@@ -1,12 +1,13 @@
 # a buffer view's first word is taken from the low 31 bits of its byte offset
 --- a/src/d3d12/d3d12_command_list.cpp
 +++ b/src/d3d12/d3d12_command_list.cpp
-@@ -4418,7 +4418,7 @@
-       }
-       element_stride =
-           std::max<UINT>(1u, UINT(slice.byteLength / (uint64_t(slice.elementCount) * sizeof(uint32_t))));
--      first = slice.byteOffset / sizeof(uint32_t);
-+      first = (slice.byteOffset & 0x7fffffff) / sizeof(uint32_t);
-       width = slice.byteLength / sizeof(uint32_t) / element_stride;
-       break;
+@@ -4651,7 +4651,8 @@
+     auto &clear = allocator_->clear_uav_;
+     switch (descriptor.type) {
+     case ShaderVisibleDescriptorType::UAVBuffer: {
+-      auto &view = descriptor.UAVBuffer;
++      auto view = descriptor.UAVBuffer;
++      view.range.byteOffset &= 0x7fffffffu;
+       return clear.buffer(color, view.buffer, view.range, {rects, count});
      }
+     case ShaderVisibleDescriptorType::UAVTexture: {

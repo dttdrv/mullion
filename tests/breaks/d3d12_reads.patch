@@ -1,12 +1,14 @@
 # SampleBias samples without its bias
+diff --git a/src/airconv/dxil_converter.cpp b/src/airconv/dxil_converter.cpp
+index aa5a1a8..e27974c 100644
 --- a/src/airconv/dxil_converter.cpp
 +++ b/src/airconv/dxil_converter.cpp
-@@ -3176,7 +3176,7 @@ convert_dxil(
+@@ -3560,7 +3560,7 @@ convert_dxil(
+           break;
          }
-         case SampleBias: {
-           auto options = std::pair{
--              llvm::air::sample_bias{ir.CreateFAdd(a(10), bias)}, llvm::air::sample_min_lod_clamp{min_lod(tex, a(11))}
-+              llvm::air::sample_bias{bias}, llvm::air::sample_min_lod_clamp{min_lod(tex, a(11))}
-           };
-           residency_bias = options.first.bias, residency_clamp = options.second.lod;
-           footprint = {.Bias = options.first.bias, .MinLOD = options.second.lod};
+         bool biased = op == SampleBias || op == SampleCmpBias;
+-        auto bias = biased ? ir.CreateFAdd(a(first), s.SamplerBias) : s.SamplerBias;
++        auto bias = op == SampleCmpBias ? ir.CreateFAdd(a(first), s.SamplerBias) : s.SamplerBias;
+         auto clamp = min_lod(tex, a(first + biased));
+         if (ctx.shader_type != D3D11_SB_COMPUTE_SHADER)
+           return Converter::QuadLOD{bias, clamp};

@@ -1,12 +1,13 @@
 # the counting pass keeps no filled size the draw starts at
+diff --git a/src/airconv/dxbc_converter_gs.cpp b/src/airconv/dxbc_converter_gs.cpp
+index 5f70900..e2dcbcd 100644
 --- a/src/airconv/dxbc_converter_gs.cpp
 +++ b/src/airconv/dxbc_converter_gs.cpp
-@@ -3138,7 +3138,7 @@
-   auto zero = builder.getInt32(0), one = builder.getInt32(1);
-   auto groups = builder.CreateMul(field(4), field(5));
-   if (so->counting) {
--    when(builder.CreateAnd(first_part, builder.CreateICmpEQ(group, zero)), [&] {
-+    when(builder.getFalse(), [&] {
-       for (uint32_t b = 0; b < 4; b++)
-         if ((slots[0] | slots[1] | slots[2] | slots[3]) & (1u << b))
-           when(builder.CreateICmpNE(field(2, b), builder.getInt64(0)), [&] {
+@@ -261,6 +261,7 @@ struct StreamOutput {
+ 
+   // once a draw, in the counting pass: the filled sizes it starts at
+   void keep_start() {
++    return;
+     for (uint32_t s = 0; s < 4; s++)
+       each_filled(s, [&](uint32_t b, pvalue filled) {
+         builder.CreateStore(

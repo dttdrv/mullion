@@ -60,16 +60,13 @@ public:
 #pragma endregion
 
 template <typename tag>
-HRESULT CreateStagingTexture(MTLD3D11Device *pDevice,
-                                     const typename tag::DESC1 *pDesc,
-                                     const D3D11_SUBRESOURCE_DATA *pInitialData,
-                                     typename tag::COM_IMPL **ppTexture) {
+HRESULT
+CreateStagingTexture(
+    MTLD3D11Device *pDevice, const DescribedTexture<typename tag::DESC1> &described,
+    const D3D11_SUBRESOURCE_DATA *pInitialData, typename tag::COM_IMPL **ppTexture
+) {
   auto metal = pDevice->GetMTLDevice();
-  typename tag::DESC1 finalDesc;
-  WMTTextureInfo texDesc; // unused
-  if (FAILED(CreateMTLTextureDescriptor(pDevice, pDesc, &finalDesc, &texDesc))) {
-    return E_INVALIDARG;
-  }
+  const auto &finalDesc = described.desc;
   std::vector<Rc<StagingResource>> subresources;
   for (auto &sub : EnumerateSubresources(finalDesc)) {
     uint32_t width, height, d;
@@ -101,13 +98,16 @@ HRESULT CreateStagingTexture(MTLD3D11Device *pDevice,
 }
 
 template HRESULT CreateStagingTexture<tag_texture_1d>(
-    MTLD3D11Device *, const tag_texture_1d::DESC1 *, const D3D11_SUBRESOURCE_DATA *, tag_texture_1d::COM_IMPL **
+    MTLD3D11Device *, const DescribedTexture<tag_texture_1d::DESC1> &, const D3D11_SUBRESOURCE_DATA *,
+    tag_texture_1d::COM_IMPL **
 );
 template HRESULT CreateStagingTexture<tag_texture_2d>(
-    MTLD3D11Device *, const tag_texture_2d::DESC1 *, const D3D11_SUBRESOURCE_DATA *, tag_texture_2d::COM_IMPL **
+    MTLD3D11Device *, const DescribedTexture<tag_texture_2d::DESC1> &, const D3D11_SUBRESOURCE_DATA *,
+    tag_texture_2d::COM_IMPL **
 );
 template HRESULT CreateStagingTexture<tag_texture_3d>(
-    MTLD3D11Device *, const tag_texture_3d::DESC1 *, const D3D11_SUBRESOURCE_DATA *, tag_texture_3d::COM_IMPL **
+    MTLD3D11Device *, const DescribedTexture<tag_texture_3d::DESC1> &, const D3D11_SUBRESOURCE_DATA *,
+    tag_texture_3d::COM_IMPL **
 );
 
 } // namespace mullion

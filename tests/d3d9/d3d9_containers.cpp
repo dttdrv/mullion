@@ -2,19 +2,13 @@
 // chain for a back buffer -- and a standalone surface has none. IDirect3DResource9's private data is per GUID, holds
 // either bytes or an AddRef'd IUnknown (D3DSPD_IUNKNOWN), and reports its size, a short buffer and a missing entry the
 // way D3D9 does.
-#include <windows.h>
+#include "d3d9_check.hpp"
 #include <d3d9.h>
 #include <wrl/client.h>
 #include <cstdio>
 #include <cstring>
 
 using Microsoft::WRL::ComPtr;
-
-#define CHECK(x)                                                                                                       \
-  if (FAILED(x)) {                                                                                                     \
-    printf("failed: %s (line %d)\n", #x, __LINE__);                                                                    \
-    return 1;                                                                                                          \
-  }
 
 static const GUID kBytes = {0x11111111, 0x2222, 0x3333, {0x44, 0x44, 0x55, 0x55, 0x66, 0x66, 0x77, 0x77}};
 static const GUID kMissing = {0x99999999, 0x8888, 0x7777, {0x66, 0x66, 0x55, 0x55, 0x44, 0x44, 0x33, 0x33}};

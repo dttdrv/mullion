@@ -167,7 +167,6 @@ public:
   float tween_factor() const { return std::bit_cast<float>(value(D3DRS_TWEENFACTOR)); }
   DWORD tween_factor_bits() const { return value(D3DRS_TWEENFACTOR); }
   DWORD clip_plane_enable() const { return value(D3DRS_CLIPPLANEENABLE) & 0x3F; }
-  bool z_enabled() const { return value(D3DRS_ZENABLE) != FALSE; }
   bool srgb_write() const { return value(D3DRS_SRGBWRITEENABLE) != FALSE; }
   // the depth a D3DRS_DEPTHBIAS of 1 is in steps of the bound depth buffer (2^16 for D16, 2^24 for D24, 2^23 for a
   // float one, as DXVK's GetDepthBufferRValue)

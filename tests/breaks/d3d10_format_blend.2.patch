@@ -1,11 +1,8 @@
 # use MAX for the D3D11 MIN blend operation.
-diff --git a/src/d3d11/d3d11_state_object.cpp b/src/d3d11/d3d11_state_object.cpp
---- a/src/d3d11/d3d11_state_object.cpp
-+++ b/src/d3d11/d3d11_state_object.cpp
-@@ -99,5 +99,5 @@ constexpr WMTBlendOperation kBlendOpMap[] = {
-     WMTBlendOperationSubtract,
+--- a/src/mullion/mullion_state.hpp
++++ b/src/mullion/mullion_state.hpp
+@@ -50,3 +50,3 @@
      WMTBlendOperationReverseSubtract,
 -    WMTBlendOperationMin,
 +    WMTBlendOperationMax,
      WMTBlendOperationMax,
- };

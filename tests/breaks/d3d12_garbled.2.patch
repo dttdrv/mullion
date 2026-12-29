@@ -1,10 +1,12 @@
 # a pixel shader output of an unknown component type is no longer refused when read, and stops the converter at
 # an assertion when the pipeline is made
 # family native
+diff --git a/src/airconv/dxbc_signature.cpp b/src/airconv/dxbc_signature.cpp
+index 698ce84..3eed12d 100644
 --- a/src/airconv/dxbc_signature.cpp
 +++ b/src/airconv/dxbc_signature.cpp
-@@ -728,11 +728,6 @@
-       pso_valid_output_reg_mask |= (1 << reg);
+@@ -614,11 +614,6 @@ handle_signature_ps(
+       auto sig = declared_element(outputParser, Inst);
        if (sig.mask() == 0) break;
        auto sig_type = sig.componentType();
 -      if (sig_type != RegisterComponentType::Float && sig_type != RegisterComponentType::Uint &&

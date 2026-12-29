@@ -9,6 +9,8 @@
 #include "d3d9_lights.hpp"
 #include "d3d9_device.hpp"
 #include "wsi_monitor.hpp"
+#include "../d3d11/d3d11_format.hpp"
+#include "dxgi_interfaces.h"
 #include <cwchar>
 #include <tuple>
 
@@ -129,7 +131,7 @@ caps_of(UINT adapter, D3D_FEATURE_LEVEL level) {
   caps.MaxActiveLights = Lights::kMax;
   caps.MaxUserClipPlanes = DeviceState::kClipPlanes;
   caps.MaxVertexBlendMatrices = D3DVBF_3WEIGHTS + 1;
-  caps.MaxVertexBlendMatrixIndex = 0;
+  caps.MaxVertexBlendMatrixIndex = FixedVertexRegister::kPaletteMatrices - 1;
   // DXVK reports the Vulkan device's point size range; this device draws a point as one pixel (d3d9_state.cpp), and a
   // larger maximum would be a size it does not draw
   caps.MaxPointSize = 1.0f;
@@ -138,7 +140,7 @@ caps_of(UINT adapter, D3D_FEATURE_LEVEL level) {
   caps.MaxStreams = MTLD3D9Device::kMaxStreams;
   caps.MaxStreamStride = 508;
   caps.VertexShaderVersion = D3DVS_VERSION(3, 0);
-  caps.MaxVertexShaderConst = 256;
+  caps.MaxVertexShaderConst = kFloatConstants;
   caps.PixelShaderVersion = D3DPS_VERSION(3, 0);
   caps.PixelShader1xMaxValue = FLT_MAX;
   caps.DevCaps2 = D3DDEVCAPS2_STREAMOFFSET | D3DDEVCAPS2_CAN_STRETCHRECT_FROM_TEXTURES |
@@ -173,6 +175,16 @@ caps_of(UINT adapter, D3D_FEATURE_LEVEL level) {
 }
 
 class MTLD3D9Direct3D9 final : private Object9, public IDirect3D9Ex {
+  struct Adapter {
+    Adapter9 source;
+    D3D_FEATURE_LEVEL level{};
+    WMT::Device metal;
+    FormatCapabilities formats;
+    std::vector<D3DDISPLAYMODEEX> modes;
+
+    bool query_level() { return level || SUCCEEDED(source.native(nullptr, &level)); }
+  };
+
 public:
   MTLD3D9Direct3D9(ComPtr<IDXGIFactory2> factory, bool extended) : factory_(std::move(factory)), extended_(extended) {}
 
@@ -184,7 +196,7 @@ public:
         break;
       if (FAILED(hr))
         return hr;
-      adapters_.push_back({std::move(adapter), {}, {}, {}});
+      adapters_.push_back({{std::move(adapter), {}}});
     }
     if (!count)
       return S_OK;
@@ -196,7 +208,7 @@ public:
       count = 1;
     }
     for (auto &adapter : adapters_)
-      if (HRESULT hr = adapter.configure({args, count}); FAILED(hr))
+      if (HRESULT hr = adapter.source.configure({args, count}); FAILED(hr))
         return hr;
     return S_OK;
   }
@@ -237,11 +249,11 @@ public:
     if (!identifier || adapter >= adapters_.size())
       return D3DERR_INVALIDCALL;
     DXGI_ADAPTER_DESC1 description{};
-    if (FAILED(adapters_[adapter].dxgi->GetDesc1(&description)))
+    if (FAILED(adapters_[adapter].source.dxgi->GetDesc1(&description)))
       return D3DERR_INVALIDCALL;
 
     LARGE_INTEGER version{};
-    if (FAILED(adapters_[adapter].dxgi->CheckInterfaceSupport(__uuidof(IDXGIDevice), &version)))
+    if (FAILED(adapters_[adapter].source.dxgi->CheckInterfaceSupport(__uuidof(IDXGIDevice), &version)))
       return D3DERR_NOTAVAILABLE;
     DXGI_OUTPUT_DESC output{};
     const HRESULT hr = adapter_output(adapter, output);
@@ -330,13 +342,20 @@ public:
     return D3DERR_NOTAVAILABLE;
   }
 
-  // the adapter's D3D11 device, made the first time a question needs it (CreateDevice takes it over)
-  ComPtr<ID3D11Device> probe_of(UINT adapter) {
+  std::optional<D3D11FormatQueries> formats_of(UINT adapter) {
     auto &info = adapters_[adapter];
     std::lock_guard lock(probe_mutex_);
-    if (!info.probe && FAILED(info.native(&info.probe, &info.level)))
-      return nullptr;
-    return info.probe;
+    if (!info.metal) {
+      ComPtr<IMTLDXGIAdapter> dxgi;
+      if (!info.query_level() || FAILED(info.source.dxgi.As(&dxgi)))
+        return {};
+      // the factory owns the DXGI adapter and its Metal device for the lifetime of the table.
+      auto metal = dxgi->GetMTLDevice();
+      if (!info.formats.Inspect(metal))
+        return {};
+      info.metal = metal;
+    }
+    return D3D11FormatQueries{info.metal, info.level, info.formats};
   }
 
   // the depth formats DXVK over MoltenVK offers: D32 and D24X4S4 have no Vulkan format there, and D24FS8 none on Metal
@@ -414,14 +433,13 @@ public:
     // what the device does with the format (DXVK CheckDeviceVkFormat): a texture samples it, a target renders and with
     // QUERY_POSTPIXELSHADER_BLENDING blends into it, a depth-stencil one is tested against; a texture whose levels
     // the device cannot draw is D3DOK_NOAUTOGEN for AUTOGENMIPMAP
-    UINT support = 0, read_support = 0;
-    const ComPtr<ID3D11Device> probe = probe_of(adapter);
-    if (!probe || FAILED(probe->CheckFormatSupport(dxgi, &support)))
+    const auto formats = formats_of(adapter);
+    UINT support = 0;
+    if (!formats || FAILED(formats->CheckFormatSupport(dxgi, &support)))
       return D3DERR_NOTAVAILABLE;
-    if (FAILED(probe->CheckFormatSupport(depth ? to_depth_read_format(dxgi) : dxgi, &read_support)))
+    UINT read_support = support;
+    if (depth && FAILED(formats->CheckFormatSupport(to_depth_read_format(dxgi), &read_support)))
       read_support = 0;
-    if (depth)
-      read_support |= support & D3D11_FORMAT_SUPPORT_DEPTH_STENCIL;
     const bool sampled = (read_support & D3D11_FORMAT_SUPPORT_SHADER_SAMPLE) != 0 ||
                          (depth && (read_support & D3D11_FORMAT_SUPPORT_SHADER_LOAD) != 0);
     if ((!surface || !ds) && !sampled)
@@ -462,25 +480,19 @@ public:
     // a sample count that is not a power of two
     if ((UINT)samples & ((UINT)samples - 1))
       return D3DERR_NOTAVAILABLE;
-    const ComPtr<ID3D11Device> probe = probe_of(adapter);
-    if (!probe)
-      return D3DERR_NOTAVAILABLE;
     const DXGI_FORMAT dxgi = to_dxgi_format(format) != DXGI_FORMAT_UNKNOWN ? to_dxgi_format(format)
                                                                           : to_dxgi_depth_format(format);
     if (dxgi == DXGI_FORMAT_UNKNOWN)
       return D3DERR_NOTAVAILABLE;
+    const auto formats = formats_of(adapter);
     UINT quality = 0;
-    if (FAILED(probe->CheckMultisampleQualityLevels(dxgi, (UINT)samples, &quality)) || !quality)
+    if (!formats || FAILED(formats->CheckMultisampleQualityLevels(dxgi, samples, 0, &quality)) || !quality)
       return D3DERR_NOTAVAILABLE;
-    // NONMASKABLE's quality levels are the sample counts the device has (DXVK: the highest one's bit)
+    // NONMASKABLE is 1, already checked above. each larger supported sample count adds one quality.
     if (quality_levels && samples == D3DMULTISAMPLE_NONMASKABLE) {
-      UINT levels = 0;
-      for (UINT count = 1; count <= 16; count <<= 1) {
-        UINT q = 0;
-        if (SUCCEEDED(probe->CheckMultisampleQualityLevels(dxgi, count, &q)) && q)
-          levels = count == 1 ? 1 : levels + 1;
-      }
-      *quality_levels = levels ? levels : 1;
+      for (UINT count = 2; count <= 16; count <<= 1)
+        if (SUCCEEDED(formats->CheckMultisampleQualityLevels(dxgi, count, 0, &quality)) && quality)
+          ++*quality_levels;
     }
     return S_OK;
   }
@@ -528,7 +540,7 @@ public:
       return D3DERR_INVALIDCALL;
     auto &info = adapters_[adapter];
     std::lock_guard lock(probe_mutex_);
-    if (!info.level && FAILED(info.native(nullptr, &info.level)))
+    if (!info.query_level())
       return D3DERR_NOTAVAILABLE;
     *caps = caps_of(adapter, info.level);
     return S_OK;
@@ -553,14 +565,8 @@ public:
     if (window && !IsWindow(window))
       return D3DERR_INVALIDCALL;
 
-    auto &info = adapters_[adapter];
-    ComPtr<ID3D11Device> prepared;
-    if (!info.on12) {
-      std::lock_guard lock(probe_mutex_);
-      prepared = std::move(info.probe);
-    }
-    return create_device(this, factory_.Get(), info, adapter, std::move(prepared), window,
-                         behavior_flags, *present, device, extended_);
+    return create_device(this, factory_.Get(), adapters_[adapter].source, adapter, window, behavior_flags, *present,
+                         device, extended_);
   }
 
   UINT STDMETHODCALLTYPE GetAdapterModeCountEx(UINT adapter, const D3DDISPLAYMODEFILTER *filter) override {
@@ -608,7 +614,7 @@ public:
     if (!luid || adapter >= adapters_.size())
       return D3DERR_INVALIDCALL;
     DXGI_ADAPTER_DESC1 description{};
-    if (FAILED(adapters_[adapter].dxgi->GetDesc1(&description)))
+    if (FAILED(adapters_[adapter].source.dxgi->GetDesc1(&description)))
       return D3DERR_INVALIDCALL;
     *luid = description.AdapterLuid;
     return S_OK;
@@ -617,7 +623,7 @@ public:
 private:
   HRESULT adapter_output(UINT adapter, DXGI_OUTPUT_DESC &desc) const {
     ComPtr<IDXGIOutput> output;
-    if (HRESULT hr = adapters_[adapter].dxgi->EnumOutputs(0, &output); FAILED(hr))
+    if (HRESULT hr = adapters_[adapter].source.dxgi->EnumOutputs(0, &output); FAILED(hr))
       return hr;
     return output->GetDesc(&desc);
   }
@@ -654,7 +660,7 @@ private:
   ComPtr<IDXGIFactory2> factory_;
   bool extended_ = false;
   std::mutex probe_mutex_;
-  std::vector<Adapter9> adapters_;
+  std::vector<Adapter> adapters_;
 };
 
 HRESULT

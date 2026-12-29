@@ -47,8 +47,16 @@ main(int argc, char **argv) {
     return verdict();
   D3D12_DRAW_ARGUMENTS *arguments;
   CHECK(indirect->Map(0, nullptr, (void **)&arguments));
-  *arguments = {3, 1, 0, 0};
+  constexpr UINT vertices = 3, rows = std::size(om::logic_patterns);
+  *arguments = {vertices, 1, 0, 0};
   indirect->Unmap(0, nullptr);
+  D3D12_QUERY_HEAP_DESC statistics_desc{D3D12_QUERY_HEAP_TYPE_PIPELINE_STATISTICS, 1};
+  ComPtr<ID3D12QueryHeap> statistics;
+  CHECK(device->CreateQueryHeap(&statistics_desc, IID_PPV_ARGS(&statistics)));
+  auto counts = buffer(device.Get(), D3D12_HEAP_TYPE_READBACK, sizeof(D3D12_QUERY_DATA_PIPELINE_STATISTICS),
+                       D3D12_RESOURCE_STATE_COPY_DEST);
+  if (!expect(bool(counts), "statistics readback missing"))
+    return verdict();
   const auto formats = om::logic_formats();
   if (!expect(!formats.empty(), "no UINT formats read from header"))
     return verdict();
@@ -68,7 +76,7 @@ main(int argc, char **argv) {
         D3D12_RESOURCE_DIMENSION_TEXTURE2D,
         0,
         om::logic_width,
-        UINT(std::size(om::logic_patterns)),
+        rows,
         1,
         1,
         f.value,
@@ -89,7 +97,7 @@ main(int argc, char **argv) {
     CHECK(upload->Map(0, nullptr, (void **)&mapped));
     for (UINT slot = 0; slot < count; slot++) {
       auto initial = om::logic_seed(f, slot);
-      for (UINT y = 0; y < std::size(om::logic_patterns); y++)
+      for (UINT y = 0; y < rows; y++)
         memcpy(
             mapped + slot * placement + at.Offset + y * at.Footprint.RowPitch,
             initial.data() + y * om::logic_width * f.stride, om::logic_width * f.stride
@@ -102,6 +110,7 @@ main(int argc, char **argv) {
       CHECK(bundle_allocator->Reset());
       CHECK(list->Reset(allocator.Get(), nullptr));
       CHECK(forget(readback.Get()));
+      CHECK(forget(counts.Get()));
       ComPtr<ID3D12DescriptorHeap> heap;
       D3D12_DESCRIPTOR_HEAP_DESC hd{D3D12_DESCRIPTOR_HEAP_TYPE_RTV, count};
       CHECK(device->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&heap)));
@@ -125,7 +134,7 @@ main(int argc, char **argv) {
         device->CreateRenderTargetView(textures[slot].Get(), nullptr, views[slot]);
       }
       list->OMSetRenderTargets(count, views, FALSE, nullptr);
-      D3D12_VIEWPORT viewport{0, 0, float(om::logic_width), float(std::size(om::logic_patterns)), 0, 1};
+      D3D12_VIEWPORT viewport{0, 0, float(om::logic_width), float(rows), 0, 1};
       list->RSSetViewports(1, &viewport);
       std::vector<ComPtr<ID3D12PipelineState>> pipelines;
       std::vector<ComPtr<ID3D12GraphicsCommandList>> bundles;
@@ -148,7 +157,11 @@ main(int argc, char **argv) {
           p.BlendState.RenderTarget[0].RenderTargetWriteMask = UINT8(mask);
           auto &pipeline = pipelines.emplace_back();
           CHECK(device->CreateGraphicsPipelineState(&p, IID_PPV_ARGS(&pipeline)));
-          for (UINT y = 0; y < std::size(om::logic_patterns); y++) {
+          // the shader counting invocations must still read the destination for XOR
+          bool count_xor = op == D3D12_LOGIC_OP_XOR && mask == D3D12_COLOR_WRITE_ENABLE_ALL;
+          if (count_xor)
+            list->BeginQuery(statistics.Get(), D3D12_QUERY_TYPE_PIPELINE_STATISTICS, 0);
+          for (UINT y = 0; y < rows; y++) {
             UINT x = op * om::logic_masks + mask + 1;
             D3D12_RECT rect{LONG(x), LONG(y), LONG(x + 1), LONG(y + 1)};
             list->RSSetScissorRects(1, &rect);
@@ -163,7 +176,7 @@ main(int argc, char **argv) {
               if (path == 2)
                 commands->ExecuteIndirect(signature.Get(), 1, indirect.Get(), 0, nullptr, 0);
               else
-                commands->DrawInstanced(3, 1, 0, 0);
+                commands->DrawInstanced(vertices, 1, 0, 0);
             };
             if (path == 1) {
               auto &bundle = bundles.emplace_back();
@@ -176,7 +189,10 @@ main(int argc, char **argv) {
             } else
               record(list.Get());
           }
+          if (count_xor)
+            list->EndQuery(statistics.Get(), D3D12_QUERY_TYPE_PIPELINE_STATISTICS, 0);
         }
+      list->ResolveQueryData(statistics.Get(), D3D12_QUERY_TYPE_PIPELINE_STATISTICS, 0, 1, counts.Get(), 0);
       for (UINT slot = 0; slot < count; slot++) {
         transition(
             list.Get(), textures[slot].Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE
@@ -188,6 +204,12 @@ main(int argc, char **argv) {
         list->CopyTextureRegion(&to, 0, 0, 0, &from, nullptr);
       }
       CHECK(submit(device.Get(), queue.Get(), list.Get()));
+      const D3D12_QUERY_DATA_PIPELINE_STATISTICS *stats;
+      CHECK(counts->Map(0, nullptr, (void **)&stats));
+      expect(stats->IAVertices == vertices * rows && stats->PSInvocations >= rows,
+             "format %u path %u XOR drew %llu vertices and ran %llu pixels", f.value, path, stats->IAVertices,
+             stats->PSInvocations);
+      counts->Unmap(0, nullptr);
       const unsigned char *got;
       CHECK(readback->Map(0, nullptr, (void **)&got));
       for (UINT slot = 0; slot < count; slot++) {

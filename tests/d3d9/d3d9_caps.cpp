@@ -11,18 +11,12 @@
 // - NumSimultaneousRTs is the four render targets a ps_3_0 program writes oC0 through oC3 to, and MaxStreams the
 //   sixteen vertex streams vs_3_0 reads (Microsoft Learn, D3DCAPS9).
 // https://learn.microsoft.com/en-us/windows/win32/direct3d9/d3dcaps9
-#include <windows.h>
+#include "d3d9_check.hpp"
 #include <d3d9.h>
 #include <wrl/client.h>
 #include <cstdio>
 
 using Microsoft::WRL::ComPtr;
-
-#define CHECK(x)                                                                                                       \
-  if (FAILED(x)) {                                                                                                     \
-    printf("failed: %s (line %d)\n", #x, __LINE__);                                                                    \
-    return 1;                                                                                                          \
-  }
 
 namespace {
 

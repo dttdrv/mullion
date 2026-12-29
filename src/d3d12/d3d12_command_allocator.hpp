@@ -90,12 +90,9 @@ struct IndirectRenderCommandData {
   uint32_t rootsig_qwords_stride;
   uint32_t primitive_type;
   uint64_t vertex_buffer;
-  uint64_t index_buffer;
-  DXGI_FORMAT index_buffer_format;
+  // format UNKNOWN for Metal's own indexed fetch, otherwise the view the vertex or object shader reads
+  D3D12_INDEX_BUFFER_VIEW view, native;
   uint32_t vertex_argbuf_stride;
-  // tessellation: the command list's TessellationInputs (index buffer view and patch size) the object stage reads, the
-  // patch's control points, and the threads a patch takes. threads_per_patch is zero for ordinary pipelines
-  uint64_t index_buffer_view;
   uint32_t control_points;
   uint32_t threads_per_patch;
   // the object threadgroups that share a patch group's mesh threadgroups (tessellation_parts)
@@ -112,21 +109,13 @@ struct IndirectRenderCommandData {
   uint32_t mesh_threads[3];
   // the vertex buffer slots the pipeline's input layout uses, which the vertex buffer table has entries for
   uint32_t vertex_slots;
-  // the bound index buffer view's size in bytes: a command draws no indices past it
-  uint32_t index_buffer_size;
+  uint32_t bind_vertex_base;
   // MULLION_D3D12_GPU_ERRORS: where the resolver keeps the largest numbers its commands ask for (kMostWords words)
   uint64_t most;
   // where the resolver leaves the most object threadgroups of a geometry command it left out
   uint64_t omitted;
   // the commands' IndirectMeshDraws, where the resolver writes those instead of commands; zero otherwise
   uint64_t draws;
-  // an indexed command of an ordinary pipeline draws the indices the view has, then, in up to kIndexedCommands - 1
-  // extra commands (extras_claimed), for the indices past it, as many of these zero indices of 16 bits (D3D11.3 8.19.2:
-  // "the return is 0"), `zero_count` at most; and the same again where the byte address wraps back to the view's
-  // start (8.19.1)
-  uint64_t zeros;
-  uint32_t zero_count;
-  uint32_t bind_vertex_base;
   uint64_t pixel_statistics;
   // the pass's SM50_BINDING_INDEX_DEPTH_RANGES and SM50_BINDING_INDEX_RASTER_SCALE, and a view instanced draw's
   // SM50_BINDING_INDEX_VIEW_INSTANCE, zero without views
@@ -142,24 +131,20 @@ struct IndirectRenderCommandData {
   uint32_t so_invocations, so_workloads;
   uint64_t so_lacked;
   uint32_t statistics_first, statistics_step, statistics_cut, statistics_cuts;
-  WMTIndirectCommandBufferExecutionRange execution_range;
-  // the extra commands indexed draws have claimed so far, past the draws: indices past the view or after the address
-  // wraps; and the resolver's threads that have finished
-  uint32_t extras_claimed, extras_done;
   // the list's root arguments and its vertex buffer table, where the signature changes some of either: the resolver
   // copies them to each command it runs (rootsig_qwords, vertex_buffer) before the command's own, zero otherwise
   uint64_t rootsig_base, vertex_base;
+  // the commands Metal runs, which the resolver writes: Metal walks an empty one too, so none past the count is in it
+  WMTIndirectCommandBufferExecutionRange execution_range;
 };
 // where the resolver's own declarations of the two have these (mullion_compute_command_data and
 // mullion_render_command_data, d3d12_command_signature.cpp), which Metal lays out as its compiler does
 static_assert(offsetof(IndirectComputeCommandData, rootsig_base) == 104 && sizeof(IndirectComputeCommandData) == 112);
 static_assert(offsetof(FragmentInputs, rate) == 16 && offsetof(FragmentInputs, image) == 40 && sizeof(FragmentInputs) == 48);
 static_assert(
-    offsetof(IndirectRenderCommandData, rootsig_base) == 296 &&
-    offsetof(IndirectRenderCommandData, vertex_base) == 304 && sizeof(IndirectRenderCommandData) == 312
+    offsetof(IndirectRenderCommandData, rootsig_base) == 280 &&
+    offsetof(IndirectRenderCommandData, execution_range) == 296 && sizeof(IndirectRenderCommandData) == 304
 );
-
-constexpr unsigned kIndexedCommands = 4;
 
 // the most commands of an ExecuteIndirect that the list draws one by one where their arguments are: more of them go
 // into an indirect command buffer, which Metal runs with one call
@@ -181,7 +166,10 @@ void ReportGPURecords(const std::shared_ptr<GPURecordTotals> &Totals);
 
 class MTLD3D12CommandAllocatorImpl : public MTLD3D12Pageable<MTLD3D12CommandAllocator> {
   friend class MTLD3D12GraphicsCommandListImpl;
-  friend struct SimpleCommandContext<MTLD3D12CommandAllocatorImpl>;
+  friend struct PassRecorder<MTLD3D12CommandAllocatorImpl>;
+  template <typename Command, typename Context>
+  friend Command &RecordCommand(Context &ctx, decltype(Command::type) type);
+  static constexpr CommandModel command_model = CommandModel::Explicit;
 
   D3D12_COMMAND_LIST_TYPE type_;
   GPURecording *records_ = nullptr;
@@ -311,12 +299,12 @@ public:
   template <typename T>
   void
   ClearSparseTexelBuffer(
-      const std::array<T, 4> &color, Buffer *buffer, BufferViewKey view, uint64_t first, UINT count, UINT RectCount,
-      const D3D12_RECT *pRects
+      const std::array<T, 4> &color, Buffer *buffer, BufferViewKey view, TexelClearRange range,
+      std::span<const D3D12_RECT> rects
   ) {
     auto texel = Rc(new Buffer(sizeof(color), device_->GetMTLDevice()));
     texel->rename(texel->allocate({}));
-    SimpleCommandContext<MTLD3D12CommandAllocatorImpl> ctx{*this};
+    PassRecorder<MTLD3D12CommandAllocatorImpl> ctx{*this};
     if (!sparse_clear_pso_)
       sparse_clear_pso_ = ctx.getComputePipeline("cs_clear_sparse_tbuffer");
     if (!texel->current()->buffer() || !sparse_clear_pso_) {
@@ -325,30 +313,21 @@ public:
     }
     auto format = buffer->pixelFormat(view);
     auto texel_view = texel->createView({format, true});
-    clear_uav_.begin(color, texel.ptr(), texel_view);
-    clear_uav_.clear(0, 0, 1, 1);
-    clear_uav_.end();
+    clear_uav_.texels(color, texel, texel_view, {0, 1}, {});
+    if (exhausted_)
+      return;
     sparse_clear_texels_.push_back(texel);
 
     ctx.startComputePass();
     ctx.setComputePSO(sparse_clear_pso_, {sparse_clear_pso_.threadExecutionWidth(), 1, 1});
     ctx.setComputeBuffer(0, Rc<Buffer>(buffer), 0, buffer->length(), ResourceAccess::Write);
-    ctx.setComputeBuffer(2, texel, 0, MTLGetTexelSize(format), ResourceAccess::Read);
-    for (UINT i = 0; i < (RectCount ? RectCount : 1); i++) {
-      uint64_t left = 0, right = count;
-      if (RectCount) {
-        auto rect = pRects[i];
-        left = std::max<int64_t>(rect.left, 0);
-        right = std::max<int64_t>(std::min<int64_t>(rect.right, count), 0);
-        if (rect.top >= 1 || rect.bottom <= 0)
-          continue;
-      }
-      if (right <= left)
-        continue;
-      SparseTexelClear meta{(first + left) * MTLGetTexelSize(format), MTLGetTexelSize(format)};
+    auto stride = MTLGetTexelSize(format);
+    ctx.setComputeBuffer(2, texel, 0, stride, ResourceAccess::Read);
+    range.forEach(rects, [&](TexelClearRange region) {
+      SparseTexelClear meta{region.first * stride, stride};
       memcpy(ctx.setComputeBytes(1, sizeof(meta)), &meta, sizeof(meta));
-      ctx.dispatch({right - left, 1, 1});
-    }
+      ctx.dispatch({region.count, 1, 1});
+    });
     ctx.endPass();
   }
 
@@ -490,40 +469,10 @@ public:
 
   template <typename cmd_struct>
   cmd_struct &
-  EncodeRenderCommand() {
-    assert(encoder_current->type == EncoderType::Render);
-    auto encoder = static_cast<RenderEncoderData *>(encoder_current);
-    auto &command = AppendCommand<cmd_struct>(encoder->cmd_tail, *this);
-    encoder->commands++;
-    return command;
-  }
-
-  template <typename cmd_struct>
-  cmd_struct &
   EncodeBeforeRender() {
     assert(encoder_current->type == EncoderType::Render);
     auto encoder = static_cast<RenderEncoderData *>(encoder_current);
     auto &command = AppendCommand<cmd_struct>(encoder->before_tail, *this);
-    encoder->commands++;
-    return command;
-  }
-
-  template <typename cmd_struct>
-  cmd_struct &
-  EncodeBlitCommand() {
-    assert(encoder_current->type == EncoderType::Blit);
-    auto encoder = static_cast<BlitEncoderData *>(encoder_current);
-    auto &command = AppendCommand<cmd_struct>(encoder->cmd_tail, *this);
-    encoder->commands++;
-    return command;
-  }
-
-  template <typename cmd_struct>
-  cmd_struct &
-  EncodeComputeCommand() {
-    assert(encoder_current->type == EncoderType::Compute);
-    auto encoder = static_cast<ComputeEncoderData *>(encoder_current);
-    auto &command = AppendCommand<cmd_struct>(encoder->cmd_tail, *this);
     encoder->commands++;
     return command;
   }
@@ -534,8 +483,7 @@ public:
     // a second barrier with nothing between the two orders nothing
     if (static_cast<ComputeEncoderData *>(encoder_current)->cmd_tail->type == WMTComputeCommandMemoryBarrier)
       return;
-    auto &barrier = EncodeComputeCommand<wmtcmd_compute_memory_barrier>();
-    barrier.type = WMTComputeCommandMemoryBarrier;
+    auto &barrier = RecordCommand<wmtcmd_compute_memory_barrier>(*this, WMTComputeCommandMemoryBarrier);
     barrier.scope = WMTBarrierScopeBuffers | WMTBarrierScopeTextures;
   }
 
@@ -636,8 +584,8 @@ public:
 
   // indirect draws inherit the render encoder's pipeline, resolved by Close
   IndirectRenderCommandData *EncodeIndirectRenderCommand(
-      MTLD3D12CommandSignature *pCmdSig, MTLD3D12GraphicsPipelineState *pPSO, size_t MaxCount, bool tessellation,
-      bool statistics_cuts, bool runs_max_count, FragmentBindings fragment
+      MTLD3D12CommandSignature *pCmdSig, MTLD3D12GraphicsPipelineState *pPSO, size_t MaxCount, bool mesh_draws,
+      bool statistics_cuts, bool counted, FragmentBindings fragment
   );
 };
 

@@ -1,13 +1,14 @@
 # CPU reads derive the volume slice pitch from rows and discard independent slice padding.
+diff --git a/src/d3d12/d3d12_texture.cpp b/src/d3d12/d3d12_texture.cpp
+index e0fb401..6bf6da6 100644
 --- a/src/d3d12/d3d12_texture.cpp
 +++ b/src/d3d12/d3d12_texture.cpp
-@@ -473,6 +473,9 @@
- 
-     if (box.left == box.right || box.top == box.bottom || box.front == box.back)
-       return S_OK;
-+
-+    if (desc_.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D && !(Format.Flag & MTL_DXGI_FORMAT_BC))
-+      DstSlicePitch = DstRowPitch * (box.bottom - box.top);
- 
-     if (Format.Flag & MTL_DXGI_FORMAT_BC) {
-       if ((box.left | box.right | box.top | box.bottom) & (block_width - 1))
+@@ -1134,7 +1134,7 @@ public:
+     if (region->size.width)
+       region->storage->current()->texture().getBytes(
+           region->origin, region->size, region->level, region->slice, pDstData, DstRowPitch,
+-          desc_.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D ? DstSlicePitch : 0
++          desc_.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D ? DstRowPitch * region->size.height : 0
+       );
+     return S_OK;
+   };

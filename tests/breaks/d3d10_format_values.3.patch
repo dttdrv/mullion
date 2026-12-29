@@ -1,12 +1,10 @@
 # RGBA sRGB storage loses its transfer function.
 --- a/src/mullion/mullion_format.cpp
 +++ b/src/mullion/mullion_format.cpp
-@@ -701,7 +701,7 @@
-     break;
-   }
-   case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB: {
--    description.PixelFormat = WMTPixelFormatRGBA8Unorm_sRGB;
-+    description.PixelFormat = WMTPixelFormatRGBA8Unorm;
-     description.BytesPerTexel = 4;
-     description.Flag = MTL_DXGI_FORMAT_BACKBUFFER; // 11.1, swizzle from BGRA8Unorm
-     break;
+@@ -439,5 +439,5 @@
+       texel(WMTPixelFormatRGBA8Unorm, WMTAttributeFormatUChar4Normalized, backbuffer);
+   formats[DXGI_FORMAT_R8G8B8A8_UNORM_SRGB] =
+-      texel(WMTPixelFormatRGBA8Unorm_sRGB, WMTAttributeFormatInvalid, backbuffer);
++      texel(WMTPixelFormatRGBA8Unorm, WMTAttributeFormatInvalid, backbuffer);
+   formats[DXGI_FORMAT_R8G8B8A8_UINT] = texel(WMTPixelFormatRGBA8Uint, WMTAttributeFormatUChar4);
+   formats[DXGI_FORMAT_R8G8B8A8_SNORM] = texel(WMTPixelFormatRGBA8Snorm, WMTAttributeFormatChar4Normalized);

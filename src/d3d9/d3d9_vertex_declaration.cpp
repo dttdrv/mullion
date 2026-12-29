@@ -6,48 +6,47 @@ namespace mullion::d3d9 {
 
 const IID IID_IMTLD3D9VertexDeclaration = {0x8f3a5c21, 0x5b7e, 0x4c1d, {0x9a, 0x3e, 0x2f, 0x61, 0x7c, 0x4d, 0x0b, 0x95}};
 
+namespace {
+
+struct DeclTypeInfo {
+  DXGI_FORMAT format;
+  uint8_t size;
+  uint8_t mask;
+};
+
+// indexed by D3DDECLTYPE (0..16). DEC3N has no signed 10-bit DXGI format (the vertex shader sign-extends and
+// normalizes it), and UDEC3/DEC3N carry three components (Microsoft Learn, D3DDECLTYPE)
+constexpr DeclTypeInfo kDeclTypes[] = {
+    {DXGI_FORMAT_R32_FLOAT, 4, 0x1},            // FLOAT1
+    {DXGI_FORMAT_R32G32_FLOAT, 8, 0x3},         // FLOAT2
+    {DXGI_FORMAT_R32G32B32_FLOAT, 12, 0x7},     // FLOAT3
+    {DXGI_FORMAT_R32G32B32A32_FLOAT, 16, 0xF},  // FLOAT4
+    {DXGI_FORMAT_B8G8R8A8_UNORM, 4, 0xF},       // D3DCOLOR
+    {DXGI_FORMAT_R8G8B8A8_UINT, 4, 0xF},        // UBYTE4
+    {DXGI_FORMAT_R16G16_SINT, 4, 0x3},          // SHORT2
+    {DXGI_FORMAT_R16G16B16A16_SINT, 8, 0xF},    // SHORT4
+    {DXGI_FORMAT_R8G8B8A8_UNORM, 4, 0xF},       // UBYTE4N
+    {DXGI_FORMAT_R16G16_SNORM, 4, 0x3},         // SHORT2N
+    {DXGI_FORMAT_R16G16B16A16_SNORM, 8, 0xF},   // SHORT4N
+    {DXGI_FORMAT_R16G16_UNORM, 4, 0x3},         // USHORT2N
+    {DXGI_FORMAT_R16G16B16A16_UNORM, 8, 0xF},   // USHORT4N
+    {DXGI_FORMAT_R10G10B10A2_UINT, 4, 0x7},     // UDEC3
+    {DXGI_FORMAT_R10G10B10A2_UINT, 4, 0x7},     // DEC3N
+    {DXGI_FORMAT_R16G16_FLOAT, 4, 0x3},         // FLOAT16_2
+    {DXGI_FORMAT_R16G16B16A16_FLOAT, 8, 0xF},   // FLOAT16_4
+};
+static_assert(std::size(kDeclTypes) == D3DDECLTYPE_UNUSED);
+
+} // namespace
+
 DXGI_FORMAT
 to_dxgi_declaration_format(UINT type) {
-  switch (type) {
-  case D3DDECLTYPE_FLOAT1:
-    return DXGI_FORMAT_R32_FLOAT;
-  case D3DDECLTYPE_FLOAT2:
-    return DXGI_FORMAT_R32G32_FLOAT;
-  case D3DDECLTYPE_FLOAT3:
-    return DXGI_FORMAT_R32G32B32_FLOAT;
-  case D3DDECLTYPE_FLOAT4:
-    return DXGI_FORMAT_R32G32B32A32_FLOAT;
-  case D3DDECLTYPE_D3DCOLOR:
-    return DXGI_FORMAT_B8G8R8A8_UNORM;
-  case D3DDECLTYPE_UBYTE4:
-    return DXGI_FORMAT_R8G8B8A8_UINT;
-  case D3DDECLTYPE_UBYTE4N:
-    return DXGI_FORMAT_R8G8B8A8_UNORM;
-  case D3DDECLTYPE_SHORT2:
-    return DXGI_FORMAT_R16G16_SINT;
-  case D3DDECLTYPE_SHORT2N:
-    return DXGI_FORMAT_R16G16_SNORM;
-  case D3DDECLTYPE_SHORT4:
-    return DXGI_FORMAT_R16G16B16A16_SINT;
-  case D3DDECLTYPE_SHORT4N:
-    return DXGI_FORMAT_R16G16B16A16_SNORM;
-  case D3DDECLTYPE_USHORT2N:
-    return DXGI_FORMAT_R16G16_UNORM;
-  case D3DDECLTYPE_USHORT4N:
-    return DXGI_FORMAT_R16G16B16A16_UNORM;
-  case D3DDECLTYPE_UDEC3:
-    return DXGI_FORMAT_R10G10B10A2_UINT;
-  case D3DDECLTYPE_DEC3N:
-    // DXGI has no signed 10-bit format: the fields are fetched as they are and the vertex shader sign-extends and
-    // normalizes them (d3d9_shader_translator.cpp)
-    return DXGI_FORMAT_R10G10B10A2_UINT;
-  case D3DDECLTYPE_FLOAT16_2:
-    return DXGI_FORMAT_R16G16_FLOAT;
-  case D3DDECLTYPE_FLOAT16_4:
-    return DXGI_FORMAT_R16G16B16A16_FLOAT;
-  default:
-    return DXGI_FORMAT_UNKNOWN;
-  }
+  return type < std::size(kDeclTypes) ? kDeclTypes[type].format : DXGI_FORMAT_UNKNOWN;
+}
+
+UINT
+declaration_type_mask(UINT type) {
+  return type < std::size(kDeclTypes) ? kDeclTypes[type].mask : 0;
 }
 
 static FixedInputs
@@ -90,8 +89,6 @@ fixed_inputs_of(const std::vector<D3DVERTEXELEMENT9> &elements) {
     default:
       break;
     }
-    if (element.Stream == 0)
-      inputs.stride = std::max<UINT>(inputs.stride, element.Offset + declaration_element_size(element.Type));
   }
   return inputs;
 }
@@ -114,6 +111,9 @@ MTLD3D9VertexDeclaration::MTLD3D9VertexDeclaration(
   layout_.reserve(elements_->size());
   for (UINT at = 0; at < elements_->size(); at++) {
     const auto &element = (*elements_)[at];
+    streams_.mask |= 1u << element.Stream;
+    auto &extent = streams_.extent[element.Stream];
+    extent = std::max<UINT>(extent, element.Offset + declaration_element_size(element.Type));
     VertexInput input;
     input.reg = at;
     input.usage = element.Usage;
@@ -182,39 +182,11 @@ MTLD3D9VertexDeclaration::GetDeclaration(D3DVERTEXELEMENT9 *elements, UINT *coun
   return S_OK;
 }
 
-namespace {
-
 // the bytes an element of `type` occupies, which is what the next element's offset is laid out from
-WORD
+static WORD
 declaration_type_size(BYTE type) {
-  switch (type) {
-  case D3DDECLTYPE_FLOAT1:
-  case D3DDECLTYPE_D3DCOLOR:
-  case D3DDECLTYPE_UBYTE4:
-  case D3DDECLTYPE_UBYTE4N:
-  case D3DDECLTYPE_SHORT2:
-  case D3DDECLTYPE_SHORT2N:
-  case D3DDECLTYPE_USHORT2N:
-  case D3DDECLTYPE_UDEC3:
-  case D3DDECLTYPE_DEC3N:
-  case D3DDECLTYPE_FLOAT16_2:
-    return 4;
-  case D3DDECLTYPE_FLOAT2:
-  case D3DDECLTYPE_SHORT4:
-  case D3DDECLTYPE_SHORT4N:
-  case D3DDECLTYPE_USHORT4N:
-  case D3DDECLTYPE_FLOAT16_4:
-    return 8;
-  case D3DDECLTYPE_FLOAT3:
-    return 12;
-  case D3DDECLTYPE_FLOAT4:
-    return 16;
-  default:
-    return 0;
-  }
+  return type < std::size(kDeclTypes) ? kDeclTypes[type].size : 0;
 }
-
-} // namespace
 
 UINT
 declaration_element_size(BYTE type) {

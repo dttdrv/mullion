@@ -13,11 +13,8 @@ enum class StagingMapResult : uint64_t {
   Mapped = 0xfffffffffffffffe,
 };
 
-class StagingResource {
+class StagingResource : public RcObject<StagingResource> {
 public:
-  void incRef();
-  void decRef();
-
   void useCopyDestination(uint64_t seq_id);
   void useCopySource(uint64_t seq_id);
 
@@ -67,7 +64,6 @@ private:
 
   Rc<Buffer> buffer_;
   Rc<BufferAllocation> immediate_;
-  std::atomic<uint32_t> refcount_ = {0u};
   std::queue<QueueEntry> fifo;
   bool mapped = false;
   // prevent read from staging before

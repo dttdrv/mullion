@@ -3,6 +3,7 @@
 // and viewport they are drawn under are d3d9_device_targets.cpp's, and the texture stage they sample
 // d3d9_device_texture.cpp's).
 #include "d3d9_device.hpp"
+#include "d3d9_shader_translator.hpp"
 #include "log/trace.hpp"
 #include <map>
 #include <tuple>
@@ -84,22 +85,25 @@ MTLD3D9Device::release_indices() {
   index_buffer_ = nullptr;
 }
 
-// D3D9 draws from a buffer that is still locked (Wine visual.c test_draw_mapped_buffer)
 HRESULT
-MTLD3D9Device::upload_open_buffers() {
-  if (!Buffer9Storage::open_shadows.load(std::memory_order_relaxed))
-    return S_OK;
-  for (auto &stream : streams_)
-    if (stream.buffer)
-      if (HRESULT hr = stream.buffer->upload_open(); FAILED(hr))
-        return hr;
-  return index_buffer_ ? index_buffer_->upload_open() : S_OK;
-}
-
-void
-MTLD3D9Device::bind_streams() {
+MTLD3D9Device::bind_streams(BufferRead vertices) {
+  const auto &declared = draw_declaration()->streams();
+  for (UINT mask = declared.mask; mask; mask &= mask - 1) {
+    const UINT at = std::countr_zero(mask);
+    const auto &stream = streams_[at];
+    if (!stream.buffer)
+      continue;
+    // a full refresh covers instance data, overlapping vertices and constant streams.
+    BufferRead bytes;
+    if (stream.stride >= declared.extent[at] && !(stream_freq_[at] & D3DSTREAMSOURCE_INSTANCEDATA)) {
+      bytes.first = stream.offset + vertices.first * stream.stride;
+      bytes.end = stream.offset + vertices.end * stream.stride;
+    }
+    if (HRESULT hr = stream.buffer->consume(bytes); FAILED(hr))
+      return hr;
+  }
   if (!dirty_streams_)
-    return;
+    return S_OK;
   const UINT first = std::countr_zero(dirty_streams_);
   const UINT count = std::bit_width(dirty_streams_) - first;
   ID3D11Buffer *buffers[kMaxStreams];
@@ -112,6 +116,7 @@ MTLD3D9Device::bind_streams() {
   }
   context_->IASetVertexBuffers(first, count, buffers, strides, offsets);
   dirty_streams_ = 0;
+  return S_OK;
 }
 
 void
@@ -325,10 +330,6 @@ MTLD3D9Device::prepare_draw() {
   }
   if (generated_textures_)
     generate_levels();
-  if (FAILED(hr = upload_open_buffers()))
-    return hr;
-  // one thread draws at a time, so the count needs no locked add
-  draws_.store(draws_.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
   hr = prepare_shader_draw();
   if (attached_textures_)
     mark_attached_written();
@@ -413,7 +414,7 @@ MTLD3D9Device::CreateVertexBuffer(
 
   ComPtr<MTLD3D9VertexBuffer> result;
   result.Attach(new MTLD3D9VertexBuffer(
-      static_cast<IDirect3DDevice9 *>(this), draws_, buffer, context_, length, usage, pool, fvf
+      static_cast<IDirect3DDevice9 *>(this), buffer, context_, length, usage, pool, fvf
   ));
   *vertex_buffer = result.Detach();
   return S_OK;
@@ -453,7 +454,7 @@ MTLD3D9Device::CreateIndexBuffer(
 
   ComPtr<MTLD3D9IndexBuffer> result;
   result.Attach(new MTLD3D9IndexBuffer(
-      static_cast<IDirect3DDevice9 *>(this), draws_, buffer, context_, length, usage, pool, format
+      static_cast<IDirect3DDevice9 *>(this), buffer, context_, length, usage, pool, format
   ));
   *index_buffer = result.Detach();
   return S_OK;
@@ -501,6 +502,16 @@ MTLD3D9Device::GetFVF(DWORD *fvf) {
   if (!fvf)
     return D3DERR_INVALIDCALL;
   *fvf = fvf_;
+  // Wine device.c test_fvf_decl_conversion reports the format of a position-only declaration.
+  if (!fvf_ && declaration_inputs_ && declaration_inputs_->elements().size() == 1) {
+    const auto &element = declaration_inputs_->elements().front();
+    if (!element.Stream && !element.Offset && !element.UsageIndex && element.Method == D3DDECLMETHOD_DEFAULT) {
+      if (element.Usage == D3DDECLUSAGE_POSITION && element.Type == D3DDECLTYPE_FLOAT3)
+        *fvf = D3DFVF_XYZ;
+      else if (element.Usage == D3DDECLUSAGE_POSITIONT && element.Type == D3DDECLTYPE_FLOAT4)
+        *fvf = D3DFVF_XYZRHW;
+    }
+  }
   return S_OK;
 }
 
@@ -620,24 +631,17 @@ MTLD3D9Device::DrawPrimitive(D3DPRIMITIVETYPE type, UINT start_vertex, UINT prim
     return S_OK;
   if (!primitive_count_fits(primitive_count))
     return D3DERR_INVALIDCALL;
-  if (!streams_[0].buffer || !draw_declaration())
+  // the declaration can read other streams. Windows also accepts a draw after UP cleared stream zero.
+  if (!draw_declaration())
     return D3DERR_INVALIDCALL;
-  // a UINT vertex bound times a UINT stride plus a UINT offset always fits in uint64_t.
-  // Windows allows short buffers, so only reject actual wrap on direct draws.
   const uint64_t end = uint64_t(start_vertex) + count;
-  if (end > UINT_MAX) {
-      return D3DERR_INVALIDCALL;
-    for (const auto &stream : streams_) {
-      uint64_t bytes;
-      if (stream.buffer && (__builtin_mul_overflow(end, stream.stride, &bytes) || bytes > UINT64_MAX - stream.offset))
-        return D3DERR_INVALIDCALL;
-    }
-  }
+  if (end > UINT_MAX)
+    return D3DERR_INVALIDCALL;
 
-  HRESULT hr = prepare_draw();
-  if (FAILED(hr))
+  if (HRESULT hr = prepare_draw(); FAILED(hr))
     return hr;
-  bind_streams();
+  if (HRESULT hr = bind_streams({start_vertex, end}); FAILED(hr))
+    return hr;
   return draw_vertices(type, primitive_count, count, start_vertex);
 }
 
@@ -681,7 +685,9 @@ MTLD3D9Device::DrawIndexedPrimitive(
   if (!index_buffer_)
     return S_OK;
   const UINT index_size = index_buffer_->format() == D3DFMT_INDEX32 ? 4 : 2;
-  if (((uint64_t)start_index + count) * index_size > index_buffer_->size())
+  const uint64_t start = uint64_t(start_index) * index_size;
+  const uint64_t end = start + uint64_t(count) * index_size;
+  if (end > index_buffer_->size())
     return D3DERR_INVALIDCALL;
 
   // MinVertexIndex is relative to the signed base. NumVertices is a length, not an end index.
@@ -689,10 +695,14 @@ MTLD3D9Device::DrawIndexedPrimitive(
   if (streams_[0].buffer && first < 0)
     return D3DERR_INVALIDCALL;
 
+  BufferRead vertices;
+  if (first >= 0 && first + vertex_count <= UINT_MAX)
+    vertices = {uint64_t(first), uint64_t(first) + vertex_count};
   HRESULT hr = prepare_draw();
   if (FAILED(hr))
     return hr;
-  bind_streams();
+  if (FAILED(hr = bind_streams(vertices)))
+    return hr;
   if (state_.render().point_fill())
     type = D3DPT_POINTLIST;
   if (type == D3DPT_TRIANGLEFAN) {
@@ -707,6 +717,8 @@ MTLD3D9Device::DrawIndexedPrimitive(
       return hr;
     start_index = 0;
   } else {
+    if (FAILED(hr = index_buffer_->consume({start, end})))
+      return hr;
     context_->IASetIndexBuffer(index_buffer_->buffer(), index_size == 4 ? DXGI_FORMAT_R32_UINT : DXGI_FORMAT_R16_UINT, 0);
   }
   context_->IASetPrimitiveTopology(topology_of(type));
@@ -721,7 +733,7 @@ MTLD3D9Device::DrawIndexedPrimitive(
 HRESULT
 MTLD3D9Device::upload_up_vertices(const void *data, UINT first, UINT count, UINT stride) {
   // the fixed function reads the whole of each vertex the format describes
-  if (!count || (!drawn_vertex_ && !pixel_shader_ && stride < draw_declaration()->fixed_inputs().stride))
+  if (!count || (!drawn_vertex_ && !pixel_shader_ && stride < draw_declaration()->streams().extent[0]))
     return D3DERR_INVALIDCALL;
   const uint64_t offset = uint64_t(first) * stride;
   const uint64_t bytes = uint64_t(count) * stride;
@@ -882,10 +894,9 @@ layout_of_fvf(DWORD fvf, ProcessedLayout &out) {
 bool
 layout_of_declaration(const std::vector<D3DVERTEXELEMENT9> &elements, ProcessedLayout &out) {
   for (const D3DVERTEXELEMENT9 &element : elements) {
-    if (element.Stream == 0xFF)
-      break;
-    if (element.Stream != 0)
-      continue;
+    if (element.Stream != 0 || element.Method != D3DDECLMETHOD_DEFAULT || element.Usage > D3DDECLUSAGE_SAMPLE ||
+        (element.Usage == D3DDECLUSAGE_POSITIONT && element.Type != D3DDECLTYPE_FLOAT4))
+      return false;
     const UINT bytes = declaration_element_size(element.Type);
     out.stride = std::max<UINT>(out.stride, element.Offset + bytes);
     if (element.Usage == D3DDECLUSAGE_POSITIONT && element.UsageIndex == 0 && element.Type == D3DDECLTYPE_FLOAT4)
@@ -927,16 +938,90 @@ struct VertexColumn {
 D3DCOLOR
 pack_colour(const float rgba[4]) {
   auto byte = [](float value) -> DWORD {
-    const float clamped = value < 0.0f ? 0.0f : value > 1.0f ? 1.0f : value;
-    return (DWORD)(clamped * 255.0f + 0.5f);
+    if (!(value > 0.0f))
+      return 0;
+    return DWORD(std::min(value, 1.0f) * 255.0f + 0.5f);
   };
   return D3DCOLOR_ARGB(byte(rgba[3]), byte(rgba[0]), byte(rgba[1]), byte(rgba[2]));
 }
 
+void
+write_position(char *out, const float clip[4], const D3DVIEWPORT9 &viewport, bool clipping) {
+  const float w = clip[3];
+  if (clipping && (clip[0] < -w || clip[0] > w || clip[1] < -w || clip[1] > w || clip[2] < 0 || clip[2] > w)) {
+    memcpy(out, clip, 4 * sizeof(float));
+    return;
+  }
+  const float rhw = w != 0.0f ? 1.0f / w : 0.0f;
+  const float screen[4] = {
+      float(viewport.X) + (1.0f + clip[0] * rhw) * 0.5f * float(viewport.Width),
+      float(viewport.Y) + (1.0f - clip[1] * rhw) * 0.5f * float(viewport.Height),
+      viewport.MinZ + clip[2] * rhw * (viewport.MaxZ - viewport.MinZ),
+      rhw,
+  };
+  memcpy(out, screen, sizeof(screen));
+}
+
+// the shader writes a float4 per register, in signature order. a destination may reorder them or omit other fields.
+struct VertexPacking {
+  std::array<const D3DVERTEXELEMENT9 *, D3D11_VS_OUTPUT_REGISTER_COUNT> columns;
+  UINT count = 0;
+
+  bool
+  match(const CapturedVertexProgram &program, const std::vector<D3DVERTEXELEMENT9> &elements) {
+    for (const auto &[name, index] : program.outputs) {
+      auto column = std::find_if(elements.begin(), elements.end(), [&](const auto &element) {
+        return element.UsageIndex == index &&
+               name == (element.Usage == D3DDECLUSAGE_POSITIONT ? "SV_Position" : usage_name(element.Usage));
+      });
+      if (column == elements.end() || (column->Type > D3DDECLTYPE_FLOAT4 && column->Type != D3DDECLTYPE_D3DCOLOR))
+        return false;
+      columns[count++] = &*column;
+    }
+    return true;
+  }
+
+  void
+  write(const float *data, char *out, UINT vertices, UINT stride, const D3DVIEWPORT9 &viewport,
+        bool clipping) const {
+    for (UINT at = 0; at < vertices; ++at, out += stride) {
+      for (UINT i = 0; i < count; ++i, data += 4) {
+        const auto &column = *columns[i];
+        auto *dest = out + column.Offset;
+        if (column.Usage == D3DDECLUSAGE_POSITIONT) {
+          write_position(dest, data, viewport, clipping);
+        } else if (column.Type == D3DDECLTYPE_D3DCOLOR) {
+          const auto rgba = pack_colour(data);
+          memcpy(dest, &rgba, sizeof(rgba));
+        } else {
+          memcpy(dest, data, declaration_element_size(column.Type));
+        }
+      }
+    }
+  }
+};
+
 } // namespace
 
+HRESULT
+MTLD3D9Device::VertexReadback::reserve(ID3D11Device *device, UINT bytes) {
+  if (bytes <= capacity)
+    return S_OK;
+  VertexReadback next;
+  D3D11_BUFFER_DESC desc{bytes, D3D11_USAGE_DEFAULT, D3D11_BIND_STREAM_OUTPUT};
+  HRESULT hr = device->CreateBuffer(&desc, nullptr, &next.output);
+  if (FAILED(hr))
+    return hr;
+  desc = {bytes, D3D11_USAGE_STAGING, 0, D3D11_CPU_ACCESS_READ};
+  if (FAILED(hr = device->CreateBuffer(&desc, nullptr, &next.staging)))
+    return hr;
+  next.capacity = bytes;
+  *this = std::move(next);
+  return S_OK;
+}
+
 // IDirect3DDevice9::ProcessVertices: the vertices the streams hold from `source_start`, in the format the device draws
-// with, put through the fixed-function transform and lighting a draw would put them through, and written as screen-space
+// with, processed by the bound shader or the fixed-function transform and lighting, and written as screen-space
 // vertices into `destination` from `destination_index` (Microsoft Learn, IDirect3DDevice9::ProcessVertices). A vertex
 // is multiplied by World * View * Projection, divided by its w and mapped through the viewport, x and y into its
 // rectangle, z into MinZ..MaxZ, and its rhw is 1 / w; a lit format's colour is the lighting's (d3d9_lights.cpp), and
@@ -949,31 +1034,27 @@ MTLD3D9Device::ProcessVertices(UINT source_start, UINT destination_index, UINT v
                                DWORD flags) {
   if (!destination || !vertex_count)
     return D3DERR_INVALIDCALL;
-  if (vertex_shader_) {
-    ERR_ONCE("D3D9: ProcessVertices runs the fixed-function vertex pipeline; this call was made with a vertex shader "
-             "bound.");
-    return D3DERR_INVALIDCALL;
-  }
   auto *declaration = draw_declaration();
-  if (!declaration || declaration->fixed_inputs().position != FixedInputs::Position::Object ||
+  if (!declaration || (!vertex_shader_ && declaration->fixed_inputs().position != FixedInputs::Position::Object) ||
       uint64_t(source_start) + vertex_count > UINT_MAX) {
     ERR_ONCE("D3D9: ProcessVertices reads vertices with a position to transform.");
     return D3DERR_INVALIDCALL;
   }
-  const FixedInputs &inputs = declaration->fixed_inputs();
   ProcessedLayout layout{};
+  ComPtr<IMTLD3D9VertexDeclaration> output;
+  std::vector<D3DVERTEXELEMENT9> implicit;
   if (destination_declaration) {
-    ComPtr<IMTLD3D9VertexDeclaration> declaration;
     if (FAILED(destination_declaration->QueryInterface(
-            IID_IMTLD3D9VertexDeclaration, reinterpret_cast<void **>(declaration.GetAddressOf())
+            IID_IMTLD3D9VertexDeclaration, reinterpret_cast<void **>(output.GetAddressOf())
         )) ||
-        !layout_of_declaration(declaration->elements(), layout)) {
+        !layout_of_declaration(output->elements(), layout)) {
       ERR_ONCE("D3D9: ProcessVertices writes a declaration whose stream 0 has a D3DDECLUSAGE_POSITIONT of four floats.");
       return D3DERR_INVALIDCALL;
     }
   } else {
     D3DVERTEXBUFFER_DESC desc{};
-    if (FAILED(destination->GetDesc(&desc)) || !layout_of_fvf(desc.FVF, layout)) {
+    if (FAILED(destination->GetDesc(&desc)) || !layout_of_fvf(desc.FVF, layout) ||
+        (vertex_shader_ && !elements_from_fvf(desc.FVF, implicit))) {
       ERR_ONCE("D3D9: ProcessVertices writes a buffer made with an FVF of D3DFVF_XYZRHW, or the declaration it is given.");
       return D3DERR_INVALIDCALL;
     }
@@ -986,6 +1067,62 @@ MTLD3D9Device::ProcessVertices(UINT source_start, UINT destination_index, UINT v
   const uint64_t destination_bytes = (uint64_t)vertex_count * layout.stride;
   if (destination_first > target->size() || destination_bytes > target->size() - destination_first)
     return D3DERR_INVALIDCALL;
+
+  DWORD clipping;
+  state_.render().get(D3DRS_CLIPPING, &clipping);
+  if (vertex_shader_) {
+    auto *shader = drawn_vertex_;
+    if (!shader || (shader->major() >= 3 && !output))
+      return D3DERR_INVALIDCALL;
+    for (const auto &element : declaration->elements()) {
+      const auto &stream = streams_[element.Stream];
+      const uint64_t end = uint64_t(stream.offset) + element.Offset + declaration_element_size(element.Type);
+      if (!stream.buffer || end > stream.buffer->size() ||
+          uint64_t(source_start + vertex_count - 1) * stream.stride > stream.buffer->size() - end)
+        return D3DERR_INVALIDCALL;
+    }
+    const bool software = processes_in_software() && vertex_constants_.floats.written() > kFloatConstants;
+    const CapturedVertexProgram *program;
+    auto *device = d3d11_device_.Get();
+    HRESULT hr = shader->capture(device, *declaration, software, program);
+    if (FAILED(hr))
+      return hr;
+    VertexPacking packing;
+    if (!packing.match(*program, output ? output->elements() : implicit) || vertex_count > UINT_MAX / program->stride())
+      return D3DERR_INVALIDCALL;
+    const UINT bytes = vertex_count * program->stride();
+    if (FAILED(hr = vertex_readback_.reserve(device, bytes)) ||
+        FAILED(hr = bind_vertex_program(program->vertex, vertex_constants_, nullptr)) ||
+        FAILED(hr = bind_streams({source_start, uint64_t(source_start) + vertex_count})))
+      return hr;
+
+    auto *ctx = context_.Get();
+    const UINT offset = 0;
+    ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_POINTLIST);
+    ctx->PSSetShader(nullptr, nullptr, 0);
+    ctx->GSSetShader(program->stream_output.Get(), nullptr, 0);
+    ctx->SOSetTargets(1, vertex_readback_.output.GetAddressOf(), &offset);
+    ctx->Draw(vertex_count, source_start);
+    ctx->SOSetTargets(0, nullptr, nullptr);
+    ctx->GSSetShader(nullptr, nullptr, 0);
+
+    // finish reading all inputs before locking a destination which may alias one of them.
+    const D3D11_BOX range{0, 0, 0, bytes, 1, 1};
+    auto *staging = vertex_readback_.staging.Get();
+    ctx->CopySubresourceRegion(staging, 0, 0, 0, 0, vertex_readback_.output.Get(), 0, &range);
+    D3D11_MAPPED_SUBRESOURCE mapped{};
+    if (FAILED(hr = ctx->Map(staging, 0, D3D11_MAP_READ, 0, &mapped)))
+      return hr;
+    void *out;
+    hr = destination->Lock(UINT(destination_first), UINT(destination_bytes), &out, flags & ~D3DPV_DONOTCOPYDATA);
+    if (SUCCEEDED(hr)) {
+      packing.write(static_cast<const float *>(mapped.pData), static_cast<char *>(out), vertex_count, layout.stride,
+                    viewport_, clipping);
+      hr = destination->Unlock();
+    }
+    ctx->Unmap(staging, 0);
+    return hr;
+  }
 
   // a source that is the destination as well is copied before it is written
   std::vector<char> alias;
@@ -1012,8 +1149,10 @@ MTLD3D9Device::ProcessVertices(UINT source_start, UINT destination_index, UINT v
     }
     return {};
   };
-  const bool lit = state_.render().lighting_enabled();
   const bool copy_data = !(flags & D3DPV_DONOTCOPYDATA);
+
+  const FixedInputs &inputs = declaration->fixed_inputs();
+  const bool lit = state_.render().lighting_enabled();
   const bool write_colour = layout.colour != UINT_MAX && (copy_data || lit);
   using Blend = FixedVertexKey::Blend;
   const Blend blend = vertex_blend(inputs);
@@ -1096,14 +1235,7 @@ MTLD3D9Device::ProcessVertices(UINT source_start, UINT destination_index, UINT v
     for (int column = 0; column < 4; column++)
       clip[column] = position[0] * matrix.m[0][column] + position[1] * matrix.m[1][column] +
                      position[2] * matrix.m[2][column] + position[3] * matrix.m[3][column];
-    const float rhw = clip[3] != 0.0f ? 1.0f / clip[3] : 0.0f;
-    const float screen[4] = {
-        (float)viewport_.X + (1.0f + clip[0] * rhw) * 0.5f * (float)viewport_.Width,
-        (float)viewport_.Y + (1.0f - clip[1] * rhw) * 0.5f * (float)viewport_.Height,
-        viewport_.MinZ + clip[2] * rhw * (viewport_.MaxZ - viewport_.MinZ),
-        rhw,
-    };
-    memcpy(out + layout.position, screen, sizeof(screen));
+    write_position(out + layout.position, clip, viewport_, clipping);
 
     if (write_colour) {
       D3DCOLOR colour = diffuse.data ? pack_colour(diffuse.read(at).data()) : 0xFFFFFFFF;

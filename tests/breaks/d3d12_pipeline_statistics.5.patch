@@ -1,17 +1,18 @@
 # statistics count indirect dispatches before the command count is checked
 --- a/src/d3d12/d3d12_command_signature.cpp
 +++ b/src/d3d12/d3d12_command_signature.cpp
-@@ -407,9 +407,6 @@ public:
+@@ -427,8 +427,8 @@
                  "command_data.statistics[i] = {};\n"
                  "if (!i) *command_data.pixel_statistics = {};\n"
                  "}\n";
 -    if (!rays)
--      source << (is_compute ? "if (i >= count && !command_data.dispatches) return;\n"
--                              : "if (i >= count && !command_data.draws) return;\n");
+-      source << "if (i >= count && !command_data." << (is_compute ? "dispatches" : "draws") << ") return;\n";
++    if (!is_compute)
++      source << "if (i >= count && !command_data.draws) return;\n";
      source << "{\n";
      source << "device d3d12_arguments& arg = reinterpret_cast<device d3d12_arguments *>("
                "command_data.argument_buffer + i * "
-@@ -432,6 +429,9 @@ public:
+@@ -448,6 +448,9 @@
        source << "if (command_data.omitted) command_data.omitted[i] = 0;\n";
        source << "if (command_data.so_lacked) command_data.so_lacked[i] = 0;\n";
      }

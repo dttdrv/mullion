@@ -27,6 +27,7 @@
 #include "llvm/Analysis/LoopInfo.h"
 #include "llvm/IR/Dominators.h"
 #include "llvm/IR/Constants.h"
+#include "llvm/IR/DebugInfo.h"
 #include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/IntrinsicInst.h"
@@ -1854,6 +1855,8 @@ convert_dxil(
   for (auto &G : (*module)->globals())
     if (!G.isDeclaration())
       G.setLinkage(GlobalValue::InternalLinkage);
+  // a DXIL part can keep its debug records, which AIR here has none of
+  StripDebugInfo(**module);
   for (auto &md : make_early_inc_range((*module)->named_metadata()))
     (*module)->eraseNamedMetadata(&md);
   (*module)->setDataLayout(ctx.module.getDataLayout());
@@ -2055,12 +2058,23 @@ convert_dxil(
   std::vector<RayQuery> ray_queries;
   auto ray_query_ty = PointerType::get(ctx.llvm, 0);
   auto ray_query_call = [&](const std::string &name, Type *ret, ArrayRef<Value *> args) {
+    // AIR query intrinsics use a thread pointer for the query and a device pointer for its scene.
+    auto signature_type = [&](Type *type) {
+      if (!type->isPointerTy())
+        return type;
+      auto space = type->getPointerAddressSpace();
+      auto object = air::getOrCreateStructType(
+          space ? "struct._instance_acceleration_structure_t" : "struct._intersection_query_t", ctx.llvm
+      );
+      return air::typed::Pointer(object, space);
+    };
     std::vector<Type *> tys;
     for (auto v : args)
-      tys.push_back(v->getType());
+      tys.push_back(signature_type(v->getType()));
     return ctx.builder.CreateCall(
-        ctx.module.getOrInsertFunction(
-            "air." + name + "_intersection_query.instancing.triangle_data", FunctionType::get(ret, tys, false)
+        air::typed::GetOrInsertFunction(
+            ctx.module, "air." + name + "_intersection_query.instancing.triangle_data",
+            FunctionType::get(signature_type(ret), tys, false)
         ),
         args
     );
@@ -2395,16 +2409,15 @@ convert_dxil(
   auto sample = [&](CallInst *call, Handle &tex, Handle &smp, unsigned coord_first, unsigned slots = 4) {
     auto &info = llvm::air::AIRBuilder::getTextureInfo(tex.texture->Logical);
     unsigned logical = info.coord_dimension;
-    auto ty = air.getTextureSampleCoordType(tex.texture->Texture);
     auto array = logical < slots ? arg(call, coord_first + logical) : nullptr;
-    return std::tuple{
-        tex.texture->Texture,
-        vec(call, coord_first, logical, ty),
-        array && defined(array) ? dxbc.ClampArrayIndex(array, tex.texture->Metadata) : nullptr,
-        info.is_cube ? smp.sampler->CubeSamplerHandle : smp.sampler->SamplerHandle,
-        dxbc.DecodeSamplerBias(smp.sampler->Metadata),
-        logical,
-        ty
+    return Converter::SampleAccess{
+        .Tex = *tex.texture,
+        .Sampler = info.is_cube ? smp.sampler->CubeSamplerHandle : smp.sampler->SamplerHandle,
+        .SamplerMetadata = smp.sampler->Metadata,
+        .SamplerBias = dxbc.DecodeSamplerBias(smp.sampler->Metadata),
+        .Border = smp.sampler->Border,
+        .Coord = vec(call, coord_first, logical, air.getTextureSampleCoordType(tex.texture->Texture)),
+        .ArrayIndex = array && defined(array) ? dxbc.ClampArrayIndex(array, tex.texture->Metadata) : nullptr,
     };
   };
   auto min_lod = [&](Handle &tex, Value *lod) {
@@ -3521,148 +3534,51 @@ convert_dxil(
     case SampleCmpBias:
     case SampleCmpGrad: {
       auto &tex = handles[a(1)];
-      auto &smp = handles[a(2)];
-      auto [texture, coord, array, sampler, bias, logical, coord_ty] = sample(call, tex, smp, 3);
-      int32_t offset[3];
+      auto s = sample(call, tex, handles[a(2)], 3);
       ComputedOffsets computed{air.TexelOffsets};
-      if (!offsets(call, 7, 3, offset))
+      if (!offsets(call, 7, 3, s.Offset.data()))
         air.TexelOffsets = texel_offsets(call, 7, 3);
-      auto handle = tex.texture->Handle;
       // SampleCmp with the level SampleLevel takes (SM 6.7), or the bias or gradients SampleBias and SampleGrad take
       // (SM 6.8): each comparison's operands are its plain sample's after the reference
       bool compares = op != Sample && op != SampleBias && op != SampleLevel && op != SampleGrad;
-      auto reference = compares ? dxbc.CompareReference(smp.sampler->Metadata, a(10)) : nullptr;
-      if (op == SampleCmpBias)
-        bias = ir.CreateFAdd(a(11), bias);
-      // compute shaders have no derivatives: they sample with their quads' gradients, or compare at their LOD
-      bool compute = ctx.shader_type == D3D11_SB_COMPUTE_SHADER;
-      Value *residency_level = nullptr, *residency_bias = bias, *residency_clamp = nullptr;
-      Value *residency_dx = nullptr, *residency_dy = nullptr;
-      // how the sample takes its LOD, for a minimum or maximum filter; a comparison filter does not reduce
-      std::optional<Converter::Footprint> footprint;
-      std::function<std::pair<Value *, Value *>(Value *, Value *)> read;
-      if (compute && (op == Sample || op == SampleBias)) {
-        auto [dx, dy] = quad_gradients(coord);
-        if (op == SampleBias)
-          bias = ir.CreateFAdd(a(10), bias);
-        auto gx = dxbc.BiasGradient(dx, bias), gy = dxbc.BiasGradient(dy, bias);
-        auto clamp = min_lod(tex, a(op == Sample ? 10 : 11));
-        residency_dx = gx, residency_dy = gy, residency_clamp = clamp, residency_bias = nullptr;
-        footprint = {.DDX = dx, .DDY = dy, .Bias = bias, .MinLOD = clamp};
-        read = [&, gx, gy, clamp](Value *s, Value *) {
-          return air.CreateSampleGrad(texture, handle, s, coord, array, gx, gy, clamp, offset);
-        };
-      } else if (compute && (op == SampleCmp || op == SampleCmpBias)) {
-        auto is_cube = llvm::air::AIRBuilder::getTextureInfo(tex.texture->Logical).is_cube;
-        auto lod = llvm::air::sample_level{air.CreateFPBinOp(
-            llvm::air::AIRBuilder::fmax, min_lod(tex, a(op == SampleCmp ? 11 : 12)),
-            ir.CreateFAdd(quad_lod(*tex.texture, coord, is_cube), bias)
-        )};
-        residency_level = lod.lod;
-        read = [&, lod](Value *s, Value *ref) {
-          return ref ? air.CreateSampleCmp(texture, handle, s, coord, array, ref, offset, lod)
-                     : air.CreateSample(texture, handle, s, coord, array, offset, lod);
-        };
-      } else {
+      auto reference = compares ? dxbc.CompareReference(s.SamplerMetadata, a(10)) : nullptr;
+      unsigned first = compares ? 11 : 10;
+      auto level = [&]() -> Converter::SampleLOD {
         switch (op) {
-        case Sample: {
-          auto options = std::pair{llvm::air::sample_bias{bias}, llvm::air::sample_min_lod_clamp{min_lod(tex, a(10))}};
-          residency_bias = options.first.bias, residency_clamp = options.second.lod;
-          footprint = {.Bias = options.first.bias, .MinLOD = options.second.lod};
-          read = [&, options](Value *s, Value *) {
-            return dxbc.SampleImplicit(
-                *tex.texture, s, smp.sampler->Metadata, coord, array, offset, nullptr, options.first.bias,
-                options.second.lod
-            );
-          };
-          break;
-        }
-        case SampleBias: {
-          auto options = std::pair{
-              llvm::air::sample_bias{ir.CreateFAdd(a(10), bias)}, llvm::air::sample_min_lod_clamp{min_lod(tex, a(11))}
-          };
-          residency_bias = options.first.bias, residency_clamp = options.second.lod;
-          footprint = {.Bias = options.first.bias, .MinLOD = options.second.lod};
-          read = [&, options](Value *s, Value *) {
-            return dxbc.SampleImplicit(
-                *tex.texture, s, smp.sampler->Metadata, coord, array, offset, nullptr, options.first.bias,
-                options.second.lod
-            );
-          };
-          break;
-        }
-        case SampleLevel: {
-          auto lod = llvm::air::sample_level{min_lod(tex, ir.CreateFAdd(a(10), bias))};
-          residency_level = lod.lod;
-          footprint = {.Level = a(10)};
-          read = [&, lod](Value *s, Value *) {
-            return air.CreateSample(texture, handle, s, coord, array, offset, lod);
-          };
-          break;
-        }
+        case SampleLevel:
+        case SampleCmpLevel:
+          return Converter::ExplicitLOD{min_lod(tex, ir.CreateFAdd(a(first), s.SamplerBias)), a(first)};
+        case SampleCmpLevelZero:
+          return Converter::ExplicitLOD{min_lod(tex, s.SamplerBias)};
         case SampleGrad:
         case SampleCmpGrad: {
-          unsigned first = op == SampleGrad ? 10 : 11;
-          auto dx = vec(call, first, logical, coord_ty), dy = vec(call, first + 3, logical, coord_ty);
-          auto gx = dxbc.BiasGradient(dx, bias), gy = dxbc.BiasGradient(dy, bias);
-          auto clamp = min_lod(tex, a(first + 6));
-          residency_dx = gx, residency_dy = gy, residency_clamp = clamp, residency_bias = nullptr;
-          if (op == SampleGrad)
-            footprint = {.DDX = dx, .DDY = dy, .Bias = bias, .MinLOD = clamp};
-          read = [&, gx, gy, clamp](Value *s, Value *ref) {
-            return air.CreateSampleGrad(texture, handle, s, coord, array, gx, gy, clamp, offset, ref);
-          };
+          unsigned logical = llvm::air::AIRBuilder::getTextureInfo(s.Tex.Logical).coord_dimension;
+          auto gradient = [&](unsigned at) { return vec(call, at, logical, s.Coord->getType()); };
+          return Converter::GradientLOD{gradient(first), gradient(first + 3), s.SamplerBias, min_lod(tex, a(first + 6))};
+        }
+        default:
           break;
         }
-        case SampleCmp:
-        case SampleCmpBias: {
-          auto options = std::pair{
-              llvm::air::sample_bias{bias}, llvm::air::sample_min_lod_clamp{min_lod(tex, a(op == SampleCmp ? 11 : 12))}
-          };
-          residency_bias = options.first.bias, residency_clamp = options.second.lod;
-          read = [&, options](Value *s, Value *ref) {
-            return dxbc.SampleImplicit(
-                *tex.texture, s, smp.sampler->Metadata, coord, array, offset, ref, options.first.bias,
-                options.second.lod
-            );
-          };
-          break;
+        bool biased = op == SampleBias || op == SampleCmpBias;
+        auto bias = biased ? ir.CreateFAdd(a(first), s.SamplerBias) : s.SamplerBias;
+        auto clamp = min_lod(tex, a(first + biased));
+        if (ctx.shader_type != D3D11_SB_COMPUTE_SHADER)
+          return Converter::QuadLOD{bias, clamp};
+        // compute shaders have no derivatives: they sample with their quads' gradients, or compare at their LOD
+        if (!compares) {
+          auto [dx, dy] = quad_gradients(s.Coord);
+          return Converter::GradientLOD{dx, dy, bias, clamp};
         }
-        default: {
-          auto lod = llvm::air::sample_level{min_lod(tex, op == SampleCmpLevel ? ir.CreateFAdd(a(11), bias) : bias)};
-          residency_level = lod.lod;
-          read = [&, lod](Value *s, Value *ref) {
-            return ref ? air.CreateSampleCmp(texture, handle, s, coord, array, ref, offset, lod)
-                       : air.CreateSample(texture, handle, s, coord, array, offset, lod);
-          };
-          break;
-        }
-        }
-      }
-      auto [value, residency] = read(sampler, reference);
+        auto is_cube = llvm::air::AIRBuilder::getTextureInfo(s.Tex.Logical).is_cube;
+        return Converter::ExplicitLOD{air.CreateFPBinOp(
+            llvm::air::AIRBuilder::fmax, clamp, ir.CreateFAdd(quad_lod(s.Tex, s.Coord, is_cube), bias)
+        )};
+      };
       bool feedback = llvm::any_of(call->users(), [](User *user) {
         auto extract = dyn_cast<ExtractValueInst>(user);
         return !extract || extract->getIndices().front() == 4;
       });
-      if (feedback)
-        std::tie(value, residency) = dxbc.SamplingResidency(
-            *tex.texture, sampler, smp.sampler->Metadata, coord, array, offset, {value, residency},
-            [&](Value *s) { return read(s, reference); }, residency_level, residency_bias, residency_clamp,
-            residency_dx, residency_dy);
-      if (op == SampleCmpLevelZero || op == SampleCmpLevel)
-        value = dxbc.ComparePointAtZero(*tex.texture, smp.sampler->Metadata, reference, value, [&] {
-          return read(sampler, nullptr).first;
-        });
-      value = dxbc.CustomBorder(
-          *tex.texture, sampler, smp.sampler->Border, smp.sampler->Metadata, value,
-          [&](Value *s) { return read(s, nullptr).first; }, reference
-      );
-      if (footprint)
-        std::tie(value, residency) = dxbc.MinMaxFilter(
-            *tex.texture, sampler, smp.sampler->Border, smp.sampler->Metadata, coord, array, offset, *footprint,
-            {value, residency}
-        );
-      value = dxbc.ClampSample(*tex.texture, value);
+      auto [value, residency] = dxbc.Sample(s, level(), reference, feedback);
       ret = to_struct(ty, value, residency);
       break;
     }
@@ -3921,16 +3837,15 @@ convert_dxil(
     }
     case TextureGather:
     case TextureGatherCmp: {
-      auto &tex = handles[a(1)];
-      auto [texture, coord, array, sampler, bias, logical, coord_ty] = sample(call, tex, handles[a(2)], 3);
+      auto s = sample(call, handles[a(1)], handles[a(2)], 3);
+      unsigned logical = llvm::air::AIRBuilder::getTextureInfo(s.Tex.Logical).coord_dimension;
       // programmable offsets, as many as the coordinates, missing ones 0
       Value *offset = Constant::getNullValue(air.getIntTy(logical));
       for (unsigned i = 0; i < std::min(logical, 2u); i++)
         if (defined(a(7 + i)))
           offset = logical > 1 ? ir.CreateInsertElement(offset, a(7 + i), i) : a(7 + i);
       auto [value, residency] = dxbc.Gather(
-          *tex.texture, sampler, handles[a(2)].sampler->Metadata, coord, array, offset,
-          op == TextureGather ? a(9) : nullptr, op == TextureGatherCmp ? a(10) : nullptr, handles[a(2)].sampler->Border
+          s, offset, op == TextureGather ? a(9) : nullptr, op == TextureGatherCmp ? a(10) : nullptr
       );
       ret = to_struct(ty, value, residency);
       break;
@@ -3938,19 +3853,12 @@ convert_dxil(
     case TextureGatherRaw: {
       // "a raw, bitwise copy of all of the element's channels": R16_UINT's and R32_UINT's one channel, and R32G32_UINT's
       // two as one 64-bit value, the first channel low (HLSL_SM_6_7_Advanced_Texture_Ops, Raw Gather Methods, Issues 3)
-      auto &tex = handles[a(1)];
-      auto &smp = handles[a(2)];
-      auto [texture, coord, array, sampler, bias, logical, coord_ty] = sample(call, tex, smp, 3);
+      auto s = sample(call, handles[a(1)], handles[a(2)], 3);
       Value *offset = Constant::getNullValue(air.getIntTy(2));
       for (unsigned i = 0; i < 2; i++)
         if (defined(a(7 + i)))
           offset = ir.CreateInsertElement(offset, a(7 + i), i);
-      auto gather = [&](unsigned channel) {
-        return dxbc.Gather(
-            *tex.texture, sampler, smp.sampler->Metadata, coord, array, offset, ir.getInt32(channel), nullptr,
-            smp.sampler->Border
-        );
-      };
+      auto gather = [&](unsigned channel) { return dxbc.Gather(s, offset, ir.getInt32(channel), nullptr); };
       auto [value, residency] = gather(0);
       if (element_bits(ty) == 64) {
         auto wide = FixedVectorType::get(ir.getInt64Ty(), 4);
@@ -3960,13 +3868,10 @@ convert_dxil(
       break;
     }
     case CalculateLOD: {
-      auto &tex = handles[a(1)];
-      auto [texture, coord, array, sampler, bias, logical, coord_ty] = sample(call, tex, handles[a(2)], 3, 3);
-      auto is_cube = llvm::air::AIRBuilder::getTextureInfo(tex.texture->Logical).is_cube;
-      auto [clamped, unclamped] = dxbc.CalculateLOD(
-          *tex.texture, sampler, handles[a(2)].sampler->Metadata, coord,
-          ctx.shader_type == D3D11_SB_COMPUTE_SHADER ? quad_lod(*tex.texture, coord, is_cube) : nullptr
-      );
+      auto s = sample(call, handles[a(1)], handles[a(2)], 3, 3);
+      auto is_cube = llvm::air::AIRBuilder::getTextureInfo(s.Tex.Logical).is_cube;
+      auto [clamped, unclamped] =
+          dxbc.CalculateLOD(s, ctx.shader_type == D3D11_SB_COMPUTE_SHADER ? quad_lod(s.Tex, s.Coord, is_cube) : nullptr);
       ret = constant(a(6)) ? clamped : unclamped;
       break;
     }
@@ -3982,8 +3887,10 @@ convert_dxil(
       using llvm::air::AIRBuilder;
       auto &map = *handles[a(1)].texture;
       auto &t = *handles[a(2)].texture;
-      auto [texture, coord, array, sampler, bias, logical, coord_ty] = sample(call, handles[a(2)], handles[a(3)], 4);
-      auto metadata = handles[a(3)].sampler->Metadata;
+      auto s = sample(call, handles[a(2)], handles[a(3)], 4);
+      auto coord = s.Coord, array = s.ArrayIndex, metadata = s.SamplerMetadata;
+      auto coord_ty = coord->getType();
+      unsigned logical = AIRBuilder::getTextureInfo(t.Logical).coord_dimension;
       auto i32 = ir.getInt32Ty();
       auto f32 = ir.getFloatTy();
       auto real = [&](double v) { return ConstantFP::get(f32, v); };
@@ -4056,13 +3963,13 @@ convert_dxil(
         level = fp_unary(AIRBuilder::log2, width);
         // the pixel's own derivatives are the hardware's, and so is their LOD
         if (op != WriteSamplerFeedbackGrad)
-          level = air.CreateCalculateLOD(t.Texture, t.Handle, sampler, coord).second;
+          level = air.CreateCalculateLOD(t.Texture, t.Handle, s.Sampler, coord).second;
         if (op == WriteSamplerFeedbackBias)
           level = ir.CreateFAdd(level, a(8));
       } else {
         level = a(8);
       }
-      auto [clamped, unclamped] = dxbc.CalculateLOD(t, sampler, metadata, coord, level);
+      auto [clamped, unclamped] = dxbc.CalculateLOD(s, level);
       auto clamp = a(call->arg_size() - 1);
       if (op != WriteSamplerFeedbackLevel && defined(clamp))
         clamped = fmax(clamped, clamp);
@@ -5343,17 +5250,9 @@ convert_dxil_mesh_stage(
   auto shader_info = &(pShaderInternal->shader_info);
   bool mesh = pShaderInternal->shader_type == D3D12_SB_MESH_SHADER;
 
-  SM50_SHADER_METAL_VERSION metal_version = SM50_SHADER_METAL_310;
-  SM50_SHADER_FLAG shader_flags = {};
-  SM50_SHADER_COMMON_DATA *sm50_common = nullptr;
-  if (args_get_data<SM50_SHADER_COMMON, SM50_SHADER_COMMON_DATA>(pArgs, &sm50_common)) {
-    metal_version = sm50_common->metal_version;
-    shader_flags = sm50_common->flags;
-  }
-  SM50_SHADER_ROOT_SIGNATURE_DATA *rootsig = nullptr;
-  args_get_data<SM50_SHADER_ROOT_SIGNATURE, SM50_SHADER_ROOT_SIGNATURE_DATA>(pArgs, &rootsig);
-  SM50_SHADER_MESH_SHADER_DATA *link = nullptr;
-  args_get_data<SM50_SHADER_MESH_SHADER, SM50_SHADER_MESH_SHADER_DATA>(pArgs, &link);
+  auto options = common_arguments(pArgs);
+  auto rootsig = argument<SM50_SHADER_ROOT_SIGNATURE>(pArgs);
+  auto link = argument<SM50_SHADER_MESH_SHADER>(pArgs);
   CSignatureParser pixel_inputs;
   const D3D11_SIGNATURE_PARAMETER *pixel_params = nullptr;
   uint32_t pixel_count = 0;
@@ -5455,7 +5354,7 @@ convert_dxil_mesh_stage(
     }
     if (clip_distances)
       func_signature.DefineMeshVertexOutput(air::OutputClipDistance{.count = clip_distances});
-    if (shader_flags & SM50_SHADER_FLAG_VIEW_INSTANCING) {
+    if (options.flags & SM50_SHADER_FLAG_VIEW_INSTANCING) {
       auto [layer, viewport] = ViewDefaults(pShaderInternal->mesh_outputs[1]);
       if (layer)
         func_signature.DefineMeshPrimitiveOutput(air::OutputRenderTargetArrayIndex{});
@@ -5491,11 +5390,7 @@ convert_dxil_mesh_stage(
         .raster_order_group = {}
     });
 
-  auto binding_map = rootsig ? setup_binding_rootsig(
-                                   shader_info, func_signature, module, pShaderInternal->shader_type, rootsig->bytecode,
-                                   rootsig->bytecode_length
-                               )
-                             : setup_binding_table2(shader_info, func_signature, module);
+  auto binding_map = setup_binding(shader_info, func_signature, module, pShaderInternal->shader_type, rootsig);
   if (!binding_map)
     return llvm::make_error<UnsupportedFeature>("invalid root signature or missing resource binding");
   setup_tgsm(shader_info, resource_map, types, module);
@@ -5511,13 +5406,13 @@ convert_dxil_mesh_stage(
   auto epilogue_bb = llvm::BasicBlock::Create(context, "epilogue", function);
   llvm::IRBuilder<> builder(entry_bb);
   llvm::raw_null_ostream nulldbg{};
-  llvm::air::AIRBuilder air(shader_flags, builder, nulldbg);
+  llvm::air::AIRBuilder air(options.flags, builder, nulldbg);
   air.RasterScale = function->getArg(raster_scale);
   LoadViewInstance(air, function, view_idx, mesh);
-  if (shader_flags & SM50_SHADER_FLAG_TOUCH_INDIRECT_BUFFERS)
+  if (options.flags & SM50_SHADER_FLAG_TOUCH_INDIRECT_BUFFERS)
     binding_map->TouchIndirectBuffers(function, builder);
 
-  setup_metal_version(module, metal_version);
+  setup_metal_version(module, options.metal_version);
   setup_temp_register(shader_info, resource_map, types, module, builder);
   setup_immediate_constant_buffer(shader_info, resource_map, air);
 
@@ -5560,29 +5455,12 @@ convert_dxil_mesh_stage(
   );
   resource_map.payload = function->getArg(payload_idx);
 
-  struct context ctx{
-      .builder = builder,
-      .air = air,
-      .binding = *binding_map,
-      .llvm = context,
-      .module = module,
-      .function = function,
-      .resource = resource_map,
-      .types = types,
-      .pso_sample_mask = 0xffffffff,
-      .shader_type = pShaderInternal->shader_type,
-      .metal_version = metal_version,
-      .simd_width = sm50_common ? sm50_common->simd_width : 0,
-      .coherent_group_sync = pShaderInternal->groups_work_together && (shader_flags & SM50_SHADER_FLAG_COHERENT_GROUP_SYNC),
-      .direct_payload = !mesh,
-      .collapse_culled_lines = bool(shader_flags & SM50_SHADER_FLAG_COLLAPSE_CULLED_LINES),
-  };
+  auto ctx = make_context(builder, air, *binding_map, function, resource_map, types, *pShaderInternal, options);
+  ctx.direct_payload = !mesh;
+  ctx.collapse_culled_lines = bool(options.flags & SM50_SHADER_FLAG_COLLAPSE_CULLED_LINES);
 
-  auto real_entry = convert_basicblocks(pShaderInternal->entry(), ctx, epilogue_bb);
-  if (auto err = real_entry.takeError())
+  if (auto err = convert_body(pShaderInternal->entry(), ctx, epilogue_bb))
     return err;
-  builder.CreateBr(real_entry.get());
-  builder.SetInsertPoint(epilogue_bb);
   builder.CreateRetVoid();
 
   module.getOrInsertNamedMetadata(mesh ? "air.mesh" : "air.object")->addOperand(function_metadata);
@@ -5597,25 +5475,17 @@ convert_dxil_ray_shader(
     SM50_SHADER_COMPILATION_ARGUMENT_DATA *pArgs
 ) {
   ShaderInfo *shader_info = &(pShaderInternal->shader_info);
-  SM50_SHADER_METAL_VERSION metal_version = SM50_SHADER_METAL_310;
-  SM50_SHADER_FLAG shader_flags = {};
-  SM50_SHADER_COMMON_DATA *sm50_common = nullptr;
-  if (args_get_data<SM50_SHADER_COMMON, SM50_SHADER_COMMON_DATA>(pArgs, &sm50_common)) {
-    metal_version = sm50_common->metal_version;
-    shader_flags = sm50_common->flags;
-  }
+  auto options = common_arguments(pArgs);
   // the shader's module, with the functions it calls of its state object's other libraries, and then the resources
   // of them all
   auto linked = parse(pShaderInternal->dxil, context);
   if (!linked)
     return linked.takeError();
-  SM50_SHADER_RAY_SHADER_DATA *ray = nullptr;
-  args_get_data<SM50_SHADER_RAY_SHADER, SM50_SHADER_RAY_SHADER_DATA>(pArgs, &ray);
+  auto ray = argument<SM50_SHADER_RAY_SHADER>(pArgs);
   if (!ray || !ray->name)
     return make_error<UnsupportedFeature>("a library compiles one ray tracing shader at a time, and none is named");
   ShaderInfo linked_info;
-  SM50_SHADER_LIBRARIES_DATA *libraries = nullptr;
-  if (args_get_data<SM50_SHADER_LIBRARIES, SM50_SHADER_LIBRARIES_DATA>(pArgs, &libraries)) {
+  if (auto libraries = argument<SM50_SHADER_LIBRARIES>(pArgs)) {
     bool any = false;
     std::vector<SM50ShaderInternal *> others;
     for (uint32_t i = 0; i < libraries->count; i++)
@@ -5628,14 +5498,11 @@ convert_dxil_ray_shader(
       shader_info = &linked_info;
     }
   }
-  SM50_SHADER_ROOT_SIGNATURE_DATA *global_rootsig = nullptr, *local_rootsig = nullptr;
-  args_get_data<SM50_SHADER_ROOT_SIGNATURE, SM50_SHADER_ROOT_SIGNATURE_DATA>(pArgs, &global_rootsig);
-  args_get_data<SM50_SHADER_ROOT_SIGNATURE2, SM50_SHADER_ROOT_SIGNATURE_DATA>(pArgs, &local_rootsig);
   // the root signatures' argument blocks are not arguments of this function: bind_rootsig_arguments says where
   // they are. a root parameter is visible to these shaders only as D3D12_SHADER_VISIBILITY_ALL, which the
   // library's kind makes of it
   air::FunctionSignatureBuilder unused;
-  auto binding = [&](SM50_SHADER_ROOT_SIGNATURE_DATA *rootsig, bool local) {
+  auto binding = [&](const SM50_SHADER_ROOT_SIGNATURE_DATA *rootsig, bool local) {
     return rootsig ? setup_binding_rootsig(
                          shader_info, unused, module, pShaderInternal->shader_type, rootsig->bytecode,
                          rootsig->bytecode_length, SM50_BINDING_INDEX_ROOT_ARGUMENTS,
@@ -5643,7 +5510,8 @@ convert_dxil_ray_shader(
                      )
                    : nullptr;
   };
-  auto global = binding(global_rootsig, false), local = binding(local_rootsig, true);
+  auto local_rootsig = argument<SM50_SHADER_ROOT_SIGNATURE2>(pArgs);
+  auto global = binding(argument<SM50_SHADER_ROOT_SIGNATURE>(pArgs), false), local = binding(local_rootsig, true);
 
   io_binding_map resource_map;
   air::AirType types(context);
@@ -5657,8 +5525,8 @@ convert_dxil_ray_shader(
   auto epilogue_bb = llvm::BasicBlock::Create(context, "epilogue", function);
   llvm::IRBuilder<> builder(entry_bb);
   llvm::raw_null_ostream nulldbg{};
-  llvm::air::AIRBuilder air(shader_flags, builder, nulldbg);
-  setup_metal_version(module, metal_version);
+  llvm::air::AIRBuilder air(options.flags, builder, nulldbg);
+  setup_metal_version(module, options.metal_version);
   setup_temp_register(shader_info, resource_map, types, module, builder);
   setup_immediate_constant_buffer(shader_info, resource_map, air);
 
@@ -5686,21 +5554,7 @@ convert_dxil_ray_shader(
   resource_map.ray_arguments[0] = function->getArg(1);
   resource_map.ray_arguments[1] = function->getArg(2);
 
-  struct context ctx{
-      .builder = builder,
-      .air = air,
-      .binding = *binding_map,
-      .llvm = context,
-      .module = module,
-      .function = function,
-      .resource = resource_map,
-      .types = types,
-      .pso_sample_mask = 0xffffffff,
-      .shader_type = pShaderInternal->shader_type,
-      .metal_version = metal_version,
-      .simd_width = sm50_common ? sm50_common->simd_width : 0,
-      .coherent_group_sync = pShaderInternal->groups_work_together && (shader_flags & SM50_SHADER_FLAG_COHERENT_GROUP_SYNC),
-  };
+  auto ctx = make_context(builder, air, *binding_map, function, resource_map, types, *pShaderInternal, options);
   auto body = convert_dxil(pShaderInternal, ctx, ray->name, epilogue_bb, std::move(*linked), shader_info);
   if (auto err = body.takeError())
     return err;

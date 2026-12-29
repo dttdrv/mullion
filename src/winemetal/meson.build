@@ -1,7 +1,8 @@
 winemetal_src = [
   'main.c',
   'airconv_thunks.c',
-  'winemetal_thunks.c'
+  'flight.c',
+  'winemetal_thunks.c',
 ]
 
 # resolve the ARM64EC dispatch pointers and helper together before winecrt0 offers its own helper

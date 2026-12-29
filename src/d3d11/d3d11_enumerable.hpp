@@ -1,10 +1,7 @@
 #pragma once
 #include "d3d11_device.hpp"
-#include "tl/generator.hpp"
 
 namespace mullion {
-
-using namespace ::tl;
 
 struct SUBRESOURCE_ENTRY {
   uint32_t SubresourceId;
@@ -12,16 +9,36 @@ struct SUBRESOURCE_ENTRY {
   uint32_t ArraySlice;
 };
 
-generator<SUBRESOURCE_ENTRY>
-EnumerateSubresources(const D3D11_TEXTURE1D_DESC &Desc);
-generator<SUBRESOURCE_ENTRY>
-EnumerateSubresources(const D3D11_TEXTURE2D_DESC &Desc);
-generator<SUBRESOURCE_ENTRY>
-EnumerateSubresources(const D3D11_TEXTURE2D_DESC1 &Desc);
-generator<SUBRESOURCE_ENTRY>
-EnumerateSubresources(const D3D11_TEXTURE3D_DESC &Desc);
-generator<SUBRESOURCE_ENTRY>
-EnumerateSubresources(const D3D11_TEXTURE3D_DESC1 &Desc);
+struct SubresourceRange {
+  uint32_t mips;
+  uint32_t slices;
 
+  struct Iterator {
+    uint32_t mips;
+    SUBRESOURCE_ENTRY entry;
+    SUBRESOURCE_ENTRY &operator*() { return entry; }
+    Iterator &operator++() {
+      entry.SubresourceId++;
+      if (++entry.MipLevel == mips) {
+        entry.MipLevel = 0;
+        entry.ArraySlice++;
+      }
+      return *this;
+    }
+    bool operator!=(const Iterator &o) const { return entry.ArraySlice != o.entry.ArraySlice; }
+  };
+
+  Iterator begin() const { return {mips, {0, 0, mips ? 0u : slices}}; }
+  Iterator end() const { return {mips, {0, 0, slices}}; }
+};
+
+template <typename Desc>
+inline SubresourceRange
+EnumerateSubresources(const Desc &desc) {
+  if constexpr (requires { desc.ArraySize; })
+    return {desc.MipLevels, desc.ArraySize};
+  else
+    return {desc.MipLevels, 1u};
 }
-; // namespace mullion
+
+} // namespace mullion

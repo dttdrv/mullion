@@ -1,12 +1,11 @@
 # D3D11 front end never asks for quadrilateral lines.
 --- a/src/d3d11/d3d11_context_impl.cpp
 +++ b/src/d3d11/d3d11_context_impl.cpp
-@@ -5603,7 +5603,7 @@ public:
-     Desc.PassThrough =
-         !so_raster_pass_ && (PassesPrimitivesThrough() || (IndexedDraw && !state_.InputAssembler.IndexBuffer));
-     Desc.InputPrimitive = !GS && (Desc.SOLayout || Desc.PassThrough) ? to_input_primitive(state_.InputAssembler.Topology) : 0;
--    Desc.QuadLines = !GS && Desc.PassThrough && QuadLines();
-+    Desc.QuadLines = false;
-     if (std::exchange(quad_lines_, Desc.QuadLines) != Desc.QuadLines)
-       dirty_state.set(DirtyState::RasterizerState);
-     // which targets the pipeline's pixel shader blends itself (ShaderBlend)
+@@ -5474,6 +5474,7 @@
+     // rasterizer's, whose conservative mesh stage leaves the bias to Metal (as D3D12's conservative pipelines)
+     auto mesh = GS || Desc.PassThrough ? ChooseMeshRaster(RasterizedDraw(rs)) : MeshRaster{};
+     mesh.biased_triangles &= !Desc.ForcedSamples;
++    mesh.quad_lines = false;
+     Desc.Mesh = mesh;
+     // the mesh stage clips a diamond line by its distances
+     if (mesh.diamond_lines)

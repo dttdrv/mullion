@@ -1,12 +1,13 @@
 # return the MTLLibrary_newFunctionWithConstants error without ownership
---- a/src/winemetal/unix/winemetal_unix.c
-+++ b/src/winemetal/unix/winemetal_unix.c
-@@ -2684,7 +2684,7 @@
-     [values setConstantValue:constants[i].data.ptr type:(MTLDataType)constants[i].type atIndex:constants[i].index];
+diff --git a/src/winemetal/unix/metal_device.c b/src/winemetal/unix/metal_device.c
+--- a/src/winemetal/unix/metal_device.c
++++ b/src/winemetal/unix/metal_device.c
+@@ -803,7 +803,7 @@
  
-   params->ret = (obj_handle_t)[library newFunctionWithName:name constantValues:values error:&err];
--  params->ret_error = (obj_handle_t)[err retain];
-+  params->ret_error = (obj_handle_t)err;
-   [name release];
-   [values release];
-   return STATUS_SUCCESS;
+     obj_handle_t ret = (obj_handle_t)[library newFunctionWithName:name constantValues:values error:&err];
+     if (err_out)
+-      *err_out = (obj_handle_t)[err retain];
++      *err_out = (obj_handle_t)err;
+     [name release];
+     [values release];
+     return ret;

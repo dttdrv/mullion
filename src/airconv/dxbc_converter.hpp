@@ -11,8 +11,8 @@
 #include <vector>
 
 #include "DXBCParser/DXBCUtils.h"
-#include "air_operations.hpp"
 #include "air_signature.hpp"
+#include "air_type.hpp"
 #include "dxbc_constants.hpp"
 #include "dxbc_instructions.hpp"
 #include "nt/air_builder.hpp"
@@ -131,7 +131,7 @@ Instruction readInstruction(
   ShaderInfo &shader_info, uint32_t phase
 );
 
-using pvalue = mullion::air::pvalue;
+using pvalue = llvm::Value *;
 using epvalue = llvm::Expected<pvalue>;
 using dxbc::Swizzle;
 using dxbc::swizzle_identity;
@@ -148,6 +148,15 @@ struct register_file {
   llvm::Value *ptr_float4 = nullptr;
   llvm::ArrayType *type_int4 = nullptr;
   llvm::ArrayType *type_float4 = nullptr;
+
+  // one component of a register, as a float
+  llvm::Value *
+  load(llvm::IRBuilderBase &builder, uint32_t reg, uint32_t component) const {
+    return builder.CreateLoad(
+        builder.getFloatTy(),
+        builder.CreateGEP(type_float4, ptr_float4, {builder.getInt32(0), builder.getInt32(reg), builder.getInt32(component)})
+    );
+  }
 };
 
 // `count` registers of `ints` in one alloca, also seen as `floats`; `zero` first stores zeros, which an output needs:
@@ -230,8 +239,7 @@ struct io_binding_map {
   // the samples a pixel shader's output keeps: those of its clip test (SM50_SHADER_PSO_PIXEL_SHADER_DATA::clip_distances)
   // in the depth bounds (depth_bounds)
   llvm::Value *kept_samples = nullptr;
-  // o0.a as the pixel shader wrote it, before the shader blends target 0, for alpha-to-coverage (D3D11.3 17.18);
-  // null when o0 is not blended
+  // alpha-to-coverage uses o0.a before the logic operation (D3D11.3 17.18)
   llvm::Value *coverage_alpha = nullptr;
   // a conservative rasterizer's SV_InnerCoverage, 0 or 1; null without one
   llvm::Value *inner_coverage = nullptr;
@@ -306,7 +314,7 @@ struct context {
   llvm::Function *function;
   io_binding_map &resource;
   air::AirType &types; // hmmm
-  uint32_t pso_sample_mask;
+  uint32_t pso_sample_mask = 0xffffffff;
   bool pso_single_raster_sample = false;
   // the coverage is a target-independent rasterizer's forced samples, which the sample mask does not select
   bool pso_forced_samples = false;
@@ -384,6 +392,9 @@ llvm::Expected<llvm::BasicBlock *> convert_basicblocks(
   BasicBlock *entry, context &ctx, llvm::BasicBlock *return_bb
 );
 
+// runs `entry` where the builder is, and leaves the builder at `return_bb`, where it comes out
+llvm::Error convert_body(BasicBlock *entry, context &ctx, llvm::BasicBlock *return_bb);
+
 // a pixel shader's outputs are refused when read with any other type than these (handle_signature_ps)
 constexpr air::MSLScalerOrVectorType to_msl_type(RegisterComponentType type) {
   switch (type) {
@@ -433,6 +444,36 @@ struct ScalarInfo {
   uint8_t reg : 6;
 };
 
+// whether one of the cull distances has all `count` vertices of a primitive behind it: negative, or NaN (D3D11.3 15.4.2).
+// value(k, distance) is vertex k's
+template <typename Value>
+pvalue
+culled_by_distance(
+    llvm::IRBuilder<> &builder, const std::vector<ScalarInfo> &distances, uint32_t count, Value &&value
+) {
+  pvalue culled = builder.getFalse();
+  for (auto &distance : distances) {
+    pvalue behind = builder.getTrue();
+    for (uint32_t k = 0; k < count; k++)
+      behind = builder.CreateAnd(
+          behind, builder.CreateFCmpULT(value(k, distance), llvm::ConstantFP::get(builder.getFloatTy(), 0))
+      );
+    culled = builder.CreateOr(culled, behind);
+  }
+  return culled;
+}
+
+// the cull distances the vertex in `output` is behind, a bit for each
+pvalue distances_behind(
+    llvm::IRBuilder<> &builder, const std::vector<ScalarInfo> &distances, const register_file &output
+);
+
+// the clip distances of the vertex in `output`, as varyings from `varying` on where there is one, or as Metal's own
+void set_clip_distances(
+    llvm::air::AIRBuilder &air, const std::vector<ScalarInfo> &distances, const register_file &output, pvalue vertex,
+    std::optional<uint32_t> varying
+);
+
 struct PatchConstantScalarInfo {
   uint8_t component : 2;
   uint8_t reg : 6;
@@ -444,10 +485,8 @@ struct SignatureContext {
   std::vector<IRStep> &epilogue;
   air::FunctionSignatureBuilder &func_signature;
   io_binding_map &resource;
-  SM50_SHADER_IA_INPUT_LAYOUT_DATA *ia_layout;
+  const SM50_SHADER_IA_INPUT_LAYOUT_DATA *ia_layout;
   bool dual_source_blending;
-  // the shader blends target 0 itself, so its second source o1 leaves through no output
-  bool shader_blends_dual_source;
   bool disable_depth_output;
   // a written depth is rounded to D24's 24 bits (SM50_SHADER_PSO_PIXEL_SHADER_DATA's unorm24_depth)
   bool unorm24_depth = false;
@@ -469,7 +508,6 @@ struct SignatureContext {
       resource(resource),
       ia_layout(nullptr),
       dual_source_blending(false),
-      shader_blends_dual_source(false),
       disable_depth_output(false),
       skip_vertex_output(false),
       pull_mode_reg_mask(0),
@@ -479,6 +517,32 @@ struct SignatureContext {
 };
 
 RegisterComponentType component_type_from_pixel_format(air::MTLPixelFormat format);
+
+// the draw a vertex stage takes its vertices from itself: its arguments and its index buffer
+class PulledDraw {
+public:
+  PulledDraw(air::FunctionSignatureBuilder &signature, air::AirType &types, SM50_INDEX_BUFFER_FORMAT format);
+
+  void load(llvm::IRBuilder<> &builder, llvm::Function *function);
+  // a field of the arguments. a draw without indices has one less, after its first vertex
+  llvm::Value *argument(uint32_t field) const;
+  // the draw's index at `position`, which is the vertex itself in a draw without indices
+  llvm::Value *index(llvm::Value *position) const;
+  void set_vertex(io_binding_map &resource, llvm::Value *index, llvm::Value *instance) const;
+
+  const SM50_INDEX_BUFFER_FORMAT format;
+  // whether the draw has indices: with an index buffer view (D3D12) known only at run time
+  llvm::Value *indexed = nullptr;
+
+private:
+  llvm::Value *index_from_view(llvm::Value *position) const;
+
+  air::AirType &types;
+  llvm::StructType *view_type;
+  uint32_t arguments_idx, buffer_idx = ~0u;
+  llvm::IRBuilder<> *builder = nullptr;
+  llvm::Value *arguments = nullptr, *buffer = nullptr, *view_format = nullptr, *start = nullptr;
+};
 
 // the input a stage that writes rasterized positions scales them with (llvm::air::AIRBuilder::RasterScale), one
 // buffer whatever words of it the stage reads: a buffer argument's array size is the buffer slots it takes
@@ -800,7 +864,7 @@ std::unique_ptr<SM50ShaderInternal> pass_through_geometry(const SM50ShaderIntern
 // stream output after a tessellator, by one thread of the hull stage's object threadgroup of the draw's `group`
 // (tessellation_stream_output's comment in dxbc_converter_gs.cpp)
 llvm::Error tessellation_stream_output(
-    llvm::IRBuilder<> &builder, llvm::air::AIRBuilder &air, air::AirType &types, SM50_SHADER_STREAM_OUTPUT_DATA *so,
+    llvm::IRBuilder<> &builder, llvm::air::AIRBuilder &air, air::AirType &types, const SM50_SHADER_STREAM_OUTPUT_DATA *so,
     llvm::Value *targets, uint32_t per_primitive, llvm::Value *group, llvm::Value *first_part, llvm::Value *before
 );
 // the stream output targets a stage reads (SM50_BINDING_INDEX_STREAM_OUTPUT0)
@@ -831,6 +895,25 @@ std::unique_ptr<BindingMap> setup_binding_rootsig(
     bool local = false
 );
 
+// a stage's resources: its root signature's (D3D12), or without one its argument table (D3D11), the stage's `second`
+// where two shaders run in it
+inline std::unique_ptr<BindingMap>
+setup_binding(
+    const ShaderInfo *shader_info, air::FunctionSignatureBuilder &func_signature, llvm::Module &module,
+    microsoft::D3D10_SB_TOKENIZED_PROGRAM_TYPE shader_type, const SM50_SHADER_ROOT_SIGNATURE_DATA *rootsig,
+    bool second = false
+) {
+  if (rootsig)
+    return setup_binding_rootsig(
+        shader_info, func_signature, module, shader_type, rootsig->bytecode, rootsig->bytecode_length
+    );
+  if (second)
+    return setup_binding_table2(
+        shader_info, func_signature, module, SM50_BINDING_INDEX_CONSTANT_BUFFER2, SM50_BINDING_INDEX_ARGUMENT_TABLE2
+    );
+  return setup_binding_table2(shader_info, func_signature, module);
+}
+
 // a ray tracing shader finds a root signature's arguments through its context, not its function's arguments:
 // `arguments` points to them, the global ones or a shader record's local ones, in their address space
 void bind_rootsig_arguments(
@@ -855,11 +938,6 @@ llvm::Error convert_ray_dispatcher(
 );
 
 void setup_metal_version(llvm::Module &module, SM50_SHADER_METAL_VERSION metal_version);
-
-// the index at `position` of a D3D12 index buffer view ({GPU address, size, DXGI format}) of `format`, R16 or R32;
-// past the view's end it is 0, as in D3D12
-llvm::Value *
-index_from_view(llvm::IRBuilder<> &builder, air::AirType &types, llvm::Value *view, llvm::Value *format, llvm::Value *position);
 
 void setup_tgsm(
   const ShaderInfo *shader_info, io_binding_map &resource_map, air::AirType &types, llvm::Module &module
@@ -921,30 +999,70 @@ llvm::Error convert_dxbc_tesselator_domain_shader(
     llvm::Module &module, SM50_SHADER_COMPILATION_ARGUMENT_DATA *pArgs
 );
 
-template <SM50_SHADER_COMPILATION_ARGUMENT_TYPE data_e, typename data_t>
-bool
-args_get_data(const struct SM50_SHADER_COMPILATION_ARGUMENT_DATA *data, data_t **out) {
-  const SM50_SHADER_COMPILATION_ARGUMENT_DATA *arg = data;
-  while (arg) {
-    switch (arg->type) {
-    case data_e:
-      *out = (data_t *)arg;
-      return true;
-    default:
-      break;
-    }
+// the type a kind of argument has
+template <SM50_SHADER_COMPILATION_ARGUMENT_TYPE Kind> struct ArgumentType;
+template <> struct ArgumentType<SM50_SHADER_COMMON> { using Type = SM50_SHADER_COMMON_DATA; };
+template <> struct ArgumentType<SM50_SHADER_PSO_PIXEL_SHADER> { using Type = SM50_SHADER_PSO_PIXEL_SHADER_DATA; };
+template <> struct ArgumentType<SM50_SHADER_IA_INPUT_LAYOUT> { using Type = SM50_SHADER_IA_INPUT_LAYOUT_DATA; };
+template <> struct ArgumentType<SM50_SHADER_GS_PASS_THROUGH> { using Type = SM50_SHADER_GS_PASS_THROUGH_DATA; };
+template <> struct ArgumentType<SM50_SHADER_PSO_GEOMETRY_SHADER> { using Type = SM50_SHADER_PSO_GEOMETRY_SHADER_DATA; };
+template <> struct ArgumentType<SM50_SHADER_PSO_TESSELLATOR> { using Type = SM50_SHADER_PSO_TESSELLATOR_DATA; };
+template <> struct ArgumentType<SM50_SHADER_ROOT_SIGNATURE> { using Type = SM50_SHADER_ROOT_SIGNATURE_DATA; };
+template <> struct ArgumentType<SM50_SHADER_ROOT_SIGNATURE2> { using Type = SM50_SHADER_ROOT_SIGNATURE_DATA; };
+template <> struct ArgumentType<SM50_SHADER_STREAM_OUTPUT> { using Type = SM50_SHADER_STREAM_OUTPUT_DATA; };
+template <> struct ArgumentType<SM50_SHADER_MESH_SHADER> { using Type = SM50_SHADER_MESH_SHADER_DATA; };
+template <> struct ArgumentType<SM50_SHADER_RAY_SHADER> { using Type = SM50_SHADER_RAY_SHADER_DATA; };
+template <> struct ArgumentType<SM50_SHADER_LIBRARIES> { using Type = SM50_SHADER_LIBRARIES_DATA; };
+template <> struct ArgumentType<SM50_SHADER_ROOT_CONSTANTS> { using Type = SM50_SHADER_ROOT_CONSTANTS_DATA; };
+
+// the first argument of a kind, null without one
+template <SM50_SHADER_COMPILATION_ARGUMENT_TYPE Kind>
+const typename ArgumentType<Kind>::Type *
+argument(const SM50_SHADER_COMPILATION_ARGUMENT_DATA *arg) {
+  while (arg && arg->type != Kind)
     arg = (const SM50_SHADER_COMPILATION_ARGUMENT_DATA *)arg->next;
-  }
-  *out = NULL;
-  return false;
+  return (const typename ArgumentType<Kind>::Type *)arg;
+}
+
+struct CommonArguments {
+  SM50_SHADER_METAL_VERSION metal_version;
+  SM50_SHADER_FLAG flags;
+  uint32_t simd_width;
+};
+
+inline CommonArguments
+common_arguments(const SM50_SHADER_COMPILATION_ARGUMENT_DATA *args) {
+  auto common = argument<SM50_SHADER_COMMON>(args);
+  return common ? CommonArguments{common->metal_version, common->flags, common->simd_width}
+                : CommonArguments{SM50_SHADER_METAL_310, {}, 0};
+}
+
+// what the code of `shader` in `function` is made with. a function that runs several shaders has one for each
+inline context
+make_context(
+    llvm::IRBuilder<> &builder, llvm::air::AIRBuilder &air, BindingMap &binding, llvm::Function *function,
+    io_binding_map &resource, air::AirType &types, const SM50ShaderInternal &shader, const CommonArguments &options
+) {
+  return {
+      .builder = builder,
+      .air = air,
+      .binding = binding,
+      .llvm = function->getContext(),
+      .module = *function->getParent(),
+      .function = function,
+      .resource = resource,
+      .types = types,
+      .shader_type = shader.shader_type,
+      .metal_version = options.metal_version,
+      .simd_width = options.simd_width,
+      .coherent_group_sync = shader.groups_work_together && (options.flags & SM50_SHADER_FLAG_COHERENT_GROUP_SYNC),
+  };
 }
 
 // the input of a view instanced pipeline's stage (SM50_SHADER_FLAG_VIEW_INSTANCING), ~0u for none
 inline uint32_t
 DefineViewInstance(air::FunctionSignatureBuilder &signature, SM50_SHADER_COMPILATION_ARGUMENT_DATA *pArgs) {
-  SM50_SHADER_COMMON_DATA *common = nullptr;
-  if (!args_get_data<SM50_SHADER_COMMON, SM50_SHADER_COMMON_DATA>(pArgs, &common) ||
-      !(common->flags & SM50_SHADER_FLAG_VIEW_INSTANCING))
+  if (!(common_arguments(pArgs).flags & SM50_SHADER_FLAG_VIEW_INSTANCING))
     return ~0u;
   return signature.DefineInput(air::ArgumentBindingBuffer{
       .location_index = SM50_BINDING_INDEX_VIEW_INSTANCE,

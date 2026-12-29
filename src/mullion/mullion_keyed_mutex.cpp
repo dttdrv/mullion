@@ -17,9 +17,9 @@
  */
 
 #include "mullion_keyed_mutex.hpp"
+#include "mullion_shared_texture.hpp"
 #include "log/log.hpp"
 #include <algorithm>
-#include <random>
 #include <utility>
 
 #ifdef _WIN32
@@ -31,17 +31,6 @@
 namespace mullion {
 
 static constexpr char shared_mutex_tag[20] = "MULLION_keyedmutex";
-
-void
-KeyedMutex::incRef() {
-  refcount_.fetch_add(1u, std::memory_order_acquire);
-};
-
-void
-KeyedMutex::decRef() {
-  if (refcount_.fetch_sub(1u, std::memory_order_release) == 1u)
-    delete this;
-};
 
 #ifdef _WIN32
 
@@ -70,22 +59,6 @@ ownerProcessAlive(uint64_t token) {
   bool alive = GetExitCodeProcess(process, &code) && code == STILL_ACTIVE;
   CloseHandle(process);
   return alive;
-}
-
-// external: mullion_fence.cpp's shareEvent names its own mach port with it too, as it did before
-void
-makeUniqueName(char (&out)[54]) {
-  std::random_device rd;
-  std::mt19937_64 gen(rd());
-  std::uniform_int_distribution<uint64_t> dis;
-
-  uint64_t r1 = dis(gen);
-  uint64_t r2 = dis(gen);
-
-  std::snprintf(
-      out, sizeof(out), "MULLION_shared_%016llx%016llx", static_cast<unsigned long long>(r1),
-      static_cast<unsigned long long>(r2)
-  );
 }
 
 KeyedMutex::~KeyedMutex() {
@@ -165,7 +138,7 @@ KeyedMutex::create(WMT::Device device, HANDLE carrier, size_t state_offset) {
   // the state's own name is the carrier's, so the event is what this name is for: every instance of the mutex
   // looks the mach port it orders on up by it
   char name[54];
-  makeUniqueName(name);
+  MakeUniqueSharedName(name);
   if (!WMTBootstrapRegister(name, event.handle, mach_port)) {
     ERR("KeyedMutex: Failed to register mach port.");
     return {};

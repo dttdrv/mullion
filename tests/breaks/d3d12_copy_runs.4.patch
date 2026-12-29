@@ -1,0 +1,13 @@
+# repeats a tile after the upload offset changes
+# family native
+--- a/src/d3d12/d3d12_command_list.cpp
++++ b/src/d3d12/d3d12_command_list.cpp
+@@ -3180,7 +3180,7 @@
+       previous->size.width += next.size.width;
+       return true;
+     }
+-    if (next.src_offset != tile.src_offset || next.size.width != tile.size.width)
++    if (next.size.width != tile.size.width)
+       return false;
+     // repeated bytes double the strip already on the GPU. each Metal copy reads only earlier writes,
+     // never part of its own destination. a sparse texture can drop those writes.

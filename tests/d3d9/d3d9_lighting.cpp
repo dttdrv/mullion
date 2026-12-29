@@ -278,9 +278,7 @@ main() {
     expect_rgb(32, 32, 255, 255, 0, 1, "the ambient and the directional light's diffuse do not add");
   }
 
-  // ---- a non-affine world matrix leaves the lights out ---------------------------------------------------
-  // D3D9's lighting drops every light for a world matrix whose last column is not (0, 0, 0, 1): Wine visual.c
-  // lighting_test expects black for its translated quad under mat_nonaffine, whatever light is enabled
+  // the inverse transpose acts on the normal even for a non-affine world (Wine visual.c lighting_test).
   {
     CHECK(device->SetRenderState(D3DRS_LIGHTING, TRUE));
     CHECK(device->SetRenderState(D3DRS_COLORVERTEX, FALSE));
@@ -288,18 +286,24 @@ main() {
     CHECK(set_material(D3DCOLOR_XRGB(255, 255, 255)));
     CHECK(set_light(0, directional(0.0f, 0.0f, 1.0f, D3DCOLOR_XRGB(255, 0, 0))));
     CHECK(device->LightEnable(0, TRUE));
-    CHECK(begin());
-    // w' = 2 - z: the last column is not (0, 0, 0, 1), but the quad still covers the viewport, so only the lighting
-    // rule can make it black
-    D3DMATRIX nonaffine = identity();
-    nonaffine.m[2][3] = -1.0f;
-    nonaffine.m[3][3] = 2.0f;
-    CHECK(device->SetTransform(D3DTS_WORLD, &nonaffine));
-    CHECK(draw_frame(0.5f, 0.0f, 0.0f, -1.0f, D3DCOLOR_XRGB(0, 0, 255)));
-    CHECK(end());
-    expect(read_frame(), "the non-affine frame could not be read");
-    CHECK(show());
-    expect_rgb(32, 32, 0, 0, 0, 0, "a non-affine world matrix still lit the quad");
+    // z' = z, w' = 2 - z preserves the normal's z component.
+    D3DMATRIX lit = identity();
+    lit.m[2][3] = -1.0f;
+    lit.m[3][3] = 2.0f;
+    // z' = z - 1/4, w' = z puts zero in the inverse's zz entry. both quads cover the centre.
+    D3DMATRIX dark = identity();
+    dark.m[2][3] = 1.0f;
+    dark.m[3][2] = -0.25f;
+    dark.m[3][3] = 0.0f;
+    for (const auto *world : {&lit, &dark}) {
+      CHECK(begin());
+      CHECK(device->SetTransform(D3DTS_WORLD, world));
+      CHECK(draw_frame(0.5f, 0.0f, 0.0f, -1.0f, D3DCOLOR_XRGB(0, 0, 255)));
+      CHECK(end());
+      expect(read_frame(), "the non-affine frame could not be read");
+      CHECK(show());
+      expect_rgb(32, 32, world == &lit ? 255 : 0, 0, 0, 0, "incorrect inverse transpose for a non-affine world");
+    }
     CHECK(device->LightEnable(0, FALSE));
   }
 
