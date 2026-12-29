@@ -63,7 +63,7 @@ def check(header, converter):
 def main():
   root = pathlib.Path(sys.argv[1]) if len(sys.argv) > 1 else pathlib.Path(__file__).resolve().parents[2]
   header = (root / "src/airconv/airconv_public.h").read_text()
-  converter = (root / "src/winemetal/unix/winemetal_unix.c").read_text()
+  converter = (root / "src/winemetal/unix/airconv_bridge.c").read_text()
   reasons, counted = check(header, converter)
   # a partial copy of the pixel state loses forced_samples, just as skipping a scalar loses it
   faults = [

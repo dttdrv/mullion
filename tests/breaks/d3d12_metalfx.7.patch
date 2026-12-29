@@ -1,7 +1,7 @@
-diff --git a/src/winemetal/unix/winemetal_unix.c b/src/winemetal/unix/winemetal_unix.c
---- a/src/winemetal/unix/winemetal_unix.c
-+++ b/src/winemetal/unix/winemetal_unix.c
-@@ -2167,8 +2167,6 @@
+diff --git a/src/winemetal/unix/metalfx.c b/src/winemetal/unix/metalfx.c
+--- a/src/winemetal/unix/metalfx.c
++++ b/src/winemetal/unix/metalfx.c
+@@ -170,8 +170,6 @@
  #endif
      if (![scaler respondsToSelector:@selector(setColorContentOffsetX:)])
        return;

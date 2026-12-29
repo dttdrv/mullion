@@ -42,7 +42,7 @@ Conservative(const MTL_GRAPHICS_PIPELINE_DESC &desc) {
     return {};
   auto &ps = desc.PixelShader->reflection().PixelShader;
   // A geometry shader and a quadrilateral line grow their triangles separately, without a hull.
-  bool hull = !desc.GeometryShader && !desc.QuadLines &&
+  bool hull = !desc.GeometryShader && !desc.Mesh.quad_lines &&
               (desc.InputPrimitive == microsoft::D3D10_SB_PRIMITIVE_POINT || !ps.VertexValues);
   return {true, hull, bool(ps.Barycentrics), ps.FlatInputs, ps.NoPerspectiveInputs};
 }
@@ -99,8 +99,8 @@ MTLCompiledGraphicsPipeline::ChoosePixel() {
     state.forced_samples = desc.ForcedSamples;
     state.conservative = desc.ForcedSamples != 0;
     state.conservative_hull = Conservative(desc).hull;
-    state.diamond_lines = desc.DiamondLines;
-    state.depth_bias = desc.DepthBias;
+    state.diamond_lines = desc.Mesh.diamond_lines;
+    state.depth_bias = desc.Mesh.biased_triangles;
   }
   state.disable_depth_output = !depth || !PixelShaderMayWriteDepth(shader, state.conservative, state.diamond_lines);
   WMTRenderPipelineBlendInfo targets{};
@@ -138,8 +138,8 @@ MTLCompiledGraphicsPipeline::ChooseGeometry() {
       .mesh_instances = geometry ? instances : desc.PassThrough,
       // a geometry shader's invocations share mesh threadgroups where its pipeline rasterizes them as they are
       .mesh_invocations = geometry ? SM50GeometryMeshInvocations(
-                                         geometry->MeshInvocations, conservative.on || desc.DiamondLines || desc.DepthBias,
-                                         desc.SOLayout
+                                         geometry->MeshInvocations,
+                                         conservative.on || desc.Mesh.diamond_lines || desc.Mesh.biased_triangles, desc.SOLayout
                                      )
                           : conservative.hull ? SM50_CONSERVATIVE_HULL_POINTS
                                               : 1
@@ -154,9 +154,9 @@ MTLCompiledGraphicsPipeline::ChooseGeometry() {
         counting,
         desc.InputPrimitive,
         desc.PassThrough && !counting,
-        desc.QuadLines && !counting,
-        desc.DiamondLines && !counting,
-        desc.DepthBias && !counting
+        desc.Mesh.quad_lines && !counting,
+        desc.Mesh.diamond_lines && !counting,
+        desc.Mesh.biased_triangles && !counting
     };
     auto raster = counting ? ShaderVariantConservative{} : conservative;
     first_[counting] = desc.VertexShader->get_shader(ShaderVariantGeometryVertex{

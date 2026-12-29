@@ -1,10 +1,9 @@
 # a narrowed instance cursor loses the tail; stop on wrap to keep the fault bounded
 # family 7
-diff --git a/src/winemetal/unix/winemetal_unix.c b/src/winemetal/unix/winemetal_unix.c
-index 587ba59..ec2b5b6 100644
---- a/src/winemetal/unix/winemetal_unix.c
-+++ b/src/winemetal/unix/winemetal_unix.c
-@@ -6288,7 +6288,7 @@ draw_geometry_parts(
+diff --git a/src/winemetal/unix/metal_encoders.c b/src/winemetal/unix/metal_encoders.c
+--- a/src/winemetal/unix/metal_encoders.c
++++ b/src/winemetal/unix/metal_encoders.c
+@@ -1434,7 +1434,7 @@
    const bool whole = !max || (uint64_t)warps * instances <= max;
    const uint32_t width = whole || warps <= max ? warps : max,
                   height = whole ? instances : warps <= max ? max / warps : 1;
@@ -13,7 +12,7 @@ index 587ba59..ec2b5b6 100644
    do {
      uint64_t warp = 0;
      do {
-@@ -6299,6 +6299,8 @@ draw_geometry_parts(
+@@ -1445,6 +1445,8 @@
              threadsPerMeshThreadgroup:mesh];
        warp += width;
      } while (warp < warps);

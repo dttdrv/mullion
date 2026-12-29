@@ -1,9 +1,8 @@
 # the back face receives the front reference
-diff --git a/src/winemetal/unix/winemetal_unix.c b/src/winemetal/unix/winemetal_unix.c
-index 587ba59..beb26a8 100644
---- a/src/winemetal/unix/winemetal_unix.c
-+++ b/src/winemetal/unix/winemetal_unix.c
-@@ -6460,7 +6460,7 @@ read_render_commands(
+diff --git a/src/winemetal/unix/metal_encoders.c b/src/winemetal/unix/metal_encoders.c
+--- a/src/winemetal/unix/metal_encoders.c
++++ b/src/winemetal/unix/metal_encoders.c
+@@ -1606,7 +1606,7 @@
      case WMTRenderCommandSetDSSO: {
        const struct wmtcmd_render_setdsso *body = (const void *)next;
        [encoder setDepthStencilState:(id<MTLDepthStencilState>)body->dsso];
