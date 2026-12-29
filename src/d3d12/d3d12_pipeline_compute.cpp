@@ -32,6 +32,7 @@ namespace mullion {
 class MTLD3D12ComputePipelineStateImpl : public MTLD3D12PipelineObject<MTLD3D12ComputePipelineState> {
 
   MTL_SHADER_REFLECTION ref_cs;
+  std::shared_ptr<SharedPipeline<WMT::ComputePipelineState>> primary_;
 
 public:
   MTLD3D12ComputePipelineStateImpl(MTLD3D12Device *pDevice) :
@@ -115,9 +116,12 @@ public:
 
       // a pipeline whose threadgroups work together is measured below (GroupsAtOnce), so it is made here
       HRESULT hr = Make(device_, "compute", {pDesc->CS}, [this, info, cs_func](auto &error) {
-        return bool(pso = device_->Archived(info, error, [&](auto &info, auto &error) {
-          return device_->GetMTLDevice().newComputePipelineState(info, error);
-        }, archive_key));
+        primary_ = device_->compute_pipelines.Keep(archive_key);
+        return bool(pso = primary_->Get([&] {
+          return device_->Archived(info, error, [&](auto &info, auto &error) {
+            return device_->GetMTLDevice().newComputePipelineState(info, error);
+          }, archive_key);
+        }));
       }, groups_work_together);
       if (FAILED(hr))
         return hr;

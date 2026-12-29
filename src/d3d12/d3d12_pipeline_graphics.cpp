@@ -535,6 +535,7 @@ protected:
     WMT::Reference<WMT::Function> statistics_gs;
   };
   std::unordered_map<obj_handle_t, PipelineDescriptor> pipeline_descriptors_;
+  std::shared_ptr<SharedPipeline<WMT::RenderPipelineState>> primary_;
   mullion::mutex render_targets_mutex_;
   // the pixel shader made again when first needed: counting pipeline statistics, with its depth and stencil tests
   // after it (an occlusion query and the depth bounds test of a GPU without one), of coarse pixels (variable rate
@@ -571,8 +572,10 @@ protected:
   template <typename Info>
   WMT::Reference<WMT::RenderPipelineState>
   CreatePipeline(const Info &info, WMT::Reference<WMT::Error> &error,
-                 std::function<WMT::Reference<WMT::Function>()> statistics_geometry_shader = {}) {
-    auto pipeline = MetalPipeline(info, error);
+                 std::function<WMT::Reference<WMT::Function>()> statistics_geometry_shader = {},
+                 SharedPipeline<WMT::RenderPipelineState> *shared = nullptr) {
+    auto make = [&] { return MetalPipeline(info, error); };
+    auto pipeline = shared ? shared->Get(make) : make();
     if (!pipeline || replay::expected ||
         (!rtv_mask && !dsv_mask && !pixel_shader && !statistics_geometry_shader && !topology_inputs_))
       return pipeline;
@@ -588,6 +591,16 @@ protected:
       descriptor.mesh = WMT::Function(info.mesh_function);
     }
     return pipeline;
+  }
+
+  // The archive key includes the sampler variant, but several other Metal states can live under it.
+  // Keep specializations, topology, counting and attachment variants out of this lookup.
+  template <typename Info>
+  WMT::Reference<WMT::RenderPipelineState>
+  CreatePrimaryPipeline(const Info &info, WMT::Reference<WMT::Error> &error) {
+    if (!specialized_on)
+      primary_ = device_->render_pipelines.Keep(archive_key);
+    return CreatePipeline(info, error, {}, primary_.get());
   }
 
   const DepthStencilStates *depth_stencil_ = nullptr;
@@ -1738,7 +1751,7 @@ public:
                                                              : 0;
       // DispatchMesh splits a grid by what the pipeline itself says one may have
       hr = Make(device_, "mesh shader", {AS, MS, pDesc->PS}, [this, mesh_info, as_func, ms_func, ps_func](auto &error) {
-        if ((pso = CreatePipeline(mesh_info, error)))
+        if ((pso = CreatePrimaryPipeline(mesh_info, error)))
           mesh_grid_limit = pso.maxTotalThreadgroupsPerMeshGrid();
         return bool(pso);
       });
@@ -1807,7 +1820,7 @@ public:
       info.fragment_function = ps_func.handle;
       info.rasterization_enabled = !unrasterized;
       hr = Make(device_, "plain", {pDesc->VS, pDesc->PS}, [this, info, vs_func, ps_func](auto &error) {
-        return bool(pso = CreatePipeline(info, error));
+        return bool(pso = CreatePrimaryPipeline(info, error));
       });
       if (FAILED(hr))
         return hr;
@@ -1904,7 +1917,7 @@ public:
       // every tessellated draw takes the mesh pipeline: its object stage runs the vertex and hull shaders, its mesh
       // stage tessellates and runs the domain shader
       auto make = [self = this, mesh_info, counting_info, drawn, counted](WMT::Reference<WMT::Error> &error) mutable {
-        if (!(self->pso = self->CreatePipeline(mesh_info, error)))
+        if (!(self->pso = self->CreatePrimaryPipeline(mesh_info, error)))
           return false;
         return !self->stream_output || bool(self->tessellation_counting = self->CreatePipeline(counting_info, error));
       };
