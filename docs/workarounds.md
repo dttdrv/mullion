@@ -57,5 +57,5 @@ reaches Mullion's output before one is added:
 
 Apple's compiler aborting on a device-coherent texture access in Metal 4's AIR on the M5 Ultra
 (`src/airconv/dxbc_converter.cpp`, the comment on globally coherent textures) and several `MTL4Compiler` objects used
-at once corrupting the heap on macOS 26 (`device_compiler` in `src/winemetal/unix/winemetal_unix.c`,
+at once corrupting the heap on macOS 26 (`device_compiler` in `src/winemetal/unix/metal_device.c`,
 `KK_WORKAROUND_11`, FB22683138) are faults of this kind that Mullion already avoids.

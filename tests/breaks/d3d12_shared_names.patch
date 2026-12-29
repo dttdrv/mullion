@@ -1,9 +1,8 @@
 # the object's own port is registered under the name again, as before, and looked up directly
-diff --git a/src/winemetal/unix/winemetal_unix.c b/src/winemetal/unix/winemetal_unix.c
-index 587ba59..b3bbac2 100644
---- a/src/winemetal/unix/winemetal_unix.c
-+++ b/src/winemetal/unix/winemetal_unix.c
-@@ -3537,7 +3537,7 @@ unix_WMTBootstrapRegister(const char *name, obj_handle_t object, mach_port_t mac
+diff --git a/src/winemetal/unix/ipc_sync.c b/src/winemetal/unix/ipc_sync.c
+--- a/src/winemetal/unix/ipc_sync.c
++++ b/src/winemetal/unix/ipc_sync.c
+@@ -476,7 +476,7 @@
    if (kr == KERN_SUCCESS) {
      kr = mach_port_insert_right(mach_task_self(), entry->receive, entry->receive, MACH_MSG_TYPE_MAKE_SEND);
      if (kr == KERN_SUCCESS) {
@@ -12,7 +11,7 @@ index 587ba59..b3bbac2 100644
        mach_port_deallocate(mach_task_self(), entry->receive);
      }
      if (kr != KERN_SUCCESS)
-@@ -3593,6 +3593,8 @@ unix_WMTBootstrapLookUp(const char *name, mach_port_t *mach_port) {
+@@ -532,6 +532,8 @@
    mach_port_deallocate(mach_task_self(), bp);
    if (kr != KERN_SUCCESS)
      return false;

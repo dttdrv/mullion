@@ -837,10 +837,8 @@ enum WMTBlitCommandType : uint16_t {
   WMTBlitCommandWaitForFence,
   WMTBlitCommandUpdateFence,
   WMTBlitCommandFillBuffer,
-  WMTBlitCommandResolveCounters,
   WMTBlitCommandCopyFromScratchToTexture,
   WMTBlitCommandCopyFromTextureToScratch,
-  WMTBlitCommandResetCommandsInBuffer,
   WMTBlitCommandCopyTexture,
   WMTBlitCommandCopyFromBufferToScratch,
 };
@@ -944,26 +942,6 @@ struct wmtcmd_blit_fillbuffer {
   uint64_t offset;
   uint64_t length;
   uint8_t value;
-};
-
-struct wmtcmd_blit_resolvecounters {
-  enum WMTBlitCommandType type;
-  uint16_t reserved[3];
-  struct WMTMemoryPointer next;
-  obj_handle_t sample_buffer;
-  uint32_t start;
-  uint32_t len;
-  obj_handle_t dst_buffer;
-  uint64_t dst_offset;
-};
-
-struct wmtcmd_blit_resetcommands {
-  enum WMTBlitCommandType type;
-  uint16_t reserved[3];
-  struct WMTMemoryPointer next;
-  obj_handle_t indirect_command_buffer;
-  uint32_t location;
-  uint32_t length;
 };
 
 struct wmtcmd_blit_copy_texture {
@@ -1175,8 +1153,6 @@ enum WMTRenderCommandType : uint16_t {
   /* a geometry draw (wmtcmd_render_mullion_geometry_draw) of a pipeline whose mesh function runs alone: the warps are
      mesh threadgroups, and what the object stage would read is bound to the mesh stage */
   WMTRenderCommandMullionMeshDraw,
-  Unused1,
-  Unused2,
   WMTRenderCommandMullionGeometryDraw,
   WMTRenderCommandMullionGeometryDrawIndexed,
   WMTRenderCommandMullionGeometryDrawIndirect,
@@ -2369,12 +2345,14 @@ struct WMTMetal4QueueFeedback {
   uint64_t received, errors;
 };
 
-#define WMT_DECLARE_R(name, ret, params) WINEMETAL_API ret name(WMT_MAP(WMT_DECL_, WMT_COMMA, params));
-#define WMT_DECLARE_D(name, params) WINEMETAL_API void name(WMT_MAP(WMT_DECL_, WMT_COMMA, params));
-#define WMT_DECLARE_NONE(name)
-WMT_UNIX_CALLS(WMT_DECLARE_R, WMT_DECLARE_D, WMT_DECLARE_NONE, WMT_DECLARE_NONE)
-#undef WMT_DECLARE_R
-#undef WMT_DECLARE_D
-#undef WMT_DECLARE_NONE
+#define MB_R(name, ret, params) WINEMETAL_API ret name(WMT_MAP(WMT_DECL_, WMT_COMMA, params));
+#define MB_D(name, params)      WINEMETAL_API void name(WMT_MAP(WMT_DECL_, WMT_COMMA, params));
+#define MB_X(name)
+#define MB_T(name)
+WMT_EXPAND_CALLS
+#undef MB_R
+#undef MB_D
+#undef MB_X
+#undef MB_T
 
 #endif

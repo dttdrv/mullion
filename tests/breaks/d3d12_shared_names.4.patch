@@ -1,9 +1,8 @@
 # an object opened in the registering process does not keep the name
-diff --git a/src/winemetal/unix/winemetal_unix.c b/src/winemetal/unix/winemetal_unix.c
-index 587ba59..5ddcd67 100644
---- a/src/winemetal/unix/winemetal_unix.c
-+++ b/src/winemetal/unix/winemetal_unix.c
-@@ -3584,7 +3584,9 @@ unix_WMTBootstrapLookUp(const char *name, mach_port_t *mach_port) {
+diff --git a/src/winemetal/unix/ipc_sync.c b/src/winemetal/unix/ipc_sync.c
+--- a/src/winemetal/unix/ipc_sync.c
++++ b/src/winemetal/unix/ipc_sync.c
+@@ -523,7 +523,9 @@
      *mach_port = entry->port;
    }
    pthread_mutex_unlock(&shared_names_lock);

@@ -64,11 +64,11 @@ public:
     return &head_.command;
   }
 
-  void
+  bool
   Encode(auto buffer, const WMTRenderPassInfo &info, WMTSampleBufferAttachmentInfo &sample, WMT::Fence update = {}) const {
     const auto encode = std::same_as<decltype(buffer), WMT::Metal4CommandBuffer>
                             ? MTL4CommandBuffer_encodeRenderPass : MTLCommandBuffer_encodeRenderPass;
-    encode(buffer, &info, sample.sample_buffer ? &sample : nullptr, &head_.command, update);
+    return encode(buffer, &info, sample.sample_buffer ? &sample : nullptr, &head_.command, update);
   }
 
   void
@@ -245,7 +245,7 @@ BuildRenderPassInfo(const ClearEncoderData &pass) {
 
 // a clear or a resolve: its attachments do all its work, in the fragment stage
 template <CommandModel Model>
-inline void
+inline bool
 EncodeAttachmentPass(
     auto buffer, const WMTRenderPassInfo &info, WMTSampleBufferAttachmentInfo &samples, WMT::String label,
     std::span<wmtcmd_render_fence_op> ops, auto waits, auto updates
@@ -254,7 +254,7 @@ EncodeAttachmentPass(
   batch.Label(label);
   waits([&](WMT::Fence fence) { batch.Wait(fence, WMTRenderStageFragment); });
   updates([&](WMT::Fence fence) { batch.Update(fence, WMTRenderStageFragment); });
-  batch.Encode(buffer, info, samples);
+  return batch.Encode(buffer, info, samples);
 }
 
 // MetalFX orders itself by its own fence alone: an encoder before it hands over what it waits for, one after it

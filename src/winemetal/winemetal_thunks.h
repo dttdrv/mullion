@@ -3,31 +3,44 @@
 
 #include "winemetal.h"
 
-#define WMT_FIELD_VAL(type, name) _Alignas(8) type name;
-#define WMT_FIELD_PTR(type, name) _Alignas(8) uint64_t name;
+#define WMT_FIELD_MB_VAL(type, name)      _Alignas(8) type name;
+#define WMT_FIELD_MB_DEF(type, name, def) _Alignas(8) type name;
+#define WMT_FIELD_MB_OBJ(cls, name)       _Alignas(8) obj_handle_t name;
+#define WMT_FIELD_MB_REF(type, name)      _Alignas(8) uint64_t name;
+#define WMT_FIELD_MB_CREF(type, name)     _Alignas(8) uint64_t name;
+#define WMT_FIELD_MB_OUT(type, name)     _Alignas(8) uint64_t name;
+#define WMT_FIELD_MB_ERR(name)            _Alignas(8) uint64_t name;
+#define WMT_FIELD_MB_PTR(type, name)      _Alignas(8) uint64_t name;
 #define WMT_FIELD_EMPTY
-#define WMT_DFIELD_VAL(type, name) _Alignas(8) type name;
-#define WMT_DFIELD_PTR(type, name) _Alignas(8) uint64_t name;
-#define WMT_DFIELD_EMPTY _Alignas(8) uint64_t _unused;
 
-#define WMT_STRUCT_R(name, ret, params)                                                                                \
+#define WMT_DFIELD_MB_VAL(type, name)      _Alignas(8) type name;
+#define WMT_DFIELD_MB_DEF(type, name, def) _Alignas(8) type name;
+#define WMT_DFIELD_MB_OBJ(cls, name)       _Alignas(8) obj_handle_t name;
+#define WMT_DFIELD_MB_REF(type, name)      _Alignas(8) uint64_t name;
+#define WMT_DFIELD_MB_CREF(type, name)     _Alignas(8) uint64_t name;
+#define WMT_DFIELD_MB_OUT(type, name)     _Alignas(8) uint64_t name;
+#define WMT_DFIELD_MB_ERR(name)            _Alignas(8) uint64_t name;
+#define WMT_DFIELD_MB_PTR(type, name)      _Alignas(8) uint64_t name;
+#define WMT_DFIELD_EMPTY                _Alignas(8) uint64_t _unused;
+
+#define MB_R(name, ret, params)                                                                                        \
   struct wmt_call_##name {                                                                                             \
     WMT_MAP(WMT_FIELD_, WMT_EMPTY, params)                                                                             \
     _Alignas(8) ret _ret;                                                                                              \
   };
-#define WMT_STRUCT_D(name, params)                                                                                     \
+#define MB_D(name, params)                                                                                             \
   struct wmt_call_##name {                                                                                             \
     WMT_MAP(WMT_DFIELD_, WMT_EMPTY, params)                                                                            \
   };
-#define WMT_STRUCT_NONE(name)
+#define MB_X(name)
+#define MB_T(name)
+WMT_EXPAND_CALLS
+#undef MB_R
+#undef MB_D
+#undef MB_X
+#undef MB_T
 
-WMT_UNIX_CALLS(WMT_STRUCT_R, WMT_STRUCT_D, WMT_STRUCT_NONE, WMT_STRUCT_NONE)
-
-#undef WMT_STRUCT_R
-#undef WMT_STRUCT_D
-#undef WMT_STRUCT_NONE
-
-// handwritten parameter blocks for the X entries in WMT_UNIX_CALLS
+// handwritten parameter blocks for the X entries
 struct unixcall_copy_all_devices {
   _Alignas(8) obj_handle_t ret;
 };
