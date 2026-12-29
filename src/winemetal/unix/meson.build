@@ -1,5 +1,12 @@
 winemetal_unix_src = [
-  'winemetal_unix.c',
+  'dispatch.c',
+  'metal_device.c',
+  'metal_encoders.c',
+  'metalfx.c',
+  'window_display.c',
+  'ipc_sync.c',
+  'diagnostics.c',
+  'airconv_bridge.c',
   'cache.c',
 ]
 
@@ -28,7 +35,7 @@ shared_library('winemetal', winemetal_unix_src,
   name_prefix         : '',
   dependencies        : [ airconv_dep_darwin ],
   include_directories : mullion_include_path,
-  c_args              : ['-ObjC'],
+  c_args              : ['-ObjC', '-fvisibility=hidden'],
   link_args           : winemetal_unix_ld_args,
   native              : true,
   name_suffix         : 'so',

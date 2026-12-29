@@ -1,12 +1,8 @@
 # the primitive's rate does not reach the pixel shader
 --- a/src/d3d12/d3d12_pipeline_graphics.cpp
 +++ b/src/d3d12/d3d12_pipeline_graphics.cpp
-@@ -1895,7 +1895,7 @@
-       data_ps.coarse_shading = false;
-       // D24's depth, which Metal keeps as 32-bit float, is the shader's rounded to 24 bits (D3D11.3 17.11)
+@@ -1686,3 +1686,3 @@
        data_ps.unorm24_depth = pDesc->DSVFormat == DXGI_FORMAT_D24_UNORM_S8_UINT && ref_ps.PixelShader.DepthOutput;
 -      data_ps.shading_rate_varying = last.ShadingRateOutput;
 +      data_ps.shading_rate_varying = pDesc->GS.pShaderBytecode ? last.ShadingRateOutput : 0;
        coarse_shading = !ref_ps.PixelShader.FineShading;
- 
-       auto outputs = PixelShaderOutputFormats(ref_ps.PixelShader, {color_formats_, pDesc->NumRenderTargets},

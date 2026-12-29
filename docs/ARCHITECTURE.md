@@ -29,10 +29,10 @@ allocation in the current block and the draw fits, the two become one `WMTRender
 the draw gets its own `WMTRenderCommandDraw`. A pass can span blocks, so a pointer to its last command alone cannot
 tell us whether that command can grow.
 
-The [bridge](#6-the-bridge) reads both forms in [`winemetal_unix.c`](../src/winemetal/unix/winemetal_unix.c).
-The Metal 3 and Metal 4 encoders each apply the offsets before drawing. Even when a missing pipeline suppresses
-the draw, later draws still inherit the offsets. A change to the
-[record layout](../src/winemetal/winemetal.h) has to reach both readers and
+The [bridge](#6-the-bridge) reads both forms in
+[`read_render_commands`](../src/winemetal/unix/metal_encoders.c). It applies the offsets before drawing on both
+Metal 3 and Metal 4. Even when a missing pipeline suppresses the draw, later draws still inherit the offsets.
+Check a [record layout](../src/winemetal/winemetal.h) change against this reader, both encoders and
 [both recording paths](TESTING.md#checking-a-shared-draw).
 
 The [input assembler](https://microsoft.github.io/DirectX-Specs/d3d/archive/D3D11_3_FunctionalSpec.htm)
@@ -73,6 +73,14 @@ and emulator separately from Wine's architecture.
 Recording, submission to Metal, completion on the GPU and the moment the CPU can see the result are four separate
 events, and a change keeps them apart.
 
+**Draw state.** Direct3D 11 creates separate state objects. Direct3D 12 includes that state in a pipeline.
+Both use [the same mappings](../src/mullion/mullion_state.hpp) and
+[`SetRenderTargetBlend`](../src/mullion/mullion_blend.hpp) to describe a color attachment.
+At draw time the [Direct3D 11 context](../src/d3d11/d3d11_context_impl.cpp) and
+[Direct3D 12 command list](../src/d3d12/d3d12_command_list.cpp) supply the pass dimensions and the viewports
+the application set. [`Viewports`](../src/mullion/mullion_viewport.hpp) keeps Metal's viewport and scissor
+counts equal. An empty scissor prevents drawing through an unset slot.
+
 **Recording a command.** Follow an ordinary indexed draw from
 [Direct3D 11](../src/d3d11/d3d11_context_impl.cpp) or [Direct3D 12](../src/d3d12/d3d12_command_list.cpp).
 Both call [`RecordCommand<wmtcmd_render_draw_indexed>`](../src/mullion/mullion_pass.hpp). The command's
@@ -85,9 +93,19 @@ Only the latter counts commands for the queue's scheduling decisions. A non-inde
 buffer offset record (`AppendDirectDraw`). Compute work that prepares an indirect draw goes on the
 render pass's separate list of commands to run first (`EncodeBeforeRender`).
 
-[`PassRecorder`](../src/mullion/mullion_command_context.hpp) records operations such as
-[clears](../src/mullion/mullion_command_clear.hpp) for both APIs. Binding a texture on Direct3D 11 tracks its
-access on the encoding thread. Direct3D 12 records the view in the list and keeps its own barrier rules.
+**Clearing an unordered access view.** [Direct3D 11](../src/d3d11/d3d11_context_impl.cpp) records a single
+operation that owns the resource, values and any rectangles until execution. The encoding thread tracks the
+resource when it binds the view. [Direct3D 12](../src/d3d12/d3d12_command_list.cpp) reads the descriptor
+while recording the list and retains its own barriers, sparse writes and blit paths.
+
+[`ClearUAV`](../src/mullion/mullion_command_clear.hpp) handles both the whole view and clipped rectangles.
+[Buffer rectangles](../src/mullion/mullion_clear_regions.hpp) count elements. A structured element spans
+all its words. The Direct3D 12 descriptor keeps the byte stride even when its 32-bit length cannot hold
+the whole view. A typed element is a texel in the bound window. A raw buffer binding includes the
+allocation and view offsets in bytes. An array view selects its own layers. Only a volume needs a first
+depth slice in the [shader](../src/mullion/mullion_command.metal).
+[`PassRecorder`](../src/mullion/mullion_command_context.hpp) asks the device library for a kernel on the first
+clear that uses it and keeps that pipeline for later clears.
 
 **Describing the pass.** [`BuildRenderPassInfo`](../src/mullion/mullion_render_pass.hpp) copies the
 attachments, load and store actions, clear values, resolve targets, sample count and dimensions into the
@@ -96,11 +114,28 @@ readback. [Direct3D 12](../src/d3d12/d3d12_command_queue.cpp) takes the visibili
 positions from the recorded pass. Both use the same overload for a standalone resolve. It keeps the
 multisample source unless the pass marks it for discard.
 
-**Sending a render pass to Metal.** [`RenderPassCommands`](../src/mullion/mullion_render_pass.hpp) puts fence waits and
-initial buffer bindings before the draws. An ordinary Metal 4 pass crosses the Wine bridge once. A Direct3D 11
-context consumes the pass and can append fence updates to its tail. A Direct3D 12 list can execute on two queues
-at once. Its recorded commands stay unchanged and each execution supplies its own fences. Draws that need
-argument preparation, labeled passes and passes that continue into the next list can keep the encoder open.
+**Sending a render pass to Metal.** [`RenderPassCommands`](../src/mullion/mullion_render_pass.hpp)
+puts the label, fence waits, buffer bindings and any argument preparation before the draws. A complete
+pass crosses the bridge once on Metal 3 and Metal 4. The native encoder borrows the commands for that call.
+The same [attachment code](../src/winemetal/unix/render_pass_descriptor.h) sets up both descriptors.
+When a slot stops resolving, it clears the old resolve target even if the slot still has a color texture.
+
+The Direct3D 11 context consumes its commands once and can append fence updates to the last draw.
+Direct3D 12 can execute a list on two queues at once. Each execution supplies its own bindings and
+fences and leaves the recorded list intact. When a pass continues into the next list, the queue keeps
+the encoder open until the last part supplies its draws.
+
+**Sending dispatches and copies.** [`EncodeComputePass`](../src/mullion/mullion_render_pass.hpp)
+sends a label, fence waits, initial bindings, the recorded commands and fence updates in order. Only
+the recorded commands belong to the pass. Each execution supplies the other lists and lends them to
+[the bridge](#6-the-bridge) for one call. Even a 32-bit caller uses eight bytes per list address.
+
+[Direct3D 11](../src/mullion/mullion_context.cpp) binds its argument buffer twice, once for constants
+and once for the argument table. [Direct3D 12](../src/d3d12/d3d12_command_queue.cpp) supplies the sparse
+buffer when needed. On Metal 3 the queue can choose serial dispatch when each dispatch depends on
+the previous one. On Metal 4 a copy uses the compute encoder. Its waits cover dispatch, copy and
+acceleration structure work. A Direct3D 12 segment can leave the encoder open when it has no fence
+to signal. Dispatches split into parts still need their own sequence of barriers.
 
 **Direct3D 11.** A context call validates the state it needs and records an operation, which captures that state
 ([`d3d11_context_impl.cpp`](../src/d3d11/d3d11_context_impl.cpp)). Draws with geometry shaders or tessellation choose
@@ -111,7 +146,7 @@ command list that the immediate context later executes ([`d3d11_context_def.cpp`
 The [queue](../src/mullion/mullion_command_queue.cpp) selects its Metal version when it starts the two worker threads.
 One runs each chunk's operations against [`ArgumentEncodingContext`](../src/mullion/mullion_context.cpp).
 Metal 4 can split a chunk into several command buffers to put an event between them. A queue signal covers
-earlier GPU work. A buffer's feedback covers only its own commit. The [bridge](../src/winemetal/unix/winemetal_unix.c)
+earlier GPU work. A buffer's feedback covers only its own commit. The [bridge](../src/winemetal/unix/metal_encoders.c)
 keeps one completion group per chunk. Every accepted segment enters before submission and leaves after writing
 its feedback. The encoder publishes the chunk to the completion thread after the final submission.
 
@@ -202,6 +237,13 @@ included. Direct3D 11 has one residency set for the process, which holds its unt
 is within the budget. Past that, and for an allocation not in the set, each encoder names the resources it uses.
 Sparse mappings run on a separate Metal 4 queue, ordered explicitly against the work around them.
 
+**Texture reuse.** [Direct3D 11](../src/d3d11/d3d11_texture_device.cpp) and
+[Direct3D 12](../src/d3d12/d3d12_texture.cpp) decide which allocations they can recycle.
+Each device has its own [`TexturePool`](../src/mullion/mullion_texture_pool.cpp).
+The pool holds a reference to each returned allocation and gives the newest match to the next request
+with the same Metal description. The application gets a new resource. Eviction removes the allocation
+from the pool under the lock and releases the device's references after unlocking.
+
 **Default texture views.** When an application asks for a texture view without supplying a description,
 [`WholeTextureView`](../src/mullion/mullion_whole_view.hpp) fills the dimensions the APIs have in common.
 For example, a 3D shader resource view needs the mip count. A 3D render target view needs the depth at
@@ -250,6 +292,9 @@ container, takes its DXBC tokens or its DXIL part, and produces the shader's sta
 LLVM bitcode, whose resources and operations are read, and its body is joined to the stage around it
 ([`dxil_converter.cpp`](../src/airconv/dxil_converter.cpp)). Both become an LLVM module for Metal's AIR target, which
 is verified, optimized and written as a Metal library ([`airconv_context.cpp`](../src/airconv/airconv_context.cpp)).
+Both converters emit Metal operations through [`AIRBuilder`](../src/airconv/nt/air_builder.hpp).
+For a vertex input, follow [`FetchVertexElement`](../src/airconv/vertex_fetch.cpp) from the buffer,
+offset and byte length to the four values the shader sees.
 
 What crosses this boundary is the bytecode, the reflection and the compilation arguments together. Geometry,
 tessellation, mesh and ray tracing stages each have their own entry points, since Metal runs them differently.
@@ -300,24 +345,33 @@ cannot know or is kept from doing. A general LLVM pass is added only when Metal'
 
 ## 6. The bridge
 
-A call from the Windows side to Metal goes through four steps: a method of a `WMT` wrapper
-([`Metal.hpp`](../src/winemetal/Metal.hpp)), a C thunk that fills a parameter structure
-([`winemetal_thunks.c`](../src/winemetal/winemetal_thunks.c)), Wine's unix call, and the native function that calls
-Metal's Objective-C API ([`winemetal_unix.c`](../src/winemetal/unix/winemetal_unix.c)). Encoding passes an encoder
-and a linked list of command records (`wmtcmd_base` in [`winemetal.h`](../src/winemetal/winemetal.h)), which the
-native side walks.
+Every call from Windows code to Metal is defined once in [`winemetal_calls.h`](../src/winemetal/winemetal_calls.h).
+Its entry generates the [C prototype](../src/winemetal/winemetal.h), the
+[parameter block](../src/winemetal/winemetal_thunks.h), the [Windows thunk](../src/winemetal/winemetal_thunks.c)
+that packs the arguments for Wine's Unix call, the [`WMT` method](../src/winemetal/Metal.hpp) with its ownership and
+the [native unpacker](../src/winemetal/unix/dispatch.c). Append new calls: position determines the call number on
+both sides.
+
+Each render, compute or blit pass crosses with a linked list of [`wmtcmd_base` records](../src/winemetal/winemetal.h).
+Each list has [one reader](../src/winemetal/unix/metal_encoders.c) for both Metal versions. The other native files
+follow the subject: [devices, resources and pipelines](../src/winemetal/unix/metal_device.c),
+[MetalFX](../src/winemetal/unix/metalfx.c), [windows and displays](../src/winemetal/unix/window_display.c),
+[sharing and waits](../src/winemetal/unix/ipc_sync.c), [diagnostics](../src/winemetal/unix/diagnostics.c) and
+[shader conversion](../src/winemetal/unix/airconv_bridge.c).
 
 The bridge keeps three contracts:
 
-- **Representation.** Handles, pointers, parameter layouts and call indices are the same on both sides.
+- **Representation.** Handles, pointers, parameter layouts and call indices are the same on both sides across arm64,
+  ARM64EC, x86-64 and i386 (`_Alignas(8)` fixed-width parameter blocks).
 - **Ownership.** `WMT::Reference` either retains a handle it is given or takes over one a call returned already
-  retained.
-- **Conversion.** Structures that hold pointers are converted for 32-bit callers, nested ones included
-  ([`airconv_thunks.h`](../src/winemetal/airconv_thunks.h)). Matching structure sizes do not show that a pointer,
-  the lifetime of what it points to, or a result crossed correctly.
+  retained, declared per call in `winemetal_calls.h` (`OWN` vs `BORROW`).
+- **Conversion.** Only the five `SM50Compile*` calls convert nested guest pointer chains for 32-bit callers
+  ([`unix/airconv_bridge.c`](../src/winemetal/unix/airconv_bridge.c)). Matching structure sizes do not show that a
+  pointer, the lifetime of what it points to, or a result crossed correctly.
 
-When Mullion is not cross-compiled, [`src/nativemetal`](../src/nativemetal) builds the same native sources into a
-macOS build without Wine.
+The compiled PE and Unix libraries keep the filenames `winemetal.dll` and `winemetal.so` so existing Wine prefixes,
+installers, `WINEDLLOVERRIDES`, and launchers keep working without a forwarding stub. When Mullion is not
+cross-compiled, [`src/nativemetal`](../src/nativemetal) builds the same native sources into a macOS build without Wine.
 
 ## 7. Presentation
 
@@ -325,6 +379,9 @@ A swap chain is created through DXGI ([`dxgi_factory.cpp`](../src/dxgi/dxgi_fact
 ([`d3d11_swapchain.cpp`](../src/d3d11/d3d11_swapchain.cpp), [`d3d12_swapchain.cpp`](../src/d3d12/d3d12_swapchain.cpp)),
 and both present through the shared presenter ([`mullion_presenter.cpp`](../src/mullion/mullion_presenter.cpp)). The
 presenter scales and applies gamma, so presentation has visible behaviour of its own.
+Both the synchronous and asynchronous presenters send the frame, optional gamma table, color settings,
+pipeline, viewport and triangle as [one draw](../src/mullion/mullion_presenter.hpp). Those commands
+borrow the frame data only until the call returns.
 
 A window presents through a Metal layer or through GDI. The layer comes from Wine's exported Metal view functions,
 or from a `CAMetalLayer` the bridge attaches to Wine's window when those functions are missing. Attaching a layer runs
@@ -374,7 +431,7 @@ encoded. It leaves the hardware's supported sample counts, texture layouts and r
 
 ### MetalFX
 
-The [NGX implementation](../src/nvngx/nvngx_d3d12.cpp) translates game requests to MetalFX. The [command list](../src/d3d12/d3d12_command_list.cpp) records inputs, sizes and history resets. The [native bridge](../src/winemetal/unix/winemetal_unix.c) creates and encodes the MetalFX objects.
+The [NGX implementation](../src/nvngx/nvngx_d3d12.cpp) translates game requests to MetalFX. The [command list](../src/d3d12/d3d12_command_list.cpp) records inputs, sizes and history resets. [`ChooseTemporalUpscale`](../src/mullion/mullion_scaler.cpp) decides for D3D11 and D3D12 how the depth and motion vectors reach the scaler. The [native bridge](../src/winemetal/unix/metalfx.c) creates and encodes the MetalFX objects.
 
 | Game request | MetalFX operation | Conditions to check |
 |---|---|---|
@@ -390,6 +447,10 @@ A Direct3D 9 device owns a Direct3D 11 device and draws through its immediate co
 ([`d3d9_device.hpp`](../src/d3d9/d3d9_device.hpp)). Everything past that context is the path the earlier sections
 describe, so this layer holds only what Direct3D 9 does differently.
 
+- **Adapter queries.** [The D9 factory](../src/d3d9/d3d9_direct3d.cpp) asks Direct3D 11 for the adapter's
+  feature level without creating a device. It reads the Metal format capabilities on the first format query.
+  The factory and a live Direct3D 11 device apply the [same feature-level and sample-count rules](../src/d3d11/d3d11_format.hpp).
+  A depth texture can use different formats for the depth target and its shader view, so the factory checks both.
 - **State.** A game sets render states, texture stages, transforms and lights one value at a time. The device keeps
   them ([`d3d9_device_state.hpp`](../src/d3d9/d3d9_device_state.hpp)) and makes the Direct3D 11 state objects at the
   draw that needs them ([`d3d9_state.cpp`](../src/d3d9/d3d9_state.cpp)). State blocks save and restore them through
@@ -401,9 +462,15 @@ describe, so this layer holds only what Direct3D 9 does differently.
 - **Fixed function.** A draw without a shader gets a program generated from the state
   ([`d3d9_ff_program.cpp`](../src/d3d9/d3d9_ff_program.cpp)), written as the shader model 2 program a game could have
   made. What only changes a value, such as a light that moves, is a constant, so the program stays the same.
-- **Resources.** A managed texture keeps its bytes in the CPU's memory, where a lock writes them, and the changed part
-  is uploaded ([`d3d9_texture.cpp`](../src/d3d9/d3d9_texture.cpp)). A buffer is either written in place or kept as a
-  copy in the CPU's memory ([`d3d9_buffer.hpp`](../src/d3d9/d3d9_buffer.hpp)). Vertices passed with the draw go through
-  a ring of upload memory.
+- **Object types.** Vertex and pixel shaders share [`Shader9Base`](../src/d3d9/d3d9_shader.hpp).
+  Vertex and index buffers share [`Buffer9Base`](../src/d3d9/d3d9_buffer.hpp).
+  [`Texture9Common`](../src/d3d9/d3d9_texture.hpp) takes the storage type as a parameter.
+  A cube uses the same storage as a 2D texture. A volume has its own layout.
+- **Resources.** A managed texture keeps a CPU copy and uploads the part a lock changed
+  ([`d3d9_texture.cpp`](../src/d3d9/d3d9_texture.cpp)). A [draw](../src/d3d9/d3d9_device_draw.cpp) reads the streams
+  named by its vertex declaration. Each [vertex or index buffer](../src/d3d9/d3d9_buffer.cpp) tracks whether a draw
+  has read its current allocation. Edits can share that allocation until a draw uses it, even if other draws run in
+  between. After a read, a write must preserve the bytes earlier draws still need. Vertices passed with the draw go
+  through a ring of upload memory.
 - **Presentation.** `Present` and `Reset` keep Direct3D 9's own rules for back buffers over the shared presenter
   ([`d3d9_swapchain.cpp`](../src/d3d9/d3d9_swapchain.cpp)).

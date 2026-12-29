@@ -151,6 +151,7 @@ struct mullion_render_command_data {
   uint statistics_first, statistics_step, statistics_cut, statistics_cuts;
   device ulong * rootsig_base;
   device mullion_vertex_buffer * vertex_base;
+  packed_uint2 execution_range;
 };
 
 )";
@@ -416,7 +417,7 @@ public:
     source << "ulong i = x;\n";
     source << "uint count = command_data.max_count_buffer ? "
               "command_data.max_count_buffer[0] : command_data.max_count;\n";
-    if (is_compute && !rays)
+    if (!rays)
       source << "if (i == 0) command_data.execution_range = uint2(0, min(count, uint(command_data.max_count)));\n";
     source << "if (i >= command_data.max_count) return;\n";
     if (is_compute && !rays)
@@ -426,8 +427,8 @@ public:
                 "command_data.statistics[i] = {};\n"
                 "if (!i) *command_data.pixel_statistics = {};\n"
                 "}\n";
-    if (is_compute && !rays)
-      source << "if (i >= count && !command_data.dispatches) return;\n";
+    if (!rays)
+      source << "if (i >= count && !command_data." << (is_compute ? "dispatches" : "draws") << ") return;\n";
     source << "{\n";
     source << "device d3d12_arguments& arg = reinterpret_cast<device d3d12_arguments *>("
               "command_data.argument_buffer + i * "

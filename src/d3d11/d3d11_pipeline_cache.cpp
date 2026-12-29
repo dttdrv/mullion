@@ -63,12 +63,10 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
       std::call_once(initialize_, [this] {
         if (source_.parsed)
           return;
-        sm50_error_t err{};
+        SM50Error err;
         MTL_SHADER_REFLECTION reflection;
-        if (SM50Initialize(source_.bytes.data(), source_.bytes.size(), &source_.parsed, &reflection, &err)) {
+        if (SM50Initialize(source_.bytes.data(), source_.bytes.size(), &source_.parsed, &reflection, &err))
           ERR("Failed to initialize shader ", sha1_.string(), ": ", SM50GetErrorMessageString(err));
-          SM50FreeError(err);
-        }
 #ifndef MULLION_DEBUG
         std::string().swap(source_.bytes);
 #endif
@@ -105,18 +103,6 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
 #else
     virtual void dump() {}
 #endif
-
-    virtual WMT::Reference<WMT::DispatchData> find_cached_variant(Sha1Digest &variant_digest) final {
-      auto reader = cache->scache_.getReader();
-      if (reader)
-        return reader.get(std::make_pair(sha1_, variant_digest));
-      return {};
-    };
-    virtual void update_cached_variant(Sha1Digest &variant_digest, WMT::DispatchData data) final {
-      auto writer = cache->scache_.getWriter();
-      if (writer)
-        writer.set(std::make_pair(sha1_, variant_digest), data);
-    }
   };
 
   ShaderCache& scache_;
@@ -135,17 +121,12 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
   std::unordered_map<Sha1Digest, std::unique_ptr<CachedSM50Shader>> shaders_;
   mullion::shared_mutex mutex_shares;
 
-  std::unordered_map<MTL_GRAPHICS_PIPELINE_DESC, std::unique_ptr<MTLCompiledGraphicsPipeline>> pipelines_;
-  mullion::mutex mutex_;
-
-  std::unordered_map<MTL_GRAPHICS_PIPELINE_DESC, std::unique_ptr<MTLCompiledGeometryPipeline>> pipelines_gs_;
-  mullion::mutex mutex_gs_;
-
-  std::unordered_map<MTL_GRAPHICS_PIPELINE_DESC, std::unique_ptr<MTLCompiledTessellationMeshPipeline>> pipelines_ts_;
-  mullion::mutex mutex_ts_;
-
-  std::unordered_map<ManagedShader, std::unique_ptr<MTLCompiledComputePipeline>> pipelines_cs_;
-  mullion::mutex mutex_cs_;
+  template <typename Key, typename Pipeline> struct Pipelines {
+    std::unordered_map<Key, std::unique_ptr<Pipeline>> made;
+    mullion::mutex mutex;
+  };
+  Pipelines<MTL_GRAPHICS_PIPELINE_DESC, MTLCompiledGraphicsPipeline> graphics_;
+  Pipelines<ManagedShader, MTLCompiledComputePipeline> compute_;
 
   // destroyed first, while every queued shader and pipeline is still alive.
   std::once_flag start_compiler_;
@@ -166,11 +147,10 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
     ShaderReflection info;
     ShaderSource source;
     if (!scache_.getReflection(sha1, info)) {
-      sm50_error_t err{};
+      SM50Error err;
       MTL_SHADER_REFLECTION reflection;
       if (SM50Initialize(pBytecode, BytecodeLength, &source.parsed, &reflection, &err)) {
         ERR("Failed to initialize shader: ", SM50GetErrorMessageString(err));
-        SM50FreeError(err);
         return nullptr;
       }
       info = ReadShaderReflection(source.parsed, reflection);
@@ -250,11 +230,8 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
     *ppShader = ref(new Shader(device, managed_shader));
     // a compute pipeline depends only on its shader, so queue its compile now (usually on a loading screen) instead
     // of at the first dispatch; the dispatch still waits for it, nothing is skipped
-    if constexpr (std::is_same_v<Interface, ID3D11ComputeShader>) {
-      MTLCompiledComputePipeline *pipeline;
-      MTL_COMPUTE_PIPELINE_DESC desc{managed_shader};
-      GetComputePipeline(&desc, &pipeline);
-    }
+    if constexpr (std::is_same_v<Interface, ID3D11ComputeShader>)
+      ComputePipeline(managed_shader);
     return S_OK;
   }
 
@@ -365,44 +342,27 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
     return blend_states.CreateStateObject(pBlendDesc, ppBlendState);
   }
 
-  // the pipeline of `key`, made and queued for compile on its first ask. a graphics pipeline's description points at
-  // the map's key, which outlives the caller's
-  template <typename Key, typename Pipeline, typename Make>
+  // the pipeline of `key`, made and queued for compile on its first ask
+  template <typename Key, typename Pipeline>
   Pipeline *
-  GetOrMake(std::unordered_map<Key, std::unique_ptr<Pipeline>> &pipelines, mullion::mutex &mutex, const Key &key,
-            Make make) {
-    std::lock_guard lock(mutex);
-    auto it = pipelines.try_emplace(key, nullptr).first;
-    if (!it->second) {
-      it->second = make();
-      if constexpr (requires { it->second->description; })
-        it->second->description = &it->first;
-      scheduler_->submit(it->second.get());
+  GetOrMake(Pipelines<Key, Pipeline> &pipelines, const Key &key) {
+    std::lock_guard lock(pipelines.mutex);
+    auto &[kept, pipeline] = *pipelines.made.try_emplace(key).first;
+    if (!pipeline) {
+      pipeline = std::make_unique<Pipeline>(device, kept);
+      scheduler_->submit(pipeline.get());
     }
-    return it->second.get();
+    return pipeline.get();
   }
 
-  void GetGraphicsPipeline(MTL_GRAPHICS_PIPELINE_DESC *pDesc,
-                           MTLCompiledGraphicsPipeline **ppPipeline) override {
-    *ppPipeline = GetOrMake(pipelines_, mutex_, *pDesc, [&] { return CreateGraphicsPipeline(device, pDesc); });
+  MTLCompiledGraphicsPipeline *
+  GraphicsPipeline(const MTL_GRAPHICS_PIPELINE_DESC &desc) override {
+    return GetOrMake(graphics_, desc);
   }
 
-  void GetGeometryPipeline(
-      MTL_GRAPHICS_PIPELINE_DESC *pDesc,
-      MTLCompiledGeometryPipeline **ppPipeline) override {
-    *ppPipeline = GetOrMake(pipelines_gs_, mutex_gs_, *pDesc, [&] { return CreateGeometryPipeline(device, pDesc); });
-  }
-
-  void GetTessellationPipeline(MTL_GRAPHICS_PIPELINE_DESC *pDesc,
-                                   MTLCompiledTessellationMeshPipeline **ppPipeline) override {
-    *ppPipeline =
-        GetOrMake(pipelines_ts_, mutex_ts_, *pDesc, [&] { return CreateTessellationMeshPipeline(device, pDesc); });
-  }
-
-  void GetComputePipeline(MTL_COMPUTE_PIPELINE_DESC *pDesc,
-                                  MTLCompiledComputePipeline **ppPipeline) override {
-    *ppPipeline = GetOrMake(pipelines_cs_, mutex_cs_, pDesc->ComputeShader,
-                            [&] { return CreateComputePipeline(device, pDesc->ComputeShader); });
+  MTLCompiledComputePipeline *
+  ComputePipeline(ManagedShader shader) override {
+    return GetOrMake(compute_, shader);
   }
 
 public:

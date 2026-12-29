@@ -1,46 +1,35 @@
 #!/usr/bin/env python3
-"""perf_probe: the D3D12 performance probe (tests/perf/d3d12_perf_probe.cpp) against a build of Mullion.
+"""Run the Direct3D performance probes under the same Wine installation lock as tests/run.py.
 
-  tests/perf/perf_probe.py run --build BUILD --wine WINE [--prefix PREFIX] [--no-install] [--exe PROBE.exe]
-                               [--prepare-exe PROBE.exe] [--label NAME] [--frames N] [--warmup N] [--scenes a,b,...]
-                               [--repeat N] [--keep best|median] [--env K=V ...] [--out FILE.json]
-  tests/perf/perf_probe.py compare BEFORE.json AFTER.json
+  tests/perf/perf_probe.py run --build BUILD --wine WINE [--prefix PREFIX] [--exe PROBE.exe]
+                                [--scenes draws,...] [--frames N] [--warmup N] [--repeat N]
+                                [--label NAME] [--out FILE.json]
+  tests/perf/perf_probe.py compare BEFORE.json AFTER.json [BEFORE2.json AFTER2.json ...] [--max-regression PERCENT]
 
-run: each scene (or each of --scenes) in a process of its own, --repeat times, keeping the run with the lowest median
-CPU time (the others are mostly thermal or scheduling noise; --keep median keeps the middle one, the lower of two,
-and every run's CPU median goes into repeat_cpu_medians), and every value the probe printed into a JSON file
-(default: BUILD/perf/NAME.json). the Wine and its prefix are the tests' (tests/run.py): the build's libraries are
-installed into the Wine, as mullion-test does, unless --no-install.
+The default executable is d3d12_perf_probe.exe. Pass d3d9_perf_probe.exe or d3d11_perf_probe.exe to select that API.
+For an emulated x86_64 probe missing dxcompiler.dll use --prepare-exe with a native D3D12 probe to
+populate its DXIL cache. The probes need Microsoft's d3dcompiler_47.dll to compile DXBC.
 
-the probe is the build's own (BUILD/tests/perf/d3d12_perf_probe.exe), of the build's machine: an x86_64 build's in an
-x86_64 Wine, an ARM64EC build's (build-arm64ec.txt) in an arm64 Wine, natively. --exe runs another, such as an x86_64
-build's probe in an arm64 Wine that emulates x86_64, the way x86_64 games run there. a probe whose prefix has no
-dxcompiler.dll of its machine (that one) takes its DXIL scenes' shaders from a cache that --prepare-exe, a probe of the
-Wine's own machine, fills first.
-
-the probe compiles its shaders as the tests do: DXBC with the prefix's d3dcompiler_47.dll (Microsoft's, as from
-winetricks: Wine's own lacks some of what the scenes use), DXIL with its dxcompiler.dll. a scene whose compiler fails
-is reported as FAILED with the compiler's message.
-
-GPU times drift between runs (thermal state, clocks): compare a change by alternating the builds, a run of each at a
-time, more than once.
-
-compare: per scene, the headline values of two runs and their change.
+Every launch stays in the report. The summary gives each metric's median across launches, except
+with --keep best, which displays the launch with the shortest median frame interval. A failed
+launch invalidates the scene. The comparison always uses all launches. See docs/TESTING.md 10.
 """
 import argparse
 import json
-import os
+import math
 import re
-import subprocess
+import statistics
 import sys
+import tempfile
 import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-import run as tests  # noqa: E402  (tests/run.py: the builds, the Wine, its prefix)
+import run as tests
 
 # the variables a run is recorded with
-RECORDED = ("MULLION_", "DXMT_", "MTL_", "WINE", "PROBE_")
+RECORDED = ("MULLION_", "DXMT_", "MTL_", "WINE", "PROBE_", "NSZombie")
+DRAW_SETTINGS = ("PROBE_TINY_SCISSOR", "PROBE_MT_DRAWS")
 
 
 def probe_machine(exe, build):
@@ -56,119 +45,316 @@ def windows_path(path):
     return "Z:" + str(Path(path).resolve()).replace("/", "\\")
 
 
-def list_scenes(wine, exe, env):
-    """the probe's scene names, and the set of those that need DXIL (tagged [dxil])"""
-    out = subprocess.run([wine, exe, "list"], env=env, capture_output=True, text=True, timeout=120).stdout
-    names, dxil = [], set()
-    for line in out.replace("\r", "").splitlines():
-        m = re.match(r"^([a-z_0-9]+)\s+(\[dxil\])?", line)
-        if m and not line.startswith(("info:", "warn")):
-            names.append(m.group(1))
-            if m.group(2):
-                dxil.add(m.group(1))
-    return names, dxil
+# a diagnostic can follow the marker on stderr. pipeline replay also reports its successes as warnings.
+FAILURE = re.compile(r"^(?:err(?:or)?|failed|fatal|wrong):|:err:|\b(?:E_|DXGI_ERROR_|D3DERR_)[A-Z0-9_]+\b|"
+                     r"\b[1-9]\d* failed\b|out of memory|GPU execution failed|Shader Validation Error", re.IGNORECASE)
 
 
-def prepare_dxil(wine, exe, scenes, env, timeout, frames, warmup, salt):
-    """fills the DXIL cache: `exe`, which can load dxcompiler.dll, sets each scene up once"""
-    for scene in scenes:
-        p = subprocess.run([wine, exe, "prepare", scene, str(frames), str(warmup), str(salt)], env=env, capture_output=True,
-                           text=True, timeout=timeout)
-        if "D3D12_PERF_PROBE_OK" not in p.stdout:
-            tail = "\n".join(l for l in (p.stdout + p.stderr).replace("\r", "").splitlines() if "error" in l)[-600:]
-            print("%-18s DXIL prepare failed\n%s" % (scene, tail), flush=True)
+def launch(command, env, timeout, *, peak_key=None):
+    with tempfile.TemporaryDirectory() as directory:
+        log = Path(directory) / "probe.log"
+        try:
+            status, elapsed = tests.finish(command, env, timeout, log, cwd=directory, peak_key=peak_key)
+        except tests.NotStarted as error:
+            return {"ok": False, "status": None, "error": str(error)}, ""
+        result = {"status": status, "wall_s": round(elapsed, 4)}
+        lines = []
+        # stop on the first failure. a bad descriptor can print the same diagnostic hundreds of thousands of times.
+        with log.open(errors="replace") as stream:
+            for raw in stream:
+                line = raw.rstrip()
+                if FAILURE.search(line) or tests.faults([line]):
+                    result["error"] = line
+                    break
+                lines.append(line)
+    text = "\n".join(lines)
+    if status is None:
+        result["error"] = f"timeout after {elapsed:.1f} s"
+    elif "error" not in result and (reason := re.search(r"^unsupported: (.+)$", text, re.MULTILINE)):
+        result["error"] = reason[0]
+        result["unsupported"] = status == tests.RESULTS["skipped"]
+    elif status and "error" not in result:
+        result["error"] = f"probe exited with status {status}"
+    if "error" in result:
+        result.update(ok=False, log_tail=text[-1000:])
+    return result, text
 
 
-def parse(text):
-    r = {}
-    for kind in ("cpu", "work", "gpu", "gputs"):
-        m = re.search(kind + r" frames (\d+) mean ([\d.]+) median ([\d.]+) p95 ([\d.]+) max ([\d.]+) ms", text)
-        if m:
-            for name, value in zip(["frames", "mean", "median", "p95", "max"], m.groups()):
-                r["%s_%s" % (kind, name)] = float(value)
-    m = re.search(r"first ([\d.]+) ms", text)
-    if m:
-        r["first_ms"] = float(m.group(1))
-    for name, value in re.findall(r"^extra (\w+)=([-\d.]+)", text, re.M):
-        r[name] = float(value)
-    r["ok"] = "D3D12_PERF_PROBE_OK" in text
-    return r
+def list_scenes(wine, exe, env, timeout):
+    result, text = launch([wine, exe, "list"], env, timeout)
+    if "error" in result:
+        sys.exit(f"listing scenes: {result['error']}")
+    # D3D9 and 11 print "name: description", D3D12 pads the name and tags scenes needing DXIL.
+    lines = text.partition("\n\n")[0].splitlines()
+    immediate = "D3D9" if "D3D9" in lines else "D3D11"
+    menu = {}
+    for line in lines:
+        m = re.fullmatch(r"([a-z0-9_]+)(:?) +(\[dxil\] )?(\[grid\] )?(.+)", line)
+        if not m or m[1] in ("info", "trace", "debug", "warn", "fixme", "offscreen"):
+            continue
+        if m[1] in menu:
+            sys.exit(f"duplicate scene {m[1]}")
+        menu[m[1]] = (immediate if m[2] else "D3D12", bool(m[3]), bool(m[4]))
+    if not menu:
+        sys.exit("probe listed no scenes")
+    if len({api for api, _, _ in menu.values()}) != 1:
+        sys.exit("mixed APIs in probe scene list")
+    return menu
 
 
-def run_scene(wine, exe, scene, frames, warmup, env, timeout, salt):
-    started = time.time()
+def parse(text, api, scene, frames):
+    def one(pattern, name):
+        matches = re.findall("^" + pattern + "$", text, re.MULTILINE)
+        if len(matches) != 1:
+            raise ValueError(f"expected one {name} for {scene}, found {len(matches)}")
+        return matches[0]
+
+    values = {}
+    if api != "D3D12":
+        if one(r"scene (\w+)", "scene") != scene:
+            raise ValueError(f"expected scene {scene}")
+        values["gpu_frames"] = int(one(r"gpu samples (\d+)", "GPU count"))
+        if api == "D3D9":
+            pixels = one(r"checked (\d+) pixels, (\d+) per frame", "pixel count")
+            values["checked_pixels"], values["frame_pixels"] = map(int, pixels)
+        for kind in ("frame", "api", "gpu"):
+            median, p95 = one(kind + r" median ([\d.]+) p95 ([\d.]+) ms", kind)
+            values[kind + "_median"], values[kind + "_p95"] = float(median), float(p95)
+    else:
+        for kind in ("cpu", "api", "work", "gpu", "gputs"):
+            row = one(kind + r" frames (\d+) mean ([\d.]+) median ([\d.]+) p95 ([\d.]+) max ([\d.]+) ms", kind)
+            values[kind + "_frames"] = int(row[0])
+            for name, value in zip(("mean", "median", "p95", "max"), row[1:]):
+                values[f"{kind}_{name}"] = float(value)
+        for key, value in re.findall(r"^extra (\w+)=(.*)$", text, re.MULTILINE):
+            if key in values or key in ("unsupported", "ok", "status", "wall_s", "error", "runs", "first_ms", "completed_ms"):
+                raise ValueError(f"unexpected extra {key}")
+            values[key] = float(value)
+    values["first_ms"] = float(one(r"first ([\d.]+) ms", "first frame"))
+    if re.search(r"^completed\b", text, re.MULTILINE):
+        values["completed_ms"] = float(one(r"completed ([\d.]+) ms", "completed work"))
+    check_metrics(values, api, frames)
+    return values
+
+
+def check_metrics(values, api, frames):
+    if api not in ("D3D9", "D3D11", "D3D12") or ("frame_pixels" in values and api != "D3D9"):
+        raise ValueError("invalid probe API")
+    if api == "D3D12" and values.get("init_ms", -1) < 0:
+        raise ValueError("missing or invalid initialization time")
+    if api == "D3D9":
+        pixels = values.get("frame_pixels")
+        if type(pixels) is not int or pixels <= 0 or values.get("checked_pixels") != frames * pixels:
+            raise ValueError("incomplete pixel checks")
+        if "completed_ms" not in values:
+            raise ValueError("missing completed work")
+    kinds = ("cpu", "api", "work", "gpu", "gputs") if api == "D3D12" else ("frame", "api", "gpu")
+    for kind in kinds:
+        if api == "D3D12" or kind == "gpu":
+            # D3D12's serialized submit-to-fence pass is 60 frames after the timed run.
+            expected = 60 if api == "D3D12" and kind == "gpu" else frames
+            count = values.get(kind + "_frames")
+            if count != expected:
+                raise ValueError(f"{kind}: {count} samples, expected {expected}")
+        median, p95 = values.get(kind + "_median"), values.get(kind + "_p95")
+        if median is None or p95 is None or not 0 <= median <= p95 or (kind != "api" and median == 0):
+            raise ValueError(f"invalid {kind} timing")
+        if api == "D3D12" and (values.get(kind + "_max", -1) < p95 or
+                               not 0 <= values.get(kind + "_mean", -1) <= values[kind + "_max"]):
+            raise ValueError(f"invalid {kind} mean or maximum")
+    if values.get("first_ms", 0) <= 0 or any(not math.isfinite(v) for v in values.values() if isinstance(v, float)):
+        raise ValueError("invalid probe timing")
+    if "completed_ms" in values:
+        # elapsed time includes the last queue wait. intervals are reported to three decimal places.
+        minimum = (max(values["cpu_max"], (values["cpu_mean"] - 0.0005) * frames - 0.0005)
+                   if api == "D3D12" else values["frame_p95"])
+        if values["completed_ms"] < minimum:
+            raise ValueError("completed work shorter than measured frames")
+
+
+def measure(wine, exe, scene, spec, args, env):
+    api, dxil, grid = spec
+    # a cold pipeline scene needs a different source on every launch, including repeats
+    salt = time.time_ns() & 0xffffffff if api == "D3D12" else None
+    inputs = [scene, str(args.frames), str(args.warmup)]
+
+    def invoke(program, *prefix):
+        command = [wine, program, *prefix, *inputs]
+        # repeats change the shader salt, not the memory budget of this workload
+        key = tests.measured([*command, api], env)
+        if salt is not None:
+            key += "".join(f" {k}={env[k]}" for k in DRAW_SETTINGS if k in env)
+            command.append(str(salt))
+        result, text = launch(command, env, args.timeout, peak_key=key)
+        if "error" not in result and re.findall(r"^D3D\d+_PERF_PROBE_OK .*$", text, re.MULTILINE) != [f"{api}_PERF_PROBE_OK {scene}"]:
+            result.update(ok=False, error=f"missing or incorrect success marker for {scene}", log_tail=text[-1000:])
+        return result, text
+
+    if dxil and args.prepare_exe:
+        result, _ = invoke(args.prepare_exe.resolve(), "prepare")
+        if "error" in result:
+            result["error"] = "DXIL preparation: " + result["error"]
+            return result
+    result, text = invoke(exe)
+    if "error" in result:
+        return result
     try:
-        p = subprocess.run([wine, exe, scene, str(frames), str(warmup), str(salt)], env=env, capture_output=True, text=True,
-                           timeout=timeout)
-        text = (p.stdout + p.stderr).replace("\r", "")
-    except subprocess.TimeoutExpired as e:
-        text = (e.stdout.decode(errors="replace") if isinstance(e.stdout, bytes) else (e.stdout or "")) + "\nTIMEOUT"
-    r = parse(text)
-    r["wall_s"] = round(time.time() - started, 1)
-    if not r["ok"]:
-        r["log_tail"] = "\n".join(l for l in text.splitlines() if not l.startswith(("info:", "fixme")))[-1500:]
-    return r
+        values = parse(text, api, scene, args.frames)
+        if grid:
+            checked = values.get("checked_pixels")
+            if checked is None or not checked.is_integer() or checked < 0 or (not checked and "PROBE_TINY_SCISSOR" not in env):
+                raise ValueError(f"{scene}: missing pixel checks")
+    except ValueError as error:
+        return dict(result, ok=False, error=str(error), log_tail=text[-1000:])
+    return dict(result, ok=True, **values)
+
+
+def summary(runs, kind, keep):
+    failed = next((r for r in runs if not r["ok"]), None)
+    if failed:
+        return dict(failed, runs=runs)
+    if any(r.keys() != runs[0].keys() or r.get("checked_pixels") != runs[0].get("checked_pixels") for r in runs):
+        return {"ok": False, "error": "different metrics or pixel counts across launches", "runs": runs}
+    frame = kind + "_median"
+    if keep == "best":
+        chosen = min(runs, key=lambda r: r[frame])
+    else:
+        chosen = {k: statistics.median(r[k] for r in runs) for k in runs[0] if k not in ("ok", "status")}
+    return dict(chosen, ok=True, runs=runs, repeat_cpu_medians=sorted(r[frame] for r in runs))
 
 
 def cmd_run(args, builds, wine, env):
-    exe = Path(args.exe).resolve() if args.exe else builds[0] / "tests" / "perf" / "d3d12_perf_probe.exe"
-    if not exe.exists():
-        sys.exit(f"{exe}: no probe (a build set up with -Denable_tests=true and -Denable_d3d12=true makes one)")
+    exe = args.exe.resolve() if args.exe else builds[0] / "tests" / "perf" / "d3d12_perf_probe.exe"
+    if not wine:
+        sys.exit("Wine unavailable for this probe")
+    for path in (exe, args.prepare_exe):
+        if path and not path.is_file():
+            sys.exit(f"{path}: no probe (enable tests and the requested API in the build)")
     for kv in args.env or []:
-        k, v = kv.split("=", 1)
+        k, sep, v = kv.partition("=")
+        if not sep or not k or k == "WINEPREFIX":
+            sys.exit("expected NAME=VALUE (select the Wine prefix with --prefix)")
         env[k] = v
+    if env.get("MULLION_LOG_LEVEL") in ("error", "none"):
+        sys.exit("benchmarking requires warnings in the log")
     cache = builds[0] / "perf" / "dxilcache"
     cache.mkdir(parents=True, exist_ok=True)
     env.setdefault("PROBE_DXIL_CACHE", windows_path(cache))
     machine = probe_machine(exe, builds[0])
     print(f"probe {exe} ({machine}), Wine {wine}, prefix {env['WINEPREFIX']}", flush=True)
-    all_scenes, dxil_scenes = list_scenes(wine, exe, env)
-    scenes = args.scenes.split(",") if args.scenes else all_scenes
-    # one salt per run: the cold compile scenes get shaders no earlier run (or shader cache) has seen
-    salt = int(time.time()) % 100000
-    if args.prepare_exe:
-        prepare_dxil(wine, Path(args.prepare_exe).resolve(), [s for s in scenes if s in dxil_scenes], env, args.timeout,
-                     args.frames, args.warmup, salt)
-    data = {"label": args.label, "exe": str(exe), "machine": machine, "wine": str(wine),
-            "builds": [str(b) for b in builds], "frames": args.frames, "warmup": args.warmup,
-            "env": {k: env[k] for k in sorted(env) if k.startswith(RECORDED)},
-            "time": time.strftime("%Y-%m-%d %H:%M:%S"), "scenes": {}}
+    menu = list_scenes(wine, exe, env, args.timeout)
+    scenes = args.scenes.split(",") if args.scenes is not None else list(menu)
+    if len(set(scenes)) != len(scenes):
+        sys.exit("duplicate scene requested")
     for scene in scenes:
-        runs = [run_scene(wine, exe, scene, args.frames, args.warmup, env, args.timeout, salt) for _ in range(args.repeat)]
-        good = [r for r in runs if r["ok"]]
-        by_cpu = sorted(good, key=lambda r: r.get("cpu_median", 1e9))
-        best = (by_cpu[(len(by_cpu) - 1) // 2] if args.keep == "median" else by_cpu[0]) if good else runs[-1]
-        if good:
-            best["repeat_cpu_medians"] = [r.get("cpu_median", 0) for r in by_cpu]
-        data["scenes"][scene] = best
-        if best["ok"]:
-            extras = " ".join("%s=%.3f" % (k, v) for k, v in best.items()
-                              if k not in ("ok", "wall_s") and not k.startswith(("cpu_", "work_", "gpu_", "gputs_")) and isinstance(v, float))
-            print("%-22s cpu %7.3f (p95 %6.3f) work %6.3f gpu %7.3f gputs %6.3f ms  %s" % (
-                scene, best.get("cpu_median", 0), best.get("cpu_p95", 0), best.get("work_median", 0),
-                best.get("gpu_median", 0), best.get("gputs_median", 0), extras), flush=True)
+        if scene not in menu:
+            sys.exit(f"no such scene {scene!r}")
+    data = {"label": args.label, "api": menu[scenes[0]][0], "exe": str(exe), "exe_sha256": tests.digest(exe),
+            "machine": machine, "wine": str(wine),
+            "builds": [str(b) for b in builds], "frames": args.frames, "warmup": args.warmup, "repeat": args.repeat,
+            "keep": args.keep, "env": {k: env[k] for k in sorted(env) if k.startswith(RECORDED)},
+            "time": time.strftime("%Y-%m-%d %H:%M:%S"), "scenes": {}}
+    failed = unsupported = 0
+    for scene in scenes:
+        api = menu[scene][0]
+        runs = [measure(wine, exe, scene, menu[scene], args, env) for _ in range(args.repeat)]
+        frame, device = ("cpu", "gputs") if api == "D3D12" else ("frame", "gpu")
+        result = summary(runs, frame, args.keep)
+        data["scenes"][scene] = result
+        if result["ok"]:
+            gpu = "main-list GPU" if api == "D3D12" else "GPU"
+            elapsed = f"completed {result['completed_ms']:.3f} ms  " if "completed_ms" in result else ""
+            print(f"{scene:22} frame {result[frame + '_median']:.3f} (p95 {result[frame + '_p95']:.3f}) "
+                  f"API {result['api_median']:.3f} {gpu} {result[device + '_median']:.3f} ms  "
+                  f"{elapsed}frame medians {result['repeat_cpu_medians']}", flush=True)
+        elif all(r.get("unsupported") for r in runs):
+            unsupported += 1
+            print(f"{scene:22} UNSUPPORTED  {result['error']}", flush=True)
         else:
-            print("%-22s FAILED\n%s" % (scene, best.get("log_tail", "")), flush=True)
-    out = Path(args.out) if args.out else builds[0] / "perf" / f"{args.label}.json"
-    out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_text(json.dumps(data, indent=1))
-    print("wrote", out)
+            failed += 1
+            print(f"{scene:22} FAILED  {result['error']}\n{result.get('log_tail', '')}", flush=True)
+    status = 1 if failed else tests.RESULTS["skipped"] if unsupported else 0
+    return status, data
+
+
+def series(report, scene):
+    summary = report["scenes"][scene]
+    if not summary.get("ok"):
+        sys.exit(f"{scene}: failed measurement")
+    if "repeat" not in report:
+        # older files kept a single chosen launch and omitted API timing
+        if not summary.get("cpu_median") or not summary.get("gpu_median"):
+            sys.exit(f"{scene}: missing legacy result")
+        return [summary]
+    runs = summary.get("runs")
+    if not runs or len(runs) != report["repeat"]:
+        sys.exit(f"{scene}: missing launches")
+    for row in runs:
+        if not row.get("ok") or row.get("status") != 0:
+            sys.exit(f"{scene}: failed launch")
+        try:
+            api = report.get("api", "D3D11" if "frame_median" in row else "D3D12")
+            check_metrics(row, api, report["frames"])
+        except (ValueError, TypeError) as error:
+            sys.exit(f"{scene}: {error}")
+    return runs
 
 
 def cmd_compare(args):
-    before, after = (json.loads(Path(p).read_text()) for p in (args.before, args.after))
-    print("%-22s %-28s %10s %10s %8s" % ("scene", "value", before["label"][:10], after["label"][:10], "change"))
-    for scene, b in before["scenes"].items():
-        a = after["scenes"].get(scene)
-        if not a:
-            continue
-        keys = ["cpu_median", "cpu_p95", "work_median", "gpu_median", "gputs_median"] + [
-            k for k in b if k not in ("ok", "wall_s", "frames", "log_tail", "first_ms")
-            and not k.startswith(("cpu_", "work_", "gpu_", "gputs_"))]
-        for k in keys:
-            if k in b and k in a and isinstance(b[k], (int, float)) and b[k]:
-                print("%-22s %-28s %10.3f %10.3f %+7.1f%%" % (scene, k, b[k], a[k], 100.0 * (a[k] - b[k]) / b[k]))
-        print()
+    reports = [json.loads(p.read_text()) for p in args.files]
+    for path, report in zip(args.files, reports):
+        if "error" in report:
+            sys.exit(f"{path}: {report['error']}")
+    before, after = reports[:2]
+    limit = args.max_regression
+    if "repeat" not in before:
+        if limit is not None:
+            sys.exit("a regression limit requires individual launch results")
+        print("legacy summaries only")
+    for report in reports:
+        if not report["scenes"] or report["scenes"].keys() != before["scenes"].keys():
+            missing = report["scenes"].keys() ^ before["scenes"].keys()
+            sys.exit("missing scenes: " + ", ".join(sorted(missing)))
+        for field in ("machine", "frames", "warmup", "repeat"):
+            if report.get(field) != before.get(field):
+                sys.exit(f"different {field} in the reports")
+        # these variables change what a scene records and draws
+        for key in DRAW_SETTINGS:
+            if report["env"].get(key) != before["env"].get(key):
+                sys.exit(f"different {key} in the reports")
+        if limit is not None:
+            if not report.get("exe_sha256") or report["exe_sha256"] != before["exe_sha256"]:
+                sys.exit("a regression limit needs one probe executable (use --exe)")
+            if any(report["env"].get(k) == "1" for k in tests.VALIDATION) or report["env"].get("NSZombieEnabled"):
+                sys.exit("a regression limit needs validation off")
+            for key in report["env"].keys() | before["env"].keys():
+                if key in tests.OUTPUTS or key in ("MULLION_BUILD", "PROBE_DXIL_CACHE", "WINEPREFIX"):
+                    continue
+                if report["env"].get(key) != before["env"].get(key):
+                    sys.exit(f"different {key} in the reports")
+    print(f"{'scene':22} {'value':25} {before['label'][:12]:>12} {after['label'][:12]:>12}   change  ranges")
+    slower = False
+    for scene in before["scenes"]:
+        sides = [[row for report in reports[i::2] for row in series(report, scene)] for i in (0, 1)]
+        first = sides[0][0]
+        if any(row.keys() != first.keys() for group in sides for row in group):
+            sys.exit(f"{scene}: different metrics")
+        if any(row.get("checked_pixels") != first.get("checked_pixels") for group in sides for row in group):
+            sys.exit(f"{scene}: different number of checked pixels")
+        for key, value in first.items():
+            if (type(value) not in (int, float) or key.endswith("_frames") or
+                    key in ("status", "wall_s", "checked_pixels", "frame_pixels")):
+                continue
+            left, right = ([r[key] for r in group] for group in sides)
+            x, y = statistics.median(left), statistics.median(right)
+            change = f"{100 * (y - x) / x:+.1f}%" if x else "n/a"
+            gated = key.endswith(("_median", "_p95")) or key == "completed_ms"
+            exceeded = limit is not None and gated and y > x * (1 + limit / 100)
+            slower |= exceeded
+            print(f"{scene:22} {key:25} {x:12.4f} {y:12.4f} {change:>8}  "
+                  f"{min(left):.4f}..{max(left):.4f}  {min(right):.4f}..{max(right):.4f}"
+                  + ("  REGRESSION" if exceeded else ""))
+    return int(slower)
 
 
 def main():
@@ -176,27 +362,44 @@ def main():
     sub = parser.add_subparsers(dest="cmd", required=True)
     run = sub.add_parser("run")
     tests.arguments(run)
-    run.add_argument("--exe", help="the probe to run (default: the first build's)")
-    run.add_argument("--prepare-exe", help="a probe that can load dxcompiler.dll, which fills the DXIL cache first")
+    run.set_defaults(benchmark=True)
+    run.add_argument("--exe", type=Path, help="the probe to run (default: the first build's)")
+    run.add_argument("--prepare-exe", type=Path, help="a probe that can load dxcompiler.dll, which fills the DXIL cache first")
     run.add_argument("--label", default="baseline")
     run.add_argument("--frames", type=int, default=200)
     run.add_argument("--warmup", type=int, default=30)
     run.add_argument("--repeat", type=int, default=1)
-    run.add_argument("--keep", choices=("best", "median"), default="best",
-                     help="which of the --repeat runs of a scene is kept: the lowest CPU median (default) or the middle one")
+    run.add_argument("--keep", choices=("best", "median"), default="median",
+                     help="summary of the launches: per-metric medians (default) or the fastest frame median")
     run.add_argument("--timeout", type=int, default=240)
     run.add_argument("--scenes")
     run.add_argument("--env", action="append", help="K=V for the probe's environment (may repeat)")
-    run.add_argument("--out")
+    run.add_argument("--out", type=Path)
     cmp = sub.add_parser("compare")
-    cmp.add_argument("before")
-    cmp.add_argument("after")
+    cmp.add_argument("files", nargs="+", type=Path, help="BEFORE AFTER pairs in the same order")
+    cmp.add_argument("--max-regression", type=float, help="limit the percent increase in median, p95 or completed time")
     args = parser.parse_args()
     if args.cmd == "run":
-        with tests.session(args) as runtime:
-            cmd_run(args, *runtime)
-    else:
-        cmd_compare(args)
+        if min(args.frames, args.repeat, args.timeout) < 1 or args.warmup < 0:
+            run.error("positive frames, repeat and timeout required, warmup cannot be negative")
+        out = args.out or args.build[0].resolve() / "perf" / f"{args.label}.json"
+        out.parent.mkdir(parents=True, exist_ok=True)
+        # a killed process must never leave the last measurement looking current
+        out.write_text(json.dumps({"label": args.label, "scenes": {}, "error": "measurement incomplete"}) + "\n")
+        try:
+            with tests.session(args) as runtime:
+                status, data = cmd_run(args, *runtime)
+        except (SystemExit, OSError) as error:
+            status = str(error) or "probe setup failed"
+            data = {"label": args.label, "scenes": {}, "error": status}
+        out.write_text(json.dumps(data, indent=1, allow_nan=False) + "\n")
+        print("wrote", out)
+        return status
+    if len(args.files) % 2:
+        cmp.error("expected BEFORE AFTER pairs")
+    if args.max_regression is not None and (not math.isfinite(args.max_regression) or args.max_regression < 0):
+        cmp.error("the regression limit must be finite and non-negative")
+    return cmd_compare(args)
 
 
 if __name__ == "__main__":

@@ -322,7 +322,7 @@ DecomposeSubresource(
 }
 
 bool
-IsD3D12BoxInBounds(D3D12_BOX &box, D3D12_BOX &bounds) {
+IsD3D12BoxInBounds(const D3D12_BOX &box, const D3D12_BOX &bounds) {
   if (box.left < bounds.left)
     return false;
   if (box.top < bounds.top)

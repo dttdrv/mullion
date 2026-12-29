@@ -2,14 +2,9 @@
 // UNORM/sRGB clears on the same subresource fold into a following render pass only when the RGB clear
 // values are [0, 1] endpoints (bit-identical in linear and sRGB), and never corrupt non-endpoint linear
 // clears; render followed by a color clear preserves the cleared result.
-#include "d3d11_test.hpp"
-#include <algorithm>
+#include "d3d11_encoder_trace.hpp"
 #include <array>
 #include <cstdlib>
-#include <filesystem>
-#include <fstream>
-#include <tuple>
-#include <utility>
 
 static constexpr UINT kWidth = 8, kHeight = 4;
 static const char kHlsl[] = R"hlsl(
@@ -116,6 +111,20 @@ child(const ComPtr<ID3DBlob> &vs_code, const ComPtr<ID3DBlob> &ps_code) {
   auto *unorm_ptr = unorm_rtv.Get();
   auto *srgb_ptr = srgb_rtv.Get();
 
+  const auto draw_then_clear = [&](bool flush) {
+    step("render followed by color clear, flush=%d", flush);
+    context->OMSetRenderTargets(1, &unorm_ptr, nullptr);
+    context->Draw(3, 0);
+    if (flush)
+      context->Flush();
+    context->ClearRenderTargetView(unorm_ptr, kGreenClear.data());
+    check_all(kGreen);
+  };
+
+  // after a readback waits for the GPU, the next render pass can be submitted as soon as it ends
+  draw_then_clear(false);
+  context->OMSetRenderTargets(0, nullptr, nullptr);
+
   step("redundant consecutive color clears fold into one clear");
   context->ClearRenderTargetView(unorm_ptr, kRedClear.data());
   context->ClearRenderTargetView(unorm_ptr, kGreenClear.data());
@@ -148,14 +157,9 @@ child(const ComPtr<ID3DBlob> &vs_code, const ComPtr<ID3DBlob> &ps_code) {
            "sRGB fold corrupted linear clear: got (%u,%u,%u,%u)", px[0], px[1], px[2], px[3]);
     context->Unmap(staging.Get(), 0);
   }
+
   context->RSSetState(raster.Get());
-
-  step("render followed by color clear preserves cleared target");
-  context->OMSetRenderTargets(1, &unorm_ptr, nullptr);
-  context->Draw(3, 0);
-  context->ClearRenderTargetView(unorm_ptr, kGreenClear.data());
-  check_all(kGreen);
-
+  draw_then_clear(true);
   return verdict();
 }
 
@@ -168,85 +172,10 @@ main(int argc, char ** /*argv*/) {
   if (argc > 1)
     return child(vs, ps);
 
-  std::array<char, MAX_PATH> temporary{};
-  std::array<char, MAX_PATH> directory{};
-  std::array<char, MAX_PATH> exe{};
-  GetTempPathA(static_cast<DWORD>(temporary.size()), temporary.data());
-  GetModuleFileNameA(nullptr, exe.data(), static_cast<DWORD>(exe.size()));
-  if (!expect(temporary_directory(temporary.data(), "clr", directory.data()), "temporary_directory failed"))
-    return verdict();
-  SetEnvironmentVariableA("MULLION_LOG_PATH", directory.data());
-  SetEnvironmentVariableA("MULLION_LOG_LEVEL", "info");
-  SetEnvironmentVariableA("MULLION_TRACE_ENCODERS", "1");
-  SetEnvironmentVariableA("MULLION_DIAG", nullptr);
-
-  std::string command = std::string("\"") + exe.data() + "\" child";
-  STARTUPINFOA startup{.cb = sizeof(startup)};
-  PROCESS_INFORMATION process{};
-  if (!expect(CreateProcessA(exe.data(), command.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &startup,
-                             &process) != 0,
-              "CreateProcessA failed"))
-    return verdict();
-  auto waited = WaitForSingleObject(process.hProcess, 60000);
-  if (waited != WAIT_OBJECT_0) {
-    TerminateProcess(process.hProcess, 1);
-    WaitForSingleObject(process.hProcess, 60000);
-  }
-  expect(waited == WAIT_OBJECT_0, "child timed out");
-  DWORD status = 1;
-  GetExitCodeProcess(process.hProcess, &status);
-  CloseHandle(process.hThread);
-  CloseHandle(process.hProcess);
-  expect(status == 0, "child failed with %lu", status);
-
-  struct Pass {
-    const char *kind;
-    UINT index;
-    UINT draws;
+  constexpr ExpectedEncoder expected[] = {
+      {"render", 0, 1}, {"clear", 1, 0}, {"clear", 0, 0}, {"clear", 0, 0}, {"render", 0, 1},
+      {"clear", 0, 0}, {"render", 1, 1}, {"render", 0, 1}, {"clear", 0, 0},
   };
-  constexpr std::array<Pass, 7> kExpected{{
-      {.kind = "clear", .index = 0, .draws = 0},
-      {.kind = "clear", .index = 0, .draws = 0},
-      {.kind = "render", .index = 0, .draws = 1},
-      {.kind = "clear", .index = 0, .draws = 0},
-      {.kind = "render", .index = 1, .draws = 1},
-      {.kind = "render", .index = 0, .draws = 1},
-      {.kind = "clear", .index = 1, .draws = 0},
-  }};
-  struct Record {
-    unsigned long long seq = 0;
-    UINT index = 0, width = 0, height = 0, draws = 0, geometry = 0, tessellation = 0;
-    std::array<char, 16> kind{};
-  };
-  std::vector<Record> records;
-  for (const auto &entry : std::filesystem::directory_iterator(directory.data())) {
-    std::ifstream file(entry.path());
-    for (std::string line; std::getline(file, line);) {
-      const std::string prefix = "info:  encoder ";
-      if (!line.starts_with(prefix))
-        continue;
-      auto &record = records.emplace_back();
-      int end = 0;
-      auto text = line.substr(prefix.size());
-      expect(sscanf(text.c_str(), "%15s %llu.%u: %ux%u, %u draws (%u geometry, %u tessellation)%n", record.kind.data(),
-                    &record.seq, &record.index, &record.width, &record.height, &record.draws, &record.geometry,
-                    &record.tessellation, &end) == 8 &&
-                 std::cmp_equal(end, text.size()),
-             "invalid trace: %s", line.c_str());
-    }
-  }
-  std::ranges::sort(records, [](const auto &a, const auto &b) {
-    return std::tie(a.seq, a.index) < std::tie(b.seq, b.index);
-  });
-  expect(records.size() == kExpected.size(), "got %zu render traces, expected %zu", records.size(), kExpected.size());
-  for (size_t i = 0; i < std::min(records.size(), kExpected.size()); i++) {
-    const auto &rec = records[i];
-    const auto &exp = kExpected[i];
-    expect(!strcmp(rec.kind.data(), exp.kind) && rec.index == exp.index && rec.draws == exp.draws &&
-               rec.width == kWidth && rec.height == kHeight,
-           "wrong encoder at %zu: %s %llu.%u (%ux%u, %u draws)", i, rec.kind.data(), rec.seq, rec.index, rec.width,
-           rec.height, rec.draws);
-  }
-  std::filesystem::remove_all(directory.data());
+  check_encoder_trace(kWidth, kHeight, expected);
   return verdict();
 }

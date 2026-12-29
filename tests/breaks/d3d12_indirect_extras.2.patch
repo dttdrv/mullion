@@ -1,13 +1,12 @@
 # reuse commands past the new count when the list runs again
 --- a/src/d3d12/d3d12_command_signature.cpp
 +++ b/src/d3d12/d3d12_command_signature.cpp
-@@ -441,7 +441,8 @@
-       source << "if (command_data.dispatches) command_data.dispatches[i] = uint3(0);\n"
-                 "else { compute_command cmd(command_data.cmd_buf, i); cmd.reset(); }\n";
-     } else {
--      source << "render_command cmd(command_data.cmd_buf, i);\n"
-+      source << "if (i >= count && !command_data.draws) return;\n"
-+                "render_command cmd(command_data.cmd_buf, i);\n"
-                 "if (command_data.draws) command_data.draws[i].threadgroups = uint3(0), command_data.draws[i].zero[0] = 0;\n"
-                 "else cmd.reset();\n";
-       source << "if (command_data.omitted) command_data.omitted[i] = 0;\n";
+@@ -418,7 +418,7 @@
+     source << "uint count = command_data.max_count_buffer ? "
+               "command_data.max_count_buffer[0] : command_data.max_count;\n";
+     if (!rays)
+-      source << "if (i == 0) command_data.execution_range = uint2(0, min(count, uint(command_data.max_count)));\n";
++      source << "if (i == 0) command_data.execution_range = uint2(0, uint(command_data.max_count));\n";
+     source << "if (i >= command_data.max_count) return;\n";
+     if (is_compute && !rays)
+       source << "if (command_data.statistics) command_data.statistics[i] = 0;\n";

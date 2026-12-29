@@ -1,12 +1,12 @@
 # pixel shaders never learn that their render targets use the center pattern
---- a/src/d3d11/d3d11_shader.cpp
-+++ b/src/d3d11/d3d11_shader.cpp
-@@ -199,7 +199,7 @@ CreateVariantShader(MTLD3D11Device *pDevice, ManagedShader shader,
-     std::copy(variant.pixel_formats.begin(), variant.pixel_formats.end(), data.pixel_formats);
-     data.pipeline_statistics = variant.pipeline_statistics;
-     data.alpha_to_coverage = variant.alpha_to_coverage;
--    data.centered_samples = variant.centered_samples;
-+    data.centered_samples = false;
-     data.single_raster_sample = variant.single_raster_sample;
-     data.paired_samples = variant.paired_samples;
-     data.clip_distances = variant.clip_distances;
+--- a/src/d3d11/d3d11_pipeline.cpp
++++ b/src/d3d11/d3d11_pipeline.cpp
+@@ -90,7 +90,7 @@ MTLCompiledGraphicsPipeline::ChoosePixel() {
+   std::ranges::copy(PixelShaderOutputFormats(shader, formats, state.dual_source_blending), state.pixel_formats);
+   state.pipeline_statistics = desc.PipelineStatistics;
+   state.alpha_to_coverage = Coverage() == AlphaToCoverage::PixelShader;
+-  state.centered_samples = desc.CenteredSamples;
++  state.centered_samples = false;
+   state.single_raster_sample = desc.SingleRasterSample;
+   state.paired_samples = desc.PairedSamples ? desc.SampleCount : 0;
+   state.clip_distances = desc.ClipDistances;

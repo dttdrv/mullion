@@ -8,19 +8,13 @@
 // - a game's own vertex shader writes oT0 whole, and its projection divides by w;
 // - the fixed-function vertex stage carries a three- or four-component declaration whole, so a size-4 no-diffuse FVF
 //   is 28 bytes (position 12 + coordinate 16) and a size-4 diffuse one 32, not the two-component family's stride.
-#include <windows.h>
+#include "d3d9_check.hpp"
 #include <d3d9.h>
 #include <wrl/client.h>
 #include <cstdio>
 #include <cstring>
 
 using Microsoft::WRL::ComPtr;
-
-#define CHECK(x)                                                                                                       \
-  if (FAILED(x)) {                                                                                                     \
-    printf("failed: %s (line %d)\n", #x, __LINE__);                                                                    \
-    return E_FAIL;                                                                                                     \
-  }
 
 namespace {
 

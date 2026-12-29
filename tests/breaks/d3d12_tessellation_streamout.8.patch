@@ -1,12 +1,14 @@
 # the filled size moves on by every primitive, not those that fit
+diff --git a/src/airconv/dxbc_converter_gs.cpp b/src/airconv/dxbc_converter_gs.cpp
+index 5f70900..efd35fc 100644
 --- a/src/airconv/dxbc_converter_gs.cpp
 +++ b/src/airconv/dxbc_converter_gs.cpp
-@@ -3221,7 +3221,7 @@
-                       types._long
-                   )
-       );
--      auto written = builder.CreateSelect(builder.CreateICmpULT(total, limit), total, limit);
-+      auto written = total;
-       add_stream_output_statistics(builder, types, field(6, s), written, total);
-       for (uint32_t b = 0; b < 4; b++)
-         if (slots[s] & (1u << b))
+@@ -272,7 +272,7 @@ struct StreamOutput {
+ 
+   // once a draw, in the writing pass: the filled sizes move on by what fit of the stream's `total` primitives
+   void finish(uint32_t s, pvalue total, pvalue most) {
+-    auto written = builder.CreateSelect(builder.CreateICmpULT(total, most), total, most);
++    auto written = total;
+     // the stream's statistics query, if one is active: the primitives written and those that would have been
+     auto statistics = field(6, s);
+     build_when(builder, builder.CreateICmpNE(statistics, builder.getInt64(0)), [&] {

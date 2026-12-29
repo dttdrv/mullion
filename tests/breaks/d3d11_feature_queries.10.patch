@@ -1,8 +1,9 @@
 --- a/src/mullion/mullion_format.cpp
 +++ b/src/mullion/mullion_format.cpp
-@@ -1507,4 +1507,4 @@
-   if (metal_format.PixelFormat) {
--    Support1 |= D3D11_FORMAT_SUPPORT_SHADER_LOAD |
-+    Support1 |=
-                         D3D11_FORMAT_SUPPORT_SHADER_GATHER | D3D11_FORMAT_SUPPORT_MULTISAMPLE_LOAD |
-                         D3D11_FORMAT_SUPPORT_CPU_LOCKABLE;
+@@ -958,5 +958,5 @@
+
+   // D3D11.3 19.1.4 gives integer and stencil views loads without sampling, gather or generated mips
+-  support1 = D3D11_FORMAT_SUPPORT_SHADER_LOAD | D3D11_FORMAT_SUPPORT_MULTISAMPLE_LOAD |
++  support1 = D3D11_FORMAT_SUPPORT_MULTISAMPLE_LOAD |
+              D3D11_FORMAT_SUPPORT_CPU_LOCKABLE | D3D11_FORMAT_SUPPORT_TEXTURE1D | D3D11_FORMAT_SUPPORT_TEXTURE2D |
+              D3D11_FORMAT_SUPPORT_TEXTURE3D | D3D11_FORMAT_SUPPORT_TEXTURECUBE | D3D11_FORMAT_SUPPORT_MIP |

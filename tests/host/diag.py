@@ -352,6 +352,31 @@ def calibrated(directory):
         raise AssertionError("a missing pair must not use uncalibrated timestamps")
 
 
+def stale(directory):
+    # a reused slot can retain a complete, increasing pair from before this submission. a D11 signal
+    # splits one submission into two GPU intervals, both inside its calibration.
+    path = directory / "stale.diag"
+    path.write_text("cmdbuf\td3d11:1\t1\t800\t1350\t1100\t1250\t400\t3\t0\t0\n"
+                    "segment\td3d11:1\t1\t550\t600\t700\n"
+                    "pass\td3d11:1\t1\t1\tCompute\t7\tCompute:1*1*0*0\t690\t710\n"
+                    "pass\td3d11:1\t1\t2\tBlit\t1\t\t1120\t1190\n"
+                    "pass\td3d11:1\t1\t3\tRender\t1\t\t1640\t1680\t1720\t1900\n"
+                    "calibration\td3d11:1\t1\t500\t1000\t1300\t1800\n"
+                    "calibration\t1\t1\t100\t4000\t300\t4400\n"
+                    "cmdbuf\t1\t1\t100\t300\t101\t299\n"
+                    "pass\t1\t1\t1\tRender\t1\t\t4000\t4080\t4320\t4400\n"
+                    "pass\t1\t1\t2\tCompute\t1\t\t4180\t4160\n")
+    record = tool.Record(path)
+    assert [p.stages for p in record.passes] == [[], [(620, 690)], [(1140, 1180)], [(100, 140), (260, 300)], []]
+    row, = tool.frame_rows(record)
+    assert (row["passes"], row["draws"], row["gpu_sum"], row["gpu_clock"], row["unsampled"]) == (5, 1, 190, 190, 3)
+    output = StringIO()
+    with redirect_stdout(output):
+        tool.report(record)
+    assert "Compute [1 unsampled]" in output.getvalue()
+    assert "Render [0.000 ms, 1 unsampled]" in output.getvalue()
+
+
 def held(directory):
     # an event splits a D11 submission. the GPU is idle between its two command buffers.
     split = directory / "split.diag"
@@ -408,5 +433,6 @@ with tempfile.TemporaryDirectory() as directory:
     empty_and_short(Path(directory))
     d3d11(Path(directory))
     calibrated(Path(directory))
+    stale(Path(directory))
     events(Path(directory))
 print("passed: host_diag_profile")

@@ -1,13 +1,14 @@
 # decode R11G11B10 vertex elements with the shared-exponent unpack operation.
-diff --git a/src/airconv/air_operations.cpp b/src/airconv/air_operations.cpp
---- a/src/airconv/air_operations.cpp
-+++ b/src/airconv/air_operations.cpp
-@@ -170,7 +170,7 @@
-     // dst_type = types._float4;
-     break;
-   case MTLAttributeFormat::FloatRG11B10:
--    op = "unorm.rg11b10f.v3f32";
-+    op = "unorm.rgb9e5.v3f32";
-     src_type = types._int;
-     align = 4;
-     dst_type = types._float3;
+diff --git a/src/airconv/vertex_fetch.cpp b/src/airconv/vertex_fetch.cpp
+index 5cc1af3..6533be0 100644
+--- a/src/airconv/vertex_fetch.cpp
++++ b/src/airconv/vertex_fetch.cpp
+@@ -62,7 +62,7 @@ form_of(WMTAttributeFormat format) {
+   case WMTAttributeFormatUShort4Normalized: return {Form::UNorm, 16, 4};
+   case WMTAttributeFormatUInt1010102: return {Form::Packed, 32, 4};
+   case WMTAttributeFormatUInt1010102Normalized: return {Form::Packed, 32, 4, "unorm.rgb10a2.v4f32"};
+-  case WMTAttributeFormatFloatRG11B10: return {Form::Packed, 32, 3, "unorm.rg11b10f.v3f32"};
++  case WMTAttributeFormatFloatRG11B10: return {Form::Packed, 32, 3, "unorm.rgb9e5.v3f32"};
+   case WMTAttributeFormatFloatRGB9E5: return {Form::Packed, 32, 3, "unorm.rgb9e5.v3f32"};
+   default: llvm_unreachable("not a format of a vertex element");
+   }

@@ -123,11 +123,6 @@ PlanesMetadata(Texture *texture) {
          uint64_t(texture->plane_count) << SM50_TEXTURE_MULTISAMPLE_METADATA_PLANE_COUNT;
 }
 
-inline uint64_t
-TextureMetadata(uint32_t array_length, float min_lod) {
-  return ((uint64_t)array_length << 32) | (uint64_t)std::bit_cast<uint32_t>(min_lod);
-}
-
 // the Metal texture type a shader reads a view of `dimension` as: 1D and 2D views as 2D arrays
 // (lowering_texture_to_array). an unordered access view's dimensions have the same values
 static WMTTextureType
@@ -356,17 +351,17 @@ public:
   }
 
   virtual HRESULT
-  AddUnorderedAccessView(UINT Index, Buffer *UAVBuffer, BufferSlice Slice, Buffer *Counter, UINT CounterOffsetInBytes) {
+  AddUnorderedAccessView(UINT Index, Buffer *UAVBuffer, BufferClearRange Range, Buffer *Counter, UINT CounterOffsetInBytes) {
     if (Index >= descriptors_.size())
       return FAIL(E_INVALIDARG);
     auto &cpu_storage = descriptors_[Index];
     cpu_storage.type = ShaderVisibleDescriptorType::UAVBuffer;
-    std::construct_at(&cpu_storage.UAVBuffer, UAVBuffer, Slice.byteOffset, Slice.byteLength, Slice.elementCount);
+    std::construct_at(&cpu_storage.UAVBuffer, UAVBuffer, Range);
     if (mapped_argument_buffer_) {
       auto &gpu_storage = mapped_argument_buffer_[Index];
       if (UAVBuffer) {
-        gpu_storage.UAVBuffer.pointer = UAVBuffer->current()->gpuAddress() + Slice.byteOffset;
-        gpu_storage.UAVBuffer.metadata = Slice.byteLength;
+        gpu_storage.UAVBuffer.pointer = UAVBuffer->current()->gpuAddress() + Range.byteOffset;
+        gpu_storage.UAVBuffer.metadata = Range.byteLength;
         gpu_storage.UAVBuffer.counter_pointer = Counter ? Counter->current()->gpuAddress() + CounterOffsetInBytes : 0;
       } else {
         gpu_storage.UAVBuffer.pointer = device_->GetNullBuffer();

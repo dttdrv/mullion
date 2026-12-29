@@ -102,6 +102,16 @@ read_control_flow(
   bb_return->target = BasicBlockReturn{};
 
   bool sm_ver_5_1_ = Parser.ShaderMajorVersion() == 5 && Parser.ShaderMinorVersion() >= 1;
+  // the root signature range a declaration names: a register of its own before 5.1, then a range and its bounds
+  auto declared_range = [&](const D3D10ShaderBinary::COperandBase &operand, uint32_t space = 0) {
+    uint32_t id = operand.m_Index[0].m_RegIndex;
+    if (!sm_ver_5_1_)
+      return ResourceRange{.range_id = id, .lower_bound = id, .size = 1, .space = space};
+    uint32_t first = operand.m_Index[1].m_RegIndex, last = operand.m_Index[2].m_RegIndex;
+    return ResourceRange{
+        .range_id = id, .lower_bound = first, .size = last != UINT_MAX ? last - first + 1 : UINT_MAX, .space = space
+    };
+  };
   auto &shader_info = sm50_shader->shader_info;
   auto &func_signature = sm50_shader->func_signature;
 
@@ -370,74 +380,23 @@ read_control_flow(
     }
 
     case D3D10_SB_OPCODE_DCL_CONSTANT_BUFFER: {
-      unsigned RangeID = Inst.m_Operands[0].m_Index[0].m_RegIndex;
-      unsigned CBufferSize = Inst.m_ConstantBufferDecl.Size;
-      unsigned LB = 0, RangeSize = 0;
-      switch (Inst.m_Operands[0].m_IndexDimension) {
-      case D3D10_SB_OPERAND_INDEX_2D: // SM 5.0-
-        LB = RangeID;
-        RangeSize = 1;
-        break;
-      case D3D10_SB_OPERAND_INDEX_3D: // SM 5.1
-        LB = Inst.m_Operands[0].m_Index[1].m_RegIndex;
-        RangeSize = Inst.m_Operands[0].m_Index[2].m_RegIndex != UINT_MAX
-                        ? Inst.m_Operands[0].m_Index[2].m_RegIndex - LB + 1
-                        : UINT_MAX;
-        break;
-      default:
-        DXASSERT_DXBC(false);
-      }
-      auto &cb = shader_info.cbufferMap[RangeID];
-      cb.range = {.range_id = RangeID, .lower_bound = LB, .size = RangeSize, .space = Inst.m_ConstantBufferDecl.Space};
-      cb.size_in_vec4 = CBufferSize;
+      auto range = declared_range(Inst.m_Operands[0], Inst.m_ConstantBufferDecl.Space);
+      auto &cb = shader_info.cbufferMap[range.range_id];
+      cb.range = range;
+      cb.size_in_vec4 = Inst.m_ConstantBufferDecl.Size;
       break;
     }
     case D3D10_SB_OPCODE_DCL_SAMPLER: {
-      // Root signature bindings.
-      unsigned RangeID = Inst.m_Operands[0].m_Index[0].m_RegIndex;
-      unsigned LB = 0, RangeSize = 0;
-      switch (Inst.m_Operands[0].m_IndexDimension) {
-      case D3D10_SB_OPERAND_INDEX_1D: // SM 5.0-
-        LB = RangeID;
-        RangeSize = 1;
-        break;
-      case D3D10_SB_OPERAND_INDEX_3D: // SM 5.1
-        LB = Inst.m_Operands[0].m_Index[1].m_RegIndex;
-        RangeSize = Inst.m_Operands[0].m_Index[2].m_RegIndex != UINT_MAX
-                        ? Inst.m_Operands[0].m_Index[2].m_RegIndex - LB + 1
-                        : UINT_MAX;
-        break;
-      default:
-        DXASSERT_DXBC(false);
-      }
-      shader_info.samplerMap[RangeID] = {
-          .range = {.range_id = RangeID, .lower_bound = LB, .size = RangeSize, .space = Inst.m_SamplerDecl.Space},
-      };
+      auto range = declared_range(Inst.m_Operands[0], Inst.m_SamplerDecl.Space);
+      shader_info.samplerMap[range.range_id] = {.range = range};
       // FIXME: SamplerMode ignored?
       break;
     }
     case D3D10_SB_OPCODE_DCL_RESOURCE:
     case D3D11_SB_OPCODE_DCL_RESOURCE_RAW:
     case D3D11_SB_OPCODE_DCL_RESOURCE_STRUCTURED: {
-      // Root signature bindings.
-      unsigned RangeID = Inst.m_Operands[0].m_Index[0].m_RegIndex;
-      unsigned LB = 0, RangeSize = 0;
-      if (sm_ver_5_1_) {
-        LB = Inst.m_Operands[0].m_Index[1].m_RegIndex;
-        RangeSize = Inst.m_Operands[0].m_Index[2].m_RegIndex != UINT_MAX
-                        ? Inst.m_Operands[0].m_Index[2].m_RegIndex - LB + 1
-                        : UINT_MAX;
-      } else {
-        LB = RangeID;
-        RangeSize = 1;
-      }
       ShaderResourceViewInfo srv;
-      srv.range = {
-          .range_id = RangeID,
-          .lower_bound = LB,
-          .size = RangeSize,
-          .space = 0,
-      };
+      srv.range = declared_range(Inst.m_Operands[0]);
       switch (Inst.OpCode()) {
       case D3D10_SB_OPCODE_DCL_RESOURCE: {
         srv.range.space = (Inst.m_ResourceDecl.Space);
@@ -464,33 +423,15 @@ read_control_flow(
       default:;
       }
 
-      shader_info.srvMap[RangeID] = srv;
+      shader_info.srvMap[srv.range.range_id] = srv;
 
       break;
     }
     case D3D11_SB_OPCODE_DCL_UNORDERED_ACCESS_VIEW_TYPED:
     case D3D11_SB_OPCODE_DCL_UNORDERED_ACCESS_VIEW_RAW:
     case D3D11_SB_OPCODE_DCL_UNORDERED_ACCESS_VIEW_STRUCTURED: {
-      // Root signature bindings.
-      unsigned RangeID = Inst.m_Operands[0].m_Index[0].m_RegIndex;
-      unsigned LB = 0, RangeSize = 0;
-      if (sm_ver_5_1_) {
-        LB = Inst.m_Operands[0].m_Index[1].m_RegIndex;
-        RangeSize = Inst.m_Operands[0].m_Index[2].m_RegIndex != UINT_MAX
-                        ? Inst.m_Operands[0].m_Index[2].m_RegIndex - LB + 1
-                        : UINT_MAX;
-      } else {
-        LB = RangeID;
-        RangeSize = 1;
-      }
-
       UnorderedAccessViewInfo uav;
-      uav.range = {
-          .range_id = RangeID,
-          .lower_bound = LB,
-          .size = RangeSize,
-          .space = 0,
-      };
+      uav.range = declared_range(Inst.m_Operands[0]);
       unsigned Flags = 0;
       switch (Inst.OpCode()) {
       case D3D11_SB_OPCODE_DCL_UNORDERED_ACCESS_VIEW_TYPED: {
@@ -523,7 +464,7 @@ read_control_flow(
       uav.global_coherent = ((Flags & D3D11_SB_GLOBALLY_COHERENT_ACCESS) != 0);
       uav.rasterizer_order = ((Flags & D3D11_SB_RASTERIZER_ORDERED_ACCESS) != 0);
 
-      shader_info.uavMap[RangeID] = uav;
+      shader_info.uavMap[uav.range.range_id] = uav;
       break;
     }
     case D3D10_SB_OPCODE_DCL_TEMPS: {

@@ -17,7 +17,6 @@
 
 namespace mullion::d3d9 {
 
-const IID IID_IMTLD3D9DeviceLifetime = {0x7f2b0a61, 0x4c3d, 0x4c8e, {0x9e, 0x2a, 0x51, 0x3b, 0x77, 0x0f, 0x6d, 0x12}};
 const IID IID_IMTLD3D9DeviceResources = {0x2c8e5a94, 0x1b76, 0x4f0d, {0x83, 0x5a, 0x6d, 0x1c, 0x02, 0x9e, 0x47, 0x51}};
 
 namespace {
@@ -130,6 +129,7 @@ MTLD3D9Device::release_device_children() {
   swap_chain_.reset();
   vertex_ring_.reset();
   index_ring_.reset();
+  vertex_readback_ = {};
 }
 
 // The state a Reset loses (Microsoft Learn, IDirect3DDevice9::Reset: "all state information is lost"): the streams and
@@ -144,6 +144,7 @@ MTLD3D9Device::reset_state() {
   release_indices();
   vertex_ring_.reset();
   index_ring_.reset();
+  vertex_readback_ = {};
   // Reset loses the render target set: slot 0 is the new chain's back buffer, taken when the next draw asks for it
   for (UINT at = 0; at < kMaxRenderTargets; at++)
     release_render_target(at);
@@ -745,14 +746,14 @@ MTLD3D9Device::apply_frame_latency() {
 
 HRESULT
 MTLD3D9Device::create_backend() {
-  if (!d3d11_device_) {
-    if (HRESULT hr = adapter_.create(&d3d11_device_); FAILED(hr))
-      return hr == E_OUTOFMEMORY ? hr : D3DERR_NOTAVAILABLE;
-  }
+  if (HRESULT hr = adapter_.create(&d3d11_device_); FAILED(hr))
+    return hr == E_OUTOFMEMORY ? hr : D3DERR_NOTAVAILABLE;
   apply_frame_latency();
   d3d11_device_->GetImmediateContext(&context_);
   context_.As(&context1_);
   caps_ = caps_of(adapter_ordinal_, d3d11_device_->GetFeatureLevel());
+  if (behavior_flags_ & D3DCREATE_SOFTWARE_VERTEXPROCESSING)
+    caps_.MaxVertexShaderConst = vertex_constants_.floats.registers();
   if (!supports_samples(d3d11_device_.Get(), to_dxgi_format(present_.BackBufferFormat), present_))
     return D3DERR_NOTAVAILABLE;
 
@@ -760,13 +761,12 @@ MTLD3D9Device::create_backend() {
 }
 
 HRESULT
-MTLD3D9Device::init(IDXGIFactory2 *factory, ComPtr<ID3D11Device> prepared) {
+MTLD3D9Device::init(IDXGIFactory2 *factory) {
   HWND hwnd = present_hwnd();
   if (to_dxgi_format(present_.BackBufferFormat) == DXGI_FORMAT_UNKNOWN || !hwnd || !IsWindow(hwnd))
     return D3DERR_INVALIDCALL;
 
   factory_ = factory;
-  d3d11_device_ = std::move(prepared);
   if (HRESULT hr = create_backend(); FAILED(hr))
     return hr;
 
@@ -1310,7 +1310,7 @@ MTLD3D9Device::CreateOffscreenPlainSurface(UINT width, UINT height, D3DFORMAT fo
 
 HRESULT
 create_device(IDirect3D9 *direct3d, IDXGIFactory2 *factory, const Adapter9 &adapter, UINT adapter_ordinal,
-              ComPtr<ID3D11Device> prepared, HWND window, DWORD behavior_flags,
+              HWND window, DWORD behavior_flags,
               D3DPRESENT_PARAMETERS &present,
               IDirect3DDevice9 **device, bool extended) {
   if (!valid_swap_chain(present, extended))
@@ -1362,7 +1362,7 @@ create_device(IDirect3D9 *direct3d, IDXGIFactory2 *factory, const Adapter9 &adap
                                   behavior_flags, resolved, extended));
   if (owns_focus)
     result->adopt_focus_window();
-  HRESULT hr = result->init(factory, std::move(prepared));
+  HRESULT hr = result->init(factory);
   if (FAILED(hr)) {
     ERR("D3D9: create_device's device did not start: 0x", std::hex, hr);
     return hr;

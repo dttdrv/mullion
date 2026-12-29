@@ -2,9 +2,9 @@
 # family native
 --- a/src/d3d12/d3d12_device.cpp
 +++ b/src/d3d12/d3d12_device.cpp
-@@ -2971,6 +2971,5 @@
-   CommitResidency() final {
-     heartbeat::Submitted();
+@@ -3018,6 +3018,5 @@
+     if (can_trim_archives_.load(std::memory_order_relaxed) && memory::Governing())
+       TrimIdleArchives();
      std::unique_lock<mullion::mutex> lock(residency_.mutex);
 -    ApplyResidencyChanges();
      residency_.Commit();

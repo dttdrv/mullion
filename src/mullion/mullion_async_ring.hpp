@@ -159,6 +159,26 @@ public:
     return {{}, oldestSubmitted()};
   }
 
+  // the claim waited for a drawable, and nothing reads its frame yet: the one completed since takes its place
+  template <typename Fits>
+  bool
+  renewClaim(Slot &claim, uint64_t ready_signaled, uint64_t done_signaled, Fits &&fits) {
+    // a resize or direct present can retire this generation during nextDrawable
+    if (!matches(claim, State::Presenting))
+      return false;
+    reclaim(ready_signaled, done_signaled);
+    for (auto &[slot, state] : slots_) {
+      if (state == State::Ready && fits(slot)) {
+        slot.done_serial = claim.done_serial;
+        state = State::Presenting;
+        slots_[claim.index].state = State::Free;
+        claim = slot;
+        break;
+      }
+    }
+    return true;
+  }
+
   // the caller drains both queues before reusing the storage. the events outlive a generation
   void
   resetBarrier(unsigned count = 0) {

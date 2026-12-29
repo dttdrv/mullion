@@ -1,12 +1,10 @@
 # a valid global ray binding map is rejected
 --- a/src/airconv/dxil_converter.cpp
 +++ b/src/airconv/dxil_converter.cpp
-@@ -3836,6 +3836,8 @@
-                    : nullptr;
-   };
-   auto global = binding(global_rootsig, false), local = binding(local_rootsig, true);
+@@ -5530,4 +5530,6 @@ convert_dxil_ray_shader(
+   auto local_rootsig = argument<SM50_SHADER_ROOT_SIGNATURE2>(pArgs);
+   auto global = binding(argument<SM50_SHADER_ROOT_SIGNATURE>(pArgs), false), local = binding(local_rootsig, true);
 +  if (global)
 +    return llvm::make_error<UnsupportedFeature>("invalid root signature");
-
+ 
    io_binding_map resource_map;
-   air::AirType types(context);

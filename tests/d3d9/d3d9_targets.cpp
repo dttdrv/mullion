@@ -16,21 +16,11 @@
 //   than the target (a larger one is allowed and clipped by the viewport) are D3DERR_INVALIDCALL, and the device
 //   keeps the target it had. SetViewport validates nothing but the pointer (Wine device.c): an empty one, one past
 //   the target and an inverted Z range are all kept whole, and the raster clips the draw at the target.
-#include <windows.h>
-#include <d3d9.h>
+#include "d3d9_frame.hpp"
 #include <d3d11.h>
 #include <dxgi1_2.h>
-#include <wrl/client.h>
-#include <cstdio>
-#include <cstring>
 
 using Microsoft::WRL::ComPtr;
-
-#define CHECK(x)                                                                                                       \
-  if (FAILED(x)) {                                                                                                     \
-    printf("failed: %s (line %d)\n", #x, __LINE__);                                                                    \
-    return 1;                                                                                                          \
-  }
 
 struct PreTransformedVertex {
   float x, y, z, rhw;
@@ -161,18 +151,7 @@ main() {
                                             nullptr));
   CHECK(device->CreateOffscreenPlainSurface(96, 96, D3DFMT_X8R8G8B8, D3DPOOL_SYSTEMMEM, &readback96, nullptr));
 
-  // the pixel at `x, y` of `source`, copied into the readback surface of its size
-  auto pixel_of = [&](IDirect3DSurface9 *source, IDirect3DSurface9 *readback, UINT x, UINT y) -> D3DCOLOR {
-    D3DLOCKED_RECT locked{};
-    if (FAILED(device->GetRenderTargetData(source, readback)) ||
-        FAILED(readback->LockRect(&locked, nullptr, D3DLOCK_READONLY)))
-      return 0;
-    const DWORD *row = (const DWORD *)((const char *)locked.pBits + (size_t)y * locked.Pitch);
-    const D3DCOLOR got = row[x] & 0x00FFFFFF;
-    readback->UnlockRect();
-    return got;
-  };
-  auto back_pixel = [&](UINT x, UINT y) { return pixel_of(back_buffer.Get(), readback192.Get(), x, y); };
+  auto back_pixel = d3d9_test::pixel_reader(device, back_buffer, readback192, expect);
   auto draw = [&](const PreTransformedVertex vertices[3]) {
     expect(SUCCEEDED(device->DrawPrimitiveUP(D3DPT_TRIANGLELIST, 1, vertices, sizeof(PreTransformedVertex))),
            "the draw path refused a triangle");
@@ -180,6 +159,7 @@ main() {
 
   // a custom render target, and what reaches it
   ComPtr<IDirect3DSurface9> render_target;
+  auto target_pixel = d3d9_test::pixel_reader(device, render_target, readback96, expect);
   CHECK(device->CreateRenderTarget(96, 96, D3DFMT_X8R8G8B8, D3DMULTISAMPLE_NONE, 0, FALSE, &render_target, nullptr));
   D3DSURFACE_DESC target_desc{};
   CHECK(render_target->GetDesc(&target_desc));
@@ -195,7 +175,7 @@ main() {
   expect(current_target.Get() == render_target.Get(), "GetRenderTarget did not return the surface that was set");
 
   CHECK(device->Clear(0, nullptr, D3DCLEAR_TARGET, D3DCOLOR_XRGB(0, 0, 255), 1.0f, 0));
-  expect(pixel_of(render_target.Get(), readback96.Get(), 40, 40) == 0x0000FF, "Clear did not clear the custom target");
+  expect(target_pixel(40, 40) == 0x0000FF, "Clear did not clear the custom target");
   expect(back_pixel(40, 40) == (kClear & 0x00FFFFFF), "Clear of the custom target cleared the back buffer");
 
   // Clear clears the rectangles it is given and leaves the rest of the target as it was (Microsoft Learn,
@@ -203,30 +183,30 @@ main() {
   // rectangles at all is refused
   const D3DRECT corner[1] = {{0, 0, 32, 32}};
   CHECK(device->Clear(1, corner, D3DCLEAR_TARGET, D3DCOLOR_XRGB(0, 255, 0), 1.0f, 0));
-  expect(pixel_of(render_target.Get(), readback96.Get(), 16, 16) == 0x00FF00,
+  expect(target_pixel(16, 16) == 0x00FF00,
          "Clear did not clear the rectangle it was given");
-  expect(pixel_of(render_target.Get(), readback96.Get(), 64, 64) == 0x0000FF,
+  expect(target_pixel(64, 64) == 0x0000FF,
          "Clear of a rectangle cleared a pixel outside it");
   const D3DRECT empty[1] = {{40, 40, 40, 60}};
   CHECK(device->Clear(1, empty, D3DCLEAR_TARGET, D3DCOLOR_XRGB(255, 0, 0), 1.0f, 0));
-  expect(pixel_of(render_target.Get(), readback96.Get(), 40, 40) == 0x0000FF,
+  expect(target_pixel(40, 40) == 0x0000FF,
          "a rectangle that names no pixel cleared one");
   // a NULL rectangle list is the whole target whatever the count says (Wine visual.c clear_test: Clear(1, NULL) leaves
   // the whole target clear), while a count of 0 with a rectangle list clears none of it
   CHECK(device->Clear(1, nullptr, D3DCLEAR_TARGET, D3DCOLOR_XRGB(255, 0, 0), 1.0f, 0));
-  expect(pixel_of(render_target.Get(), readback96.Get(), 40, 40) == 0xFF0000,
+  expect(target_pixel(40, 40) == 0xFF0000,
          "a clear with no rectangle list did not clear the target");
   CHECK(device->Clear(0, empty, D3DCLEAR_TARGET, D3DCOLOR_XRGB(0, 255, 0), 1.0f, 0));
-  expect(pixel_of(render_target.Get(), readback96.Get(), 40, 40) == 0xFF0000,
+  expect(target_pixel(40, 40) == 0xFF0000,
          "a clear of no rectangles cleared one");
   // the viewport clips a clear as it clips a draw (Wine visual.c clear_test expects the pixels outside the viewport to
   // keep the colour they had)
   D3DVIEWPORT9 clear_viewport{0, 0, 32, 32, 0.0f, 1.0f};
   CHECK(device->SetViewport(&clear_viewport));
   CHECK(device->Clear(0, nullptr, D3DCLEAR_TARGET, D3DCOLOR_XRGB(0, 0, 255), 1.0f, 0));
-  expect(pixel_of(render_target.Get(), readback96.Get(), 16, 16) == 0x0000FF,
+  expect(target_pixel(16, 16) == 0x0000FF,
          "a clear inside the viewport did not clear there");
-  expect(pixel_of(render_target.Get(), readback96.Get(), 48, 48) == 0xFF0000,
+  expect(target_pixel(48, 48) == 0xFF0000,
          "a clear outside the viewport cleared a pixel there");
   // the scissor rectangle clips it too, for a whole-target clear and for a rectangle of one
   clear_viewport = D3DVIEWPORT9{0, 0, 96, 96, 0.0f, 1.0f};
@@ -235,17 +215,17 @@ main() {
   CHECK(device->SetScissorRect(&clear_scissor));
   CHECK(device->SetRenderState(D3DRS_SCISSORTESTENABLE, TRUE));
   CHECK(device->Clear(0, nullptr, D3DCLEAR_TARGET, D3DCOLOR_XRGB(0, 255, 0), 1.0f, 0));
-  expect(pixel_of(render_target.Get(), readback96.Get(), 48, 48) == 0x00FF00,
+  expect(target_pixel(48, 48) == 0x00FF00,
          "a clear inside the scissor rectangle did not clear there");
-  expect(pixel_of(render_target.Get(), readback96.Get(), 16, 16) == 0x0000FF,
+  expect(target_pixel(16, 16) == 0x0000FF,
          "a clear outside the scissor rectangle cleared a pixel there");
   CHECK(device->SetRenderState(D3DRS_SCISSORTESTENABLE, FALSE));
   CHECK(device->Clear(0, nullptr, D3DCLEAR_TARGET, D3DCOLOR_XRGB(0, 0, 255), 1.0f, 0));
   printf("target: a 32 by 32 rect clear reads %06lx inside it and %06lx outside",
-         (unsigned long)pixel_of(render_target.Get(), readback96.Get(), 16, 16),
-         (unsigned long)pixel_of(render_target.Get(), readback96.Get(), 64, 64));
+         (unsigned long)target_pixel(16, 16),
+         (unsigned long)target_pixel(64, 64));
   printf("; a viewport-clipped clear leaves %06lx outside\n",
-         (unsigned long)pixel_of(render_target.Get(), readback96.Get(), 48, 48));
+         (unsigned long)target_pixel(48, 48));
 
   // a target brings its own viewport: D3D9 places the viewport on the target SetRenderTarget set, so a draw with no
   // SetViewport since covers the new target rather than the old target's place in it
@@ -258,17 +238,17 @@ main() {
   draw(whole_target);
   // a pixel inside the triangle the target's own viewport maps (the corner of the 96 by 96 triangle) and outside the
   // smaller one the back buffer's viewport would map it to
-  expect(pixel_of(render_target.Get(), readback96.Get(), 40, 40) == 0x00FF00,
+  expect(target_pixel(40, 40) == 0x00FF00,
          "a draw after SetRenderTarget did not map through the target's own viewport");
 
   PreTransformedVertex red[3];
   triangle_at(20.0f, 20.0f, 60.0f, 0.0f, D3DCOLOR_XRGB(255, 0, 0), red);
   draw(red);
-  expect(pixel_of(render_target.Get(), readback96.Get(), 40, 40) == 0xFF0000,
+  expect(target_pixel(40, 40) == 0xFF0000,
          "the custom target did not receive the draw");
   expect(back_pixel(40, 40) == (kClear & 0x00FFFFFF), "the back buffer received a draw made into the custom target");
   printf("target: the custom target reads %06lx at 40,40, the back buffer %06lx\n",
-         (unsigned long)pixel_of(render_target.Get(), readback96.Get(), 40, 40), (unsigned long)back_pixel(40, 40));
+         (unsigned long)target_pixel(40, 40), (unsigned long)back_pixel(40, 40));
 
   // back to the back buffer: the draws go there, and the custom target keeps what it had
   CHECK(device->SetRenderTarget(0, back_buffer.Get()));
@@ -277,7 +257,7 @@ main() {
   triangle_at(20.0f, 20.0f, 140.0f, 0.0f, D3DCOLOR_XRGB(0, 255, 0), green);
   draw(green);
   expect(back_pixel(40, 40) == 0x00FF00, "the back buffer did not receive the draw after SetRenderTarget put it back");
-  expect(pixel_of(render_target.Get(), readback96.Get(), 40, 40) == 0xFF0000,
+  expect(target_pixel(40, 40) == 0xFF0000,
          "a draw into the back buffer reached the custom target");
   printf("target: the back buffer reads %06lx at 40,40 while the custom target still reads ff0000\n",
          (unsigned long)back_pixel(40, 40));
@@ -356,10 +336,10 @@ main() {
   triangle_at(20.0f, 20.0f, 60.0f, 0.25f, D3DCOLOR_XRGB(0, 255, 0), near_triangle);
   draw(far_triangle);
   draw(near_triangle);
-  expect(pixel_of(render_target.Get(), readback96.Get(), 40, 40) == 0x00FF00,
+  expect(target_pixel(40, 40) == 0x00FF00,
          "depth on the custom target did not keep the near triangle");
   printf("target: depth on the custom target reads %06lx at 40,40\n",
-         (unsigned long)pixel_of(render_target.Get(), readback96.Get(), 40, 40));
+         (unsigned long)target_pixel(40, 40));
 
   // a clear of part of a depth-stencil surface clears the depth of the rectangle it is given and leaves the rest of it
   // as it was (Microsoft Learn, IDirect3DDevice9::Clear: "the rectangles to be cleared"): the near triangle's depth of
@@ -371,8 +351,8 @@ main() {
   PreTransformedVertex far_again[3];
   triangle_at(20.0f, 20.0f, 60.0f, 0.75f, D3DCOLOR_XRGB(255, 0, 0), far_again);
   draw(far_again);
-  const D3DCOLOR kept = pixel_of(render_target.Get(), readback96.Get(), 30, 30);
-  const D3DCOLOR cleared = pixel_of(render_target.Get(), readback96.Get(), 60, 30);
+  const D3DCOLOR kept = target_pixel(30, 30);
+  const D3DCOLOR cleared = target_pixel(60, 30);
   expect(kept == 0x00FF00, "a clear of part of the depth surface changed the depth outside the rectangle it was given");
   expect(cleared == 0xFF0000, "a clear of part of the depth surface did not clear the depth inside the rectangle");
   printf("target: after a clear of the right half's depth, 30,30 reads %06lx and 60,30 reads %06lx\n",
@@ -413,18 +393,18 @@ main() {
     triangle_at(20.0f, 20.0f, 60.0f, 0.0f, D3DCOLOR_XRGB(0, 255, 0), shallow);
     CHECK(device->Clear(0, nullptr, D3DCLEAR_TARGET | D3DCLEAR_ZBUFFER, kClear, 0.0005f, 0));
     draw(deep);
-    expect(pixel_of(render_target.Get(), readback96.Get(), 40, 40) == 0xFF0000,
+    expect(target_pixel(40, 40) == 0xFF0000,
            "a zero-depth viewport did not widen its range to 0.001");
     // a z of 0 is still nearer than the clear: with GREATER it loses to the 0.001 the rule gives the far plane
     draw(shallow);
-    expect(pixel_of(render_target.Get(), readback96.Get(), 40, 40) == 0xFF0000,
+    expect(target_pixel(40, 40) == 0xFF0000,
            "a zero-depth viewport mapped a near vertex onto the clear's depth");
 
     depth_viewport = D3DVIEWPORT9{0, 0, 96, 96, 0.5f, 0.2f};
     CHECK(device->SetViewport(&depth_viewport));
     CHECK(device->Clear(0, nullptr, D3DCLEAR_TARGET | D3DCLEAR_ZBUFFER, kClear, 0.5005f, 0));
     draw(deep);
-    expect(pixel_of(render_target.Get(), readback96.Get(), 40, 40) == 0xFF0000,
+    expect(target_pixel(40, 40) == 0xFF0000,
            "a viewport whose far plane is before its near one did not widen its range to 0.501");
 
     // an ordinary range maps z = 1 to its far plane, 0.75, which is past a 0.5 clear
@@ -432,7 +412,7 @@ main() {
     CHECK(device->SetViewport(&depth_viewport));
     CHECK(device->Clear(0, nullptr, D3DCLEAR_TARGET | D3DCLEAR_ZBUFFER, kClear, 0.5f, 0));
     draw(deep);
-    expect(pixel_of(render_target.Get(), readback96.Get(), 40, 40) == 0xFF0000,
+    expect(target_pixel(40, 40) == 0xFF0000,
            "an ordinary depth range did not map z = 1 to its far plane");
 
     // a pretransformed draw clamps z outside 0..1 instead of clipping it, with no depth target and with one
@@ -444,14 +424,14 @@ main() {
     PreTransformedVertex beyond[3];
     triangle_at(20.0f, 20.0f, 60.0f, 2.0f, D3DCOLOR_XRGB(255, 0, 0), beyond);
     draw(beyond);
-    expect(pixel_of(render_target.Get(), readback96.Get(), 40, 40) == 0xFF0000,
+    expect(target_pixel(40, 40) == 0xFF0000,
            "a pretransformed draw without a depth target clipped a z past the far plane");
     CHECK(device->SetDepthStencilSurface(small_depth.Get()));
     CHECK(device->SetRenderState(D3DRS_ZENABLE, TRUE));
     CHECK(device->Clear(0, nullptr, D3DCLEAR_TARGET | D3DCLEAR_ZBUFFER, kClear, 1.0f, 0));
     triangle_at(20.0f, 20.0f, 60.0f, -1.0f, D3DCOLOR_XRGB(0, 255, 0), shallow);
     draw(shallow);
-    expect(pixel_of(render_target.Get(), readback96.Get(), 40, 40) == 0x00FF00,
+    expect(target_pixel(40, 40) == 0x00FF00,
            "a pretransformed draw with a depth target clipped a z before the near plane");
     CHECK(device->SetRenderState(D3DRS_ZWRITEENABLE, TRUE));
     CHECK(device->SetRenderState(D3DRS_ZFUNC, D3DCMP_LESSEQUAL));
@@ -462,7 +442,7 @@ main() {
   {
     CHECK(device->SetRenderState(D3DRS_SRGBWRITEENABLE, TRUE));
     CHECK(device->Clear(0, nullptr, D3DCLEAR_TARGET, D3DCOLOR_XRGB(0x7F, 0x7F, 0x7F), 1.0f, 0));
-    expect(pixel_of(render_target.Get(), readback96.Get(), 40, 40) == 0xBBBBBB,
+    expect(target_pixel(40, 40) == 0xBBBBBB,
            "a clear with sRGB write on did not convert its colour to sRGB");
     CHECK(device->SetRenderState(D3DRS_SRGBWRITEENABLE, FALSE));
   }

@@ -4,8 +4,11 @@
 // access (VulkanOn12, Format List Casting; D3D12_FEATURE_DATA_D3D12_OPTIONS12). a resource holds one set of bytes:
 // what a copy puts in, every view reads, and what an uncompressed view writes, every view reads and a copy takes out
 // after a barrier, legacy or enhanced, in each mip, including one smaller than a block's grid halves to, and slice.
+// views may follow a recorded copy. a partial write preserves untouched blocks, even when the barrier starts the
+// next submission with no earlier access in that submission (D3D12_BARRIER_SYNC_NONE).
 // a BC1 block whose indices are 0 is its color_0 in every texel, and a BC4 block's its red_0 (D3D11.3 19.5.2, 19.5.5)
 // https://microsoft.github.io/DirectX-Specs/d3d/VulkanOn12.html#format-list-casting
+// https://microsoft.github.io/DirectX-Specs/d3d/D3D12EnhancedBarriers.html
 #include "d3d12_test.hpp"
 #include <array>
 #include <bit>
@@ -136,12 +139,14 @@ main(int argc, char **argv) {
     ID3D12DescriptorHeap *heaps[] = {views.Get()};
     list->SetDescriptorHeaps(1, heaps);
     list->SetComputeRootSignature(rs.Get());
-    list->SetComputeRootDescriptorTable(1, gpu(3 * MIPS * SLICES));
     list->SetComputeRootUnorderedAccessView(3, out->GetGPUVirtualAddress());
     return hr;
   };
-  auto constants = [&](UINT mip, UINT slice, UINT phase) {
+  enum class Columns { All, First };
+  auto constants = [&](UINT mip, UINT slice, UINT phase, Columns columns = Columns::All) {
     auto [gw, gh] = grid(mip);
+    if (columns == Columns::First)
+      gw = 1;
     UINT c[8] = {mip, slice, std::max(W >> mip, 1u), std::max(H >> mip, 1u), gw, gh, phase, (mip * SLICES + slice) * REGION};
     list->SetComputeRoot32BitConstants(4, 8, c, 0);
   };
@@ -165,13 +170,7 @@ main(int argc, char **argv) {
     return true;
   };
 
-  for (bool enhanced : {false, true}) {
-    step("%s barriers", enhanced ? "enhanced" : "legacy");
-    tex = nullptr;
-    hr = device->CreateCommittedResource3(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_BARRIER_LAYOUT_COPY_DEST, nullptr,
-                                          nullptr, 2, castable, IID_PPV_ARGS(&tex));
-    if (!expect(hr == S_OK && tex, "a BC1 texture castable to R32G32_UINT and BC4_UNORM returned %#lx", hr))
-      return verdict();
+  auto make_views = [&] {
     for (UINT mip = 0; mip < MIPS; mip++)
       for (UINT slice = 0; slice < SLICES; slice++) {
         UINT i = mip * SLICES + slice;
@@ -189,6 +188,31 @@ main(int argc, char **argv) {
     device->CreateShaderResourceView(tex.Get(), &srv, cpu(3 * MIPS * SLICES));
     srv.Format = DXGI_FORMAT_BC4_UNORM;
     device->CreateShaderResourceView(tex.Get(), &srv, cpu(3 * MIPS * SLICES + 1));
+  };
+
+  enum class Barrier { Legacy, Enhanced, NextSubmission };
+  struct Case {
+    Barrier barrier;
+    bool late;
+  };
+  UINT next_phase = 1;
+  constexpr Case cases[] = {
+      {Barrier::Legacy, false}, {Barrier::Enhanced, false}, {Barrier::NextSubmission, false},
+      {Barrier::Legacy, true},  {Barrier::Enhanced, true},  {Barrier::NextSubmission, true},
+  };
+  for (auto [mode, late] : cases) {
+    step("%s barriers, views %s the upload",
+         mode == Barrier::Legacy ? "legacy" : mode == Barrier::Enhanced ? "enhanced" : "next submission",
+         late ? "after" : "before");
+    const UINT copied = next_phase++;
+    const UINT written = next_phase++;
+    tex = nullptr;
+    hr = device->CreateCommittedResource3(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_BARRIER_LAYOUT_COPY_DEST, nullptr,
+                                          nullptr, 2, castable, IID_PPV_ARGS(&tex));
+    if (!expect(hr == S_OK && tex, "a BC1 texture castable to R32G32_UINT and BC4_UNORM returned %#lx", hr))
+      return verdict();
+    if (!late)
+      make_views();
 
     struct Use {
       D3D12_RESOURCE_STATES state;
@@ -205,7 +229,7 @@ main(int argc, char **argv) {
         to_use{D3D12_RESOURCE_STATE_COPY_DEST, D3D12_BARRIER_LAYOUT_COPY_DEST, D3D12_BARRIER_ACCESS_COPY_DEST,
                D3D12_BARRIER_SYNC_COPY};
     auto move = [&](const Use &from, const Use &to) {
-      if (enhanced) {
+      if (mode != Barrier::Legacy) {
         D3D12_TEXTURE_BARRIER barrier{from.sync, to.sync, from.access, to.access, from.layout, to.layout, tex.Get()};
         barrier.Subresources = D3D12_BARRIER_SUBRESOURCE_RANGE{0xffffffff};
         D3D12_BARRIER_GROUP group{D3D12_BARRIER_TYPE_TEXTURE, 1};
@@ -216,6 +240,7 @@ main(int argc, char **argv) {
     };
     auto read = [&] {
       list->SetPipelineState(read_pso.Get());
+      list->SetComputeRootDescriptorTable(1, gpu(3 * MIPS * SLICES));
       for (UINT mip = 0; mip < MIPS; mip++)
         for (UINT slice = 0; slice < SLICES; slice++) {
           list->SetComputeRootDescriptorTable(0, gpu(mip * SLICES + slice));
@@ -226,7 +251,10 @@ main(int argc, char **argv) {
       list->CopyBufferRegion(readback.Get(), 0, out.Get(), 0, words * 4);
       transition(list.Get(), out.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     };
-    // every view's reading of every block of `phase`'s colors
+    // a late UAV writes the first column of blocks in each subresource
+    auto expected = [&](UINT mip, UINT slice, UINT x, UINT y, UINT phase) {
+      return color(mip, slice, x, y, late && x != 0 ? copied : phase);
+    };
     auto check = [&](const char *what, UINT phase) {
       UINT *o;
       if (!expect(SUCCEEDED(submit(device.Get(), queue.Get(), list.Get())) &&
@@ -240,7 +268,7 @@ main(int argc, char **argv) {
           auto [gw, gh] = grid(mip);
           for (UINT y = 0; y < gh; y++)
             for (UINT x = 0; x < gw; x++) {
-              UINT c = color(mip, slice, x, y, phase), *v = r + (y * gw + x) * 2;
+              UINT c = expected(mip, slice, x, y, phase), *v = r + (y * gw + x) * 2;
               if ((v[0] != c || v[1]) && wrong++ < 4)
                 expect(false, "%s: mip %u slice %u block (%u,%u) as R32G32_UINT: (%#x, %#x), want (%#x, 0)", what, mip,
                        slice, x, y, v[0], v[1], c);
@@ -248,7 +276,7 @@ main(int argc, char **argv) {
           const UINT w = std::max(W >> mip, 1u), h = std::max(H >> mip, 1u);
           for (UINT y = 0; y < h; y++)
             for (UINT x = 0; x < w; x++) {
-              UINT c = color(mip, slice, x / 4, y / 4, phase);
+              UINT c = expected(mip, slice, x / 4, y / 4, phase);
               // color_0 as 5:6:5 UNORM, and its low byte as BC4's red_0
               const float want[5] = {float(c >> 11) / 31, float((c >> 5) & 63) / 63, float(c & 31) / 31, 1,
                                      float(c & 0xff) / 255};
@@ -265,7 +293,7 @@ main(int argc, char **argv) {
 
     CHECK(forget(readback.Get()));
     CHECK(begin());
-    if (!expect(put(1), "the upload buffer did not map"))
+    if (!expect(put(copied), "the upload buffer did not map"))
       return verdict();
     for (UINT i = 0; i < MIPS * SLICES; i++) {
       D3D12_TEXTURE_COPY_LOCATION dst{tex.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX}, src{upload.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT};
@@ -274,8 +302,10 @@ main(int argc, char **argv) {
       list->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
     }
     move(to_use, srv_use);
+    if (late)
+      make_views();
     read();
-    check("blocks copied in", 1);
+    check("blocks copied in", copied);
 
     CHECK(forget(readback.Get()));
     CHECK(begin());
@@ -284,12 +314,17 @@ main(int argc, char **argv) {
     for (UINT mip = 0; mip < MIPS; mip++)
       for (UINT slice = 0; slice < SLICES; slice++) {
         list->SetComputeRootDescriptorTable(2, gpu(MIPS * SLICES + mip * SLICES + slice));
-        constants(mip, slice, 2);
+        constants(mip, slice, written, late ? Columns::First : Columns::All);
         list->Dispatch(1, 1, 1);
       }
-    move(uav_use, srv_use);
+    if (mode == Barrier::NextSubmission) {
+      CHECK(submit(device.Get(), queue.Get(), list.Get()));
+      CHECK(begin());
+      move({uav_use.state, uav_use.layout, D3D12_BARRIER_ACCESS_NO_ACCESS, D3D12_BARRIER_SYNC_NONE}, srv_use);
+    } else
+      move(uav_use, srv_use);
     read();
-    check("blocks written through R32G32_UINT", 2);
+    check("blocks written through R32G32_UINT", written);
 
     // the written blocks, copied out of the BC1 texture
     CHECK(forget(blocks_back.Get()));
@@ -314,7 +349,7 @@ main(int argc, char **argv) {
             for (UINT x = 0; x < gw; x++) {
               UINT64 got;
               memcpy(&got, bytes + layout.Offset + y * layout.Footprint.RowPitch + x * 8, 8);
-              UINT64 want = color(mip, slice, x, y, 2);
+              UINT64 want = expected(mip, slice, x, y, written);
               if (got != want && wrong++ < 4)
                 expect(false, "copied out: mip %u slice %u block (%u,%u): %#llx, want %#llx", mip, slice, x, y,
                        (unsigned long long)got, (unsigned long long)want);

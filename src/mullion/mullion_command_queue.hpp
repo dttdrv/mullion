@@ -111,7 +111,10 @@ public:
 
   template <typename CommandBuffer>
   void
-  encode(const WMT::Reference<CommandBuffer> &buffer, ArgumentEncodingContext &enc, const bool &cancelled) {
+  encode(
+      const WMT::Reference<CommandBuffer> &buffer, ArgumentEncodingContext &enc, const bool &cancelled,
+      AsyncPresenter::Write &present
+  ) {
     enc.$$setEncodingContext(chunk_id);
 #ifdef MULLION_DEBUG
     auto t0 = clock::now();
@@ -123,7 +126,8 @@ public:
     auto t1 = clock::now();
 #endif
     CommandBuffer cmdbuf = buffer;
-    readback = diag::profile ? enc.flushCommands<true>(cmdbuf, chunk_id) : enc.flushCommands<false>(cmdbuf, chunk_id);
+    readback = diag::profile ? enc.flushCommands<true>(cmdbuf, chunk_id, present)
+                             : enc.flushCommands<false>(cmdbuf, chunk_id, present);
 #ifdef MULLION_DEBUG
     enc.frame.command_buffer_count++;
     enc.frame.encode_prepare_interval += t1 - t0;
@@ -187,7 +191,6 @@ private:
   bool encoding_cancelled_ = false;
 
   SubmissionRing<CommandChunk, kCommandChunkCount> chunks;
-  uint64_t encoder_seq = 1;
   uint64_t frame_count = 0;
   uint64_t awaited_until_frame_ = 0;
   // DXGI's default (IDXGIDevice1::SetMaximumFrameLatency)
@@ -219,10 +222,6 @@ private:
   mullion::thread event_listener_thread;
 
   friend class CommandChunk;
-  uint64_t
-  GetNextEncoderId() {
-    return encoder_seq++;
-  }
 
   RingBumpState<StagingBufferBlockAllocator, kCommandChunkGPUHeapSize> staging_allocator;
   RingBumpState<GpuPrivateBufferBlockAllocator> copy_temp_allocator;
@@ -261,7 +260,7 @@ public:
   }
 
   // commits what the chunk being encoded has so far, and begins the command buffer of the rest
-  WMT::Metal4CommandBuffer SplitMetal4(uint64_t seq);
+  WMT::Metal4CommandBuffer SplitMetal4(uint64_t seq, AsyncPresenter::Write &present);
 
   ~CommandQueue();
 

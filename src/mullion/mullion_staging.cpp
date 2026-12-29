@@ -16,17 +16,6 @@ StagingResource::StagingResource(
 }
 
 void
-StagingResource::incRef() {
-  refcount_.fetch_add(1u, std::memory_order_acquire);
-};
-
-void
-StagingResource::decRef() {
-  if (refcount_.fetch_sub(1u, std::memory_order_release) == 1u)
-    delete this;
-};
-
-void
 StagingResource::useCopyDestination(uint64_t seq_id) {
   assert(!mapped && "write to staging resource while being mapped");
   // coherent read-after-write

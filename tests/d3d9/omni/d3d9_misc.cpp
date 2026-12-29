@@ -41,7 +41,7 @@ WinMain(HINSTANCE instance, HINSTANCE, LPSTR, int) {
   IDirect3D9 *d3d = Direct3DCreate9(D3D_SDK_VERSION);
   D3DPRESENT_PARAMETERS pp = {};
   pp.Windowed = TRUE;
-  pp.SwapEffect = D3DSWAPEFFECT_DISCARD;
+  pp.SwapEffect = D3DSWAPEFFECT_COPY;
   pp.BackBufferWidth = 64;
   pp.BackBufferHeight = 64;
   pp.BackBufferFormat = D3DFMT_X8R8G8B8;
@@ -54,15 +54,22 @@ WinMain(HINSTANCE instance, HINSTANCE, LPSTR, int) {
   DWORD passes = 0;
   check("ValidateDevice", device->ValidateDevice(&passes) == D3D_OK && passes == 1);
   D3DCLIPSTATUS9 status = {D3DCS_LEFT, D3DCS_ALL}, got_status = {};
-  device->SetClipStatus(&status);
-  device->GetClipStatus(&got_status);
-  check("clip status round trip", got_status.ClipUnion == D3DCS_LEFT && got_status.ClipIntersection == D3DCS_ALL);
+  // clip status belongs to software vertex processing (IDirect3DDevice9::SetClipStatus).
+  check("hardware rejects SetClipStatus", device->SetClipStatus(&status) == D3DERR_INVALIDCALL);
+  check("hardware rejects GetClipStatus", device->GetClipStatus(&got_status) == D3DERR_INVALIDCALL);
   PALETTEENTRY palette[256] = {}, got_palette[256] = {};
   for (auto &e : palette)
     e.peFlags = 0xff;
   palette[7] = {1, 2, 3, 0xff};
   UINT current = 0;
-  check("unknown palette fails", device->SetCurrentTexturePalette(3) == D3DERR_INVALIDCALL);
+  check("select unwritten palette", device->SetCurrentTexturePalette(3) == D3D_OK &&
+                                        device->GetPaletteEntries(3, got_palette) == D3D_OK);
+  bool white = true;
+  for (const auto &entry : got_palette)
+    white &= entry.peRed == 255 && entry.peGreen == 255 && entry.peBlue == 255 && entry.peFlags == 255;
+  check("unwritten entries default to white", white);
+  check("palette past the last index fails", device->SetCurrentTexturePalette(65536) == D3DERR_INVALIDCALL &&
+                                                device->GetCurrentTexturePalette(&current) == D3D_OK && current == 3);
   palette[8].peFlags = 4;
   // a palette entry with alpha below 0xff is refused only by a device without D3DPTEXTURECAPS_ALPHAPALETTE
   // (IDirect3DDevice9::SetPaletteEntries); one that reports it, as DXVK's does, takes it
@@ -110,13 +117,23 @@ WinMain(HINSTANCE instance, HINSTANCE, LPSTR, int) {
   IDirect3DSurface9 *rt = nullptr, *rt_sys = nullptr;
   device->CreateRenderTarget(16, 16, D3DFMT_X8R8G8B8, D3DMULTISAMPLE_NONE, 0, FALSE, &rt, nullptr);
   device->CreateOffscreenPlainSurface(16, 16, D3DFMT_X8R8G8B8, D3DPOOL_SYSTEMMEM, &rt_sys, nullptr);
-  device->ColorFill(rt, nullptr, 0xFF000000);
   dc = nullptr;
-  check("GetDC on a render target", SUCCEEDED(rt->GetDC(&dc)) && dc);
-  FillRect(dc, &rect, brush);
-  rt->ReleaseDC(dc);
-  device->GetRenderTargetData(rt, rt_sys);
-  check("GDI fill reaches the render target", (read(rt_sys, 5, 5) & 0xFFFFFF) == 0x102030);
+  check("GetDC rejects a non-lockable target", rt && rt->GetDC(&dc) == D3DERR_INVALIDCALL && !dc);
+  IDirect3DSurface9 *lockable = nullptr;
+  check("create a lockable render target",
+        device->CreateRenderTarget(16, 16, D3DFMT_X8R8G8B8, D3DMULTISAMPLE_NONE, 0, TRUE, &lockable, nullptr) == D3D_OK);
+  if (lockable) {
+    check("GetDC on a lockable target", device->ColorFill(lockable, nullptr, 0xFF012345) == D3D_OK &&
+                                            lockable->GetDC(&dc) == D3D_OK && dc);
+    if (dc) {
+      check("fill the lockable target", FillRect(dc, &rect, brush) != 0);
+      check("release the target DC", lockable->ReleaseDC(dc) == D3D_OK);
+    }
+    check("GDI fill reaches only its rectangle", device->GetRenderTargetData(lockable, rt_sys) == D3D_OK &&
+                                                    (read(rt_sys, 5, 5) & 0xFFFFFF) == 0x102030 &&
+                                                    (read(rt_sys, 1, 1) & 0xFFFFFF) == 0x012345);
+    lockable->Release();
+  }
   DeleteObject(brush);
 
   // YUY2 video frames reach RGB targets through StretchRect
@@ -161,17 +178,21 @@ WinMain(HINSTANCE instance, HINSTANCE, LPSTR, int) {
   device->GetBackBuffer(0, 0, D3DBACKBUFFER_TYPE_MONO, &bb);
   device->ColorFill(bb, &left_half, 0xFFFF0000);
   device->ColorFill(bb, &right_half, 0xFF00FF00);
-  device->Present(&right_half, nullptr, nullptr, nullptr);
-  device->GetFrontBufferData(0, front);
-  check("Present source rect", (read(front, 10, 10) & 0xFFFFFF) == 0x00FF00);
-  device->Present(nullptr, &window_left, nullptr, nullptr);
-  device->GetFrontBufferData(0, front);
-  check("Present destination rect", (read(front, 5, 10) & 0xFFFFFF) == 0xFF0000 && (read(front, 60, 10) & 0xFFFFFF) == 0);
+  check("Present source rect", device->Present(&right_half, nullptr, nullptr, nullptr) == D3D_OK &&
+                                   device->GetFrontBufferData(0, front) == D3D_OK &&
+                                   (read(front, 10, 10) & 0xFFFFFF) == 0x00FF00);
+  check("change the right half", device->ColorFill(bb, &right_half, 0xFF0000FF) == D3D_OK);
+  check("Present destination rect", device->Present(nullptr, &window_left, nullptr, nullptr) == D3D_OK &&
+                                        device->GetFrontBufferData(0, front) == D3D_OK &&
+                                        (read(front, 5, 10) & 0xFFFFFF) == 0xFF0000 &&
+                                        (read(front, 25, 10) & 0xFFFFFF) == 0x0000FF &&
+                                        (read(front, 60, 10) & 0xFFFFFF) == 0x00FF00);
   bb->Release();
 
   // an additional swap chain presents into its own window
   HWND second = window(instance, L"d3d9_misc second");
   D3DPRESENT_PARAMETERS pp2 = pp;
+  pp2.SwapEffect = D3DSWAPEFFECT_DISCARD;
   pp2.hDeviceWindow = second;
   pp2.BackBufferWidth = 32;
   pp2.BackBufferHeight = 32;
@@ -188,6 +209,9 @@ WinMain(HINSTANCE instance, HINSTANCE, LPSTR, int) {
     device->CreateOffscreenPlainSurface(32, 32, D3DFMT_X8R8G8B8, D3DPOOL_SYSTEMMEM, &bb_sys, nullptr);
     device->GetRenderTargetData(bb, bb_sys);
     check("additional back buffer renders", (read(bb_sys, 3, 3) & 0xFFFFFF) == 0x123456);
+    check("DISCARD rejects a source rectangle", chain->Present(&rect, nullptr, nullptr, nullptr, 0) == D3DERR_INVALIDCALL);
+    check("DISCARD rejects a destination rectangle",
+          chain->Present(nullptr, &rect, nullptr, nullptr, 0) == D3DERR_INVALIDCALL);
     check("additional chain presents", chain->Present(nullptr, nullptr, nullptr, nullptr, 0) == D3D_OK);
     check("Present into another window", device->Present(nullptr, nullptr, second, nullptr) == D3D_OK);
     check("Present into a destroyed window fails",
@@ -220,7 +244,7 @@ WinMain(HINSTANCE instance, HINSTANCE, LPSTR, int) {
   struct In {
     float x, y, z, nx, ny, nz;
     DWORD color;
-  } in[2] = {{0, 0, 0.5f, 0, 0, -1, 0xFF336699}, {1, 1, 0.5f, 0, 0, -1, 0xFF336699}};
+  } in[2] = {{0, 0, 0.5f, 0, 0, -1, 0xFF336699}, {1, 1, 0.5f, 0, 0, -1, 0xFFC04060}};
   struct Out {
     float x, y, z, rhw;
     DWORD color;
@@ -242,6 +266,23 @@ WinMain(HINSTANCE instance, HINSTANCE, LPSTR, int) {
   check("ProcessVertices screen position", out[0].x == 32 && out[0].y == 32 && out[0].z == 0.5f && out[0].rhw == 1 &&
                                                out[1].x == 64 && out[1].y == 0);
   check("ProcessVertices unlit color", out[0].color == 0xFF336699);
+  D3DMATRIX projection{};
+  check("read projection", device->GetTransform(D3DTS_PROJECTION, &projection) == D3D_OK);
+  D3DMATRIX shifted = projection;
+  shifted._41 = 4;
+  shifted._44 = 2;
+  check("a clipped vertex stays in projection space",
+        device->SetRenderState(D3DRS_CLIPPING, TRUE) == D3D_OK &&
+        device->SetTransform(D3DTS_PROJECTION, &shifted) == D3D_OK &&
+        device->ProcessVertices(0, 0, 1, dst_vb, nullptr, 0) == D3D_OK);
+  if (SUCCEEDED(dst_vb->Lock(0, sizeof(out), &data, D3DLOCK_READONLY))) {
+    memcpy(out, data, sizeof(out));
+    check("clipped position retains w", SUCCEEDED(dst_vb->Unlock()) && out[0].x == 4 && out[0].y == 0 &&
+                                             out[0].z == 0.5f && out[0].rhw == 2);
+  } else {
+    check("read clipped position", false);
+  }
+  check("restore projection", device->SetTransform(D3DTS_PROJECTION, &projection) == D3D_OK);
   D3DLIGHT9 light = {};
   light.Type = D3DLIGHT_DIRECTIONAL;
   light.Diffuse = {1, 0, 0, 1};
@@ -266,35 +307,114 @@ WinMain(HINSTANCE instance, HINSTANCE, LPSTR, int) {
       0x00000001, 0xE00F0000, 0x90E40000, 0x0000FFFF,
   };
   IDirect3DVertexShader9 *vs = nullptr;
-  device->CreateVertexShader(vs_code, &vs);
-  device->SetVertexShader(vs);
+  check("ProcessVertices shader", device->CreateVertexShader(vs_code, &vs) == D3D_OK &&
+                                     device->SetVertexShader(vs) == D3D_OK);
   const float vs_consts[] = {1, 1, 1, 1, 0.5f, 0, 0, 0, 0.5f, 0.25f, 1, 1};
-  device->SetVertexShaderConstantF(0, vs_consts, 3);
+  check("ProcessVertices constants", device->SetVertexShaderConstantF(0, vs_consts, 3) == D3D_OK);
   struct OutTex {
     float x, y, z, rhw;
     DWORD color;
     float u, v;
-  } out_tex[1] = {};
+  } out_tex[2] = {};
   IDirect3DVertexBuffer9 *tex_vb = nullptr;
-  device->CreateVertexBuffer(sizeof(out_tex), 0, D3DFVF_XYZRHW | D3DFVF_DIFFUSE | D3DFVF_TEX1, D3DPOOL_SYSTEMMEM,
-                             &tex_vb, nullptr);
+  check("ProcessVertices destination",
+        device->CreateVertexBuffer(sizeof(out_tex), 0, D3DFVF_XYZRHW | D3DFVF_DIFFUSE | D3DFVF_TEX1,
+                                   D3DPOOL_SYSTEMMEM, &tex_vb, nullptr) == D3D_OK);
+  auto read_output = [&](IDirect3DVertexBuffer9 *buffer) {
+    if (!buffer || FAILED(buffer->Lock(0, sizeof(out_tex), &data, D3DLOCK_READONLY)))
+      return false;
+    memcpy(out_tex, data, sizeof(out_tex));
+    return SUCCEEDED(buffer->Unlock());
+  };
+  check("ProcessVertices rejects a destination without the written texture coordinate",
+        vs && device->ProcessVertices(1, 0, 1, dst_vb, nullptr, 0) == D3DERR_INVALIDCALL);
+  if (SUCCEEDED(dst_vb->Lock(0, sizeof(out), &data, D3DLOCK_READONLY))) {
+    const bool intact = !memcmp(data, out, sizeof(out));
+    check("a missing shader output leaves the destination intact", SUCCEEDED(dst_vb->Unlock()) && intact);
+  } else {
+    check("read the rejected destination", false);
+  }
+  check("apply the viewport only to shader outputs inside the frustum",
+        vs && device->ProcessVertices(0, 0, 2, tex_vb, nullptr, 0) == D3D_OK && read_output(tex_vb) &&
+        out_tex[0].x == 48 && out_tex[0].y == 32 && out_tex[1].x == 1.5f && out_tex[1].y == 1 &&
+        out_tex[1].z == 0.5f && out_tex[1].rhw == 1);
+  check("disable clipping before reading an offscreen position", device->SetRenderState(D3DRS_CLIPPING, FALSE) == D3D_OK);
   check("ProcessVertices with a vertex shader", vs && device->ProcessVertices(1, 0, 1, tex_vb, nullptr, 0) == D3D_OK);
-  tex_vb->Lock(0, 0, &data, D3DLOCK_READONLY);
-  memcpy(out_tex, data, sizeof(out_tex));
-  tex_vb->Unlock();
+  check("ProcessVertices shader readback", read_output(tex_vb));
   char vs_name[160];
   snprintf(vs_name, sizeof(vs_name), "vertex shader ProcessVertices output (%g %g %g %g %08lx %g %g)", out_tex[0].x,
            out_tex[0].y, out_tex[0].z, out_tex[0].rhw, (unsigned long)out_tex[0].color, out_tex[0].u, out_tex[0].v);
   // source vertex 1 is (1, 1, 0.5): clip (1.5, 1, 0.5, 1) on the 64x64 viewport
   check(vs_name, out_tex[0].x == 80 && out_tex[0].y == 0 && out_tex[0].z == 0.5f && out_tex[0].rhw == 1 &&
                      out_tex[0].color == 0xFF8040FF && out_tex[0].u == 1 && out_tex[0].v == 1);
+  check("ProcessVertices source bounds", device->ProcessVertices(1, 0, 2, tex_vb, nullptr, 0) == D3DERR_INVALIDCALL);
+  check("ProcessVertices destination bounds", device->ProcessVertices(0, 1, 2, tex_vb, nullptr, 0) == D3DERR_INVALIDCALL);
+
+  const D3DVERTEXELEMENT9 elements[] = {
+      {0, 0, D3DDECLTYPE_FLOAT4, D3DDECLMETHOD_DEFAULT, D3DDECLUSAGE_POSITIONT, 0},
+      {0, 16, D3DDECLTYPE_D3DCOLOR, D3DDECLMETHOD_DEFAULT, D3DDECLUSAGE_COLOR, 0},
+      {0, 20, D3DDECLTYPE_FLOAT2, D3DDECLMETHOD_DEFAULT, D3DDECLUSAGE_TEXCOORD, 0},
+      D3DDECL_END(),
+  };
+  IDirect3DVertexDeclaration9 *output = nullptr;
+  check("ProcessVertices output declaration", device->CreateVertexDeclaration(elements, &output) == D3D_OK);
+  const float changed[] = {-0.5f, 0, 0, 1, 0, 1, 0.5f, 1};
+  check("ProcessVertices changed constants and destination offset",
+        device->SetVertexShaderConstantF(1, changed, 2) == D3D_OK && output &&
+        device->ProcessVertices(0, 1, 1, tex_vb, output, 0) == D3D_OK && read_output(tex_vb) &&
+        out_tex[0].x == 80 && out_tex[0].color == 0xFF8040FF && out_tex[1].x == 24 && out_tex[1].y == 32 &&
+        out_tex[1].z == 0.25f && out_tex[1].rhw == 0.5f && out_tex[1].color == 0xFF00FF80 &&
+        out_tex[1].u == 0 && out_tex[1].v == 0);
+
+  const DWORD position30[] = {
+      0xFFFE0300, 0x0200001F, 0x80000000, 0x900F0000, 0x0200001F, 0x80000000, 0xE00F0000,
+      0x02000001, 0xE00F0000, 0x90E40000, 0x0000FFFF,
+  };
+  IDirect3DVertexShader9 *vs30 = nullptr;
+  check("ProcessVertices vs_3_0 requires a declaration",
+        device->CreateVertexShader(position30, &vs30) == D3D_OK && device->SetVertexShader(vs30) == D3D_OK &&
+        device->ProcessVertices(0, 0, 1, tex_vb, nullptr, 0) == D3DERR_INVALIDCALL);
+  check("ProcessVertices vs_3_0 preserves unwritten fields",
+        vs30 && output && device->ProcessVertices(0, 0, 2, tex_vb, output, D3DPV_DONOTCOPYDATA) == D3D_OK &&
+        read_output(tex_vb) && out_tex[0].x == 32 && out_tex[0].y == 32 && out_tex[0].color == 0xFF8040FF &&
+        out_tex[0].u == 1 && out_tex[1].x == 64 && out_tex[1].y == 0 && out_tex[1].color == 0xFF00FF80);
+  check("ProcessVertices preserves unwritten fields without the copy flag",
+        vs30 && output && device->ProcessVertices(1, 0, 1, tex_vb, output, 0) == D3D_OK && read_output(tex_vb) &&
+        out_tex[0].x == 64 && out_tex[0].y == 0 && out_tex[0].color == 0xFF8040FF && out_tex[0].u == 1 &&
+        out_tex[0].v == 1 && out_tex[1].x == 64 && out_tex[1].color == 0xFF00FF80);
+  if (vs30)
+    vs30->Release();
+
+  static_assert(sizeof(In) == sizeof(OutTex));
+  check("ProcessVertices in place",
+        output && device->SetVertexShader(vs) == D3D_OK && device->ProcessVertices(0, 0, 2, src_vb, output, 0) == D3D_OK &&
+        read_output(src_vb) && out_tex[0].x == 24 && out_tex[0].y == 32 && out_tex[0].color == 0xFF00FF80 &&
+        out_tex[1].x == 40 && out_tex[1].y == 16 && out_tex[1].color == 0xFF00FF80 && out_tex[1].u == 1 &&
+        out_tex[1].v == 1);
+  if (output)
+    output->Release();
   device->SetVertexShader(nullptr);
   if (vs)
     vs->Release();
-  tex_vb->Release();
+  if (tex_vb)
+    tex_vb->Release();
   device->SetStreamSource(0, nullptr, 0, 0);
   src_vb->Release();
   dst_vb->Release();
+
+  IDirect3DSurface9 *previous = nullptr;
+  const Out triangle[] = {{0, 0, 0.5f, 1, 0xFF123456}, {32, 0, 0.5f, 1, 0xFF123456}, {0, 32, 0.5f, 1, 0xFF123456}};
+  check("draw after ProcessVertices",
+        device->GetRenderTarget(0, &previous) == D3D_OK && device->SetRenderTarget(0, rt) == D3D_OK &&
+        device->SetRenderState(D3DRS_CLIPPING, TRUE) == D3D_OK && device->SetRenderState(D3DRS_LIGHTING, FALSE) == D3D_OK &&
+        device->SetFVF(D3DFVF_XYZRHW | D3DFVF_DIFFUSE) == D3D_OK &&
+        device->Clear(0, nullptr, D3DCLEAR_TARGET, 0, 1, 0) == D3D_OK && device->BeginScene() == D3D_OK &&
+        device->DrawPrimitiveUP(D3DPT_TRIANGLELIST, 1, triangle, sizeof(Out)) == D3D_OK && device->EndScene() == D3D_OK &&
+        device->GetRenderTargetData(rt, rt_sys) == D3D_OK && (read(rt_sys, 8, 8) & 0xFFFFFF) == 0x123456);
+  if (previous) {
+    check("restore target after ProcessVertices", device->SetRenderTarget(0, previous) == D3D_OK);
+    previous->Release();
+  }
 
   IDirect3DSurface9 *cursor = nullptr;
   device->CreateOffscreenPlainSurface(32, 32, D3DFMT_A8R8G8B8, D3DPOOL_SCRATCH, &cursor, nullptr);

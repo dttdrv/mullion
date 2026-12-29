@@ -6,18 +6,12 @@
 //   reference and return a non-NULL device that can be released.
 // - a buffer bound as the stream source does the same, and the device is freed when the last of the application and
 //   the device lets go of it.
-#include <windows.h>
+#include "d3d9_check.hpp"
 #include <d3d9.h>
 #include <wrl/client.h>
 #include <cstdio>
 
 using Microsoft::WRL::ComPtr;
-
-#define CHECK(x)                                                                                                       \
-  if (FAILED(x)) {                                                                                                     \
-    printf("failed: %s (line %d)\n", #x, __LINE__);                                                                    \
-    return 1;                                                                                                          \
-  }
 
 static const DWORD kFVF = D3DFVF_XYZRHW | D3DFVF_DIFFUSE;
 

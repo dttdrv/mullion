@@ -1,12 +1,12 @@
 # a stored library is ignored
---- a/src/d3d12/d3d12_pipeline_graphics.cpp
-+++ b/src/d3d12/d3d12_pipeline_graphics.cpp
-@@ -635,7 +635,7 @@ CompileFunction(
-     return {};
-   }
-   if (reader) {
--    if (auto data = reader.get(key)) {
-+    if (auto data = WMT::Reference<WMT::DispatchData>{}) {
-       if (load(data))
-         return keep();
-       if (auto writer = cache.getWriter())
+--- a/src/mullion/mullion_shader_cache.hpp
++++ b/src/mullion/mullion_shader_cache.hpp
+@@ -170,7 +170,7 @@ public:
+   getFunction(WMT::Device device, const Key &key, const char *name, Convert &&convert) {
+     Function made;
+     if (auto reader = getReader())
+-      if ((made.library = reader.get(key)) && (made.function = LoadFunction(device, made.library, name)))
++      if ((made.library = WMT::Reference<WMT::DispatchData>{}) && (made.function = LoadFunction(device, made.library, name)))
+         return made;
+     if (!(made.library = convert()) || !(made.function = LoadFunction(device, made.library, name)))
+       return {};

@@ -1,12 +1,8 @@
 # uses destination alpha for the source-alpha color factor.
---- a/src/d3d11/d3d11_state_object.cpp
-+++ b/src/d3d11/d3d11_state_object.cpp
-@@ -119,7 +119,7 @@
-     WMTBlendFactorOne,
-     WMTBlendFactorSourceColor,
+--- a/src/mullion/mullion_state.hpp
++++ b/src/mullion/mullion_state.hpp
+@@ -60,3 +60,3 @@
      WMTBlendFactorOneMinusSourceColor,
 -    WMTBlendFactorSourceAlpha,
 +    WMTBlendFactorDestinationAlpha,
      WMTBlendFactorOneMinusSourceAlpha,
-     WMTBlendFactorDestinationAlpha,
-     WMTBlendFactorOneMinusDestinationAlpha,

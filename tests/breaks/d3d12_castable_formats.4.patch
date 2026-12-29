@@ -1,8 +1,10 @@
 # a castable texture of Apple10's GPUs viewed in another type family without Metal's format view
 --- a/src/d3d12/d3d12_texture.cpp
 +++ b/src/d3d12/d3d12_texture.cpp
-@@ -79,3 +79,3 @@
-     Layouts |= colors && Forget_sRGB(pixel(other)) != Forget_sRGB(pixel(own)) &&
--               (DXGIFormatType(format) != DXGIFormatType(Format) || !Device.supportsFamily(WMTGPUFamilyApple10));
-+               !Device.supportsFamily(WMTGPUFamilyApple10);
+@@ -83,5 +83,5 @@
+       return FAIL(E_INVALIDARG);
+     }
+-    Layouts |= direct && Forget_sRGB(pixel(other)) != Forget_sRGB(pixel(own));
++    Layouts |= direct && Forget_sRGB(pixel(other)) != Forget_sRGB(pixel(own)) && !Device.supportsFamily(WMTGPUFamilyApple10);
    }
+   return S_OK;

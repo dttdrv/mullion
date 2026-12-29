@@ -15,22 +15,12 @@
 // - fog is stored (GetRenderState matches SetRenderState) without being applied; RasterCaps names none until a pixel
 //   test reads it (tests/d3d9/d3d9_extra.cpp). a state this milestone cannot honour (D3DRS_DITHERENABLE), a state it
 //   does not know, and a value it cannot use are D3DERR_INVALIDCALL, and the value the device had stays.
-#include <windows.h>
-#include <d3d9.h>
+#include "d3d9_frame.hpp"
 #include <d3d11.h>
 #include <dxgi1_2.h>
-#include <wrl/client.h>
 #include <cmath>
-#include <cstdio>
-#include <cstring>
 
 using Microsoft::WRL::ComPtr;
-
-#define CHECK(x)                                                                                                       \
-  if (FAILED(x)) {                                                                                                     \
-    printf("failed: %s (line %d)\n", #x, __LINE__);                                                                    \
-    return 1;                                                                                                          \
-  }
 
 struct PreTransformedVertex {
   float x, y, z, rhw;
@@ -114,18 +104,9 @@ main() {
   CHECK(device->CreateOffscreenPlainSurface(client, client, D3DFMT_X8R8G8B8, D3DPOOL_SYSTEMMEM, &readback, nullptr));
 
   // the pixel at `x, y` of the back buffer
-  auto pixel = [&](UINT x, UINT y) -> D3DCOLOR {
-    ComPtr<IDirect3DSurface9> back_buffer;
-    D3DLOCKED_RECT locked{};
-    if (FAILED(device->GetBackBuffer(0, 0, D3DBACKBUFFER_TYPE_MONO, &back_buffer)) ||
-        FAILED(device->GetRenderTargetData(back_buffer.Get(), readback.Get())) ||
-        FAILED(readback->LockRect(&locked, nullptr, D3DLOCK_READONLY)))
-      return 0;
-    const DWORD *row = (const DWORD *)((const char *)locked.pBits + (size_t)y * locked.Pitch);
-    const D3DCOLOR got = row[x] & 0x00FFFFFF;
-    readback->UnlockRect();
-    return got;
-  };
+  ComPtr<IDirect3DSurface9> back_buffer;
+  CHECK(device->GetBackBuffer(0, 0, D3DBACKBUFFER_TYPE_MONO, &back_buffer));
+  auto pixel = d3d9_test::pixel_reader(device, back_buffer, readback, expect);
   // the frame a check is about: the back buffer cleared to `colour`, with depth when `depth` says so
   auto clear = [&](D3DCOLOR colour, bool with_depth) -> HRESULT {
     return device->Clear(0, nullptr, D3DCLEAR_TARGET | (with_depth ? D3DCLEAR_ZBUFFER : 0), colour, 1.0f, 0);
@@ -368,6 +349,7 @@ main() {
   expect(device->GetRenderState(D3DRS_ZENABLE, &value) == S_OK && value == TRUE,
          "GetRenderState did not return the depth state");
 
+  back_buffer.Reset();
   device.Reset();
   d3d9.Reset();
   DestroyWindow(window);

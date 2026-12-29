@@ -4,21 +4,10 @@
 // opcodes that have no HLSL spelling (sgn, lit, defi, defb, setp, breakp) are encoded as d3dbc tokens and drawn too,
 // and a program naming an opcode the translator does not read is refused by CreatePixelShader. a matrix multiply reads
 // each of its rows as a source of its own (Microsoft Learn, m4x3): past a relative address, and from the program's def.
-#include <windows.h>
-#include <d3d9.h>
+#include "d3d9_frame.hpp"
 #include <d3dcompiler.h>
-#include <wrl/client.h>
-#include <cstdio>
-#include <cstring>
-#include <vector>
 
 using Microsoft::WRL::ComPtr;
-
-#define CHECK(x)                                                                                                       \
-  if (FAILED(x)) {                                                                                                     \
-    printf("failed: %s (line %d)\n", #x, __LINE__);                                                                    \
-    return 1;                                                                                                          \
-  }
 
 static const UINT kClient = 64;
 static const D3DCOLOR kCyan = D3DCOLOR_XRGB(0, 255, 255);
@@ -100,19 +89,8 @@ main() {
 
   ComPtr<IDirect3DSurface9> readback, back;
   CHECK(device->CreateOffscreenPlainSurface(kClient, kClient, D3DFMT_X8R8G8B8, D3DPOOL_SYSTEMMEM, &readback, nullptr));
-  auto pixel = [&](UINT x, UINT y) -> D3DCOLOR {
-    if (FAILED(device->GetBackBuffer(0, 0, D3DBACKBUFFER_TYPE_MONO, &back)))
-      return 0;
-    D3DLOCKED_RECT locked{};
-    if (FAILED(device->GetRenderTargetData(back.Get(), readback.Get())) ||
-        FAILED(readback->LockRect(&locked, nullptr, D3DLOCK_READONLY)))
-      return 0;
-    const DWORD *row = (const DWORD *)((const char *)locked.pBits + (size_t)y * locked.Pitch);
-    const D3DCOLOR got = row[x] & 0x00FFFFFF;
-    readback->UnlockRect();
-    back.Reset();
-    return got;
-  };
+  CHECK(device->GetBackBuffer(0, 0, D3DBACKBUFFER_TYPE_MONO, &back));
+  auto pixel = d3d9_test::pixel_reader(device, back, readback, expect);
 
   struct Vertex {
     float x, y, z;

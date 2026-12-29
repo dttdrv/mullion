@@ -69,38 +69,10 @@ protected:
   std::atomic<uint32_t> m_refPrivate = {0ul};
 };
 
-template <typename... Base> class ComObjectWithInitialRef : public Base... {
-
+// one made with a public reference, its caller's
+template <typename... Base> class ComObjectWithInitialRef : public ComObject<Base...> {
 public:
-  virtual ~ComObjectWithInitialRef() {}
-
-  ULONG STDMETHODCALLTYPE AddRef() {
-    uint32_t refCount = m_refCount++;
-    if (unlikely(!refCount))
-      AddRefPrivate();
-    return refCount + 1;
-  }
-
-  ULONG STDMETHODCALLTYPE Release() {
-    uint32_t refCount = --m_refCount;
-    if (unlikely(!refCount))
-      ReleasePrivate();
-    return refCount;
-  }
-
-  void AddRefPrivate() { ++m_refPrivate; }
-
-  void ReleasePrivate() {
-    uint32_t refPrivate = --m_refPrivate;
-    if (unlikely(!refPrivate)) {
-      m_refPrivate += 0x80000000;
-      delete this;
-    }
-  }
-
-protected:
-  std::atomic<uint32_t> m_refCount = {1ul};
-  std::atomic<uint32_t> m_refPrivate = {1ul};
+  ComObjectWithInitialRef() { ComObject<Base...>::AddRef(); }
 };
 
 template <typename T> inline void InitReturnPtr(T **ptr) {

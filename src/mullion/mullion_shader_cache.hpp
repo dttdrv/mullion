@@ -2,6 +2,7 @@
 #include "Metal.hpp"
 #include "thread.hpp"
 #include "airconv_public.h"
+#include "log/log.hpp"
 #include "mullion_format.hpp"
 #include "sha1/sha1_util.hpp"
 #include "util_svector.hpp"
@@ -34,6 +35,68 @@ public:
   }
 };
 
+class SM50Error {
+  sm50_error_t sm50_error_{};
+
+public:
+  SM50Error() = default;
+  SM50Error(const SM50Error &) = delete;
+  SM50Error &operator=(const SM50Error &) = delete;
+  ~SM50Error() {
+    if (sm50_error_)
+      SM50FreeError(sm50_error_);
+  }
+
+  sm50_error_t *operator&() { return &sm50_error_; }
+  operator sm50_error_t() { return sm50_error_; }
+};
+
+// the library that `convert`, a call of one of SM50Compile's, makes of the function `name`; null when it cannot
+template <typename Convert>
+WMT::Reference<WMT::DispatchData>
+ConvertLibrary(const char *name, Convert &&convert) {
+  SM50ShaderBitcode bitcode;
+  SM50Error error;
+  if (!convert(&bitcode, &error))
+    return bitcode.take();
+  ERR("Failed to compile ", name, ": ", SM50GetErrorMessageString(error));
+  return {};
+}
+
+// the function `name` of a converted library; null when Metal does not load it
+WMT::Reference<WMT::Function> LoadFunction(WMT::Device device, WMT::DispatchData library, const char *name);
+
+// a shader without SV_Depth can still write the rasterizer's clamped depth (dxbc_converter.cpp)
+inline bool
+PixelShaderMayWriteDepth(
+    const MTL_PIXEL_SHADER_REFLECTION &shader, bool conservative, bool diamond_lines, bool cull_depth = false
+) {
+  return shader.DepthOutput || conservative || diamond_lines || cull_depth;
+}
+
+// Metal drops the texture and typed buffer stores of a shader with early tests at more than one sample. they change
+// nothing without a depth or stencil test (`tested`), unless samples go later, which an occlusion query would no longer
+// count: SM50_PIXEL_SHADER_STATE's late_tests
+inline bool
+PixelShaderTestsLate(
+    const MTL_PIXEL_SHADER_REFLECTION &shader, uint32_t samples, bool tested, bool alpha_to_coverage,
+    uint32_t sample_mask
+) {
+  return shader.EarlyTests && samples > 1 && !tested && !shader.Discards && !shader.HasCoverageOutput &&
+         !alpha_to_coverage && !(~sample_mask & ((1ull << samples) - 1));
+}
+
+// what turns alpha into coverage: nothing where the state does not ask, or where the pixel shader outputs its own
+// coverage (D3D11.3 17.18), and the pixel shader where render target 0 is an integer's, which Metal takes none with
+enum class AlphaToCoverage { Off, Metal, PixelShader };
+
+inline AlphaToCoverage
+ChooseAlphaToCoverage(bool asked, const MTL_PIXEL_SHADER_REFLECTION &shader, WMTPixelFormat target) {
+  if (!asked || shader.HasCoverageOutput)
+    return AlphaToCoverage::Off;
+  return IsIntegerFormat(WMTPixelFormat(ORIGINAL_FORMAT(target))) ? AlphaToCoverage::PixelShader : AlphaToCoverage::Metal;
+}
+
 inline auto
 PixelShaderOutputFormats(
     const MTL_PIXEL_SHADER_REFLECTION &shader, std::span<const WMTPixelFormat> formats, bool dual
@@ -41,7 +104,7 @@ PixelShaderOutputFormats(
   // hints name the 32-bit output register types (D3D11.3 7.6, 16.6), so equal types share a variant
   static_assert(WMTPixelFormatR32Float <= UINT8_MAX && WMTPixelFormatR32Sint <= UINT8_MAX &&
                 WMTPixelFormatR32Uint <= UINT8_MAX);
-  std::array<uint32_t, std::size(SM50_SHADER_PSO_PIXEL_SHADER_DATA{}.pixel_formats)> outputs{};
+  std::array<uint32_t, std::size(SM50_PIXEL_SHADER_STATE{}.pixel_formats)> outputs{};
   for (uint32_t reg = 0; reg < outputs.size(); reg++) {
     auto slot = dual ? 0 : reg;
     if (!(shader.ValidRenderTargets & (1u << reg)) || (dual && reg > 1) || slot >= formats.size() ||
@@ -93,6 +156,27 @@ public:
   WMT::CacheReader
   getReader() {
     return scache_reader_;
+  }
+
+  struct Function {
+    WMT::Reference<WMT::DispatchData> library;
+    WMT::Reference<WMT::Function> function;
+  };
+
+  // the function `name` of the library stored under `key`, or where none that loads is, of the one `convert` makes
+  // (ConvertLibrary), which is then stored
+  template <typename Key, typename Convert>
+  Function
+  getFunction(WMT::Device device, const Key &key, const char *name, Convert &&convert) {
+    Function made;
+    if (auto reader = getReader())
+      if ((made.library = reader.get(key)) && (made.function = LoadFunction(device, made.library, name)))
+        return made;
+    if (!(made.library = convert()) || !(made.function = LoadFunction(device, made.library, name)))
+      return {};
+    if (auto writer = getWriter())
+      writer.set(key, made.library);
+    return made;
   }
 
   // the reflection of the shader with this SHA-1, as an earlier pipeline or an earlier process stored it: with it and

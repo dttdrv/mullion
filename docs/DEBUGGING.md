@@ -182,9 +182,11 @@ which archive entries a program used (`archiveUsage.db` in that folder) has a fi
 it is removed at a start that finds it nearly full, before Metal logs `MDB_MAP_FULL` at every write to it.
 
 Metal holds that cache to about 1 GB a program and drops the rest, so compiled D3D12 pipelines are also kept in archive
-files in Mullion's own cache folder (`pipelines_*.metallib`). Metal reads a whole archive file into the program's
-memory to use it, so the cache records which file holds each pipeline, and only the files in use are open, up to 16 at
-once and 4 when macOS is short of memory ([`d3d12_device.cpp`](../src/d3d12/d3d12_device.cpp), `ArchiveShards`).
+files in Mullion's own cache folder (`pipelines_*.metallib`). Metal reads a whole archive file into memory.
+Mullion opens only the files recorded for a pipeline and keeps the last 16 in use. More small files can stay open
+if they fit in 64 MiB or 1/128 of the device memory limit, whichever is smaller. Each counts for at least 256 KiB.
+Under memory pressure, lookups, queue submissions and the idle residency heartbeat trim the cache to four files
+([`d3d12_device.cpp`](../src/d3d12/d3d12_device.cpp), `ArchiveShards`).
 
 **MetalFX.** D3D11 and D3D12 create temporal scalers on a worker and keep the last two configurations alongside
 the current one. D3D11 needs the first frame for motion history, so the encoder waits if the scaler is still being
@@ -234,12 +236,12 @@ Mullion adds its own observations. At `trace`, the D3D12 queue logs each submiss
 command buffer still awaited after ten seconds is reported with its Metal status
 ([`d3d12_command_queue.cpp`](../src/d3d12/d3d12_command_queue.cpp)). That report shows a long wait, not necessarily a
 deadlock. `MULLION_D3D12_GPU_ERRORS=1` asks Metal for each encoder's execution status, for D3D11 as well despite its
-name ([`winemetal_unix.c`](../src/winemetal/unix/winemetal_unix.c)), and `MULLION_TRACE_ENCODERS=1` logs each D3D11
+name ([`metal_device.c`](../src/winemetal/unix/metal_device.c)), and `MULLION_TRACE_ENCODERS=1` logs each D3D11
 render pass at `info` ([`mullion_diag.hpp`](../src/mullion/mullion_diag.hpp)). `MULLION_D3D12_ISOLATE=1`, with
 `MULLION_LOG_LEVEL=trace`, waits after each pass, which can locate a failing pass but also changes scheduling, and
 can hide the synchronization fault being sought.
 
-**The flight recorder** is always on ([`winemetal_thunks.c`](../src/winemetal/winemetal_thunks.c)). Each thread keeps
+**The flight recorder** is always on ([`flight.c`](../src/winemetal/flight.c)). Each thread keeps
 its last records in memory: D3D12 submissions, command buffers with their Metal identities and completion status,
 fence signals and waits, presents, D3D11 command buffers, the device's removal and exceptions. A record costs its
 thread about 10 ns, and nothing is written while the game runs. A removed device, a Metal command buffer error, a D3D12

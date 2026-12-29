@@ -1,0 +1,11 @@
+--- a/src/d3d9/d3d9_buffer.cpp
++++ b/src/d3d9/d3d9_buffer.cpp
+@@ -82,7 +82,7 @@
+   // NOOVERWRITE protects draws since the last lock without it. a read ends that interval.
+   const bool appends = mode == D3DLOCK_NOOVERWRITE && lock_ == Lock::Appendable && (usage_ & D3DUSAGE_DYNAMIC);
+   if (auto stream = std::get_if<Stream>(&storage_)) {
+-    if (!read && !appends && use_ != Use::Writable) {
++    if (!read && !appends && use_ == Use::Initial) {
+       auto access = mode == D3DLOCK_DISCARD ? StreamAccess::Discard : StreamAccess::Preserve;
+       auto next = stream->context->AcquireStream(buffer_.Get(), access);
+       if (!next)

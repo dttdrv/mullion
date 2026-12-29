@@ -59,6 +59,10 @@ public:
       ConstantInt::get(context, APInt{32, static_cast<uint32_t>(value)})));
   }
 
+  auto argument(StringRef type, StringRef name) {
+    return string("air.arg_type_name")->string(type)->string("air.arg_name")->string(name);
+  }
+
   auto BuildTuple() const {
     return MDTuple::get(context, operands);
   }
@@ -248,10 +252,7 @@ auto build_argument_binding_texture(
   llvm::LLVMContext &context
 ) -> llvm::Type * {
   auto texture_type_name = texture.type.get_name();
-  md.string("air.texture")
-    ->string("air.location_index")
-    ->integer(texture.location_index)
-    ->integer(texture.array_size);
+  md.string("air.texture")->string("air.location_index")->integer(texture.location_index)->integer(texture.array_size);
 
   switch (texture.memory_access) {
   case mullion::air::MemoryAccess::read:
@@ -273,10 +274,7 @@ auto build_argument_binding_texture(
     md.integer(texture.raster_order_group.value());
   }
 
-  md.string("air.arg_type_name")
-    ->string(texture_type_name)
-    ->string("air.arg_name")
-    ->string(texture.arg_name);
+  md.argument(texture_type_name, texture.arg_name);
 
   return texture.type.get_llvm_type(context);
 };
@@ -288,10 +286,7 @@ auto build_argument_binding_sampler(
     ->string("air.location_index")
     ->integer(sampler.location_index)
     ->integer(sampler.array_size)
-    ->string("air.arg_type_name")
-    ->string("sampler")
-    ->string("air.arg_name")
-    ->string(sampler.arg_name);
+    ->argument("sampler", sampler.arg_name);
   return (MSLSampler{}).get_llvm_type(context);
 };
 auto insert_inteterpolation(StreamMDHelper &md, Interpolation interpolation, bool pull_mode) {
@@ -374,10 +369,7 @@ auto ArgumentBufferBuilder::Build(
             ->string("air.location_index")
             ->integer(constant.location_index)
             ->integer(constant.array_size)
-            ->string("air.arg_type_name")
-            ->string(get_name(constant.type))
-            ->string("air.arg_name")
-            ->string(constant.arg_name);
+            ->argument(get_name(constant.type), constant.arg_name);
           return get_llvm_type(constant.type, context);
         }
       },
@@ -566,34 +558,19 @@ auto FunctionSignatureBuilder::CreateFunction(
               md.string("air.mesh_vertex_data")
                   ->integer(vertex_out.index)
                   ->string("user(" + vertex_out.user + ")")
-                  ->string("air.arg_type_name")
-                  ->string(get_name(vertex_out.type))
-                  ->string("air.arg_name")
-                  ->string(vertex_out.user);
+                  ->argument(get_name(vertex_out.type), vertex_out.user);
             },
             [&](const OutputPosition &position) {
-              md.string("air.position")
-                  ->string("air.invariant")
-                  ->string("air.arg_type_name")
-                  ->string(get_name(position.type))
-                  ->string("air.arg_name")
-                  ->string("mtl_position");
+              md.string("air.position")->string("air.invariant")->argument(get_name(position.type), "mtl_position");
             },
             [&](const OutputClipDistance clip_distance) {
               md.string("air.clip_distance")
                   ->string("air.clip_distance_array_size")
                   ->integer(clip_distance.count)
-                  ->string("air.arg_type_name")
-                  ->string("float")
-                  ->string("air.arg_name")
-                  ->string("mtl_clip_distance");
+                  ->argument("float", "mtl_clip_distance");
             },
             [&](const OutputPointSize) {
-              md.string("air.point_size")
-                  ->string("air.arg_type_name")
-                  ->string("float")
-                  ->string("air.arg_name")
-                  ->string("mtl_point_size");
+              md.string("air.point_size")->argument("float", "mtl_point_size");
             },
         },
         output
@@ -610,38 +587,19 @@ auto FunctionSignatureBuilder::CreateFunction(
               md.string("air.mesh_primitive_data")
                   ->integer(primitive_out.index)
                   ->string("user(" + primitive_out.user + ")")
-                  ->string("air.arg_type_name")
-                  ->string(get_name(primitive_out.type))
-                  ->string("air.arg_name")
-                  ->string(primitive_out.user);
+                  ->argument(get_name(primitive_out.type), primitive_out.user);
             },
             [&](const OutputRenderTargetArrayIndex) {
-              md.string("air.render_target_array_index")
-                  ->string("air.arg_type_name")
-                  ->string("uint")
-                  ->string("air.arg_name")
-                  ->string("mtl_render_target_array_index");
+              md.string("air.render_target_array_index")->argument("uint", "mtl_render_target_array_index");
             },
             [&](const OutputViewportArrayIndex) {
-              md.string("air.viewport_array_index")
-                  ->string("air.arg_type_name")
-                  ->string("uint")
-                  ->string("air.arg_name")
-                  ->string("mtl_viewport_array_index");
+              md.string("air.viewport_array_index")->argument("uint", "mtl_viewport_array_index");
             },
             [&](const OutputPrimitiveID) {
-              md.string("air.primitive_id")
-                  ->string("air.arg_type_name")
-                  ->string("uint")
-                  ->string("air.arg_name")
-                  ->string("mtl_primitive_id");
+              md.string("air.primitive_id")->argument("uint", "mtl_primitive_id");
             },
             [&](const OutputPrimitiveCulled) {
-              md.string("air.primitive_culled")
-                  ->string("air.arg_type_name")
-                  ->string("bool")
-                  ->string("air.arg_name")
-                  ->string("mtl_primitive_culled");
+              md.string("air.primitive_culled")->argument("bool", "mtl_primitive_culled");
             },
         },
         output
@@ -664,23 +622,16 @@ auto FunctionSignatureBuilder::CreateFunction(
             ->string("air.location_index")
             ->integer(vertex_in.attribute)
             ->integer(1)
-            ->string("air.arg_type_name")
-            ->string(get_name(type))
-            ->string("air.arg_name")
-            ->string(vertex_in.name);
+            ->argument(get_name(type), vertex_in.name);
           return get_llvm_type(type, context);
         },
         [&](const InputFragmentStageIn &frag_in) -> llvm::Type * {
-          metadata_field.string("air.fragment_input")
-            ->string(std::string("user(") + frag_in.user + ")");
+          metadata_field.string("air.fragment_input")->string(std::string("user(") + frag_in.user + ")");
           if (frag_in.vertex_value)
             metadata_field.string("air.vertex_value");
           else
             insert_inteterpolation(metadata_field, frag_in.interpolation, frag_in.pull_mode);
-          metadata_field.string("air.arg_type_name")
-            ->string(get_name(frag_in.type))
-            ->string("air.arg_name")
-            ->string(frag_in.user);
+          metadata_field.argument(get_name(frag_in.type), frag_in.user);
           if (frag_in.vertex_value)
             return typed::Pointer(getOrCreateStructType("struct._vertex_value_t", context), 1);
           if (frag_in.pull_mode)
@@ -693,10 +644,7 @@ auto FunctionSignatureBuilder::CreateFunction(
               metadata_field,
               barycentric.perspective ? Interpolation::center_perspective : Interpolation::center_no_perspective, false
           );
-          metadata_field.string("air.arg_type_name")
-            ->string("float3")
-            ->string("air.arg_name")
-            ->string(barycentric.perspective ? "barycentric_coord" : "barycentric_coord_no_perspective");
+          metadata_field.argument("float3", barycentric.perspective ? "barycentric_coord" : "barycentric_coord_no_perspective");
           return llvm::FixedVectorType::get(llvm::Type::getFloatTy(context), 3);
         },
         [&](const ArgumentBindingBuffer &buffer) {
@@ -722,172 +670,92 @@ auto FunctionSignatureBuilder::CreateFunction(
         [&](const InputPosition &position) {
           metadata_field.string("air.position");
           insert_inteterpolation(metadata_field, position.interpolation, false);
-          metadata_field.string("air.arg_type_name")
-            ->string("float4") // HARDCODED
-            ->string("air.arg_name")
-            ->string("mtl_position");
+          metadata_field.argument("float4", "mtl_position");
 
           return msl_float4.get_llvm_type(context);
         },
         [&](const InputFrontFacing &) {
-          metadata_field.string("air.front_facing")
-            ->string("air.arg_type_name")
-            ->string("bool") // HARDCODED
-            ->string("air.arg_name")
-            ->string("mtl_frontface");
+          metadata_field.string("air.front_facing")->argument("bool", "mtl_frontface");
           return msl_bool.get_llvm_type(context);
         },
         [&](const InputSampleIndex &) {
-          metadata_field.string("air.sample_id")
-            ->string("air.arg_type_name")
-            ->string("uint") // HARDCODED
-            ->string("air.arg_name")
-            ->string("mtl_sample_index");
+          metadata_field.string("air.sample_id")->argument("uint", "mtl_sample_index");
           return msl_uint.get_llvm_type(context);
         },
         [&](const InputRenderTargetArrayIndex &) {
-          metadata_field.string("air.render_target_array_index")
-            ->string("air.arg_type_name")
-            ->string("uint") // HARDCODED
-            ->string("air.arg_name")
-            ->string("mtl_rt_index");
+          metadata_field.string("air.render_target_array_index")->argument("uint", "mtl_rt_index");
           return msl_uint.get_llvm_type(context);
         },
         [&](const InputViewportArrayIndex &) {
-          metadata_field.string("air.viewport_array_index")
-            ->string("air.arg_type_name")
-            ->string("uint") // HARDCODED
-            ->string("air.arg_name")
-            ->string("mtl_vp_index");
+          metadata_field.string("air.viewport_array_index")->argument("uint", "mtl_vp_index");
           return msl_uint.get_llvm_type(context);
         },
         [&](const InputThreadgroupPositionInGrid &) {
           metadata_field.string("air.threadgroup_position_in_grid")
-            ->string("air.arg_type_name")
-            ->string("uint3") // HARDCODED
-            ->string("air.arg_name")
-            ->string("mtl_threadgroup_position_in_grid");
+            ->argument("uint3", "mtl_threadgroup_position_in_grid");
           return msl_uint3.get_llvm_type(context);
         },
         [&](const InputThreadPositionInGrid &) {
-          metadata_field.string("air.thread_position_in_grid")
-            ->string("air.arg_type_name")
-            ->string("uint3") // HARDCODED
-            ->string("air.arg_name")
-            ->string("mtl_thread_position_in_grid");
+          metadata_field.string("air.thread_position_in_grid")->argument("uint3", "mtl_thread_position_in_grid");
           return msl_uint3.get_llvm_type(context);
         },
         [&](const InputThreadPositionInThreadgroup &) {
           metadata_field.string("air.thread_position_in_threadgroup")
-            ->string("air.arg_type_name")
-            ->string("uint3") // HARDCODED
-            ->string("air.arg_name")
-            ->string("mtl_thread_position_in_threadgroup");
+            ->argument("uint3", "mtl_thread_position_in_threadgroup");
           return msl_uint3.get_llvm_type(context);
         },
         [&](const InputThreadIndexInThreadgroup &) {
-          metadata_field.string("air.thread_index_in_threadgroup")
-            ->string("air.arg_type_name")
-            ->string("uint") // HARDCODED
-            ->string("air.arg_name")
-            ->string("mtl_thread_index_in_threadgroup");
+          metadata_field.string("air.thread_index_in_threadgroup")->argument("uint", "mtl_thread_index_in_threadgroup");
           return msl_uint.get_llvm_type(context);
         },
         [&](const InputThreadIndexInSIMDGroup &) {
-          metadata_field.string("air.thread_index_in_simdgroup")
-            ->string("air.arg_type_name")
-            ->string("uint")
-            ->string("air.arg_name")
-            ->string("mtl_thread_index_in_simdgroup");
+          metadata_field.string("air.thread_index_in_simdgroup")->argument("uint", "mtl_thread_index_in_simdgroup");
           return msl_uint.get_llvm_type(context);
         },
         [&](const InputThreadsPerSIMDGroup &) {
-          metadata_field.string("air.threads_per_simdgroup")
-            ->string("air.arg_type_name")
-            ->string("uint")
-            ->string("air.arg_name")
-            ->string("mtl_threads_per_simdgroup");
+          metadata_field.string("air.threads_per_simdgroup")->argument("uint", "mtl_threads_per_simdgroup");
           return msl_uint.get_llvm_type(context);
         },
         [&](const InputThreadsPerThreadgroup &) {
-          metadata_field.string("air.threads_per_threadgroup")
-            ->string("air.arg_type_name")
-            ->string("uint3")
-            ->string("air.arg_name")
-            ->string("mtl_threads_per_threadgroup");
+          metadata_field.string("air.threads_per_threadgroup")->argument("uint3", "mtl_threads_per_threadgroup");
           return msl_uint3.get_llvm_type(context);
         },
         [&](const InputThreadgroupsPerGrid &) {
-          metadata_field.string("air.threadgroups_per_grid")
-            ->string("air.arg_type_name")
-            ->string("uint3") // HARDCODED
-            ->string("air.arg_name")
-            ->string("mtl_threadgroups_per_grid");
+          metadata_field.string("air.threadgroups_per_grid")->argument("uint3", "mtl_threadgroups_per_grid");
           return msl_uint3.get_llvm_type(context);
         },
         [&](const InputStageInGridOrigin &) {
-          metadata_field.string("air.stage_in_grid_origin")
-            ->string("air.arg_type_name")
-            ->string("uint3")
-            ->string("air.arg_name")
-            ->string("mtl_grid_origin");
+          metadata_field.string("air.stage_in_grid_origin")->argument("uint3", "mtl_grid_origin");
           return msl_uint3.get_llvm_type(context);
         },
         [&](const InputVertexID &) {
-          metadata_field.string("air.vertex_id")
-            ->string("air.arg_type_name")
-            ->string("uint") // HARDCODED
-            ->string("air.arg_name")
-            ->string("mtl_vertex_id");
+          metadata_field.string("air.vertex_id")->argument("uint", "mtl_vertex_id");
           return msl_uint.get_llvm_type(context);
         },
         [&](const InputBaseVertex &) {
-          metadata_field.string("air.base_vertex")
-            ->string("air.arg_type_name")
-            ->string("uint") // HARDCODED
-            ->string("air.arg_name")
-            ->string("mtl_base_vertex");
+          metadata_field.string("air.base_vertex")->argument("uint", "mtl_base_vertex");
           return msl_uint.get_llvm_type(context);
         },
         [&](const InputInstanceID &) {
-          metadata_field.string("air.instance_id")
-            ->string("air.arg_type_name")
-            ->string("uint") // HARDCODED
-            ->string("air.arg_name")
-            ->string("mtl_instance_id");
+          metadata_field.string("air.instance_id")->argument("uint", "mtl_instance_id");
           return msl_uint.get_llvm_type(context);
         },
         [&](const InputBaseInstance &) {
-          metadata_field.string("air.base_instance")
-            ->string("air.arg_type_name")
-            ->string("uint") // HARDCODED
-            ->string("air.arg_name")
-            ->string("mtl_base_instance");
+          metadata_field.string("air.base_instance")->argument("uint", "mtl_base_instance");
           return msl_uint.get_llvm_type(context);
         },
         [&](const InputPrimitiveID &) {
-          metadata_field.string("air.primitive_id")
-            ->string("air.arg_type_name")
-            ->string("uint") // HARDCODED
-            ->string("air.arg_name")
-            ->string("mtl_primitive_id");
+          metadata_field.string("air.primitive_id")->argument("uint", "mtl_primitive_id");
           return msl_uint.get_llvm_type(context);
         },
         [&](const InputRenderTarget &target) {
           metadata_field.string("air.render_target")
             ->integer(target.index)
-            ->string("air.arg_type_name")
-            ->string(get_name(target.type))
-            ->string("air.arg_name")
-            ->string("render_target_in_" + std::to_string(target.index));
+            ->argument(get_name(target.type), "render_target_in_" + std::to_string(target.index));
           return get_llvm_type(target.type, context);
         },
         [&](const InputInputCoverage &) {
-          metadata_field.string("air.sample_mask_in")
-            ->string("air.arg_type_name")
-            ->string("uint") // HARDCODED
-            ->string("air.arg_name")
-            ->string("mtl_sample_mask");
+          metadata_field.string("air.sample_mask_in")->argument("uint", "mtl_sample_mask");
           return msl_uint.get_llvm_type(context);
         },
         [&](const InputPayload &payload) -> llvm::Type * {
@@ -896,18 +764,12 @@ auto FunctionSignatureBuilder::CreateFunction(
             ->integer(payload.size)
             ->string("air.arg_type_align_size")
             ->integer(4)
-            ->string("air.arg_type_name")
-            ->string("uint") // HARDCODED
-            ->string("air.arg_name")
-            ->string("mtl_payload");
+            ->argument("uint", "mtl_payload");
           return typed::Pointer(msl_uint.get_llvm_type(context), (uint32_t)AddressSpace::object_data);
         },
         [&](const InputMeshGridProperties &) -> llvm::Type * {
           metadata_field.string("air.mesh_grid_properties")
-            ->string("air.arg_type_name")
-            ->string("mesh_grid_properties") // HARDCODED
-            ->string("air.arg_name")
-            ->string("mtl_mesh_grid_properties");
+            ->argument("mesh_grid_properties", "mtl_mesh_grid_properties");
           return typed::Pointer(
               getOrCreateStructType("struct._mesh_grid_properties_t", context), (uint32_t)AddressSpace::threadgroup
           );
@@ -931,12 +793,7 @@ auto FunctionSignatureBuilder::CreateFunction(
             break;
           }
 
-          metadata_field.string("air.mesh")
-            ->metadata(mesh_info.BuildTuple())
-            ->string("air.arg_type_name")
-            ->string("mesh<>") // HARDCODED
-            ->string("air.arg_name")
-            ->string("mtl_mesh");
+          metadata_field.string("air.mesh")->metadata(mesh_info.BuildTuple())->argument("mesh<>", "mtl_mesh");
           return typed::Pointer(getOrCreateStructType("struct._mesh_t", context), 7);
         },
         [](auto _) {
@@ -960,10 +817,7 @@ auto FunctionSignatureBuilder::CreateFunction(
         [&](const OutputVertex &vertex_out) {
           md.string("air.vertex_output")
             ->string("user(" + vertex_out.user + ")")
-            ->string("air.arg_type_name")
-            ->string(get_name(vertex_out.type))
-            ->string("air.arg_name")
-            ->string(vertex_out.user);
+            ->argument(get_name(vertex_out.type), vertex_out.user);
           return get_llvm_type(vertex_out.type, context);
         },
         [&](const OutputRenderTarget &render_target) {
@@ -971,28 +825,17 @@ auto FunctionSignatureBuilder::CreateFunction(
             md.string("air.render_target")
               ->integer(0)
               ->integer(render_target.index)
-              ->string("air.arg_type_name")
-              ->string(get_name(render_target.type))
-              ->string("air.arg_name")
-              ->string("render_target_" + std::to_string(render_target.index));
+              ->argument(get_name(render_target.type), "render_target_" + std::to_string(render_target.index));
             return get_llvm_type(render_target.type, context);
           }
           md.string("air.render_target")
             ->integer(render_target.index)
             ->integer(0)
-            ->string("air.arg_type_name")
-            ->string(get_name(render_target.type))
-            ->string("air.arg_name")
-            ->string("render_target_" + std::to_string(render_target.index));
+            ->argument(get_name(render_target.type), "render_target_" + std::to_string(render_target.index));
           return get_llvm_type(render_target.type, context);
         },
         [&](const OutputPosition &position) {
-          md.string("air.position")
-            ->string("air.invariant")
-            ->string("air.arg_type_name")
-            ->string(get_name(position.type))
-            ->string("air.arg_name")
-            ->string("mtl_position");
+          md.string("air.position")->string("air.invariant")->argument(get_name(position.type), "mtl_position");
           return get_llvm_type(position.type, context);
         },
         [&](const OutputDepth &depth) {
@@ -1002,54 +845,32 @@ auto FunctionSignatureBuilder::CreateFunction(
           md.string("air.depth")
             ->string("air.depth_qualifier")
             ->string(qualifiers[(uint32_t)depth.depth_argument])
-            ->string("air.arg_type_name")
-            ->string("float")
-            ->string("air.arg_name")
-            ->string("mtl_depth");
+            ->argument("float", "mtl_depth");
           return Type::getFloatTy(context);
         },
         [&](const OutputCoverageMask) {
-          md.string("air.sample_mask")
-            ->string("air.arg_type_name")
-            ->string("uint")
-            ->string("air.arg_name")
-            ->string("mtl_coverage_mask");
+          md.string("air.sample_mask")->argument("uint", "mtl_coverage_mask");
           return (llvm::Type *)Type::getInt32Ty(context);
         },
         [&](const OutputStencilRef) {
-          md.string("air.stencil")
-            ->string("air.arg_type_name")
-            ->string("uint")
-            ->string("air.arg_name")
-            ->string("mtl_stencil_ref");
+          md.string("air.stencil")->argument("uint", "mtl_stencil_ref");
           return (llvm::Type *)Type::getInt32Ty(context);
         },
         [&](const OutputClipDistance clip_distance) {
           md.string("air.clip_distance")
             ->string("air.clip_distance_array_size")
             ->integer(clip_distance.count)
-            ->string("air.arg_type_name")
-            ->string("float")
-            ->string("air.arg_name")
-            ->string("mtl_clip_distance");
+            ->argument("float", "mtl_clip_distance");
           return (llvm::Type *)ArrayType::get(
             Type::getFloatTy(context), clip_distance.count
           );
         },
         [&](const OutputRenderTargetArrayIndex) {
-          md.string("air.render_target_array_index")
-            ->string("air.arg_type_name")
-            ->string("uint")
-            ->string("air.arg_name")
-            ->string("mtl_render_target_array_index");
+          md.string("air.render_target_array_index")->argument("uint", "mtl_render_target_array_index");
           return (llvm::Type *)Type::getInt32Ty(context);
         },
         [&](const OutputViewportArrayIndex) {
-          md.string("air.viewport_array_index")
-            ->string("air.arg_type_name")
-            ->string("uint")
-            ->string("air.arg_name")
-            ->string("mtl_viewport_array_index");
+          md.string("air.viewport_array_index")->argument("uint", "mtl_viewport_array_index");
           return (llvm::Type *)Type::getInt32Ty(context);
         },
         [](auto _) {

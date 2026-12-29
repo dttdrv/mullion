@@ -6,7 +6,7 @@
 // It covers all sixteen masks on every target, four different masks at once, alpha-only and RGB-only, sparse target
 // slots, state-block restore, Reset's defaults, blending enabled after the mask-only passes, and an A8B8G8R8 target
 // whose memory order is RGBA rather than BGRA.
-#include <windows.h>
+#include "d3d9_check.hpp"
 #include <d3d9.h>
 #include <wrl/client.h>
 #include <algorithm>
@@ -16,12 +16,6 @@
 #include <vector>
 
 using Microsoft::WRL::ComPtr;
-
-#define CHECK(x)                                                                                                       \
-  if (FAILED(x)) {                                                                                                     \
-    printf("failed: %s (line %d)\n", #x, __LINE__);                                                                    \
-    return 1;                                                                                                          \
-  }
 
 namespace {
 
@@ -188,11 +182,10 @@ main() {
   const D3DRENDERSTATETYPE mask_states[4] = {D3DRS_COLORWRITEENABLE, D3DRS_COLORWRITEENABLE1,
                                              D3DRS_COLORWRITEENABLE2, D3DRS_COLORWRITEENABLE3};
 
-  auto bind_four = [&]() -> bool {
-    return SUCCEEDED(device->SetRenderTarget(0, targets[0].Get())) &&
-           SUCCEEDED(device->SetRenderTarget(1, targets[1].Get())) &&
-           SUCCEEDED(device->SetRenderTarget(2, targets[2].Get())) &&
-           SUCCEEDED(device->SetRenderTarget(3, targets[3].Get()));
+  auto bind_four = [&]() -> HRESULT {
+    for (UINT at = 0; at < 4; ++at)
+      CHECK(device->SetRenderTarget(at, targets[at].Get()));
+    return S_OK;
   };
   auto clear_four = [&]() -> bool {
     // Clear takes the colour once and applies it to every target the device is rendering to (Microsoft Learn,
@@ -208,11 +201,12 @@ main() {
       if (FAILED(device->Clear(0, nullptr, D3DCLEAR_TARGET, kSentinels[at], 1.0f, 0)))
         return false;
     }
-    return bind_four();
+    return SUCCEEDED(bind_four());
   };
-  auto draw = [&]() -> bool {
-    return SUCCEEDED(device->BeginScene()) && SUCCEEDED(device->DrawPrimitive(D3DPT_TRIANGLELIST, 0, 1)) &&
-           SUCCEEDED(device->EndScene());
+  auto draw = [&]() -> HRESULT {
+    CHECK(device->BeginScene());
+    CHECK(device->DrawPrimitive(D3DPT_TRIANGLELIST, 0, 1));
+    return device->EndScene();
   };
   auto read_four = [&](D3DCOLOR colours[4]) -> bool {
     D3DLOCKED_RECT locked{};
@@ -222,22 +216,22 @@ main() {
         return false;
       const DWORD *row = (const DWORD *)((const char *)locked.pBits + (kSize / 2) * locked.Pitch);
       colours[at] = row[kSize / 2];
-      readback->UnlockRect();
+      if (FAILED(readback->UnlockRect()))
+        return false;
     }
     return true;
   };
-  auto set_masks = [&](const DWORD masks[4]) -> bool {
+  auto set_masks = [&](const DWORD masks[4]) -> HRESULT {
     for (UINT at = 0; at < 4; at++)
-      if (FAILED(device->SetRenderState(mask_states[at], masks[at])))
-        return false;
-    return true;
+      CHECK(device->SetRenderState(mask_states[at], masks[at]));
+    return S_OK;
   };
 
   // Every one of the sixteen masks is applied to every target, with all four channels read back.
   for (DWORD mask = 0; mask < 16; mask++) {
     const DWORD masks[4] = {mask, mask, mask, mask};
     D3DCOLOR got[4] = {};
-    if (!clear_four() || !set_masks(masks) || !draw() || !read_four(got)) {
+    if (!clear_four() || FAILED(set_masks(masks)) || FAILED(draw()) || !read_four(got)) {
       expect(false, "a mask-only pass did not complete");
       continue;
     }
@@ -259,7 +253,7 @@ main() {
                             0, D3DCOLORWRITEENABLE_RED | D3DCOLORWRITEENABLE_GREEN | D3DCOLORWRITEENABLE_BLUE |
                                    D3DCOLORWRITEENABLE_ALPHA};
     D3DCOLOR got[4] = {};
-    expect(clear_four() && set_masks(masks) && draw() && read_four(got),
+    expect(clear_four() && SUCCEEDED(set_masks(masks)) && SUCCEEDED(draw()) && read_four(got),
            "the simultaneous different-mask pass did not complete");
     for (UINT at = 0; at < 4; at++)
       expect(got[at] == masked(kSentinels[at], kSources[at], masks[at]),
@@ -280,7 +274,7 @@ main() {
     CHECK(device->SetRenderState(D3DRS_SRCBLEND, D3DBLEND_ONE));
     CHECK(device->SetRenderState(D3DRS_DESTBLEND, D3DBLEND_ONE));
     CHECK(device->SetRenderState(D3DRS_BLENDOP, D3DBLENDOP_ADD));
-    expect(clear_four() && set_masks(masks) && draw() && read_four(got),
+    expect(clear_four() && SUCCEEDED(set_masks(masks)) && SUCCEEDED(draw()) && read_four(got),
            "the blended mask pass did not complete");
     for (UINT at = 0; at < 4; at++)
       expect(near_colour(got[at], blended(kSentinels[at], kSources[at], masks[at])),
@@ -297,9 +291,9 @@ main() {
     const DWORD masks[4] = {0xF, 0xF, D3DCOLORWRITEENABLE_RED | D3DCOLORWRITEENABLE_ALPHA,
                             D3DCOLORWRITEENABLE_BLUE};
     D3DCOLOR got[4] = {};
-    expect(clear_four() && set_masks(masks), "the sparse mask state was not set");
+    expect(clear_four() && SUCCEEDED(set_masks(masks)), "the sparse mask state was not set");
     CHECK(device->SetRenderTarget(1, nullptr));
-    expect(draw(), "a draw with slot 1 empty was refused");
+    expect(SUCCEEDED(draw()), "a draw with slot 1 empty was refused");
     D3DLOCKED_RECT locked{};
     for (UINT at : {0u, 2u, 3u}) {
       if (FAILED(device->GetRenderTargetData(targets[at].Get(), readback.Get())) ||
@@ -309,7 +303,7 @@ main() {
       }
       const DWORD *row = (const DWORD *)((const char *)locked.pBits + (kSize / 2) * locked.Pitch);
       got[at] = row[kSize / 2];
-      readback->UnlockRect();
+      CHECK(readback->UnlockRect());
       expect(got[at] == masked(kSentinels[at], kSources[at], masks[at]),
              "a sparse target's oC output did not reach its slot with the right mask");
     }
@@ -357,7 +351,7 @@ main() {
       CHECK(rgba_readback->LockRect(&locked, nullptr, D3DLOCK_READONLY));
       const DWORD *row = (const DWORD *)((const char *)locked.pBits + (kSize / 2) * locked.Pitch);
       const DWORD got = row[kSize / 2];
-      rgba_readback->UnlockRect();
+      CHECK(rgba_readback->UnlockRect());
       // memory bytes R,G,B,A: only R becomes the shader's 50; the other channels keep the sentinels 30, 40, 10.
       const DWORD wanted = (10u << 24) | (40u << 16) | (30u << 8) | 50u;
       expect(got == wanted, "A8B8G8R8 did not apply the red mask to its red byte");

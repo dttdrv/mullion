@@ -2,19 +2,13 @@
 // (POSITIONT) vertex: ps_3_0's dcl_* names the usage and the draw delivers the interpolator that usage declared
 // ("Declaration Types and Usage Flags", Microsoft Learn; Wine visual.c pretransformed_varying_test, whose twelve
 // cases carry Windows-observed colours). The draws must be accepted, not hang the device.
-#include <windows.h>
+#include "d3d9_check.hpp"
 #include <d3d9.h>
 #include <wrl/client.h>
 #include <vector>
 #include <cstdio>
 
 using Microsoft::WRL::ComPtr;
-
-#define CHECK(x)                                                                                                       \
-  if (FAILED(x)) {                                                                                                     \
-    printf("failed: %s (line %d)\n", #x, __LINE__);                                                                    \
-    return 1;                                                                                                          \
-  }
 
 #define REQUIRE(x)                                                                                                     \
   if (FAILED(x)) {                                                                                                     \

@@ -415,7 +415,7 @@ MTLD3D12CommandAllocatorImpl::MTLD3D12CommandAllocatorImpl(MTLD3D12Device *pDevi
     MTLD3D12Pageable<MTLD3D12CommandAllocator>(pDevice),
     type_(Type),
     records_(diag::errors ? new GPURecording : nullptr),
-    clear_uav_(device_->GetMTLDevice(), *this),
+    clear_uav_(*this),
     transcode_feedback_(*this),
     clear_rtv_(device_->GetLib(), *this) {}
 
@@ -573,10 +573,11 @@ MTLD3D12CommandAllocatorImpl::EncodeComputeResolver(MTLD3D12CommandSignature *pC
   return data;
 }
 
-// small buffers share size classes. from the device pool's entire budget up, reserve exactly the commands needed
+// small buffers share size classes. from half the device pool's budget up, where the class would take all of it, reserve
+// exactly the commands needed and share the buffer among a list's passes
 WMT::IndirectCommandBuffer
 MTLD3D12CommandAllocatorImpl::AcquireICB(WMTIndirectCommandBufferInfo &info, uint64_t count, WMTResourceOptions options) {
-  const bool large = count >= MTLD3D12Device::IndirectCommandBuffers::kCommands;
+  const bool large = count > MTLD3D12Device::IndirectCommandBuffers::kCommands / 2;
   const uint64_t capacity = large ? count : std::bit_ceil(std::max<uint64_t>(count, 1));
   WMTIndirectCommandBufferInfo kind = info;
   kind.padding_bits = 0;
@@ -667,7 +668,7 @@ MTLD3D12CommandAllocatorImpl::EncodeIndirectComputeCommand(IndirectDispatch &dis
 IndirectRenderCommandData *
 MTLD3D12CommandAllocatorImpl::EncodeIndirectRenderCommand(
     MTLD3D12CommandSignature *pCmdSig, MTLD3D12GraphicsPipelineState *pPSO, size_t MaxCount, bool mesh_draws,
-    bool statistics_cuts, FragmentBindings fragment
+    bool statistics_cuts, bool counted, FragmentBindings fragment
 ) {
   // tessellation, geometry and mesh pipelines consume an IndirectMeshDraw per command.
   // mesh commands in an ICB need Apple9, while this path works across families.
@@ -698,14 +699,14 @@ MTLD3D12CommandAllocatorImpl::EncodeIndirectRenderCommand(
 
   auto [Ptr, Offset] = AllocateGPUHeap(sizeof(IndirectRenderCommandData), 16);
   if (records_)
-    RecordGPUHeap(Ptr, sizeof(IndirectRenderCommandData), "indirect draw");
+    RecordGPUHeap(Ptr, offsetof(IndirectRenderCommandData, execution_range), "indirect draw");
 
   auto data = new (Ptr) IndirectRenderCommandData{};
   data->cmd_buf = info.gpu_resource_id;
   data->fragment_inputs = fragment.inputs;
   data->max_count = MaxCount;
-  data->threads_per_patch = pPSO->threads_per_patch;
-  data->tessellation_parts = pPSO->tessellation_parts;
+  data->threads_per_patch = pPSO->tessellation.threads_per_patch;
+  data->tessellation_parts = pPSO->tessellation.parts;
   data->vertex_slots = pPSO->slot_mask;
   data->bind_vertex_base = pPSO->bind_vertex_base;
   if (pPSO->mesh_shader)
@@ -730,7 +731,7 @@ MTLD3D12CommandAllocatorImpl::EncodeIndirectRenderCommand(
         RenderEncoderData::Omitted{gpu_heap_buffer_, offset, words, render->omitted, scratch};
     return gpu_heap_buffer_address_ + offset;
   };
-  if (mesh_draws && !pPSO->threads_per_patch && !pPSO->mesh_shader)
+  if (mesh_draws && !pPSO->tessellation.threads_per_patch && !pPSO->mesh_shader)
     data->omitted = omitted(false);
   if (mesh_draws && pPSO->stream_output)
     data->so_lacked = omitted(true);
@@ -784,7 +785,15 @@ MTLD3D12CommandAllocatorImpl::EncodeIndirectRenderCommand(
   cmd_use_icb.usage = WMTResourceUsageRead;
   cmd_use_icb.resource = icb;
 
-  // inactive slots are empty. a GPU-written range loses inherited bindings under Metal 4 validation (#165).
+  // Metal 4's shader validation cannot follow a range the GPU writes (#165): one known now needs none
+  if (counted) {
+    auto &cmd =
+        RecordCommand<wmtcmd_render_executecommands_indirect>(*this, WMTRenderCommandExecuteCommandsInBufferIndirect);
+    cmd.indirect_command_buffer = icb;
+    cmd.indirect_buffer = gpu_heap_buffer_;
+    cmd.indirect_buffer_offset = Offset + offsetof(IndirectRenderCommandData, execution_range);
+    return data;
+  }
   auto &cmd = RecordCommand<wmtcmd_render_executecommands>(*this, WMTRenderCommandExecuteCommandsInBuffer);
   cmd.indirect_command_buffer = icb;
   cmd.location = 0;

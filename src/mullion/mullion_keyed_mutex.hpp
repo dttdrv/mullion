@@ -46,11 +46,8 @@ struct SharedMutexState {
   uint64_t fence_value;      // the value the last release signaled on the shared event
 };
 
-class KeyedMutex {
+class KeyedMutex : public RcObject<KeyedMutex> {
 public:
-  void incRef();
-  void decRef();
-
   ~KeyedMutex();
 
   // `carrier` is the mapping that holds the state, `state_offset` bytes into it. each mutex keeps a handle to it
@@ -93,7 +90,6 @@ private:
   // nothing would signal
   bool orders_shared_ = true;
   uint64_t local_fence_ = 0;
-  std::atomic<uint32_t> refcount_ = {0u};
   WMT::Reference<WMT::SharedEvent> event_;
 };
 

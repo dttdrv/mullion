@@ -1,11 +1,11 @@
---- a/src/d3d11/d3d11_device.cpp
-+++ b/src/d3d11/d3d11_device.cpp
-@@ -1120,7 +1120,7 @@
+--- a/src/d3d11/d3d11_format.hpp
++++ b/src/d3d11/d3d11_format.hpp
+@@ -102,7 +102,7 @@
      UINT support = 0;
      bool multisample = SUCCEEDED(CheckFormatSupport(Format, &support)) &&
                         (support & D3D11_FORMAT_SUPPORT_MULTISAMPLE_RENDERTARGET);
 -    if (SUCCEEDED(hr) && !Flags && (SampleCount == 1 || multisample) &&
 +    if (!Flags && (SampleCount == 1 || multisample) &&
-         GetMTLDevice().supportsTextureSampleCount(SampleCount))
+         HasSampleCount(device, desc, SampleCount, level >= D3D_FEATURE_LEVEL_11_0))
        *pNumQualityLevels = 1;
      return S_OK;

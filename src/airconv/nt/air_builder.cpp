@@ -138,6 +138,23 @@ AIRBuilder::PushTexelOffset(const Texture &Texture, SmallVectorImpl<Value *> &Op
   Ops.push_back(Constant::getNullValue(getTextureRWPositionType(Texture)));
 }
 
+static std::pair<const char *, Signedness>
+AtomicOpNameAndSign(AtomicRMWInst::BinOp Op) {
+  switch (Op) {
+  case AtomicRMWInst::Add: return {"add", Signedness::Unsigned};
+  case AtomicRMWInst::Sub: return {"sub", Signedness::Unsigned};
+  case AtomicRMWInst::And: return {"and", Signedness::Unsigned};
+  case AtomicRMWInst::Or: return {"or", Signedness::Unsigned};
+  case AtomicRMWInst::Xor: return {"xor", Signedness::Unsigned};
+  case AtomicRMWInst::Max: return {"max", Signedness::Signed};
+  case AtomicRMWInst::Min: return {"min", Signedness::Signed};
+  case AtomicRMWInst::UMax: return {"max", Signedness::Unsigned};
+  case AtomicRMWInst::UMin: return {"min", Signedness::Unsigned};
+  case AtomicRMWInst::Xchg: return {"xchg", Signedness::DontCare};
+  default: return {"<invalid atomic op>", Signedness::Unsigned};
+  }
+}
+
 Value *
 AIRBuilder::CreateAtomicRMW(
     const Texture &Texture, Value *Handle, AtomicRMWInst::BinOp Op, Value *Pos, Value *ValVec4, Value *ArrayIndex
@@ -180,42 +197,9 @@ AIRBuilder::CreateAtomicRMW(
     FnName += TexInfo.air_symbol_suffix;
     FnName += getTypeOverloadSuffix(getTexelType(Texture), Signedness::Unsigned);
   } else {
-    Signedness Sign = Signedness::Unsigned;
+    auto [OpName, Sign] = AtomicOpNameAndSign(Op);
     FnName += "fetch_";
-    switch (Op) {
-    case llvm::AtomicRMWInst::Add:
-      FnName += "add";
-      break;
-    case llvm::AtomicRMWInst::Sub:
-      FnName += "sub";
-      break;
-    case llvm::AtomicRMWInst::And:
-      FnName += "and";
-      break;
-    case llvm::AtomicRMWInst::Or:
-      FnName += "or";
-      break;
-    case llvm::AtomicRMWInst::Xor:
-      FnName += "xor";
-      break;
-    case llvm::AtomicRMWInst::Max:
-      Sign = Signedness::Signed;
-      FnName += "max";
-      break;
-    case llvm::AtomicRMWInst::Min:
-      Sign = Signedness::Signed;
-      FnName += "min";
-      break;
-    case llvm::AtomicRMWInst::UMax:
-      FnName += "max";
-      break;
-    case llvm::AtomicRMWInst::UMin:
-      FnName += "min";
-      break;
-    default:
-      FnName += "<invalid atomic op>";
-      break;
-    }
+    FnName += OpName;
     FnName += "_explicit_";
     FnName += TexInfo.air_symbol_suffix;
     FnName += getTypeOverloadSuffix(getTexelType(Texture), Sign);
@@ -334,174 +318,62 @@ AIRBuilder::getTextureRWPositionType(const Texture &Texture) {
 }
 
 std::pair<Value *, Value *>
-AIRBuilder::CreateSampleCommon(
-    const Texture &Texture, Value *Handle, Value *Sampler, Value *Coord, Value *ArrayIndex, Value *Offset,
-    bool ArgsControlBit, Value *Args1, Value *Args2
+AIRBuilder::CreateLookup(
+    Lookup Kind, const Texture &Texture, Value *Handle, Value *Sampler, Value *Coord, Value *ArrayIndex,
+    Value *Reference, ArrayRef<Value *> Before, Value *Offset, ArrayRef<Value *> After
 ) {
   assert(Texture.kind <= Texture::last_resource_kind);
   auto &TexInfo = TextureInfo[Texture.kind];
+  bool Gathers = Kind == Lookup::Gather;
 
-  auto Attrs = AirAttributes({{1, Attribute::Captures}, {1, Attribute::ReadOnly}, {2, Attribute::Captures}, {2, Attribute::ReadOnly}, {~0U, Attribute::Convergent}}, MemoryEffects::argMemOnly(ModRefInfo::Ref));
-
-  SmallVector<Value *> Ops{Handle, Sampler};
-
-  if (TexInfo.is_depth) {
-    Ops.push_back(getInt(1));
-  }
-
-  Ops.push_back(SampleCoord(Coord));
-
-  if (TexInfo.is_array) {
-    Ops.push_back(ArrayIndex ? ArrayIndex : getInt(0));
-  }
-
-  switch (Texture.kind) {
-  case Texture::texture1d:
-  case Texture::texture1d_array:
-    Ops.push_back(getBool(false));
-    Ops.push_back(Offset);
-    break;
-  case Texture::texture2d:
-  case Texture::texture2d_array:
-  case Texture::depth2d:
-  case Texture::depth2d_array:
-    Ops.push_back(getBool(true));
-    Ops.push_back(Offset);
-    break;
-  case Texture::texture3d:
-    Ops.push_back(getBool(true));
-    Ops.push_back(Offset);
-    break;
-  default:
-    break;
-  }
-
-  Ops.push_back(getBool(ArgsControlBit));
-  Ops.push_back(Args1);
-  Ops.push_back(Args2);
-
-  /* access: always 0 = sample */
-  Ops.push_back(getInt(0));
-
-  std::string FnName = "air.sample_";
-  FnName += TexInfo.air_symbol_suffix;
-  FnName += getTypeOverloadSuffix(getTexelType(Texture), getTexelSign(Texture));
-
-  auto Result = CreateTextureCall(Texture, FnName, getTextureSampleResultType(Texture), Ops, Attrs);
-
-  return {builder.CreateExtractValue(Result, {0u}), builder.CreateExtractValue(Result, {1u})};
-};
-
-std::pair<Value *, Value *>
-AIRBuilder::CreateSampleCmpCommon(
-    const Texture &Texture, Value *Handle, Value *Sampler, Value *Coord, Value *ArrayIndex, Value *Reference,
-    Value *Offset, bool ArgsControlBit, Value *Args1, Value *Args2
-) {
-  assert(Texture.kind <= Texture::last_resource_kind);
-  auto &TexInfo = TextureInfo[Texture.kind];
-
-  if (!TexInfo.is_depth) {
+  if (Reference && !TexInfo.is_depth) {
     debug << "invalid operation: compare on non depth texture.\n";
     return {nullptr, nullptr}; // TODO
   }
 
-  auto Attrs = AirAttributes({{1, Attribute::Captures}, {1, Attribute::ReadOnly}, {2, Attribute::Captures}, {2, Attribute::ReadOnly}, {~0U, Attribute::Convergent}}, MemoryEffects::argMemOnly(ModRefInfo::Ref));
-
-  SmallVector<Value *> Ops{Handle, Sampler, getInt(1), SampleCoord(Coord)};
-
-  if (TexInfo.is_array) {
-    Ops.push_back(ArrayIndex ? ArrayIndex : getInt(0));
-  }
-
-  Ops.push_back(Reference);
-
-  switch (Texture.kind) {
-  case Texture::depth2d:
-  case Texture::depth2d_array:
-    Ops.push_back(getBool(true));
-    Ops.push_back(Offset);
-    break;
-  default:
-    break;
-  }
-
-  Ops.push_back(getBool(ArgsControlBit));
-  Ops.push_back(Args1);
-  Ops.push_back(Args2);
-
-  /* access: always 0 = sample */
-  Ops.push_back(getInt(0));
-
-  std::string FnName = "air.sample_compare_";
-  FnName += TexInfo.air_symbol_suffix;
-  FnName += getTypeOverloadSuffix(getTexelType(Texture), getTexelSign(Texture));
-
-  auto Result = CreateTextureCall(Texture, FnName, getTextureSampleResultType(Texture), Ops, Attrs);
-
-  return {builder.CreateExtractValue(Result, {0u}), builder.CreateExtractValue(Result, {1u})};
-};
-
-std::pair<Value *, Value *>
-AIRBuilder::CreateSampleGrad(
-    const Texture &Texture, Value *Handle, Value *Sampler, Value *Coord, Value *ArrayIndex, Value *DerivX,
-    Value *DerivY, Value *MinLOD, const int32_t Offset[3], Value *Reference
-) {
-  assert(Texture.kind <= Texture::last_resource_kind);
-  auto &TexInfo = TextureInfo[Texture.kind];
-
-  auto Attrs = AirAttributes({{1, Attribute::Captures}, {1, Attribute::ReadOnly}, {2, Attribute::Captures}, {2, Attribute::ReadOnly}}, MemoryEffects::argMemOnly(ModRefInfo::Ref));
+  SmallVector<std::pair<unsigned, Attribute::AttrKind>> Marks{
+      {1, Attribute::Captures}, {1, Attribute::ReadOnly}, {2, Attribute::Captures}, {2, Attribute::ReadOnly}};
+  if (Kind == Lookup::Sample)
+    Marks.push_back({~0U, Attribute::Convergent});
+  auto Attrs = AirAttributes(Marks, MemoryEffects::argMemOnly(ModRefInfo::Ref));
 
   SmallVector<Value *> Ops{Handle, Sampler};
-
-  if (TexInfo.is_depth) {
+  if (TexInfo.is_depth)
     Ops.push_back(getInt(1));
-  }
-
   Ops.push_back(SampleCoord(Coord));
-
-  if (TexInfo.is_array) {
+  if (TexInfo.is_array)
     Ops.push_back(ArrayIndex ? ArrayIndex : getInt(0));
-  }
-
-  if (Reference) {
+  if (Reference)
     Ops.push_back(Reference);
-  }
-
-  Ops.push_back(SampleCoord(DerivX));
-  Ops.push_back(SampleCoord(DerivY));
-  Ops.push_back(MinLOD);
-
+  Ops.append(Before.begin(), Before.end());
   switch (Texture.kind) {
   case Texture::texture1d:
   case Texture::texture1d_array:
-    Ops.push_back(getBool(false));
-    Ops.push_back(GetOffset(Texture, Offset)); // seems to be ignored?
+    Ops.append({getBool(false), Offset}); // seems to be ignored?
     break;
   case Texture::texture2d:
   case Texture::texture2d_array:
   case Texture::depth2d:
   case Texture::depth2d_array:
-    Ops.push_back(getBool(true));
-    Ops.push_back(GetOffset(Texture, Offset));
-    break;
   case Texture::texture3d:
-    Ops.push_back(getBool(true));
-    Ops.push_back(GetOffset(Texture, Offset));
+    Ops.append({getBool(true), Offset});
     break;
-  default:
+  default: // a cube takes no offset
     break;
   }
-
+  Ops.append(After.begin(), After.end());
   /* access: always 0 = sample */
   Ops.push_back(getInt(0));
 
-  std::string FnName = Reference ? "air.sample_compare_" : "air.sample_";
-  FnName += TexInfo.air_symbol_suffix;
-  FnName += "_grad";
-  FnName += getTypeOverloadSuffix(getTexelType(Texture), getTexelSign(Texture));
-
-  auto Result = CreateTextureCall(Texture, FnName, getTextureSampleResultType(Texture), Ops, Attrs);
-
+  // the four results of a comparison are named as one
+  auto Named = Gathers && !Reference ? getTexelGatherType(Texture) : getTexelType(Texture);
+  auto FnName = std::format(
+      "air.{}_{}{}{}{}", Gathers ? "gather" : "sample", Reference ? "compare_" : "", TexInfo.air_symbol_suffix,
+      Kind == Lookup::SampleGradient ? "_grad" : "", getTypeOverloadSuffix(Named, getTexelSign(Texture))
+  );
+  auto Result = CreateTextureCall(
+      Texture, FnName, Gathers ? getTextureGatherResultType(Texture) : getTextureSampleResultType(Texture), Ops, Attrs
+  );
   return {builder.CreateExtractValue(Result, {0u}), builder.CreateExtractValue(Result, {1u})};
 }
 
@@ -682,101 +554,6 @@ AIRBuilder::CreateWrite(
     CreateTextureFence(Texture, Handle);
   return Write;
 }
-
-std::pair<Value *, Value *>
-AIRBuilder::CreateGather(
-    const Texture &Texture, Value *Handle, Value *Sampler, Value *Coord, Value *ArrayIndex, Value *Offset,
-    Value *Component
-) {
-  assert(Texture.kind <= Texture::last_resource_kind);
-  auto &TexInfo = TextureInfo[Texture.kind];
-
-  auto Attrs = AirAttributes({{1, Attribute::Captures}, {1, Attribute::ReadOnly}, {2, Attribute::Captures}, {2, Attribute::ReadOnly}}, MemoryEffects::argMemOnly(ModRefInfo::Ref));
-
-  SmallVector<Value *> Ops{Handle, Sampler};
-
-  if (TexInfo.is_depth) {
-    Ops.push_back(getInt(1));
-  }
-
-  Ops.push_back(SampleCoord(Coord));
-
-  if (TexInfo.is_array) {
-    Ops.push_back(ArrayIndex ? ArrayIndex : getInt(0));
-  }
-
-  switch (Texture.kind) {
-  case Texture::texture2d:
-  case Texture::texture2d_array:
-  case Texture::depth2d:
-  case Texture::depth2d_array:
-    Ops.push_back(getBool(true));
-    Ops.push_back(Offset);
-    break;
-  default: // cube doesn't support offset, and others don't support gather
-    break;
-  }
-
-  if (!TexInfo.is_depth) {
-    Ops.push_back(Component);
-  }
-
-  /* access: always 0 = sample */
-  Ops.push_back(getInt(0));
-
-  std::string FnName = "air.gather_";
-  FnName += TexInfo.air_symbol_suffix;
-  FnName += getTypeOverloadSuffix(getTexelGatherType(Texture), getTexelSign(Texture));
-
-  auto Result = CreateTextureCall(Texture, FnName, getTextureGatherResultType(Texture), Ops, Attrs);
-
-  return {builder.CreateExtractValue(Result, {0u}), builder.CreateExtractValue(Result, {1u})};
-};
-
-std::pair<Value *, Value *>
-AIRBuilder::CreateGatherCompare(
-    const Texture &Texture, Value *Handle, Value *Sampler, Value *Coord, Value *ArrayIndex, Value *Reference,
-    Value *Offset
-) {
-  assert(Texture.kind <= Texture::last_resource_kind);
-  auto &TexInfo = TextureInfo[Texture.kind];
-
-  if (!TexInfo.is_depth) {
-    debug << "invalid operation: compare on non depth texture.\n";
-    return {nullptr, nullptr}; // TODO
-  }
-
-  auto Attrs = AirAttributes({{1, Attribute::Captures}, {1, Attribute::ReadOnly}, {2, Attribute::Captures}, {2, Attribute::ReadOnly}}, MemoryEffects::argMemOnly(ModRefInfo::Ref));
-
-  SmallVector<Value *> Ops{Handle, Sampler, getInt(1), SampleCoord(Coord)};
-
-  if (TexInfo.is_array) {
-    Ops.push_back(ArrayIndex ? ArrayIndex : getInt(0));
-  }
-
-  Ops.push_back(Reference);
-
-  switch (Texture.kind) {
-  case Texture::depth2d:
-  case Texture::depth2d_array:
-    Ops.push_back(getBool(true));
-    Ops.push_back(Offset);
-    break;
-  default: // cube doesn't support offset, and others don't support gather_c
-    break;
-  }
-
-  /* access: always 0 = sample */
-  Ops.push_back(getInt(0));
-
-  std::string FnName = "air.gather_compare_";
-  FnName += TexInfo.air_symbol_suffix;
-  FnName += ".f32";
-
-  auto Result = CreateTextureCall(Texture, FnName, getTextureGatherResultType(Texture), Ops, Attrs);
-
-  return {builder.CreateExtractValue(Result, {0u}), builder.CreateExtractValue(Result, {1u})};
-};
 
 Value *
 AIRBuilder::CreateTextureQuery(const Texture &Texture, Value *Handle, Texture::Query Query, Value *Level) {
@@ -1518,45 +1295,8 @@ AIRBuilder::CreateAtomicRMW(AtomicRMWInst::BinOp Op, Value *Ptr, Value *Val) {
     debug << "invalid operation: atomicrmw: not a valid address space.\n";
     return nullptr; // TODO
   }
-  Signedness Sign = Signedness::Unsigned;
-  switch (Op) {
-  case llvm::AtomicRMWInst::Add:
-    FnName += "add";
-    break;
-  case llvm::AtomicRMWInst::Sub:
-    FnName += "sub";
-    break;
-  case llvm::AtomicRMWInst::And:
-    FnName += "and";
-    break;
-  case llvm::AtomicRMWInst::Or:
-    FnName += "or";
-    break;
-  case llvm::AtomicRMWInst::Xor:
-    FnName += "xor";
-    break;
-  case llvm::AtomicRMWInst::Max:
-    Sign = Signedness::Signed;
-    FnName += "max";
-    break;
-  case llvm::AtomicRMWInst::Min:
-    Sign = Signedness::Signed;
-    FnName += "min";
-    break;
-  case llvm::AtomicRMWInst::UMax:
-    FnName += "max";
-    break;
-  case llvm::AtomicRMWInst::UMin:
-    FnName += "min";
-    break;
-  case llvm::AtomicRMWInst::Xchg:
-    FnName += "xchg";
-    Sign = Signedness::DontCare;
-    break;
-  default:
-    FnName += "<invalid atomic op>";
-    break;
-  }
+  auto [OpName, Sign] = AtomicOpNameAndSign(Op);
+  FnName += OpName;
   FnName += getTypeOverloadSuffix(TyOp, Sign);
 
   auto Attrs = AirAttributes({{1, Attribute::Captures}});
