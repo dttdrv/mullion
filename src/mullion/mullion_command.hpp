@@ -338,8 +338,7 @@ private:
   void setComputeBuffer(WMT::Buffer buffer, uint64_t offset, uint8_t index);
 
   ArgumentEncodingContext &ctx;
-  WMT::Reference<WMT::RenderPipelineState> gs_draw_arguments_marshal;
-  WMT::Reference<WMT::RenderPipelineState> ts_draw_arguments_marshal;
+  WMT::Reference<WMT::RenderPipelineState> mesh_dispatch_marshal;
   WMT::Reference<WMT::RenderPipelineState> draw_auto_arguments_marshal;
 };
 
@@ -366,21 +365,6 @@ private:
   WMT::Reference<WMT::RenderPipelineState> pso_copy_d32s8_;
   WMT::Reference<WMT::ComputePipelineState> pso_copy_to_buffer_d24s8_;
   WMT::Reference<WMT::ComputePipelineState> pso_copy_to_buffer_d32s8_;
-};
-
-class MTLFXMVScaleContext {
-public:
-  MTLFXMVScaleContext(WMT::Device device, InternalCommandLibrary &lib, ArgumentEncodingContext &ctx);
-
-  void dispatch(
-      const Rc<Texture> &dilated, TextureViewKey view_dilated, const Rc<Texture> &downscaled,
-      TextureViewKey view_downscaled, float mv_scale_x, float mv_scale_y
-  );
-
-private:
-  ArgumentEncodingContext &ctx_;
-  WMT::Device device_;
-  WMT::Reference<WMT::ComputePipelineState> pso_downscale_dilated_mv_;
 };
 
 constexpr auto kBarrierTileSize = 16;

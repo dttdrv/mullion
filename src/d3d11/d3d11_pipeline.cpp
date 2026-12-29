@@ -24,7 +24,6 @@
 #include "d3d11_pipeline.hpp"
 #include "d3d11_shader.hpp"
 #include "log/log.hpp"
-#include "tessellation_limits.hpp"
 
 namespace mullion {
 
@@ -80,32 +79,44 @@ MTLCompiledGraphicsPipeline::ChoosePixel() {
   auto &desc = description;
   auto &shader = desc.PixelShader->reflection().PixelShader;
   bool depth = desc.DepthStencilFormat != WMTPixelFormatInvalid;
+  std::span formats{desc.ColorAttachmentFormats, targets_};
   ShaderVariantPixel variant{
-      .sample_mask = desc.SampleMask,
-      .dual_source_blending = desc.BlendState->IsDualSourceBlending(),
-      .pipeline_statistics = desc.PipelineStatistics,
-      .alpha_to_coverage = desc.BlendState->IsAlphaToCoverage(),
-      .centered_samples = desc.CenteredSamples,
-      .single_raster_sample = desc.SingleRasterSample,
-      .paired_samples = uint8_t(desc.PairedSamples ? desc.SampleCount : 0),
-      .clip_distances = desc.ClipDistances,
-      .unorm24_depth = desc.DepthUnorm24
+      .omitted_sampler_emulations = mullion::Shader::kPixelSamplerEmulations & ~desc.PixelSamplerEmulations
   };
-  // Metal drops the texture and typed buffer stores of a shader with early tests at more than one sample. they change
-  // nothing without a test, unless samples go later, which an occlusion query would no longer count
-  variant.late_tests = shader.EarlyTests && desc.SampleCount > 1 && !depth && !shader.Discards &&
-                       !shader.HasCoverageOutput && !variant.alpha_to_coverage &&
-                       !(~variant.sample_mask & ((1ull << desc.SampleCount) - 1));
+  auto &state = variant.state;
+  state.sample_mask = desc.SampleMask;
+  state.dual_source_blending = desc.BlendState->IsDualSourceBlending();
+  std::ranges::copy(PixelShaderOutputFormats(shader, formats, state.dual_source_blending), state.pixel_formats);
+  state.pipeline_statistics = desc.PipelineStatistics;
+  state.alpha_to_coverage = Coverage() == AlphaToCoverage::PixelShader;
+  state.centered_samples = desc.CenteredSamples;
+  state.single_raster_sample = desc.SingleRasterSample;
+  state.paired_samples = desc.PairedSamples ? desc.SampleCount : 0;
+  state.clip_distances = desc.ClipDistances;
+  state.unorm24_depth = desc.DepthUnorm24;
+  state.late_tests = desc.LateTests;
   if (desc.kind() == MTL_GRAPHICS_PIPELINE_DESC::Kind::Geometry) {
-    variant.forced_samples = desc.ForcedSamples;
-    variant.forced_hull = Conservative(desc).hull;
-    variant.diamond_lines = desc.DiamondLines;
-    variant.depth_bias = desc.DepthBias;
+    state.forced_samples = desc.ForcedSamples;
+    state.conservative = desc.ForcedSamples != 0;
+    state.conservative_hull = Conservative(desc).hull;
+    state.diamond_lines = desc.DiamondLines;
+    state.depth_bias = desc.DepthBias;
   }
-  variant.disable_depth_output =
-      !depth || !PixelShaderMayWriteDepth(shader, variant.forced_samples != 0, variant.diamond_lines);
-  pixel_ = desc.PixelShader->get_pixel_shader(
-      variant, {desc.ColorAttachmentFormats, targets_}, desc.BlendState, desc.PixelSamplerEmulations
+  state.disable_depth_output = !depth || !PixelShaderMayWriteDepth(shader, state.conservative, state.diamond_lines);
+  WMTRenderPipelineBlendInfo targets{};
+  for (unsigned i = 0; i < formats.size(); i++)
+    targets.colors[i].pixel_format = formats[i];
+  state.blend = desc.BlendState->SetupMetalPipelineDescriptor(&targets, formats.size(), shader.ValidRenderTargets);
+  pixel_ = desc.PixelShader->get_shader(variant);
+}
+
+AlphaToCoverage
+MTLCompiledGraphicsPipeline::Coverage() const {
+  auto &desc = description;
+  return ChooseAlphaToCoverage(
+      desc.BlendState->IsAlphaToCoverage(),
+      desc.PixelShader ? desc.PixelShader->reflection().PixelShader : MTL_PIXEL_SHADER_REFLECTION{},
+      targets_ ? desc.ColorAttachmentFormats[0] : WMTPixelFormatInvalid
   );
 }
 
@@ -162,47 +173,28 @@ void
 MTLCompiledGraphicsPipeline::ChooseTessellation() {
   auto &desc = description;
   auto &hull = desc.HullShader->reflection();
-  // what a vertex of the domain shader's takes of a mesh, and the largest factor, which only the configuration lowers
-  uint32_t vertex_size = desc.DomainShader->reflection().PostTessellator.MeshVertexSize;
-  uint32_t factor_limit = UINT32_MAX;
+  // every factor there is, which only the configuration lowers, and what a vertex of the domain shader's takes of a mesh
+  SM50_SHADER_PSO_TESSELLATOR_DATA stages{};
+  stages.max_potential_tess_factor = UINT32_MAX;
   if (uint32_t configured = Config::getInstance().getOption<int32_t>("d3d11.maxTessFactor", 0u);
       configured >= 4 && configured <= 64)
-    factor_limit = configured;
-  uint32_t mesh_threadgroups = device_->GetMullionDevice().maxMeshThreadgroups();
-  auto partitioning = microsoft::D3D11_SB_TESSELLATOR_PARTITIONING(hull.Tessellator.Partition);
-  auto domain = microsoft::D3D11_SB_TESSELLATOR_DOMAIN(hull.Tessellator.Domain);
-  auto factor = dxbc::get_final_factor(hull.Tessellator.MaxFactor, partitioning, factor_limit).second;
-  auto workloads = dxbc::get_max_potential_workload_count(factor, domain, partitioning) * (32 / hull.ThreadsPerPatch);
-  // a geometry shader runs in the mesh stage after the domain shader, a threadgroup for each primitive; stream output
-  // runs the domain shader in one's place (dxbc::tessellation_geometry)
-  auto geometry = desc.GeometryShader ? &desc.GeometryShader->reflection().GeometryShader : nullptr;
-  auto instances = geometry ? geometry->InstanceCount : 1;
-  auto pieces = geometry || desc.SOLayout
-                    ? dxbc::get_max_workload_vertices(factor, domain)
-                    : dxbc::tessellation_pieces(
-                          factor, domain,
-                          microsoft::D3D11_SB_TESSELLATOR_OUTPUT_PRIMITIVE(hull.Tessellator.OutputPrimitive), vertex_size
-                      ).count;
-  CompiledGraphicsPipeline::Tessellation primitives{
-      .control_point_outputs = hull.NumOutputElement,
-      .threads_per_patch = hull.ThreadsPerPatch,
-      .parts = dxbc::tessellation_grids(workloads, pieces, instances, mesh_threadgroups).parts,
-  };
-  if (desc.SOLayout) {
-    primitives.so_workloads = workloads;
-    primitives.so_invocations = !geometry || geometry->FixedEmits ? 0 : pieces * instances;
-  }
-  compiled_.primitives = primitives;
+    stages.max_potential_tess_factor = configured;
+  stages.mesh_vertex_size = desc.DomainShader->reflection().PostTessellator.MeshVertexSize;
+  stages.max_mesh_threadgroups = device_->GetMullionDevice().maxMeshThreadgroups();
+  compiled_.primitives = CutTessellation(
+      hull, stages, desc.GeometryShader ? &desc.GeometryShader->reflection().GeometryShader : nullptr, desc.SOLayout
+  );
   for (bool counting : {false, true}) {
     if (counting && !desc.SOLayout)
       break;
     ShaderVariantStreamOutput so{desc.SOLayout, counting};
     first_[counting] = desc.HullShader->get_shader(ShaderVariantTessellationVertexHull{
-        desc.InputLayout, desc.VertexShader, desc.IndexBufferFormat, factor_limit, vertex_size, desc.GeometryShader,
-        mesh_threadgroups, so});
+        desc.InputLayout, desc.VertexShader, desc.IndexBufferFormat, stages.max_potential_tess_factor,
+        stages.mesh_vertex_size, desc.GeometryShader, stages.max_mesh_threadgroups, so});
     mesh_[counting] = desc.DomainShader->get_shader(ShaderVariantTessellationDomain{
-        desc.HullShader, factor_limit, vertex_size, counting || !desc.RasterizationEnabled, desc.GeometryShader,
-        mesh_threadgroups, !counting && desc.ClipDistances != 0, so});
+        desc.HullShader, stages.max_potential_tess_factor, stages.mesh_vertex_size,
+        counting || !desc.RasterizationEnabled, desc.GeometryShader, stages.max_mesh_threadgroups,
+        !counting && desc.ClipDistances != 0, so});
   }
 }
 
@@ -239,15 +231,13 @@ MTLCompiledGraphicsPipeline::Rasterize(Info &info, WMT::Function pixel) const {
       (WMTRenderPipelineBlendInfo *)&info, targets_,
       desc.PixelShader ? desc.PixelShader->reflection().PSValidRenderTargets : 0
   );
-  // explicit shader coverage disables alpha to coverage (D3D11.3 17.18)
-  if (desc.PixelShader && desc.PixelShader->reflection().PixelShader.HasCoverageOutput)
-    info.alpha_to_coverage_enabled = false;
+  info.alpha_to_coverage_enabled = Coverage() == AlphaToCoverage::Metal;
   info.raster_sample_count = desc.SampleCount;
 }
 
 ThreadpoolWork *
 MTLCompiledGraphicsPipeline::RunThreadpoolWork() {
-  auto tessellation = std::holds_alternative<CompiledGraphicsPipeline::Tessellation>(compiled_.primitives);
+  auto tessellation = std::holds_alternative<Tessellation>(compiled_.primitives);
   if (tessellation && !device_->GetMullionDevice().queue().argument_encoding_ctx.prepareTessellationTemplates())
     return this;
 

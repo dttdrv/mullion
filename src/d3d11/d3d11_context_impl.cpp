@@ -411,6 +411,15 @@ DrawWrapped(ArgumentEncodingContext &enc, WMTPrimitiveType primitive, DirectDraw
   return AppendIndirectDraw<Indexed>(enc, primitive, buffer, offset);
 }
 
+// where an indirect draw's arguments are
+struct IndirectArguments {
+  WMT::Buffer buffer;
+  uint64_t offset;
+  uint64_t address;
+  // the most vertices they ask for, in one instance, where that is known (DrawAuto)
+  std::optional<uint32_t> max_vertices{};
+};
+
 struct MULLION_DISPATCH_ARGUMENTS {
   uint32_t X;
   uint32_t Y;
@@ -1327,48 +1336,60 @@ public:
       if (!bindable)
         return;
       UseWrappedResource(bindable, {}, false);
-      auto arg_buffer = bindable->buffer();
-      if (status == DrawCallStatus::Tessellation)
-        return TessellationDrawIndirect<Indexed>(control_points, arg_buffer, args_offset);
-      if (status == DrawCallStatus::Geometry) {
-        GeometryDrawIndirect<Indexed>(arg_buffer, args_offset);
-        if (!StreamOutputRasterizes<Indexed>())
-          return;
-      }
-      auto index_type =
-          state_.InputAssembler.IndexBufferFormat == DXGI_FORMAT_R32_UINT ? WMTIndexTypeUInt32 : WMTIndexTypeUInt16;
-      auto index_offset = state_.InputAssembler.IndexBufferOffset;
-      bool bind_base = GetManagedShader<PipelineStage::Vertex>()->reflection().VertexID;
-      if (bind_base)
-        pass_vertex_base_.reset();
-      EmitRasterDraw([=](ArgumentEncodingContext &enc) {
-        auto [buffer, buffer_offset] = enc.access<PipelineStage::Vertex>(
-            arg_buffer, args_offset, sizeof(DrawArguments<Indexed>), ResourceAccess::Read
+      EncodeDrawIndirect<Indexed>(
+          status, primitive, control_points,
+          [=, args = bindable->buffer()](ArgumentEncodingContext &enc) -> IndirectArguments {
+            auto [buffer, offset] = enc.access<PipelineStage::Vertex>(
+                args, args_offset, sizeof(DrawArguments<Indexed>), ResourceAccess::Read
+            );
+            // the count's vertex function reads the arguments by address
+            if (enc.pipelineStatisticsActive())
+              enc.makeResident<PipelineStage::Vertex, PipelineKind::Ordinary>(args.ptr());
+            return {buffer->buffer(), offset + args_offset, buffer->gpuAddress() + offset + args_offset};
+          }
+      );
+    });
+  }
+
+  // a draw whose arguments the GPU has where `arguments` tells as the draw is encoded
+  template <bool Indexed, typename Arguments>
+  void
+  EncodeDrawIndirect(DrawCallStatus status, WMTPrimitiveType primitive, uint32_t control_points, Arguments arguments) {
+    if (status == DrawCallStatus::Tessellation)
+      return TessellationDrawIndirect<Indexed>(control_points, std::move(arguments));
+    if (status == DrawCallStatus::Geometry) {
+      GeometryDrawIndirect<Indexed>(arguments);
+      if (!StreamOutputRasterizes<Indexed>())
+        return;
+    }
+    auto index_type =
+        state_.InputAssembler.IndexBufferFormat == DXGI_FORMAT_R32_UINT ? WMTIndexTypeUInt32 : WMTIndexTypeUInt16;
+    auto index_offset = state_.InputAssembler.IndexBufferOffset;
+    bool bind_base = GetManagedShader<PipelineStage::Vertex>()->reflection().VertexID;
+    if (bind_base)
+      pass_vertex_base_.reset();
+    EmitRasterDraw([=, arguments = std::move(arguments)](ArgumentEncodingContext &enc) {
+      auto args = arguments(enc);
+      auto [index_buffer, index_sub_offset] = Indexed ? enc.currentIndexBuffer() : decltype(enc.currentIndexBuffer()){};
+      if (enc.pipelineStatisticsActive())
+        enc.countPipelineStatistics(
+            0, 0, get_primitive_vertex_count(primitive),
+            Indexed ? (index_type == WMTIndexTypeUInt32 ? sizeof(uint32_t) : sizeof(uint16_t)) : 0,
+            Indexed ? index_offset + index_sub_offset : 0, 0, args.address
         );
-        auto [index_buffer, index_sub_offset] = Indexed ? enc.currentIndexBuffer() : decltype(enc.currentIndexBuffer()){};
-        if (enc.pipelineStatisticsActive()) {
-          // the count's vertex function reads the arguments by address
-          enc.makeResident<PipelineStage::Vertex, PipelineKind::Ordinary>(arg_buffer.ptr());
-          enc.countPipelineStatistics(
-              0, 0, get_primitive_vertex_count(primitive),
-              Indexed ? (index_type == WMTIndexTypeUInt32 ? sizeof(uint32_t) : sizeof(uint16_t)) : 0,
-              Indexed ? index_offset + index_sub_offset : 0, 0, buffer->gpuAddress() + buffer_offset + args_offset
-          );
-        }
-        enc.bumpVisibilityResultOffset();
-        enc.resolveRenderPassBarrier();
-        if (bind_base) {
-          constexpr size_t base = Indexed ? offsetof(MULLION_DRAW_INDEXED_ARGUMENTS, BaseVertex)
-                                          : offsetof(MULLION_DRAW_ARGUMENTS, StartVertex);
-          BindVertexBase(enc, buffer->buffer(), buffer_offset + args_offset + base);
-        }
-        auto &cmd = AppendIndirectDraw<Indexed>(enc, primitive, buffer->buffer(), args_offset + buffer_offset);
-        if constexpr (Indexed) {
-          cmd.index_type = index_type;
-          cmd.index_buffer = index_buffer;
-          cmd.index_buffer_offset = index_offset + index_sub_offset;
-        }
-      });
+      enc.bumpVisibilityResultOffset();
+      enc.resolveRenderPassBarrier();
+      if (bind_base) {
+        constexpr size_t base = Indexed ? offsetof(MULLION_DRAW_INDEXED_ARGUMENTS, BaseVertex)
+                                        : offsetof(MULLION_DRAW_ARGUMENTS, StartVertex);
+        BindVertexBase(enc, args.buffer, args.offset + base);
+      }
+      auto &cmd = AppendIndirectDraw<Indexed>(enc, primitive, args.buffer, args.offset);
+      if constexpr (Indexed) {
+        cmd.index_type = index_type;
+        cmd.index_buffer = index_buffer;
+        cmd.index_buffer_offset = index_offset + index_sub_offset;
+      }
     });
   }
 
@@ -1406,10 +1427,9 @@ public:
       auto patches = draw.count / control_points;
       if (!patches)
         return;
-      auto threads_per_patch = enc.tess_threads_per_patch;
-      auto patch_per_group = 32 / threads_per_patch;
-      auto groups = (patches - 1) / patch_per_group + 1;
-      if (uint64_t(groups) * draw.instances * enc.tess_parts > max_object_threadgroups) {
+      auto &tessellation = enc.currentRenderEncoder()->tessellation;
+      auto groups = tessellation.groups(patches);
+      if (uint64_t(groups) * draw.instances * tessellation.parts > max_object_threadgroups) {
         WARN("Omitted mesh draw (TS) because of too many object threadgroups (", groups, "x", draw.instances, ")");
         return;
       }
@@ -1422,16 +1442,9 @@ public:
       enc.bumpVisibilityResultOffset();
       enc.resolveRenderPassBarrier();
       auto encode = [&] {
-        auto &cmd = RecordCommand<std::conditional_t<
-            Indexed, wmtcmd_render_mullion_tessellation_mesh_draw_indexed,
-            wmtcmd_render_mullion_tessellation_mesh_draw>>(enc, Indexed ? WMTRenderCommandMullionTessellationMeshDrawIndexed
-                           : WMTRenderCommandMullionTessellationMeshDraw);
-        cmd.draw_arguments_offset = enc.getFinalArgumentBufferOffset(arguments_offset);
-        cmd.instance_count = draw.instances;
-        cmd.threads_per_patch = threads_per_patch;
-        cmd.patch_per_group = patch_per_group;
-        cmd.patch_per_mesh_instance = groups;
-        cmd.parts = enc.tess_parts;
+        auto &cmd = AppendTessellationDraw<Indexed>(
+            enc, tessellation, enc.getFinalArgumentBufferOffset(arguments_offset), groups, draw.instances
+        );
         if constexpr (Indexed) {
           cmd.index_buffer = ib;
           cmd.index_buffer_offset = ib_offset;
@@ -1453,15 +1466,39 @@ public:
       return 0;
     }
     return enc.encodeStreamOutputDraw(
-        groups, instances, encoder->so_workload_invocations, draw, encoder->so_workloads
+        groups, instances, encoder->tessellation.so_invocations, draw, encoder->tessellation.so_workloads
     );
   }
 
-  // the geometry shader's input primitive (D3D10_SB_PRIMITIVE), 0 without one
-  uint32_t
-  GeometryShaderInput() {
+  // what a geometry draw's object threadgroups follow from
+  struct GeometryInputs {
+    D3D_PRIMITIVE_TOPOLOGY topology;
+    uint32_t vertex_registers;
+    // the geometry shader's (D3D10_SB_PRIMITIVE), 0 without one
+    uint32_t primitive;
+    uint64_t max_object_threadgroups;
+    uint64_t mesh_budget;
+
+    auto
+    warp() const {
+      return get_gs_vertex_count(topology, vertex_registers, primitive);
+    }
+    uint64_t
+    max_part(const RenderEncoderData &encoder) const {
+      return get_gs_max_object_threadgroups(
+          topology, vertex_registers, encoder.geometry_mesh_instances, max_object_threadgroups, mesh_budget,
+          encoder.geometry_mesh_invocations
+      );
+    }
+  };
+
+  GeometryInputs
+  GetGeometryInputs() {
     auto GS = GetManagedShader<PipelineStage::Geometry>();
-    return GS ? GS->reflection().GeometryShader.Primitive : 0;
+    return {
+        state_.InputAssembler.Topology, GetManagedShader<PipelineStage::Vertex>()->reflection().NumOutputElement,
+        GS ? GS->reflection().GeometryShader.Primitive : 0, max_object_threadgroups_, mesh_bytes_per_draw_
+    };
   }
 
   template <bool Indexed>
@@ -1469,31 +1506,21 @@ public:
   GeometryDraw(DirectDraw draw) {
     auto index_buffer = MeshIndexBuffer<Indexed>();
     auto arguments_offset = PreAllocateArgumentBuffer(sizeof(DrawArguments<Indexed>), 32);
-    auto max_object_threadgroups = max_object_threadgroups_;
-    auto mesh_budget = mesh_bytes_per_draw_;
-    auto vertex_registers = GetManagedShader<PipelineStage::Vertex>()->reflection().NumOutputElement;
-    auto gs_primitive = GeometryShaderInput();
-    EmitOP([=, topo = state_.InputAssembler.Topology](ArgumentEncodingContext &enc) {
+    EmitOP([=, inputs = GetGeometryInputs()](ArgumentEncodingContext &enc) {
       *enc.getMappedArgumentBuffer<DrawArguments<Indexed>>(arguments_offset) = draw.arguments<Indexed>();
       auto [ib, ib_offset, ib_stride] = index_buffer(enc);
-      auto [vertex_per_warp, vertex_increment_per_wrap] = get_gs_vertex_count(topo, vertex_registers, gs_primitive);
+      auto [vertex_per_warp, vertex_increment_per_wrap] = inputs.warp();
       // not one primitive fits an object threadgroup's payload, or they are not the geometry shader's
       if (!vertex_increment_per_wrap)
         return;
       auto warp_count = (draw.count - 1) / vertex_increment_per_wrap + 1;
       auto encoder = enc.currentRenderEncoder();
-      auto parts = geometry_draw_parts(
-          warp_count, draw.instances,
-          get_gs_max_object_threadgroups(
-              topo, vertex_registers, encoder->geometry_mesh_instances, max_object_threadgroups, mesh_budget,
-              encoder->geometry_mesh_invocations
-          )
-      );
+      auto parts = geometry_draw_parts(warp_count, draw.instances, inputs.max_part(*encoder));
       if (!parts)
         return;
       if (enc.pipelineStatisticsActive())
         enc.countPipelineStatistics(
-            draw.count, draw.instances, get_primitive_vertex_count(topo), ib_stride, ib_offset,
+            draw.count, draw.instances, get_primitive_vertex_count(inputs.topology), ib_stride, ib_offset,
             Indexed ? draw.start : 0
         );
       enc.bumpVisibilityResultOffset();
@@ -1523,35 +1550,30 @@ public:
 
   template <bool Indexed>
   void
-  GeometryDrawIndirect(const Rc<Buffer> &arg_buffer, UINT args_offset) {
-    auto index_buffer = MeshIndexBuffer<Indexed>();
-    auto max_object_threadgroups = max_object_threadgroups_;
-    auto mesh_budget = mesh_bytes_per_draw_;
-    auto vertex_registers = GetManagedShader<PipelineStage::Vertex>()->reflection().NumOutputElement;
-    auto gs_primitive = GeometryShaderInput();
-    EmitOP([=, topo = state_.InputAssembler.Topology](ArgumentEncodingContext &enc) {
-      auto [buffer, buffer_offset] = enc.access<PipelineStage::Vertex>(
-          arg_buffer, args_offset, sizeof(DrawArguments<Indexed>), ResourceAccess::Read
-      );
+  GeometryDrawIndirect(auto arguments) {
+    EmitOP([=, index_buffer = MeshIndexBuffer<Indexed>(), inputs = GetGeometryInputs()](ArgumentEncodingContext &enc) {
+      auto args = arguments(enc);
       auto encoder = enc.currentRenderEncoder();
-      auto max_part = get_gs_max_object_threadgroups(
-          topo, vertex_registers, encoder->geometry_mesh_instances, max_object_threadgroups, mesh_budget,
-          encoder->geometry_mesh_invocations
-      );
-      auto [vertex_per_warp, vertex_increment_per_wrap] = get_gs_vertex_count(topo, vertex_registers, gs_primitive);
-      uint32_t invocations = vertex_per_warp * encoder->so_geometry_instances;
-      // each part's origin (8 bytes), then each part's grid
-      auto parts = indirect_geometry_parts(max_part, enc.indirectGeometryBound(encoder->so_count_pso ? invocations : 0));
-      auto dispatch_arg = enc.allocateTempBuffer1(parts * (8 + sizeof(MULLION_DISPATCH_ARGUMENTS)), 8);
-      auto grids = dispatch_arg.offset + parts * 8;
+      auto [vertex_per_warp, vertex_increment_per_warp] = inputs.warp();
       // not one primitive fits an object threadgroup's payload, or they are not the geometry shader's
-      if (!vertex_increment_per_wrap)
+      if (!vertex_increment_per_warp)
         return;
+      uint32_t invocations = vertex_per_warp * encoder->so_geometry_instances;
+      // the most object threadgroups the draw has, 0 where that is not known
+      uint32_t max_warps = 0;
+      if (auto vertices = args.max_vertices)
+        max_warps = std::max(*vertices / vertex_increment_per_warp + (*vertices % vertex_increment_per_warp != 0), 1u);
+      auto max_part = inputs.max_part(*encoder);
+      // each part's origin (8 bytes), then each part's grid
+      auto parts = indirect_geometry_parts(
+          max_part, max_warps ? max_warps : enc.indirectGeometryBound(encoder->so_count_pso ? invocations : 0)
+      );
+      auto dispatch = enc.allocateTempBuffer1(parts * (8 + sizeof(MULLION_DISPATCH_ARGUMENTS)), 8);
+      auto grids = dispatch.offset + parts * 8;
       auto [ib, ib_offset, ib_stride] = index_buffer(enc);
       if (enc.pipelineStatisticsActive())
         enc.countPipelineStatistics(
-            0, 0, get_primitive_vertex_count(topo), ib_stride, ib_offset, 0,
-            buffer->gpuAddress() + buffer_offset + args_offset
+            0, 0, get_primitive_vertex_count(inputs.topology), ib_stride, ib_offset, 0, args.address
         );
       enc.bumpVisibilityResultOffset();
       enc.resolveRenderPassBarrier();
@@ -1559,96 +1581,85 @@ public:
         auto &cmd = RecordCommand<std::conditional_t<
             Indexed, wmtcmd_render_mullion_geometry_draw_indexed_indirect,
             wmtcmd_render_mullion_geometry_draw_indirect>>(enc, Indexed ? WMTRenderCommandMullionGeometryDrawIndexedIndirect : WMTRenderCommandMullionGeometryDrawIndirect);
-        cmd.dispatch_args_buffer = dispatch_arg.gpu_buffer;
+        cmd.dispatch_args_buffer = dispatch.gpu_buffer;
         cmd.dispatch_args_offset = grids;
         cmd.vertex_per_warp = vertex_per_warp;
         cmd.parts = parts;
-        cmd.origins_offset = dispatch_arg.offset;
+        cmd.origins_offset = dispatch.offset;
         cmd.mesh_threads = encoder->geometry_mesh_invocations;
-        cmd.indirect_args_buffer = buffer->buffer();
-        cmd.indirect_args_offset = buffer_offset + args_offset;
+        cmd.indirect_args_buffer = args.buffer;
+        cmd.indirect_args_offset = args.offset;
         cmd.imm_draw_arguments = enc.getFinalArgumentBuffer();
         if constexpr (Indexed) {
           cmd.index_buffer = ib;
           cmd.index_buffer_offset = ib_offset;
         }
       };
-      // with stream output, the marshal sizes the draw's scratch from the arguments it reads
       uint64_t targets = 0;
       if (encoder->so_count_pso)
-        targets = enc.encodeStreamOutputDraw(0, 0, invocations, encode);
+        targets = enc.encodeStreamOutputDraw(max_warps, max_warps ? 1 : 0, invocations, encode);
       else
         encode();
-      enc.encodeGSDispatchArgumentsMarshal(
-          buffer->buffer(), buffer->gpuAddress() + buffer_offset, args_offset, vertex_increment_per_wrap,
-          dispatch_arg.gpu_buffer, dispatch_arg.gpu_address, grids, max_part, parts,
-          dispatch_arg.gpu_address + dispatch_arg.offset, targets, invocations
+      enc.encodeMeshDispatchMarshal(
+          args.buffer, dispatch.gpu_buffer,
+          {.draw_arguments = args.address,
+           .dispatch_arguments_out = dispatch.gpu_address + grids,
+           .max_object_threadgroups = max_part,
+           .vertex_count_per_warp = vertex_increment_per_warp,
+           .so_targets = targets,
+           .so_invocations = invocations,
+           .origins_out = dispatch.gpu_address + dispatch.offset,
+           .parts = parts}
       );
     });
   }
 
   template <bool Indexed>
   void
-  TessellationDrawIndirect(uint32_t control_points, const Rc<Buffer> &arg_buffer, UINT args_offset) {
-    auto index_buffer = MeshIndexBuffer<Indexed>();
-    auto max_object_threadgroups = max_object_threadgroups_;
-    EmitOP([=](ArgumentEncodingContext &enc) {
-      auto [buffer, buffer_offset] = enc.access<PipelineStage::Vertex>(
-          arg_buffer, args_offset, sizeof(DrawArguments<Indexed>), ResourceAccess::Read
-      );
-      auto dispatch_arg = enc.allocateTempBuffer1(sizeof(MULLION_DISPATCH_ARGUMENTS), 4);
+  TessellationDrawIndirect(uint32_t control_points, auto arguments) {
+    EmitOP([=, index_buffer = MeshIndexBuffer<Indexed>(),
+            max_object_threadgroups = max_object_threadgroups_](ArgumentEncodingContext &enc) {
+      auto args = arguments(enc);
+      auto dispatch = enc.allocateTempBuffer1(sizeof(MULLION_DISPATCH_ARGUMENTS), 4);
       auto [ib, ib_offset, ib_stride] = index_buffer(enc);
       if (enc.pipelineStatisticsActive())
         enc.countPipelineStatistics(
-            0, 0, std::pair{control_points, control_points}, ib_stride, ib_offset, 0,
-            buffer->gpuAddress() + buffer_offset + args_offset
+            0, 0, std::pair{control_points, control_points}, ib_stride, ib_offset, 0, args.address
         );
       enc.bumpVisibilityResultOffset();
       enc.resolveRenderPassBarrier();
+      auto &tessellation = enc.currentRenderEncoder()->tessellation;
       auto encode = [&] {
         auto &cmd = RecordCommand<std::conditional_t<
             Indexed, wmtcmd_render_mullion_tessellation_mesh_draw_indexed_indirect,
             wmtcmd_render_mullion_tessellation_mesh_draw_indirect>>(enc, Indexed ? WMTRenderCommandMullionTessellationMeshDrawIndexedIndirect
                            : WMTRenderCommandMullionTessellationMeshDrawIndirect);
-        cmd.dispatch_args_buffer = dispatch_arg.gpu_buffer;
-        cmd.dispatch_args_offset = dispatch_arg.offset;
-        cmd.patch_per_group = 32 / enc.tess_threads_per_patch;
-        cmd.threads_per_patch = enc.tess_threads_per_patch;
-        cmd.indirect_args_buffer = buffer->buffer();
-        cmd.indirect_args_offset = buffer_offset + args_offset;
+        cmd.dispatch_args_buffer = dispatch.gpu_buffer;
+        cmd.dispatch_args_offset = dispatch.offset;
+        cmd.patch_per_group = tessellation.patches_per_group();
+        cmd.threads_per_patch = tessellation.threads_per_patch;
+        cmd.indirect_args_buffer = args.buffer;
+        cmd.indirect_args_offset = args.offset;
         cmd.imm_draw_arguments = enc.getFinalArgumentBuffer();
         if constexpr (Indexed) {
           cmd.index_buffer = ib;
           cmd.index_buffer_offset = ib_offset;
         }
       };
-      TessellationDispatchMarshal(
-          enc, buffer->buffer(), buffer->gpuAddress() + buffer_offset, args_offset, control_points, dispatch_arg,
-          max_object_threadgroups, TessellationStreamOutput(enc, 0, 0, encode)
+      auto targets = TessellationStreamOutput(enc, 0, 0, encode);
+      enc.encodeMeshDispatchMarshal(
+          args.buffer, dispatch.gpu_buffer,
+          {.draw_arguments = args.address,
+           .dispatch_arguments_out = dispatch.gpu_address + dispatch.offset,
+           .max_object_threadgroups = max_object_threadgroups,
+           .so_targets = targets,
+           .so_invocations = tessellation.so_invocations,
+           .parts = tessellation.parts,
+           .control_points = control_points,
+           .patch_per_group = tessellation.patches_per_group(),
+           .so_workloads = tessellation.so_workloads}
       );
     });
-  }
-
-  // the marshal that makes an indirect tessellated draw's grid from its arguments (`args_va`, `args_offset` past it):
-  // with stream output at `targets`, the one that also gives the targets their scratch
-  static void
-  TessellationDispatchMarshal(
-      ArgumentEncodingContext &enc, WMT::Buffer args, uint64_t args_va, uint32_t args_offset, uint32_t control_points,
-      const auto &dispatch, uint64_t max_object_threadgroups, uint64_t targets
-  ) {
-    auto patch_per_group = 32 / enc.tess_threads_per_patch;
-    auto encoder = enc.currentRenderEncoder();
-    if (targets)
-      enc.encodeGSDispatchArgumentsMarshal(
-          args, args_va, args_offset, 1, dispatch.gpu_buffer, dispatch.gpu_address, dispatch.offset,
-          max_object_threadgroups, enc.tess_parts, 0, targets, encoder->so_workload_invocations, control_points,
-          patch_per_group, encoder->so_workloads
-      );
-    else
-      enc.encodeTSDispatchArgumentsMarshal(
-          args, args_va, args_offset, control_points, patch_per_group, enc.tess_parts, dispatch.gpu_buffer,
-          dispatch.gpu_address, dispatch.offset, max_object_threadgroups
-      );
   }
 
   void
@@ -1672,119 +1683,25 @@ public:
     DrawCallStatus status = PreDraw<false>();
     if (status == DrawCallStatus::Invalid)
       return;
-    if (status == DrawCallStatus::Ordinary) {
-      UploadBindings<PipelineKind::Ordinary, PipelineStage::Vertex, PipelineStage::Pixel>(state_.OutputMerger.UAVs);
-      SetVertexBase(0);
-    }
-    auto max_object_threadgroups = max_object_threadgroups_;
-    auto mesh_budget = mesh_bytes_per_draw_;
-    auto vertex_registers = GetManagedShader<PipelineStage::Vertex>()->reflection().NumOutputElement;
-    auto gs_primitive = GeometryShaderInput();
-    auto ordinary = [Primitive](ArgumentEncodingContext &enc) {
-      if (enc.pipelineStatisticsActive())
-        enc.countPipelineStatistics(0, 0, get_primitive_vertex_count(Primitive), 0, 0, 0,
-                                    enc.draw_auto_arguments.gpu_address + enc.draw_auto_arguments.offset);
-      AppendIndirectDraw<false>(enc, Primitive, enc.draw_auto_arguments.gpu_buffer, enc.draw_auto_arguments.offset);
-    };
-    EmitOP([=, topo = state_.InputAssembler.Topology, offset = slot.Offset, stride = slot.Stride,
-            vertices = slot.Buffer->buffer(),
-            filled = slot.Buffer->streamOutputFilled()](ArgumentEncodingContext &enc) {
-      auto encoder = enc.currentRenderEncoder();
-      auto arguments = enc.draw_auto_arguments = enc.allocateTempBuffer1(sizeof(MULLION_DRAW_ARGUMENTS), 16);
-      // a draw that does not stream out has no use for its object threadgroup count
-      auto unused = enc.allocateTempBuffer1(sizeof(uint32_t), 4);
-      DrawAutoArgumentsMarshal task{};
-      auto [counter, counter_offset] = enc.access<PipelineStage::Vertex>(filled, vertices);
-      task.filled_buffer = counter->buffer();
-      task.filled_va = counter->gpuAddress() + counter_offset;
-      task.draw_arguments_buffer = arguments.gpu_buffer;
-      task.draw_arguments_va = arguments.gpu_address + arguments.offset;
-      task.warps_buffer = unused.gpu_buffer;
-      task.warps_va = unused.gpu_address + unused.offset;
-      task.offset = offset;
-      task.stride = stride;
-      task.vertex_count_per_warp = 1;
-      if (enc.pipelineStatisticsActive() && status != DrawCallStatus::Ordinary)
-        enc.countPipelineStatistics(0, 0, get_primitive_vertex_count(topo), 0, 0, 0,
-                                    arguments.gpu_address + arguments.offset);
-      enc.bumpVisibilityResultOffset();
-      enc.resolveRenderPassBarrier();
-      if (status == DrawCallStatus::Geometry) {
-        auto [vertex_per_warp, vertex_increment_per_warp] = get_gs_vertex_count(topo, vertex_registers, gs_primitive);
-        // not one primitive fits an object threadgroup's payload, or they are not the geometry shader's
-        if (!vertex_increment_per_warp)
-          return;
-        // the buffer bounds the vertices, and the marshal tells the targets the object threadgroups there are
-        uint32_t max_vertices = offset < vertices->length() ? (vertices->length() - offset) / stride : 0;
-        uint32_t max_warps = max_vertices / vertex_increment_per_warp + (max_vertices % vertex_increment_per_warp != 0);
-        auto max_part = get_gs_max_object_threadgroups(
-            topo, vertex_registers, encoder->geometry_mesh_instances, max_object_threadgroups, mesh_budget,
-            encoder->geometry_mesh_invocations
-        );
-        // each part's origin (8 bytes), then each part's grid
-        auto parts = indirect_geometry_parts(max_part, std::max(max_warps, 1u));
-        auto dispatch = enc.allocateTempBuffer1(parts * (8 + sizeof(MULLION_DISPATCH_ARGUMENTS)), 8);
-        auto grids = dispatch.offset + parts * 8;
-        task.vertex_count_per_warp = vertex_increment_per_warp;
-        enc.encodeGSDispatchArgumentsMarshal(
-            arguments.gpu_buffer, arguments.gpu_address, arguments.offset, vertex_increment_per_warp,
-            dispatch.gpu_buffer, dispatch.gpu_address, grids, max_part, parts, dispatch.gpu_address + dispatch.offset
-        );
-        auto draw = [&] {
-          auto &cmd = RecordCommand<wmtcmd_render_mullion_geometry_draw_indirect>(
-              enc, WMTRenderCommandMullionGeometryDrawIndirect
+    EncodeDrawIndirect<false>(
+        status, Primitive, ControlPointCount,
+        [offset = slot.Offset, stride = slot.Stride, vertices = slot.Buffer->buffer(),
+         filled = slot.Buffer->streamOutputFilled()](ArgumentEncodingContext &enc) -> IndirectArguments {
+          auto arguments = enc.allocateTempBuffer1(sizeof(MULLION_DRAW_ARGUMENTS), 16);
+          auto address = arguments.gpu_address + arguments.offset;
+          auto [counter, counter_offset] = enc.access<PipelineStage::Vertex>(filled, vertices);
+          enc.encodeDrawAutoMarshal(
+              counter->buffer(), arguments.gpu_buffer,
+              {.filled = counter->gpuAddress() + counter_offset,
+               .draw_arguments_out = address,
+               .offset = offset,
+               .stride = stride}
           );
-          cmd.dispatch_args_buffer = dispatch.gpu_buffer;
-          cmd.dispatch_args_offset = grids;
-          cmd.vertex_per_warp = vertex_per_warp;
-          cmd.parts = parts;
-          cmd.origins_offset = dispatch.offset;
-          cmd.mesh_threads = encoder->geometry_mesh_invocations;
-          cmd.indirect_args_buffer = arguments.gpu_buffer;
-          cmd.indirect_args_offset = arguments.offset;
-          cmd.imm_draw_arguments = enc.getFinalArgumentBuffer();
-        };
-        if (encoder->so_count_pso) {
-          auto targets = enc.encodeStreamOutputDraw(
-              std::max(max_warps, 1u), 1, vertex_per_warp * encoder->so_geometry_instances, draw
-          );
-          task.warps_buffer = encoder->so_targets;
-          task.warps_va = targets + offsetof(SM50_STREAM_OUTPUT_TARGETS, warps);
-        } else {
-          draw();
+          // the buffer bounds the vertices
+          uint32_t max_vertices = offset < vertices->length() ? (vertices->length() - offset) / stride : 0;
+          return {arguments.gpu_buffer, arguments.offset, address, max_vertices};
         }
-      } else if (status == DrawCallStatus::Tessellation) {
-        auto dispatch = enc.allocateTempBuffer1(sizeof(MULLION_DISPATCH_ARGUMENTS), 4);
-        auto draw = [&] {
-          auto &cmd = RecordCommand<wmtcmd_render_mullion_tessellation_mesh_draw_indirect>(
-              enc, WMTRenderCommandMullionTessellationMeshDrawIndirect
-          );
-          cmd.dispatch_args_buffer = dispatch.gpu_buffer;
-          cmd.dispatch_args_offset = dispatch.offset;
-          cmd.patch_per_group = 32 / enc.tess_threads_per_patch;
-          cmd.threads_per_patch = enc.tess_threads_per_patch;
-          cmd.indirect_args_buffer = arguments.gpu_buffer;
-          cmd.indirect_args_offset = arguments.offset;
-          cmd.imm_draw_arguments = enc.getFinalArgumentBuffer();
-        };
-        TessellationDispatchMarshal(
-            enc, arguments.gpu_buffer, arguments.gpu_address, arguments.offset, ControlPointCount, dispatch,
-            max_object_threadgroups, TessellationStreamOutput(enc, 0, 0, draw)
-        );
-      } else {
-        ordinary(enc);
-      }
-      enc.encodeDrawAutoArgumentsMarshal(std::move(task));
-    });
-    // stream output without a geometry shader rasterizes its stream as well, from the same arguments
-    if (status == DrawCallStatus::Geometry && StreamOutputRasterizes<false>()) {
-      SetVertexBase(0);
-      EmitRasterDraw([=](ArgumentEncodingContext &enc) {
-        enc.bumpVisibilityResultOffset();
-        enc.resolveRenderPassBarrier();
-        ordinary(enc);
-      });
-    }
+    );
   }
 
   void
@@ -2780,9 +2697,12 @@ public:
     if (om.DepthStencilState != pDepthStencilState)
       om.DepthStencilState = static_cast<IMTLD3D11DepthStencilState *>(pDepthStencilState);
     om.StencilRef = StencilRef;
-    // without a pixel shader the depth and stencil tests decide whether the pipeline rasterizes
+    // the depth and stencil tests decide whether a pipeline without a pixel shader rasterizes, and whether one that
+    // asks for early tests gets them
     auto next = DepthStencilState();
-    if (previous != next && !GetManagedShader<PipelineStage::Pixel>() && previous->IsEnabled() != next->IsEnabled())
+    auto pixel = GetManagedShader<PipelineStage::Pixel>();
+    if (previous != next && (!pixel || pixel->reflection().PixelShader.EarlyTests) &&
+        previous->IsEnabled() != next->IsEnabled())
       InvalidateRenderPipeline();
     dirty_state.set(DirtyState::DepthStencilState);
   }
@@ -5573,6 +5493,12 @@ public:
         kept |= (Desc.SampleMask >> 2 * i & 3 ? 1u : 0u) << i;
       Desc.SampleMask = kept;
     }
+    Desc.LateTests = Desc.PixelShader &&
+                     PixelShaderTestsLate(
+                         PS->reflection().PixelShader, pass_samples,
+                         targets.depth_stencil != WMTPixelFormatInvalid && DepthStencilState()->IsEnabled(),
+                         Desc.BlendState->IsAlphaToCoverage(), Desc.SampleMask
+                     );
     Desc.ForcedSamples = raster_pass || Desc.SOLayout || !Desc.PixelShader ? 0 : TargetIndependent();
     // at more than one raster sample, a pixel shader whose runs are seen tests the last pre-raster stage's clip
     // distances itself (D3D11.3 15.4.1), where Metal would cut the primitive and run a pixel on the cut once for each
@@ -5796,16 +5722,12 @@ public:
         encoder->so_geometry_instances = geometry->instances;
         encoder->geometry_mesh_instances = geometry->mesh_instances;
         encoder->geometry_mesh_invocations = geometry->mesh_invocations;
-      } else if (auto tessellation = std::get_if<CompiledGraphicsPipeline::Tessellation>(&compiled.primitives)) {
+      } else if (auto tessellation = std::get_if<Tessellation>(&compiled.primitives)) {
         encoder->use_tessellation = 1;
         if (compiled.state)
           enc.encodeTessellationTemplates();
-        enc.tess_num_output_control_point_element = tessellation->control_point_outputs;
-        enc.tess_threads_per_patch = tessellation->threads_per_patch;
-        enc.tess_parts = tessellation->parts;
         encoder->so_count_pso = compiled.counting;
-        encoder->so_workloads = tessellation->so_workloads;
-        encoder->so_workload_invocations = tessellation->so_invocations;
+        encoder->tessellation = *tessellation;
       }
       // a pipeline that could not be built is no pipeline: the draws with it are left out
       auto &cmd = RecordCommand<wmtcmd_render_setpso>(enc, WMTRenderCommandSetPSO);
@@ -6324,10 +6246,9 @@ public:
 
 template <typename ContextInternalState> class MTLD3D11ContextExt : public IMTLD3D11ContextExt2 {
   struct CachedTemporalScaler {
-    TemporalScaler::Inputs inputs;
-    uint32_t pass_width, pass_height;
+    TemporalScaler::Key key;
     Rc<TemporalScaler::Preparation> pending;
-    Rc<Texture> mv_downscaled;
+    Rc<Texture> depth, motion;
   };
 
 public:
@@ -6380,70 +6301,48 @@ public:
     if (pDesc->ExposureTexture && !(exposure = static_cast<D3D11ResourceCommon *>(pDesc->ExposureTexture)->texture()))
       return;
 
-    auto motion_pixel = motion_vector->pixelFormat();
-    WMTPixelFormat motion_vector_format = MotionVectorFormat(motion_pixel);
-    // DLSS reads motion vectors through their format ("DLSS uses formatted reads so should handle most input buffer
-    // formats", DLSS Programming Guide 3.3): those in one MetalFX does not take, which a shader reads as floats, are
-    // read so by the pass below, as Direct3D 12's upscale reads them
-    bool formatted = motion_vector_format == WMTPixelFormatInvalid && !IsIntegerFormat(motion_pixel) &&
-                     !DepthStencilPlanarFlags(motion_pixel);
-    if (motion_vector_format == WMTPixelFormatInvalid && !formatted) {
-      ERR("TemporalUpscale: motion vectors of format ", motion_pixel, " are not supported");
+    auto device = ctx_->device->GetMTLDevice();
+    if (!support_)
+      support_ = device.temporalScalerSupport();
+    auto upscale = ChooseTemporalUpscale(
+        input.ptr(), output.ptr(), depth.ptr(), motion_vector.ptr(),
+        {.auto_exposure = bool(pDesc->AutoExposure), .jittered = bool(pDesc->MotionVectorJittered),
+         .output_motion = bool(pDesc->MotionVectorInDisplayRes)},
+        *support_
+    );
+    if (!upscale)
       return;
-    }
-    // the pass writes the scaler's motion vectors as 32-bit floats in pixels: at the input resolution from those at the
-    // output's, or as many as it reads where they are at the input's already
-    bool motion_pass = pDesc->MotionVectorInDisplayRes || formatted;
-    WMTPixelFormat scaler_motion_format = motion_pass ? WMTPixelFormatRG32Float : motion_vector_format;
-    uint32_t pass_width = !motion_pass ? 0 : pDesc->MotionVectorInDisplayRes ? input->width() : motion_vector->width(),
-             pass_height = !motion_pass ? 0 : pDesc->MotionVectorInDisplayRes ? input->height() : motion_vector->height();
+    const auto &key = upscale->key;
 
     // made before the textures' use, which moves a texture the view casts (Texture::deferFormatView)
-    auto view_format = formatted ? motion_pixel : motion_vector_format;
-    if (!ctx_->device->PrepareFormatView(motion_vector.ptr(), view_format)) {
-      ERR("TemporalUpscale: out of memory for a motion vector view of ", view_format);
-      return;
-    }
-    auto mv_view = motion_vector->createView(
-        {.format = view_format,
-         .type = WMTTextureType2D,
-         .firstMiplevel = 0,
-         .miplevelCount = 1,
-         .firstArraySlice = 0,
-         .arraySize = 1});
-
-    TemporalScaler::Inputs inputs{
-        input->pixelFormat(), output->pixelFormat(), depth->pixelFormat(), scaler_motion_format,
-        input->width(), input->height(), output->width(), output->height(),
-        bool(pDesc->AutoExposure), bool(pDesc->MotionVectorJittered)
+    auto view = [&](const Rc<Texture> &texture, WMTPixelFormat format) {
+      if (format == texture->pixelFormat())
+        return texture->fullView;
+      if (!ctx_->device->PrepareFormatView(texture.ptr(), format))
+        throw MTLD3DError(str::format("out of memory for a view of format ", format));
+      return texture->createView({.format = format, .type = WMTTextureType2D});
     };
+    auto depth_view = view(depth, upscale->depth_format), motion_view = view(motion_vector, upscale->motion_format),
+         exposure_view = exposure ? view(exposure, ScalarFloatFormat(exposure->pixelFormat())) : TextureViewKey();
+
     auto &cache = scaler_cache_;
-    auto found = std::find_if(cache.begin(), cache.end(), [&](const auto &entry) {
-      return entry.inputs == inputs && entry.pass_width == pass_width && entry.pass_height == pass_height;
-    });
+    auto found = std::find_if(cache.begin(), cache.end(), [&](const auto &entry) { return entry.key == key; });
     // a deferred list can run in a different order or more than once. only its caller knows when to reset history.
     bool resumed = ctx_->immediate && found != cache.end() && found != cache.begin();
     if (found == cache.end() || found->pending->failed()) {
-      auto device = ctx_->device->GetMTLDevice();
-      Rc<Texture> mv_downscaled;
-      if (motion_pass) {
-        WMTTextureInfo tex_info{};
-        tex_info.width = pass_width;
-        tex_info.height = pass_height;
-        tex_info.depth = tex_info.array_length = tex_info.mipmap_level_count = tex_info.sample_count = 1;
-        tex_info.pixel_format = scaler_motion_format;
-        tex_info.type = WMTTextureType2D;
-        tex_info.usage = WMTTextureUsageShaderRead | WMTTextureUsageShaderWrite;
-        mv_downscaled = new Texture(tex_info, device);
-        auto allocation = mv_downscaled->allocate(TextureAllocationFlag::GpuPrivate);
-        if (!allocation->texture()) {
-          ERR("TemporalUpscale: no texture for motion vectors at ", pass_width, "x", pass_height);
-          return;
-        }
-        mv_downscaled->rename(std::move(allocation));
-      }
-      if (!support_)
-        support_ = device.temporalScalerSupport();
+      auto make = [&](WMTPixelFormat format, uint32_t width, uint32_t height) {
+        Rc<Texture> made = new Texture(UpscaleInputInfo(format, width, height), device);
+        auto allocation = made->allocate(TextureAllocationFlag::GpuPrivate);
+        if (!allocation->texture())
+          throw MTLD3DError(str::format("no texture for an input at ", width, "x", height));
+        made->rename(std::move(allocation));
+        return made;
+      };
+      Rc<Texture> converted_depth, converted_motion;
+      if (key.resize_depth)
+        converted_depth = make(key.inputs.depth, key.inputs.input_width, key.inputs.input_height);
+      if (key.pass_width)
+        converted_motion = make(key.inputs.motion, key.pass_width, key.pass_height);
       if (found == cache.end() && cache.size() == TemporalScaler::kKept + 1) {
         // queued and deferred commands keep their own references. bound the number of workers as well as the cache.
         auto idle = std::find_if(cache.rbegin(), cache.rend(), [](const auto &entry) {
@@ -6457,11 +6356,11 @@ public:
         }
       }
       Rc<TemporalScaler::Preparation> made = new TemporalScaler::Preparation(
-          device, inputs.describe(*support_), ctx_->ctx_state.cmd_queue.usesMetal4()
+          device, key.inputs.describe(*support_), ctx_->ctx_state.cmd_queue.usesMetal4()
       );
       if (found == cache.end())
         found = cache.emplace(found);
-      *found = {inputs, pass_width, pass_height, std::move(made), std::move(mv_downscaled)};
+      *found = {key, std::move(made), std::move(converted_depth), std::move(converted_motion)};
     }
     if (found != cache.begin())
       std::rotate(cache.begin(), found, found + 1);
@@ -6496,7 +6395,8 @@ public:
 #ifdef MULLION_DEBUG
                   display = bool(pDesc->MotionVectorInDisplayRes),
 #endif
-                  mv_view, mv_downscaled = cache.front().mv_downscaled
+                  depth_view, motion_view, exposure_view, converted_depth = cache.front().depth,
+                  converted_motion = cache.front().motion
                 ](ArgumentEncodingContext &enc) mutable {
       Rc<TemporalScaler> scaler;
       if (auto hr = pending->resolve(scaler); FAILED(hr)) {
@@ -6515,17 +6415,23 @@ public:
       scaler_info.motion_vector_highres = display;
 #endif
 
-      if (mv_downscaled) {
-        enc.mv_scale_cmd.dispatch(
-            motion_vector, mv_view, mv_downscaled, mv_downscaled->fullView, props.motion_vector_scale_x, props.motion_vector_scale_y
-        );
-        WMTFXTemporalScalerProps new_props = props;
-        new_props.motion_vector_scale_x = 1.0;
-        new_props.motion_vector_scale_y = 1.0;
-        enc.upscaleTemporal(input, output, depth, mv_downscaled, mv_downscaled->fullView, exposure, scaler, new_props);
-      } else {
-        enc.upscaleTemporal(input, output, depth, motion_vector, mv_view, exposure, scaler, props);
-      }
+      // a deferred list runs this again: what it holds stays as it is
+      auto read = [&](Rc<Texture> &texture, TextureViewKey view, Rc<Texture> &converted, const float *scale) {
+        if (!converted)
+          return std::pair<Rc<Texture> &, TextureViewKey>{texture, view};
+        enc.convertUpscaleInput(texture, view, converted, scale);
+        return std::pair<Rc<Texture> &, TextureViewKey>{converted, converted->fullView};
+      };
+      const float scale[2] = {props.motion_vector_scale_x, props.motion_vector_scale_y};
+      auto scaler_depth = read(depth, depth_view, converted_depth, nullptr);
+      auto scaler_motion = read(motion_vector, motion_view, converted_motion, scale);
+      auto scaler_props = props;
+      if (converted_motion)
+        scaler_props.motion_vector_scale_x = scaler_props.motion_vector_scale_y = 1.0f;
+      enc.upscaleTemporal(
+          input, output, scaler_depth.first, scaler_depth.second, scaler_motion.first, scaler_motion.second, exposure,
+          exposure_view, scaler, scaler_props
+      );
     });
   } catch (const std::exception &error) {
     ERR("TemporalUpscale: ", error.what());

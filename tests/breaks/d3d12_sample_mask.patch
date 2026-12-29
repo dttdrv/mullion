@@ -1,8 +1,12 @@
 # ignores the application sample mask.
 --- a/src/d3d12/d3d12_pipeline_graphics.cpp
 +++ b/src/d3d12/d3d12_pipeline_graphics.cpp
-@@ -1766,3 +1766,3 @@
+@@ -1608,7 +1608,7 @@ public:
+       auto &data_ps = args.state;
+       data_ps.dual_source_blending = dual_source_blending;
        data_ps.disable_depth_output = info.depth_pixel_format == WMTPixelFormatInvalid;
 -      data_ps.sample_mask = sample_mask;
 +      data_ps.sample_mask = ~0u;
-       data_ps.alpha_to_coverage = pDesc->BlendState.AlphaToCoverageEnable && !ref_ps.PixelShader.HasCoverageOutput &&
+       data_ps.alpha_to_coverage = alpha_to_coverage == AlphaToCoverage::PixelShader;
+       // one sample rasterizes at the pixel center, and the targets' samples with it (D3D11.3 3.5.6.2)
+       data_ps.single_raster_sample = attached && pDesc->RasterizerState.ForcedSampleCount == 1;

@@ -1,12 +1,12 @@
 # depth clipping is always enabled.
---- a/src/d3d12/d3d12_pipeline_graphics.cpp
-+++ b/src/d3d12/d3d12_pipeline_graphics.cpp
-@@ -916,7 +916,7 @@
-       cull_mode = WMTCullModeNone;
-       break;
-     }
--    depth_clip_mode = pDesc->RasterizerState.DepthClipEnable ? WMTDepthClipModeClip : WMTDepthClipModeClamp;
-+    depth_clip_mode = WMTDepthClipModeClip;
-     depth_bias = pDesc->RasterizerState.DepthBias;
-     scole_scale = pDesc->RasterizerState.SlopeScaledDepthBias;
-     depth_bias_clamp = pDesc->RasterizerState.DepthBiasClamp;
+--- a/src/mullion/mullion_state.hpp
++++ b/src/mullion/mullion_state.hpp
+@@ -186,7 +186,7 @@ SetRasterizer(State &state, const auto &desc) {
+                     : unsigned(desc.CullMode) == D3D12_CULL_MODE_FRONT ? WMTCullModeFront
+                                                                        : WMTCullModeNone;
+   // Metal clips or clamps where D3D clips or not (https://github.com/gpuweb/gpuweb/issues/2100#issuecomment-924536243)
+-  state.depth_clip_mode = desc.DepthClipEnable ? WMTDepthClipModeClip : WMTDepthClipModeClamp;
++  state.depth_clip_mode = WMTDepthClipModeClip;
+   state.winding = desc.FrontCounterClockwise ? WMTWindingCounterClockwise : WMTWindingClockwise;
+ }
+ 

@@ -38,6 +38,7 @@
 #include "mullion_sampler.hpp"
 #include "mullion_memory.hpp"
 #include "mullion_shader_cache.hpp"
+#include "mullion_state.hpp"
 #include "mullion_texture_pool.hpp"
 #include "com/com_pointer.hpp"
 #include "log/log.hpp"
@@ -787,34 +788,32 @@ public:
   // profile names can be looked at
   std::string name;
   void Name(std::initializer_list<const PipelineShader *> shaders);
+
+  // `pso`, and what is made with it, while a compile thread makes them. a recorded draw or dispatch can leave the wait
+  // for it to Close unless it needs a variant
+  std::shared_ptr<DeferredPipeline> deferred;
+  // Metal's part of making the pipeline, a `kind` of `shaders`: `make` sets its Metal pipelines, or returns false with
+  // what is wrong. it goes to a compile thread with the functions it holds, as the application can release its
+  // bytecode after creation, or runs here where those are off or the pipeline is needed at once (`now`). the
+  // pipeline's destructor cancels or finishes the job before releasing its targets
+  HRESULT Make(MTLD3D12Device *device, const char *kind, std::initializer_list<D3D12_SHADER_BYTECODE> shaders,
+               std::function<bool(WMT::Reference<WMT::Error> &)> make, bool now = false);
 };
 
 class MTLD3D12GraphicsPipelineState : public MTLD3D12PipelineState {
 public:
   WMT::Reference<WMT::RenderPipelineState> pso;
-  // a recorded draw can leave the wait on this job to Close unless it needs a variant
-  std::shared_ptr<DeferredPipeline> deferred;
-
   // stream output may need a second pipeline to count what the first writes.
   bool
   WaitForPrebuiltPipelines() {
     if (deferred && FAILED(deferred->Wait()))
       return false;
     return pso && (!stream_output || so_single ||
-                   (threads_per_patch ? bool(tessellation_counting) : bool(GeometryPipeline(false, true))));
+                   (tessellation.threads_per_patch ? bool(tessellation_counting) : bool(GeometryPipeline(false, true))));
   }
-  // the threads each patch takes in a tessellation pipeline's object stage; zero for ordinary pipelines
-  uint32_t threads_per_patch = 0;
-  // the object threadgroups that share a patch group's mesh threadgroups (tessellation_parts)
-  uint32_t tessellation_parts = 1;
-  // the most bytes an object threadgroup of the pipeline's tessellated draws asks of a draw: its payload and, for each
-  // mesh threadgroup of its grid, the most a mesh holds (mesh_size_limit)
-  uint32_t tessellation_object_bytes = 16384;
-  // with stream output, the Metal pipeline of its counting pass (`pso` writes), and what a patch group's scratch holds
-  // (SM50StreamOutputTessellationScratch): a total for each workload its object threadgroup may have, and a count for
-  // each geometry invocation of one, none where every invocation emits the same (fixed_stream_primitives)
+  Tessellation tessellation;
+  // with stream output, the Metal pipeline of its counting pass (`pso` writes)
   WMT::Reference<WMT::RenderPipelineState> tessellation_counting;
-  uint32_t so_workloads = 0, so_invocations = 0;
   // a geometry-shader pipeline runs its vertex shader in the object stage and its geometry shader in the mesh stage,
   // in `pso` for list topologies and in a variant of its own for strips (GeometryPipeline; none for points)
   bool geometry_shader = false;
@@ -953,8 +952,7 @@ public:
 class MTLD3D12ComputePipelineState : public MTLD3D12PipelineState {
 public:
   WMT::Reference<WMT::ComputePipelineState> pso;
-  // `pso` while a compile thread makes it (DeferredPipeline): a dispatch reads it after WaitPipeline
-  std::shared_ptr<DeferredPipeline> deferred;
+  // a dispatch reads `pso` after it
   [[nodiscard]] WMT::ComputePipelineState
   WaitPipeline() {
     if (deferred && FAILED(deferred->Wait()))
@@ -1217,8 +1215,8 @@ public:
   virtual SM50_SHADER_METAL_VERSION GetMetalVersion() = 0;
   // the shader compiler's flags for what this GPU lacks (GPUShaderFlags)
   virtual SM50_SHADER_FLAG GetShaderFlags() = 0;
-  // the device's one depth stencil state of this description: pipelines share them
-  virtual WMT::Reference<WMT::DepthStencilState> DepthStencilState(const WMTDepthStencilInfo &info) = 0;
+  // the device's one set of depth stencil states of this description: pipelines share them
+  virtual const DepthStencilStates &DepthStencil(const WMTDepthStencilInfo &info) = 0;
 
   // the GPU address of the lock words of 64-bit atomics, which every root signature carries (AtomicLocksQword)
   virtual uint64_t GetAtomicLocks() = 0;
@@ -1413,9 +1411,6 @@ public:
   WMT::Reference<WMT::ComputePipelineState> predicate;
   // converts a top-level acceleration structure's instances to Metal's (acceleration_structure_instances)
   WMT::Reference<WMT::ComputePipelineState> acceleration_structure_instances;
-  // resizes depth / motion inputs to the MetalFX temporal scaler's input resolution
-  WMT::Reference<WMT::ComputePipelineState> resize_upscale_depth;
-  WMT::Reference<WMT::ComputePipelineState> downscale_motion;
   // a bottom-level structure's geometry transforms as column-major matrices (acceleration_structure_transforms), for
   // a GPU that takes no row-major ones
   WMT::Reference<WMT::ComputePipelineState> acceleration_structure_transforms;
@@ -1424,7 +1419,6 @@ public:
   // 2D, 2D array, multisampled and multisampled array view
   WMT::Reference<WMT::ComputePipelineState> depth_bounds_samples[4];
 
-  WMT::Reference<WMT::DepthStencilState> default_depth_stencil_state;
 
   // the fragment functions of pipelines without a pixel shader, by what they do (conservative rasterization, the depth
   // bounds test, the sample mask): compiled once each (MTLD3D12GraphicsPipelineState's TestFragment)

@@ -602,18 +602,35 @@ CreateStagingBuffer(MTLD3D11Device *pDevice, const D3D11_BUFFER_DESC *pDesc,
                     const D3D11_SUBRESOURCE_DATA *pInitialData,
                     ID3D11Buffer **ppBuffer);
 
+// a texture Direct3D 11 can make: its description with the levels counted, and Metal's
+template <typename DESC> struct DescribedTexture {
+  DESC desc;
+  WMTTextureInfo info{};
+  // made without Metal's format view, which its first view in another layout moves it to (Texture::deferFormatView)
+  bool defers_format_view = false;
+};
+
+template <typename DESC>
+HRESULT DescribeTexture(MTLD3D11Device *pDevice, const DESC &Desc, DescribedTexture<DESC> &Described);
+
 // a texture of each usage, of a dimension's tag (tag_texture_1d, _2d or _3d): instantiated for the three where each
 // is defined
 template <typename tag>
 HRESULT CreateStagingTexture(
-    MTLD3D11Device *pDevice, const typename tag::DESC1 *pDesc, const D3D11_SUBRESOURCE_DATA *pInitialData,
-    typename tag::COM_IMPL **ppTexture
+    MTLD3D11Device *pDevice, const DescribedTexture<typename tag::DESC1> &described,
+    const D3D11_SUBRESOURCE_DATA *pInitialData, typename tag::COM_IMPL **ppTexture
 );
 template <typename tag>
 HRESULT CreateDynamicTexture(
-    MTLD3D11Device *pDevice, const typename tag::DESC1 *pDesc, const D3D11_SUBRESOURCE_DATA *pInitialData,
-    typename tag::COM_IMPL **ppTexture
+    MTLD3D11Device *pDevice, const DescribedTexture<typename tag::DESC1> &described,
+    const D3D11_SUBRESOURCE_DATA *pInitialData, typename tag::COM_IMPL **ppTexture
 );
+template <typename tag>
+HRESULT CreateDeviceTexture(
+    MTLD3D11Device *pDevice, const DescribedTexture<typename tag::DESC1> &described,
+    const D3D11_SUBRESOURCE_DATA *pInitialData, typename tag::COM_IMPL **ppTexture
+);
+// `usage`: more than the description asks for
 template <typename tag>
 HRESULT CreateDeviceTexture(
     MTLD3D11Device *pDevice, const typename tag::DESC1 *pDesc, const D3D11_SUBRESOURCE_DATA *pInitialData,
@@ -621,13 +638,10 @@ HRESULT CreateDeviceTexture(
 );
 
 // a dynamic 1D or 2D texture of one mip in a buffer's rows, where its format and kind allow; E_FAIL otherwise
+template <typename tag>
 HRESULT CreateDynamicLinearTexture(
-    MTLD3D11Device *pDevice, const D3D11_TEXTURE1D_DESC *pDesc, const D3D11_SUBRESOURCE_DATA *pInitialData,
-    ID3D11Texture1D **ppTexture
-);
-HRESULT CreateDynamicLinearTexture(
-    MTLD3D11Device *pDevice, const D3D11_TEXTURE2D_DESC1 *pDesc, const D3D11_SUBRESOURCE_DATA *pInitialData,
-    ID3D11Texture2D1 **ppTexture
+    MTLD3D11Device *pDevice, const DescribedTexture<typename tag::DESC1> &described,
+    const D3D11_SUBRESOURCE_DATA *pInitialData, typename tag::COM_IMPL **ppTexture
 );
 
 HRESULT ImportSharedTexture(MTLD3D11Device *pDevice, HANDLE hResource, REFIID riid, void **ppTexture);
@@ -759,15 +773,6 @@ ExtractEntireResourceViewDescription(MTLD3D11Device *pDevice, const RESOURCE_DES
   }
   return S_OK;
 }
-
-// `pDefersFormatView`: given by a caller that can move the texture to an allocation with Metal's format view at its
-// first view in another layout, which is set where the texture is made without it for that (Texture::deferFormatView)
-template <typename TEXTURE_DESC>
-HRESULT CreateMTLTextureDescriptor(MTLD3D11Device *pDevice,
-                                   const TEXTURE_DESC *pDesc,
-                                   TEXTURE_DESC *pOutDesc,
-                                   WMTTextureInfo *pMtlDescOut,
-                                   bool *pDefersFormatView = nullptr);
 
 template <typename VIEW_DESC>
 HRESULT InitializeAndNormalizeViewDescriptor(

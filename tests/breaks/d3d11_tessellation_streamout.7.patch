@@ -1,8 +1,8 @@
 # the marshal counts an indirect tessellated draw's groups as a geometry draw's
 --- a/src/mullion/mullion_command.metal
 +++ b/src/mullion/mullion_command.metal
-@@ -674,7 +674,7 @@
-     constant MullionGSDispatchMarshal& task = tasks[index];
+@@ -482,7 +482,7 @@
+     constant MullionMeshDispatchMarshal& task = tasks[index];
  
      uint patches = task.control_points ? task.draw_arguments.x / task.control_points : 0;
 -    uint x = task.control_points

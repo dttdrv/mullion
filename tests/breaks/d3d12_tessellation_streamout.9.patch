@@ -1,13 +1,11 @@
 # a draw zeroes the totals of its patch groups and blocks, not its workloads'
-diff --git a/src/d3d12/d3d12_command_list.cpp b/src/d3d12/d3d12_command_list.cpp
-index 004dcc3..2547ffb 100644
 --- a/src/d3d12/d3d12_command_list.cpp
 +++ b/src/d3d12/d3d12_command_list.cpp
-@@ -2060,7 +2060,7 @@ public:
+@@ -2019,7 +2019,7 @@
      uint64_t object_groups = uint64_t(groups) * Args.InstanceCount;
      StreamOutDraw(
-         SM50StreamOutputTessellationScratch(object_groups, pso_graphics_->so_workloads, pso_graphics_->so_invocations),
--        SM50StreamOutputTessellationZeroed(object_groups, pso_graphics_->so_workloads), groups, Args.InstanceCount, draw
+         SM50StreamOutputTessellationScratch(object_groups, tessellation.so_workloads, tessellation.so_invocations),
+-        SM50StreamOutputTessellationZeroed(object_groups, tessellation.so_workloads), groups, Args.InstanceCount, draw
 +        SM50StreamOutputZeroed(object_groups), groups, Args.InstanceCount, draw
      );
    }

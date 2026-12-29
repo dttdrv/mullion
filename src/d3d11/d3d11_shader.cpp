@@ -65,30 +65,13 @@ public:
   ThreadpoolWork *
   RunThreadpoolWork() {
     auto pool = WMT::MakeAutoreleasePool();
-    auto load = [&](WMT::DispatchData data) {
-      WMT::Reference<WMT::Error> error;
-      auto library = device_->GetMTLDevice().newLibrary(data, error);
-      if (!library) {
-        ERR("Failed to load ", func_name, ": ", error ? error.description().getUTF8String() : "no library");
-        return false;
-      }
-      function_ = library.newFunction(func_name.c_str());
-      if (!function_) {
-        ERR("No Metal function named ", func_name);
-        return false;
-      }
-      return true;
-    };
-
-    auto cached = shader_->find_cached_variant(variant_digest_);
-    if (!cached || !load(cached)) {
-      if (auto data = proc(func_name.c_str(), &sm50_common)) {
-        if (load(data))
-          shader_->update_cached_variant(variant_digest_, data);
-        else
-          shader_->dump();
-      }
-    }
+    auto &cache = ShaderCache::getInstance(device_->GetMullionDevice().metalVersion());
+    function_ = cache.getFunction(
+        device_->GetMTLDevice(), std::make_pair(shader_->sha1(), variant_digest_), func_name.c_str(),
+        [&] { return proc(func_name.c_str(), &sm50_common); }
+    ).function;
+    if (!function_)
+      shader_->dump();
     // compute has one variant, already installed in the device cache before submission
     if constexpr (kind == Conversion::Compute)
       shader_->retire_compute_source();
@@ -104,18 +87,6 @@ private:
   Sha1Digest variant_digest_;
   WMT::Reference<WMT::Function> function_;
 };
-
-template <typename Compile>
-static LibraryData
-compile(Compile &&run) {
-  SM50ShaderBitcode bitcode;
-  sm50_error_t error = nullptr;
-  if (!run(&bitcode, &error))
-    return bitcode.take();
-  ERR("Failed to compile shader: ", SM50GetErrorMessageString(error));
-  SM50FreeError(error);
-  return {};
-}
 
 // the task that compiles a variant of `shader`, which `h` has hashed: its function is named by the stage's prefix and
 // the two digests
@@ -169,7 +140,7 @@ CreateVariantShader(MTLD3D11Device *pDevice, ManagedShader shader,
     auto handle = shader->handle();
     if (!handle)
       return {};
-    return compile([&](auto bitcode, auto error) {
+    return ConvertLibrary(func_name, [&](auto bitcode, auto error) {
       return SM50Compile(handle, (SM50_SHADER_COMPILATION_ARGUMENT_DATA *)&data_gs_passthrough, func_name, bitcode, error);
     });
   };
@@ -182,53 +153,35 @@ CreateVariantShader(MTLD3D11Device *pDevice, ManagedShader shader,
                     ShaderVariantPixel variant) {
   Sha1HashState h;
   h.update(getGlobalShaderFlag(pDevice));
-  h.update(variant.sample_mask);
-  h.update(variant.dual_source_blending);
-  h.update(variant.disable_depth_output);
-  h.update(variant.pixel_formats);
-  h.update(variant.pipeline_statistics);
-  h.update(variant.alpha_to_coverage);
-  h.update(variant.centered_samples);
-  h.update(variant.single_raster_sample);
-  h.update(variant.paired_samples);
-  h.update(variant.clip_distances);
-  h.update(variant.forced_samples);
-  h.update(variant.forced_hull);
-  h.update(variant.unorm24_depth);
-  h.update(variant.diamond_lines);
-  h.update(variant.depth_bias);
-  h.update(variant.late_tests);
-  h.update(variant.blend);
+  // `conservative` follows from forced_samples, and what D3D11 has none of stays at zero
+  const auto &state = variant.state;
+  h.update(state.sample_mask);
+  h.update(state.dual_source_blending);
+  h.update(state.disable_depth_output);
+  h.update(state.pixel_formats);
+  h.update(state.pipeline_statistics);
+  h.update(state.alpha_to_coverage);
+  h.update(state.centered_samples);
+  h.update(state.single_raster_sample);
+  h.update(state.paired_samples);
+  h.update(state.clip_distances);
+  h.update(state.forced_samples);
+  h.update(state.conservative_hull);
+  h.update(state.unorm24_depth);
+  h.update(state.diamond_lines);
+  h.update(state.depth_bias);
+  h.update(state.late_tests);
+  h.update(state.blend);
   h.update(variant.omitted_sampler_emulations);
 
   auto proc = [=](const char *func_name, SM50_SHADER_COMMON_DATA *common) -> LibraryData {
     auto specialized_common = *common;
     specialized_common.flags |= static_cast<SM50_SHADER_FLAG>(variant.omitted_sampler_emulations);
-    SM50_SHADER_PSO_PIXEL_SHADER_DATA args{&specialized_common, SM50_SHADER_PSO_PIXEL_SHADER, {}};
-    auto &data = args.state;
-    data.sample_mask = variant.sample_mask;
-    data.dual_source_blending = variant.dual_source_blending;
-    data.disable_depth_output = variant.disable_depth_output;
-    std::copy(variant.pixel_formats.begin(), variant.pixel_formats.end(), data.pixel_formats);
-    data.pipeline_statistics = variant.pipeline_statistics;
-    data.alpha_to_coverage = variant.alpha_to_coverage;
-    data.centered_samples = variant.centered_samples;
-    data.single_raster_sample = variant.single_raster_sample;
-    data.paired_samples = variant.paired_samples;
-    data.clip_distances = variant.clip_distances;
-    data.blend = variant.blend;
-    data.late_tests = variant.late_tests;
-    data.conservative = variant.forced_samples != 0;
-    data.conservative_hull = variant.forced_hull;
-    data.forced_samples = variant.forced_samples;
-    data.unorm24_depth = variant.unorm24_depth;
-    data.diamond_lines = variant.diamond_lines;
-    data.depth_bias = variant.depth_bias;
-
+    SM50_SHADER_PSO_PIXEL_SHADER_DATA args{&specialized_common, SM50_SHADER_PSO_PIXEL_SHADER, variant.state};
     auto handle = shader->handle();
     if (!handle)
       return {};
-    return compile([&](auto bitcode, auto error) {
+    return ConvertLibrary(func_name, [&](auto bitcode, auto error) {
       return SM50Compile(handle, (SM50_SHADER_COMPILATION_ARGUMENT_DATA *)&args, func_name, bitcode, error);
     });
   };
@@ -245,7 +198,7 @@ CreateVariantShader(MTLD3D11Device *pDevice, ManagedShader shader,
     auto handle = shader->handle();
     if (!handle)
       return {};
-    return compile([&](auto bitcode, auto error) {
+    return ConvertLibrary(func_name, [&](auto bitcode, auto error) {
       return SM50Compile(handle, (SM50_SHADER_COMPILATION_ARGUMENT_DATA *)common, func_name, bitcode, error);
     });
   };
@@ -310,7 +263,7 @@ CreateVariantShader(MTLD3D11Device *pDevice, ManagedShader shader,
     auto vertex = variant.vertex_shader_handle->handle(), hull = shader->handle();
     if (!vertex || !hull)
       return {};
-    return compile([&](auto bitcode, auto error) {
+    return ConvertLibrary(func_name, [&](auto bitcode, auto error) {
       return SM50CompileTessellationPipelineHull(vertex, hull, (SM50_SHADER_COMPILATION_ARGUMENT_DATA *)&ia_layout, func_name, bitcode, error);
     });
   };
@@ -352,7 +305,7 @@ CreateVariantShader(MTLD3D11Device *pDevice, ManagedShader shader,
     auto hull = variant.hull_shader_handle->handle(), domain = shader->handle();
     if (!hull || !domain)
       return {};
-    return compile([&](auto bitcode, auto error) {
+    return ConvertLibrary(func_name, [&](auto bitcode, auto error) {
       return SM50CompileTessellationPipelineDomain(hull, domain, (SM50_SHADER_COMPILATION_ARGUMENT_DATA *)&gs_passthrough, func_name, bitcode, error);
     });
   };
@@ -393,7 +346,7 @@ CreateVariantShader(MTLD3D11Device *pDevice, ManagedShader shader,
     auto geometry_handle = variant.geometry_shader_handle ? variant.geometry_shader_handle->handle() : sm50_shader_t{};
     if (!vertex || (variant.geometry_shader_handle && !geometry_handle))
       return {};
-    return compile([&](auto bitcode, auto error) {
+    return ConvertLibrary(func_name, [&](auto bitcode, auto error) {
       return SM50CompileGeometryPipelineVertex(vertex, geometry_handle, (SM50_SHADER_COMPILATION_ARGUMENT_DATA *)&geometry, func_name, bitcode, error);
     });
   };
@@ -441,7 +394,7 @@ CreateVariantShader(MTLD3D11Device *pDevice, ManagedShader shader,
     auto geometry_handle = shader == variant.vertex_shader_handle ? sm50_shader_t{} : shader->handle();
     if (!vertex || (shader != variant.vertex_shader_handle && !geometry_handle))
       return {};
-    return compile([&](auto bitcode, auto error) {
+    return ConvertLibrary(func_name, [&](auto bitcode, auto error) {
       return SM50CompileGeometryPipelineGeometry(vertex, geometry_handle, (SM50_SHADER_COMPILATION_ARGUMENT_DATA *)&geometry, func_name, bitcode, error);
     });
   };

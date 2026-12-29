@@ -1,11 +1,9 @@
 # erase pipeline identities
-diff --git a/src/mullion/mullion_command_queue.cpp b/src/mullion/mullion_command_queue.cpp
-index b459e15..7a158ea 100644
 --- a/src/mullion/mullion_command_queue.cpp
 +++ b/src/mullion/mullion_command_queue.cpp
-@@ -78,7 +78,7 @@ CommandQueue::ProfilePass(EncoderData *pass, diag::ProfileBuffer *&profiled) {
-     if (!data->ts_arg_marshal_tasks.empty())
-       run(commands.ts_draw_arguments_marshal);
+@@ -73,7 +73,7 @@
+     if (!data->mesh_dispatch_marshals.empty())
+       run(commands.mesh_dispatch_marshal);
      auto drawn = diag::PipelineRuns(data->cmd_head, [](uint64_t pipeline) {
 -      return str::format("Render:", pipeline);
 +      return str::format("Render:", uint64_t(0));

@@ -41,7 +41,6 @@ ArgumentEncodingContext::ArgumentEncodingContext(CommandQueue &queue, WMT::Devic
     clear_rt_cmd(lib, *this),
     blit_depth_stencil_cmd(device, lib, *this),
     clear_uav_cmd(*this),
-    mv_scale_cmd(device, lib, *this),
     tile_barrier_cmd(device, lib, *this),
     timestamp_state_(device) {
   // Metal feature set tables, "Maximum visibility query offset": 256 KB from Apple7, 65,528 B before it
@@ -189,7 +188,7 @@ std::pair<uint64_t, uint64_t>
 ArgumentEncodingContext::encodeStreamOutputTargets(
     uint32_t warps, uint32_t instances, uint32_t invocations, uint32_t workloads
 ) {
-  // the scratch area (SM50_STREAM_OUTPUT_TARGETS). an indirect draw's (no `warps`) is the GS dispatch marshal's to give.
+  // the scratch area (SM50_STREAM_OUTPUT_TARGETS). an indirect draw's (no `warps`) is the mesh dispatch marshal's to give.
   // a tessellated draw's counts are written before they are read
   uint64_t groups = uint64_t(warps) * instances;
   size_t scratch_bytes = !warps      ? 0
@@ -665,8 +664,9 @@ ArgumentEncodingContext::upscale(
 
 void
 ArgumentEncodingContext::upscaleTemporal(
-    Rc<Texture> &input, Rc<Texture> &output, Rc<Texture> &depth, Rc<Texture> &motion_vector, TextureViewKey mvViewId,
-    Rc<Texture> &exposure, Rc<TemporalScaler> &scaler, const WMTFXTemporalScalerProps &props
+    Rc<Texture> &input, Rc<Texture> &output, Rc<Texture> &depth, TextureViewKey depth_view,
+    Rc<Texture> &motion_vector, TextureViewKey motion_view, Rc<Texture> &exposure, TextureViewKey exposure_view,
+    Rc<TemporalScaler> &scaler, const WMTFXTemporalScalerProps &props
 ) {
   assert(!encoder_current);
   auto encoder_info = allocate<TemporalUpscaleData>();
@@ -679,12 +679,41 @@ ArgumentEncodingContext::upscaleTemporal(
 
   encoder_current = encoder_info;
   encoder_info->input = access(input, input->fullView, ResourceAccess::Read).texture;
-  encoder_info->depth = access(depth, depth->fullView, ResourceAccess::Read).texture;
-  encoder_info->motion_vector = access(motion_vector, mvViewId, ResourceAccess::Read).texture;
+  encoder_info->depth = access(depth, depth_view, ResourceAccess::Read).texture;
+  encoder_info->motion_vector = access(motion_vector, motion_view, ResourceAccess::Read).texture;
   encoder_info->output = access(output, output->fullView, ResourceAccess::Write).texture;
   if (exposure) {
-    encoder_info->exposure = access(exposure, exposure->fullView, ResourceAccess::Read).texture;
+    encoder_info->exposure = access(exposure, exposure_view, ResourceAccess::Read).texture;
   }
+  endPass();
+}
+
+void
+ArgumentEncodingContext::convertUpscaleInput(
+    const Rc<Texture> &source, TextureViewKey view, const Rc<Texture> &result, const float *motion_scale
+) {
+  startComputePass(0);
+  WMT::Texture textures[] = {
+      access(source, view, ResourceAccess::Read).texture, access(result, result->fullView, ResourceAccess::Write).texture
+  };
+  auto &setpso = RecordCommand<wmtcmd_compute_setpso>(*this, WMTComputeCommandSetPSO);
+  setpso.pso = lib.ComputePipeline(motion_scale ? kUpscaleMotionKernel : kUpscaleDepthKernel);
+  setpso.threadgroup_size = {8, 4, 1};
+  for (uint8_t i = 0; i < std::size(textures); i++) {
+    auto &settexture = RecordCommand<wmtcmd_compute_settexture>(*this, WMTComputeCommandSetTexture);
+    settexture.texture = textures[i];
+    settexture.index = i;
+  }
+  if (motion_scale) {
+    auto &setscale = RecordCommand<wmtcmd_compute_setbytes>(*this, WMTComputeCommandSetBytes);
+    setscale.length = sizeof(float[2]);
+    void *scale = AllocateCPUHeap(setscale.length, 16);
+    memcpy(scale, motion_scale, setscale.length);
+    setscale.bytes.set(scale);
+    setscale.index = 0;
+  }
+  auto &dispatch = RecordCommand<wmtcmd_compute_dispatch>(*this, WMTComputeCommandDispatchThreads);
+  dispatch.size = {result->width(), result->height(), 1};
   endPass();
 }
 
@@ -1349,16 +1378,6 @@ ArgumentEncodingContext::flushCommands(CommandBuffer cmdbuf, uint64_t seqId) {
         if (diag::trace_encoders)
           Logger::info("encoder " + label);
       }
-      auto marshal_arguments = [&](WMT::RenderPipelineState pipeline, WMT::Buffer tasks, uint64_t offset) {
-        batch.Prepare(*this, wmtcmd_render_setpso{.type = WMTRenderCommandSetPSO, .pso = pipeline});
-        batch.Prepare(*this, wmtcmd_render_setbuffer{
-            .type = WMTRenderCommandSetVertexBuffer, .buffer = tasks, .offset = offset, .index = kCustomBufferArgumentIndex0
-        });
-        batch.Prepare(*this, wmtcmd_render_draw{
-            .type = WMTRenderCommandDraw, .primitive_type = WMTPrimitiveTypePoint, .vertex_count = 1, .instance_count = 1
-        });
-        batch.Prepare(*this, wmtcmd_render_setbuffer{.type = WMTRenderCommandSetVertexBuffer, .index = kCustomBufferArgumentIndex0});
-      };
       auto use = [&](WMT::Resource resource, WMTResourceUsage usage) {
         batch.Prepare(*this, wmtcmd_render_useresource{
             .type = WMTRenderCommandUseResource, .resource = resource, .usage = usage, .stages = WMTRenderStageVertex
@@ -1370,56 +1389,32 @@ ArgumentEncodingContext::flushCommands(CommandBuffer cmdbuf, uint64_t seqId) {
             .stages_before = before, .stages_after = WMTRenderStageVertex
         });
       };
-      if (data->draw_auto_marshal_tasks.size()) {
-        auto task_count = data->draw_auto_marshal_tasks.size();
-        struct DRAW_AUTO_MARSHAL_TASK {
-          uint64_t filled;
-          uint64_t draw_arguments_out;
-          uint64_t warps_out;
-          uint32_t offset;
-          uint32_t stride;
-          uint32_t vertex_count_per_warp;
-          uint32_t end_of_command;
-        };
-        auto [mapped_task_data, task_data_buffer, task_data_buffer_offset] =
-            queue_.AllocateArgumentBuffer(seq_id_, sizeof(DRAW_AUTO_MARSHAL_TASK) * task_count);
-        auto tasks_data = (DRAW_AUTO_MARSHAL_TASK *)mapped_task_data;
-        for (unsigned i = 0; i < task_count; i++) {
-          auto &task = data->draw_auto_marshal_tasks[i];
-          tasks_data[i] = {task.filled_va, task.draw_arguments_va, task.warps_va, task.offset, task.stride,
-                           task.vertex_count_per_warp, i + 1 == task_count};
-          use(task.filled_buffer, WMTResourceUsageRead);
-          use(task.draw_arguments_buffer, WMTResourceUsageWrite);
-          use(task.warps_buffer, WMTResourceUsageWrite);
+      auto marshal = [&](WMT::RenderPipelineState pipeline, auto &marshals) {
+        auto size = sizeof(marshals[0].task);
+        auto [mapped, buffer, offset] = queue_.AllocateArgumentBuffer(seq_id_, size * marshals.size());
+        marshals.back().task.end_of_command = 1;
+        for (size_t i = 0; auto &[task, read, write, read_write] : marshals) {
+          memcpy(static_cast<char *>(mapped) + size * i++, &task, size);
+          use(read, WMTResourceUsageRead);
+          use(write, WMTResourceUsageWrite);
+          if (read_write)
+            use(read_write, WMTResourceUsageRead | WMTResourceUsageWrite);
         }
-        marshal_arguments(emulated_cmd.draw_auto_arguments_marshal, task_data_buffer, task_data_buffer_offset);
-        // the other marshals read these draw arguments
-        barrier(WMTRenderStageVertex);
+        batch.Prepare(*this, wmtcmd_render_setpso{.type = WMTRenderCommandSetPSO, .pso = pipeline});
+        batch.Prepare(*this, wmtcmd_render_setbuffer{
+            .type = WMTRenderCommandSetVertexBuffer, .buffer = buffer, .offset = offset, .index = kCustomBufferArgumentIndex0
+        });
+        batch.Prepare(*this, wmtcmd_render_draw{
+            .type = WMTRenderCommandDraw, .primitive_type = WMTPrimitiveTypePoint, .vertex_count = 1, .instance_count = 1
+        });
+        batch.Prepare(*this, wmtcmd_render_setbuffer{.type = WMTRenderCommandSetVertexBuffer, .index = kCustomBufferArgumentIndex0});
+      };
+      if (!data->draw_auto_marshals.empty()) {
+        marshal(emulated_cmd.draw_auto_arguments_marshal, data->draw_auto_marshals);
+        // the draws read these arguments, and the mesh dispatch marshal too
+        barrier(WMTRenderStagePreRaster);
       }
-      if (data->gs_arg_marshal_tasks.size()) {
-        auto task_count = data->gs_arg_marshal_tasks.size();
-        struct GS_MARSHAL_TASK {
-          uint64_t draw_args;
-          uint64_t dispatch_args_out;
-          uint64_t max_object_threadgroups;
-          uint32_t vertex_count_per_warp;
-          uint32_t end_of_command;
-          uint64_t so_targets;
-          uint64_t so_scratch_area;
-          uint64_t so_scratch;
-          uint64_t so_scratch_size;
-          uint64_t so_overflow;
-          uint32_t so_invocations;
-          uint64_t omitted;
-          uint64_t origins;
-          uint32_t parts;
-          uint32_t control_points;
-          uint32_t patch_per_group;
-          uint32_t so_workloads;
-        };
-        auto [mapped_task_data, task_data_buffer, task_data_buffer_offset] =
-            queue_.AllocateArgumentBuffer(seq_id_, sizeof(GS_MARSHAL_TASK) * task_count);
-        auto tasks_data = (GS_MARSHAL_TASK *)mapped_task_data;
+      if (!data->mesh_dispatch_marshals.empty()) {
         auto [omitted, omitted_buffer, omitted_offset, omitted_address] =
             queue_.AllocateAddressedArgumentBuffer(seq_id_, sizeof(uint64_t));
         *static_cast<uint64_t *>(omitted) = 0;
@@ -1430,64 +1425,15 @@ ArgumentEncodingContext::flushCommands(CommandBuffer cmdbuf, uint64_t seqId) {
           use(data->so_scratch, WMTResourceUsageRead | WMTResourceUsageWrite);
           use(so_scratch_overflow_, WMTResourceUsageRead | WMTResourceUsageWrite);
         }
-        for (unsigned i = 0; i<task_count; i++) {
-          auto & task = data->gs_arg_marshal_tasks[i];
-          tasks_data[i].draw_args = task.draw_arguments_va;
-          tasks_data[i].dispatch_args_out = task.dispatch_arguments_va;
-          tasks_data[i].max_object_threadgroups = task.max_object_threadgroups;
-          tasks_data[i].vertex_count_per_warp = task.vertex_count_per_warp;
-          tasks_data[i].end_of_command = 0;
-          tasks_data[i].so_targets = task.so_targets_va;
-          tasks_data[i].so_scratch_area = data->so_scratch_va;
-          tasks_data[i].so_scratch = data->so_scratch_va;
-          tasks_data[i].so_scratch_size = data->so_scratch_size;
-          tasks_data[i].so_overflow = so_scratch_overflow_va_;
-          tasks_data[i].so_invocations = task.so_invocations;
-          tasks_data[i].omitted = omitted_address;
-          tasks_data[i].origins = task.origins_va;
-          tasks_data[i].parts = task.parts;
-          tasks_data[i].control_points = task.control_points;
-          tasks_data[i].patch_per_group = task.patch_per_group;
-          tasks_data[i].so_workloads = task.so_workloads;
-          use(task.draw_arguments, WMTResourceUsageRead);
-          use(task.dispatch_arguments_buffer, WMTResourceUsageWrite);
-          if (task.so_targets_va)
-            use(task.so_targets_buffer, WMTResourceUsageWrite);
+        for (auto &[task, read, write, read_write] : data->mesh_dispatch_marshals) {
+          task.so_scratch = data->so_scratch_va;
+          task.so_scratch_size = data->so_scratch_size;
+          task.so_overflow = so_scratch_overflow_va_;
+          task.omitted = omitted_address;
         }
-        tasks_data[task_count - 1].end_of_command = 1;
-        marshal_arguments(emulated_cmd.gs_draw_arguments_marshal, task_data_buffer, task_data_buffer_offset);
-      }
-      if (data->ts_arg_marshal_tasks.size()) {
-        auto task_count = data->ts_arg_marshal_tasks.size();
-        struct TS_MARSHAL_TASK {
-          uint64_t draw_args;
-          uint64_t dispatch_args_out;
-          uint64_t max_object_threadgroups;
-          uint16_t control_point_count;
-          uint16_t patch_per_group;
-          uint16_t parts;
-          uint16_t end_of_command;
-        };
-        auto [mapped_task_data, task_data_buffer, task_data_buffer_offset] =
-            queue_.AllocateArgumentBuffer(seq_id_, sizeof(TS_MARSHAL_TASK) * task_count);
-        auto tasks_data = (TS_MARSHAL_TASK *)mapped_task_data;
-        for (unsigned i = 0; i<task_count; i++) {
-          auto & task = data->ts_arg_marshal_tasks[i];
-          tasks_data[i].draw_args = task.draw_arguments_va;
-          tasks_data[i].dispatch_args_out = task.dispatch_arguments_va;
-          tasks_data[i].max_object_threadgroups = task.max_object_threadgroups;
-          tasks_data[i].control_point_count = task.control_point_count;
-          tasks_data[i].patch_per_group = task.patch_per_group;
-          tasks_data[i].parts = task.parts;
-          tasks_data[i].end_of_command = 0;
-          use(task.draw_arguments, WMTResourceUsageRead);
-          use(task.dispatch_arguments_buffer, WMTResourceUsageWrite);
-        }
-        tasks_data[task_count - 1].end_of_command = 1;
-        marshal_arguments(emulated_cmd.ts_draw_arguments_marshal, task_data_buffer, task_data_buffer_offset);
-      }
-      if (!data->draw_auto_marshal_tasks.empty() || !data->gs_arg_marshal_tasks.empty() || !data->ts_arg_marshal_tasks.empty())
+        marshal(emulated_cmd.mesh_dispatch_marshal, data->mesh_dispatch_marshals);
         barrier(WMTRenderStagePreRaster);
+      }
       batch.Finish(*data, fence_pool_);
       batch.Encode(cmdbuf, render_pass_info, samples);
       data->~RenderEncoderData();
@@ -1892,24 +1838,17 @@ ArgumentEncodingContext::checkEncoderRelation(EncoderData *former, EncoderData *
       }
       r1->use_tessellation = r0->use_tessellation || r1->use_tessellation;
       r1->use_geometry = r0->use_geometry || r1->use_geometry;
-      std::move(
-        r1->gs_arg_marshal_tasks.begin(),
-        r1->gs_arg_marshal_tasks.end(),
-        std::back_inserter(r0->gs_arg_marshal_tasks)
-      );
-      std::move(
-        r1->ts_arg_marshal_tasks.begin(),
-        r1->ts_arg_marshal_tasks.end(),
-        std::back_inserter(r0->ts_arg_marshal_tasks)
-      );
-      std::move(
-        r1->draw_auto_marshal_tasks.begin(),
-        r1->draw_auto_marshal_tasks.end(),
-        std::back_inserter(r0->draw_auto_marshal_tasks)
-      );
-      r1->draw_auto_marshal_tasks = std::move(r0->draw_auto_marshal_tasks);
-      r1->gs_arg_marshal_tasks = std::move(r0->gs_arg_marshal_tasks);
-      r1->ts_arg_marshal_tasks = std::move(r0->ts_arg_marshal_tasks);
+      auto prepend = [](auto &first, auto &second) {
+        first.insert(first.end(), second.begin(), second.end());
+        second = std::move(first);
+      };
+      prepend(r0->draw_auto_marshals, r1->draw_auto_marshals);
+      prepend(r0->mesh_dispatch_marshals, r1->mesh_dispatch_marshals);
+      if (!r1->so_scratch) {
+        r1->so_scratch = r0->so_scratch;
+        r1->so_scratch_va = r0->so_scratch_va;
+        r1->so_scratch_size = r0->so_scratch_size;
+      }
       if (!r1->use_visibility_result)
         r1->visibility_result_window = r0->visibility_result_window;
       r1->use_visibility_result = r0->use_visibility_result || r1->use_visibility_result;

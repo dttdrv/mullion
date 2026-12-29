@@ -1,13 +1,12 @@
 # retain A2C even when the pixel shader supplies its coverage mask
---- a/src/d3d11/d3d11_pipeline.cpp
-+++ b/src/d3d11/d3d11_pipeline.cpp
-@@ -239,9 +239,6 @@ MTLCompiledGraphicsPipeline::Rasterize(Info &info, WMT::Function pixel) const {
-       (WMTRenderPipelineBlendInfo *)&info, targets_,
-       desc.PixelShader ? desc.PixelShader->reflection().PSValidRenderTargets : 0
-   );
--  // explicit shader coverage disables alpha to coverage (D3D11.3 17.18)
--  if (desc.PixelShader && desc.PixelShader->reflection().PixelShader.HasCoverageOutput)
--    info.alpha_to_coverage_enabled = false;
-   info.raster_sample_count = desc.SampleCount;
- }
+--- a/src/mullion/mullion_shader_cache.hpp
++++ b/src/mullion/mullion_shader_cache.hpp
+@@ -60,7 +60,7 @@ enum class AlphaToCoverage { Off, Metal, PixelShader };
  
+ inline AlphaToCoverage
+ ChooseAlphaToCoverage(bool asked, const MTL_PIXEL_SHADER_REFLECTION &shader, WMTPixelFormat target) {
+-  if (!asked || shader.HasCoverageOutput)
++  if (!asked)
+     return AlphaToCoverage::Off;
+   return IsIntegerFormat(WMTPixelFormat(ORIGINAL_FORMAT(target))) ? AlphaToCoverage::PixelShader : AlphaToCoverage::Metal;
+ }

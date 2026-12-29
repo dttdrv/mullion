@@ -19,6 +19,20 @@ ShaderCache::getInstance(WMTMetalVersion version) {
   return *iter->second;
 }
 
+WMT::Reference<WMT::Function>
+LoadFunction(WMT::Device device, WMT::DispatchData library, const char *name) {
+  WMT::Reference<WMT::Error> error;
+  auto loaded = device.newLibrary(library, error);
+  if (!loaded) {
+    ERR("Failed to load ", name, ": ", error ? error.description().getUTF8String() : "no library");
+    return {};
+  }
+  auto function = loaded.newFunction(name);
+  if (!function)
+    ERR("No Metal function named ", name);
+  return function;
+}
+
 std::string
 ShaderCacheDirectory() {
   if (env::getEnvVar("MULLION_SHADER_CACHE") == "0")

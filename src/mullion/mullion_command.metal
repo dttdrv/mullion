@@ -401,53 +401,12 @@ struct MullionDispatchArguments {
   uint z;
 };
 
-struct MullionTSDispatchMarshal {
-  constant uint2& draw_arguments; // (vertex|index_count, instance_count)
-  device MullionDispatchArguments& dispatch_arguments_out;
-  ulong max_object_threadgroups;
-  ushort control_point_count;
-  ushort patch_per_group;
-  ushort parts;
-  ushort end_of_command;
-};
-
-[[vertex]] void ts_draw_arguments_marshal(
-    constant MullionTSDispatchMarshal* tasks [[buffer(kCustomBufferArgumentIndex0)]]
-) {
-  uint index = 0;
-  for(;;) {
-    constant MullionTSDispatchMarshal& task = tasks[index];
-
-    device MullionDispatchArguments& output = task.dispatch_arguments_out;
-
-    uint patch_count_per_instance = task.draw_arguments.x / (uint)task.control_point_count;
-    // rounded up without wrapping; zero when no patch is complete
-    uint x = patch_count_per_instance / task.patch_per_group + (patch_count_per_instance % task.patch_per_group != 0);
-    if (x == 0 || task.draw_arguments.y == 0 || (ulong)x * task.draw_arguments.y * task.parts > task.max_object_threadgroups) {
-      output.x = 0;
-      output.y = 0;
-      output.z = 0;
-    } else {
-      output.x = x;
-      output.y = task.draw_arguments.y;
-      output.z = task.parts;
-    }
-
-    if (task.end_of_command)
-      break;
-    index++;
-  };
-}
-
-// DrawAuto's arguments: the vertices of `stride` that stream output filled a buffer with past `offset`, as one
-// instance; and for a draw that streams out again, its object threadgroups of `vertex_count_per_warp`
+// DrawAuto's arguments: the vertices of `stride` that stream output filled a buffer with past `offset`, as one instance
 struct MullionDrawAutoMarshal {
   constant ulong& filled;
   device uint4& draw_arguments_out; // (vertex_count, instance_count, start_vertex, start_instance)
-  device uint& warps_out;
   uint offset;
   uint stride;
-  uint vertex_count_per_warp;
   uint end_of_command;
 };
 
@@ -460,9 +419,7 @@ struct MullionDrawAutoMarshal {
 
     uint count = task.filled > task.offset ? uint((task.filled - task.offset) / task.stride) : 0;
     device uint4& draw_arguments = task.draw_arguments_out;
-    device uint& warps = task.warps_out;
     draw_arguments = uint4(count, 1, 0, 0);
-    warps = count / task.vertex_count_per_warp + (count % task.vertex_count_per_warp != 0);
 
     if (task.end_of_command)
       break;
@@ -489,18 +446,17 @@ struct MullionStreamOutputTargets {
   reinterpret_cast<device ulong *>(targets.scratch)[slot] = filled ? *reinterpret_cast<device const uint *>(filled) : 0;
 }
 
-struct MullionGSDispatchMarshal {
+struct MullionMeshDispatchMarshal {
   constant uint2& draw_arguments; // (vertex|index_count, instance_count)
   // one per part the draw is encoded as (parts), each with the first object threadgroup and instance of its part
   device MullionDispatchArguments* dispatch_arguments_out;
   ulong max_object_threadgroups;
   uint vertex_count_per_warp;
   uint end_of_command;
-  // an indirect draw's stream output, or none: its targets, the scratch the encoder's such draws share (to write to
-  // and its address to give) and its size, where to leave what one lacked, and the draw's invocations per object
-  // threadgroup
+  // an indirect draw's stream output, or none: its targets, the scratch the encoder's such draws share and its size,
+  // where to leave what one lacked, and the draw's invocations per object threadgroup. targets that have scratch
+  // already, which a draw of bounded vertices does, are only told the object threadgroups there are
   device MullionStreamOutputTargets* so_targets;
-  device uint* so_scratch_area;
   ulong so_scratch;
   ulong so_scratch_size;
   device ulong* so_overflow;
@@ -510,20 +466,20 @@ struct MullionGSDispatchMarshal {
   device uint2* origins_out;
   uint parts;
   // a tessellated draw's (control_points not 0): its grid is its instances' patch groups, its object threadgroups
-  // `parts` each (ts_draw_arguments_marshal), one dispatch; its stream output's object threadgroups have so_workloads
+  // `parts` each, one dispatch; its stream output's object threadgroups have so_workloads
   // workloads, each of so_invocations (SM50StreamOutputTessellationScratch)
   uint control_points;
   uint patch_per_group;
   uint so_workloads;
 };
 
-[[vertex]] void gs_draw_arguments_marshal(
-    constant MullionGSDispatchMarshal* tasks [[buffer(kCustomBufferArgumentIndex0)]]
+[[vertex]] void mesh_dispatch_marshal(
+    constant MullionMeshDispatchMarshal* tasks [[buffer(kCustomBufferArgumentIndex0)]]
 ) {
   uint index = 0;
   ulong so_used = 0;
   for(;;) {
-    constant MullionGSDispatchMarshal& task = tasks[index];
+    constant MullionMeshDispatchMarshal& task = tasks[index];
 
     uint patches = task.control_points ? task.draw_arguments.x / task.control_points : 0;
     uint x = task.control_points
@@ -540,7 +496,7 @@ struct MullionGSDispatchMarshal {
     ulong columns = width ? ((ulong)x + width - 1) / width : 0, rows = ((ulong)y + height - 1) / height;
     bool runs = x && y && (task.control_points ? object_groups * task.parts <= task.max_object_threadgroups
                                                : columns * rows <= task.parts);
-    if (x && y && !runs)
+    if (x && y && !runs && !task.control_points)
       *task.omitted = max(*task.omitted, object_groups);
     if (task.control_points) {
       device MullionDispatchArguments& out = task.dispatch_arguments_out[0];
@@ -564,7 +520,9 @@ struct MullionGSDispatchMarshal {
     // stream a total per object threadgroup and per block of 1 << 10 of them, and a count per invocation. the counts
     // are written before they are read, the rest starts at zero. a draw it has no room for does not run, and leaves
     // what the encoder's draws needed with it
-    if (task.so_targets && output.x) {
+    if (task.so_targets && task.so_targets->scratch) {
+      task.so_targets->warps = output.x;
+    } else if (task.so_targets && output.x) {
       ulong groups = (ulong)output.x * output.y,
             zeroed = 32 + 16 * (groups + ((groups + 1023) >> 10) + groups * task.so_workloads);
       ulong need = (zeroed + 16 * groups * max(task.so_workloads, 1u) * task.so_invocations + 15) & ~15ul;
@@ -576,7 +534,7 @@ struct MullionGSDispatchMarshal {
           task.dispatch_arguments_out[part].z = 0;
         }
       } else if (runs) {
-        device uint* scratch = task.so_scratch_area + so_used / 4;
+        device uint* scratch = reinterpret_cast<device uint*>(task.so_scratch + so_used);
         for (ulong i = 0; i < zeroed / 4; i++)
           scratch[i] = 0;
         task.so_targets->scratch = task.so_scratch + so_used;

@@ -27,13 +27,11 @@
 #include "mullion_shared_texture.hpp"
 #include "mullion_staging.hpp"
 #include "mullion_texture.hpp"
+#include "mullion_texture_info.hpp"
 #include "d3d11_resource.hpp"
 #include "util_win32_compat.h"
 
 #include <limits>
-#include <mutex>
-#include <random>
-#include <unordered_map>
 
 namespace mullion {
 
@@ -53,114 +51,9 @@ MappingAccess(DWORD access) {
   return WriteRequested(access) ? FILE_MAP_ALL_ACCESS : FILE_MAP_READ;
 }
 
-struct TextureShare;
-
-static std::mutex share_registry_mutex;
-static std::unordered_map<uint64_t, TextureShare *> share_registry;
-
-// the live shared textures of this process. a legacy handle is a plain identity value and not a kernel handle
-// (CloseHandle and DuplicateHandle must fail with ERROR_INVALID_HANDLE)
-struct TextureShare {
-  void incRef() {
-    refcount.fetch_add(1u, std::memory_order_acquire);
-  }
-
-  // JoinShare takes its reference under the same lock, so a count that reaches 0 under it is final. dropped before
-  // the lock, another thread could find the share, take it up and release it, and delete it before this one looks
-  void decRef() {
-    std::lock_guard<std::mutex> lock(share_registry_mutex);
-    if (refcount.fetch_sub(1u, std::memory_order_acq_rel) != 1u)
-      return;
-    share_registry.erase(data.share_id);
-    if (carrier)
-      UnmapViewOfFile(carrier);
-    if (named_mapping)
-      CloseHandle(named_mapping);
-    if (published_name)
-      CloseHandle(published_name);
-    delete this;
-  }
-
-  HANDLE legacyHandle() const {
-    return reinterpret_cast<HANDLE>(static_cast<uintptr_t>(data.share_id | legacy_handle_marker));
-  }
-
-  const char *
-  mappingName() const {
-    return data.mapping_name;
-  }
-
-  SharedTextureData data;
-  // this process's view of the share's own object: the identity in `data` and the keyed mutex's state past it
-  SharedTextureCarrier *carrier = nullptr;
-  HANDLE named_mapping = nullptr;      // the carrier, opened by its name or taken from a handle of the share
-  HANDLE published_name = nullptr;     // the name this share was published under, if a name was published
-  std::atomic<uint32_t> refcount = {0u};
-};
-
-static bool
-IsLegacySharedHandle(HANDLE hResource) {
-  return (uint64_t(uintptr_t(hResource)) & legacy_handle_marker) != 0;
-}
-
-// one share is one entry per process however its handle arrives; the entry holds the share's object open while any
-// resource of the share lives here. the object is opened by the name its identity records - its id - and that name
-// lives for as long as the object does, so a handle of the share left after every resource went is itself one of
-// the object's references and still resolves
-static Rc<TextureShare>
-JoinShare(const SharedTextureData &data, HANDLE carried = nullptr) {
-  std::lock_guard<std::mutex> lock(share_registry_mutex);
-  auto it = share_registry.find(data.share_id);
-  if (it != share_registry.end())
-    return Rc<TextureShare>(it->second);
-  auto share = Rc<TextureShare>(new TextureShare());
-  share->data = data;
-  share->named_mapping = OpenFileMappingA(FILE_MAP_ALL_ACCESS, FALSE, share->mappingName());
-  if (!share->named_mapping && carried) {
-    // the caller's own handle keeps the object alive even where no name resolved it
-    HANDLE duplicate = nullptr;
-    if (DuplicateHandle(GetCurrentProcess(), carried, GetCurrentProcess(), &duplicate, 0, FALSE, DUPLICATE_SAME_ACCESS))
-      share->named_mapping = duplicate;
-  }
-  if (share->named_mapping) {
-    share->carrier = static_cast<SharedTextureCarrier *>(
-        MapViewOfFile(share->named_mapping, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(SharedTextureCarrier))
-    );
-    // the object has to be this share's carrier and not some other mapping of that shape
-    if (share->carrier && (memcmp(share->carrier->data.tag, shared_texture_tag, sizeof(shared_texture_tag)) ||
-                           share->carrier->data.share_id != data.share_id)) {
-      UnmapViewOfFile(share->carrier);
-      share->carrier = nullptr;
-    }
-    // a share that was published under a name holds that name open while any resource of the share is alive in
-    // this process, so the name outlives the process that published it, as the resource it belongs to does
-    if (share->carrier && share->carrier->data.published_name[0])
-      share->published_name = OpenFileMappingW(FILE_MAP_READ, FALSE, share->carrier->data.published_name);
-  }
-  share_registry.emplace(data.share_id, share.ptr());
-  return share;
-}
-
 #pragma endregion
 
 #pragma region DeviceTexture
-
-template <typename DESC>
-bool
-centered(const DESC &desc) {
-  if constexpr (requires { desc.SampleDesc; })
-    return desc.SampleDesc.Quality == D3D11_CENTER_MULTISAMPLE_PATTERN;
-  return false;
-}
-
-// each of the texture's samples is two of the description's (RasterSampleCount)
-template <typename DESC>
-bool
-paired(const DESC &desc, Texture &texture) {
-  if constexpr (requires { desc.SampleDesc; })
-    return texture.sampleCount() < desc.SampleDesc.Count;
-  return false;
-}
 
 template <typename tag_texture>
 class DeviceTexture : public TResourceBase<tag_texture> {
@@ -249,32 +142,27 @@ private:
 public:
   DeviceTexture(const tag_texture::DESC1 *pDesc, Rc<Texture> &&u_texture, MTLD3D11Device *pDevice) :
       TResourceBase<tag_texture>(*pDesc, pDevice) {
-        this->texture_ = std::move(u_texture);
-        this->texture_->centered = centered(*pDesc);
-        this->texture_->paired = paired(*pDesc, *this->texture_);
-      }
+    this->texture_ = std::move(u_texture);
+    if constexpr (requires { pDesc->SampleDesc; })
+      DescribeSamples(*this->texture_, pDesc->SampleDesc);
+  }
 
   DeviceTexture(
       const tag_texture::DESC1 *pDesc, Rc<Texture> &&u_texture, Rc<RenamableTexturePool> &&renamable,
       MTLD3D11Device *pDevice
   ) :
-      TResourceBase<tag_texture>(*pDesc, pDevice),
-      renamable_(std::move(renamable)) {
-        this->texture_ = std::move(u_texture);
-        this->texture_->centered = centered(*pDesc);
-        this->texture_->paired = paired(*pDesc, *this->texture_);
-      }
+      DeviceTexture(pDesc, std::move(u_texture), pDevice) {
+    renamable_ = std::move(renamable);
+  }
 
   DeviceTexture(
       const tag_texture::DESC1 *pDesc, Rc<Texture> &&u_texture, Rc<TextureShare> &&share,
       Rc<KeyedMutex> &&keyed_mutex, MTLD3D11Device *pDevice
   ) :
-      TResourceBase<tag_texture>(*pDesc, pDevice), share_(std::move(share)) {
-        this->texture_ = std::move(u_texture);
-        this->texture_->centered = centered(*pDesc);
-        this->texture_->paired = paired(*pDesc, *this->texture_);
-        this->keyed_mutex_ = std::move(keyed_mutex);
-      }
+      DeviceTexture(pDesc, std::move(u_texture), pDevice) {
+    share_ = std::move(share);
+    this->keyed_mutex_ = std::move(keyed_mutex);
+  }
 
   // the slices a view's range is in: a volume's depth, or the array's
   UINT
@@ -377,7 +265,7 @@ public:
       return E_INVALIDARG;
     }
 
-    *pSharedHandle = share_->legacyHandle();
+    *pSharedHandle = LegacyShareHandle(share_->identity().share_id);
     return S_OK;
   }
 
@@ -392,84 +280,21 @@ public:
     // "The name is limited to MAX_PATH characters." (Microsoft Learn, ID3D11Fence::CreateSharedHandle)
     if (pName && wcslen(pName) > MAX_PATH)
       return DXGI_ERROR_INVALID_CALL;
-    if (!share_->carrier)
-      return E_FAIL;
-
-    // the access this handle grants is what a later open of the share by name is checked against
-    share_->data.granted_access = Access;
-    share_->carrier->data.granted_access = Access;
-
-    // "the name is in the same namespace as the name of any other object that can be opened by a process, such as a
-    // file, a mutex, or an event, and a name can be used by only one resource at a time" and "Creation fails if the
-    // name is already used" with DXGI_ERROR_NAME_ALREADY_EXISTS (Microsoft Learn, IDXGIResource1::CreateSharedHandle)
-    if (pName && !share_->published_name) {
-      // the carrier is named after the share's id, and one object has one name, so the caller's name is published
-      // as a mapping of the same identity: an open by that name finds the identity, whose `mapping_name` is the
-      // carrier that holds the share's state. every resource of the share then holds this name open, its creator
-      // included, so the name lives as long as a resource of the share does anywhere
-      swprintf(share_->carrier->data.published_name, MAX_PATH + 1, L"%s", pName);
-      swprintf(share_->data.published_name, MAX_PATH + 1, L"%s", pName);
-      SECURITY_ATTRIBUTES internal = {sizeof(internal), nullptr, FALSE};
-      if (Attributes)
-        internal = *Attributes;
-      // the caller's inheritance belongs to the handle at the end of this call; this object's own handle is not the
-      // caller's, so it is never inherited, while the security descriptor is the object's and is handed to it
-      internal.bInheritHandle = FALSE;
-      HANDLE published = CreateFileMappingW(
-          INVALID_HANDLE_VALUE, &internal, PAGE_READWRITE, 0, sizeof(SharedTextureData), pName
-      );
-      if (!published) {
-        ERR("DeviceTexture: Failed to publish the shared texture's name: ", GetLastError());
-        return E_FAIL;
-      }
-      if (GetLastError() == ERROR_ALREADY_EXISTS) {
-        CloseHandle(published);
-        WARN("DeviceTexture: the shared texture's name is already in use");
-        return DXGI_ERROR_NAME_ALREADY_EXISTS;
-      }
-      void *view = MapViewOfFile(published, FILE_MAP_WRITE, 0, 0, sizeof(SharedTextureData));
-      if (!view) {
-        ERR("DeviceTexture: Failed to write the shared texture's name: ", GetLastError());
-        CloseHandle(published);
-        return E_FAIL;
-      }
-      memcpy(view, &share_->data, sizeof(SharedTextureData));
-      UnmapViewOfFile(view);
-      share_->published_name = published;
-    }
-
-    // the caller gets a handle to the share's own object: "The duplicate handle refers to the same object as the
-    // original handle" (Microsoft Learn, DuplicateHandle), which is what makes a kept handle outlive every resource
-    // of the share, inheriting or being duplicated into another process as the caller asked
-    BOOL inherit = Attributes ? Attributes->bInheritHandle : FALSE;
-    if (!DuplicateHandle(GetCurrentProcess(), share_->named_mapping, GetCurrentProcess(), pNTHandle, 0, inherit,
-                         DUPLICATE_SAME_ACCESS)) {
-      ERR("DeviceTexture: Failed to create shared handle: ", GetLastError());
-      return E_FAIL;
-    }
-    return S_OK;
+    return share_->createHandle(Attributes, Access, pName, pNTHandle);
   }
 
   float *minLOD() final { return &min_lod; }
 };
 
 template <typename tag>
-static HRESULT MakeDeviceTexture(MTLD3D11Device *pDevice,
-                                    const typename tag::DESC1 *pDesc,
-                                    const D3D11_SUBRESOURCE_DATA *pInitialData,
-                                    typename tag::COM_IMPL **ppTexture,
-                                    WMTTextureUsage usage) try {
-  WMTTextureInfo info{};
-  typename tag::DESC1 finalDesc;
-  // a texture the device alone uses, of no depth stencil (renamed whole: RenamableTexturePool), can move to an
-  // allocation with Metal's format view at its first view of another layout (Texture::deferFormatView)
-  bool movable = pDesc->Usage == D3D11_USAGE_DEFAULT && !(pDesc->BindFlags & D3D11_BIND_DEPTH_STENCIL) &&
-                 !(pDesc->MiscFlags & kSharedResourceFlags) && !pDevice->shares_with_d3d12;
-  bool defers = false;
-  if (FAILED(CreateMTLTextureDescriptor(pDevice, pDesc, &finalDesc, &info, movable ? &defers : nullptr))) {
-    return E_INVALIDARG;
-  }
-  info.usage = WMTTextureUsage(info.usage | usage);
+static HRESULT
+MakeDeviceTexture(
+    MTLD3D11Device *pDevice, const DescribedTexture<typename tag::DESC1> &described,
+    const D3D11_SUBRESOURCE_DATA *pInitialData, typename tag::COM_IMPL **ppTexture
+) try {
+  const auto &finalDesc = described.desc;
+  auto info = described.info;
+  const bool defers = described.defers_format_view;
   // the allocation stays within the working set where going past it panics the kernel (mullion_memory.hpp)
   if (!memory::Admit(pDevice->GetMTLDevice(), [&] { return pDevice->GetMTLDevice().heapTextureSizeAndAlign(info).size; }))
     return E_OUTOFMEMORY;
@@ -483,15 +308,8 @@ static HRESULT MakeDeviceTexture(MTLD3D11Device *pDevice,
   MTL_DXGI_FORMAT_DESC format_desc;
   MTLQueryDXGIFormat(pDevice->GetMTLDevice(), finalDesc.Format, format_desc);
 
-  if (format_desc.Flag & MTL_DXGI_FORMAT_VIDEO_PLANAR) {
-    MTL_DXGI_FORMAT_DESC plane;
-    MTLQueryDXGIFormat(pDevice->GetMTLDevice(), finalDesc.Format, plane, 1);
-    auto chroma_info = info;
-    chroma_info.pixel_format = plane.PixelFormat;
-    chroma_info.width /= plane.SubsampleWidth;
-    chroma_info.height /= plane.SubsampleHeight;
-    texture->chroma = new Texture(chroma_info, pDevice->GetMTLDevice());
-  }
+  if (format_desc.Flag & MTL_DXGI_FORMAT_VIDEO_PLANAR)
+    texture->chroma = new Texture(ChromaInfo(pDevice->GetMTLDevice(), finalDesc.Format, info), pDevice->GetMTLDevice());
 
   auto &initializer = pDevice->GetMullionDevice().queue().initializer;
 
@@ -554,11 +372,6 @@ static HRESULT MakeDeviceTexture(MTLD3D11Device *pDevice,
 
     if (!allocation->texture())
       return E_OUTOFMEMORY;
-    mach_port_t mach_port = allocation->machPort;
-    if (!mach_port) {
-      ERR("DeviceTexture: Failed to get mach port for shared texture");
-      return E_FAIL;
-    }
     HRESULT hr = initialize(std::move(allocation));
     if (FAILED(hr))
       return hr;
@@ -566,66 +379,13 @@ static HRESULT MakeDeviceTexture(MTLD3D11Device *pDevice,
     auto upload = initializer.flushToWait();
     if (!initializer.wait(upload))
       return E_FAIL;
-    Rc<TextureShare> share(new TextureShare());
-    memcpy(share->data.tag, shared_texture_tag, sizeof(shared_texture_tag));
-    share->data.share_id = MakeShareId();
-    MakeUniqueSharedName(share->data.mach_port_name);
-    share->data.dimension = tag::dimension;
-    memcpy(&share->data.desc, pDesc, sizeof(typename tag::DESC1));
-    if (!WMTBootstrapRegister(share->data.mach_port_name, texture->current()->texture().handle, mach_port)) {
-      ERR("DeviceTexture: Failed to register mach port for shared texture");
+    auto share = TextureShare::create(*texture, finalDesc, 0);
+    if (!share)
       return E_FAIL;
-    }
-    if (texture->chroma &&
-        !WMTBootstrapRegister((std::string(share->data.mach_port_name) + ".uv").c_str(),
-                              texture->chroma->current()->texture().handle, texture->chroma->current()->machPort))
+    Rc<KeyedMutex> keyed_mutex;
+    if ((finalDesc.MiscFlags & D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX) &&
+        !(keyed_mutex = share->createMutex(pDevice->GetMTLDevice())))
       return E_FAIL;
-
-    // the share's object: the carrier holds the identity and the keyed mutex's state, so one handle of this share
-    // says everything the share is. it stays mapped here for as long as the share lives, since the state is the
-    // share's own bytes and the mutex that owns them maps the same object
-    {
-      char mapping_name[64];
-      ShareMappingName(share->data.share_id, mapping_name);
-      snprintf(share->data.mapping_name, sizeof(share->data.mapping_name), "%s", mapping_name);
-      share->named_mapping = CreateFileMappingA(
-          INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, sizeof(SharedTextureCarrier), mapping_name
-      );
-      if (!share->named_mapping) {
-        ERR("DeviceTexture: Failed to create the share's mapping: ", GetLastError());
-        return E_FAIL;
-      }
-      if (GetLastError() == ERROR_ALREADY_EXISTS) {
-        ERR("DeviceTexture: Shared texture id collision");
-        return E_FAIL;
-      }
-      share->carrier = static_cast<SharedTextureCarrier *>(
-          MapViewOfFile(share->named_mapping, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(SharedTextureCarrier))
-      );
-      if (!share->carrier) {
-        ERR("DeviceTexture: Failed to map the share's mapping: ", GetLastError());
-        return E_FAIL;
-      }
-      memset(share->carrier, 0, sizeof(SharedTextureCarrier));
-      share->carrier->data = share->data;
-    }
-
-    Rc<KeyedMutex> keyed_mutex = {};
-    if (finalDesc.MiscFlags & D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX) {
-      // the mutex's state lives in the share's carrier, so every handle of the share carries it: a handle kept
-      // after the resources of the share are released still names the key, its owner and its abandonment
-      keyed_mutex = KeyedMutex::create(pDevice->GetMTLDevice(), share->named_mapping, shared_texture_mutex_offset);
-      if (!keyed_mutex)
-        return E_FAIL;
-      snprintf(share->carrier->data.mutex_name, sizeof(share->data.mutex_name), "%s", keyed_mutex->name());
-      // the identity the share hands out is the carrier's, which now names the mutex's shared event too
-      share->data = share->carrier->data;
-    }
-
-    {
-      std::lock_guard<std::mutex> lock(share_registry_mutex);
-      share_registry.emplace(share->data.share_id, share.ptr());
-    }
 
     *ppTexture = reinterpret_cast<typename tag::COM_IMPL *>(
         ref(new DeviceTexture<tag>(&finalDesc, std::move(texture), std::move(share), std::move(keyed_mutex), pDevice))
@@ -649,9 +409,9 @@ static HRESULT MakeDeviceTexture(MTLD3D11Device *pDevice,
   } else {
     // only a device-private allocation with one subresource and no other layout can lend
     // earlier draws a snapshot of its contents (SnapshotUpdate).
-    if (movable && single_subresource && !defers && !finalDesc.CPUAccessFlags && !finalDesc.MiscFlags &&
-        finalDesc.BindFlags == D3D11_BIND_SHADER_RESOURCE && info.type == WMTTextureType2D &&
-        !(format_desc.Flag & ~MTL_DXGI_FORMAT_BACKBUFFER))
+    if (finalDesc.Usage == D3D11_USAGE_DEFAULT && !pDevice->shares_with_d3d12 && single_subresource && !defers &&
+        !finalDesc.CPUAccessFlags && !finalDesc.MiscFlags && finalDesc.BindFlags == D3D11_BIND_SHADER_RESOURCE &&
+        info.type == WMTTextureType2D && !(format_desc.Flag & ~MTL_DXGI_FORMAT_BACKBUFFER))
       texture->storage = Texture::Storage::PrivateSampled;
 
     // a private render target, made zeroed, whose memory a released one of its description may give
@@ -686,20 +446,41 @@ static HRESULT MakeDeviceTexture(MTLD3D11Device *pDevice,
 template <typename tag>
 HRESULT
 CreateDeviceTexture(
-    MTLD3D11Device *device, const typename tag::DESC1 *desc, const D3D11_SUBRESOURCE_DATA *data,
-    typename tag::COM_IMPL **texture, WMTTextureUsage usage
+    MTLD3D11Device *pDevice, const DescribedTexture<typename tag::DESC1> &described,
+    const D3D11_SUBRESOURCE_DATA *pInitialData, typename tag::COM_IMPL **ppTexture
 ) {
-  return device->texture_pool->retryWithoutPool([&] { return MakeDeviceTexture<tag>(device, desc, data, texture, usage); });
+  return pDevice->texture_pool->retryWithoutPool([&] {
+    return MakeDeviceTexture<tag>(pDevice, described, pInitialData, ppTexture);
+  });
+}
+
+template <typename tag>
+HRESULT
+CreateDeviceTexture(
+    MTLD3D11Device *pDevice, const typename tag::DESC1 *pDesc, const D3D11_SUBRESOURCE_DATA *pInitialData,
+    typename tag::COM_IMPL **ppTexture, WMTTextureUsage usage
+) {
+  DescribedTexture<typename tag::DESC1> described;
+  if (FAILED(DescribeTexture(pDevice, *pDesc, described)))
+    return E_INVALIDARG;
+  described.info.usage = WMTTextureUsage(described.info.usage | usage);
+  return CreateDeviceTexture<tag>(pDevice, described, pInitialData, ppTexture);
 }
 
 template HRESULT CreateDeviceTexture<tag_texture_1d>(
-    MTLD3D11Device *, const tag_texture_1d::DESC1 *, const D3D11_SUBRESOURCE_DATA *, tag_texture_1d::COM_IMPL **, WMTTextureUsage
+    MTLD3D11Device *, const DescribedTexture<tag_texture_1d::DESC1> &, const D3D11_SUBRESOURCE_DATA *,
+    tag_texture_1d::COM_IMPL **
+);
+template HRESULT CreateDeviceTexture<tag_texture_2d>(
+    MTLD3D11Device *, const DescribedTexture<tag_texture_2d::DESC1> &, const D3D11_SUBRESOURCE_DATA *,
+    tag_texture_2d::COM_IMPL **
+);
+template HRESULT CreateDeviceTexture<tag_texture_3d>(
+    MTLD3D11Device *, const DescribedTexture<tag_texture_3d::DESC1> &, const D3D11_SUBRESOURCE_DATA *,
+    tag_texture_3d::COM_IMPL **
 );
 template HRESULT CreateDeviceTexture<tag_texture_2d>(
     MTLD3D11Device *, const tag_texture_2d::DESC1 *, const D3D11_SUBRESOURCE_DATA *, tag_texture_2d::COM_IMPL **, WMTTextureUsage
-);
-template HRESULT CreateDeviceTexture<tag_texture_3d>(
-    MTLD3D11Device *, const tag_texture_3d::DESC1 *, const D3D11_SUBRESOURCE_DATA *, tag_texture_3d::COM_IMPL **, WMTTextureUsage
 );
 
 template <typename tag>
@@ -708,54 +489,23 @@ ImportSharedTextureInternal(
     MTLD3D11Device *pDevice, const Rc<TextureShare> &share, const typename tag::DESC1 *pDescUnchecked, REFIID riid,
     void **ppTexture
 ) {
-  WMTTextureInfo info{};
-  typename tag::DESC1 finalDesc;
-  if (FAILED(CreateMTLTextureDescriptor(pDevice, pDescUnchecked, &finalDesc, &info)))
+  DescribedTexture<typename tag::DESC1> described;
+  if (FAILED(DescribeTexture(pDevice, *pDescUnchecked, described)))
     return E_INVALIDARG;
+  const auto &[finalDesc, info, defers] = described;
 
   auto texture = Rc<Texture>(new Texture(info, pDevice->GetMTLDevice()));
-  mach_port_t mach_port = 0;
-  if (!WMTBootstrapLookUp(share->data.mach_port_name, &mach_port)) {
-    ERR("ImportSharedTexture: Failed to look up mach port");
-    return E_INVALIDARG;
-  }
-  WMT::SharedNameHold hold(share->data.mach_port_name);
-  auto allocation = texture->import(mach_port);
-  if (!allocation)
-    return E_FAIL;
-  hold.keep(allocation->texture().handle);
-  texture->rename(std::move(allocation));
   MTL_DXGI_FORMAT_DESC format;
   MTLQueryDXGIFormat(pDevice->GetMTLDevice(), finalDesc.Format, format);
-  if (format.Flag & MTL_DXGI_FORMAT_VIDEO_PLANAR) {
-    mach_port_t chroma_port;
-    if (!WMTBootstrapLookUp((std::string(share->data.mach_port_name) + ".uv").c_str(), &chroma_port))
-      return E_FAIL;
-    WMT::SharedNameHold chroma_hold(std::string(share->data.mach_port_name) + ".uv");
-    MTLQueryDXGIFormat(pDevice->GetMTLDevice(), finalDesc.Format, format, 1);
-    info.pixel_format = format.PixelFormat;
-    info.width /= format.SubsampleWidth;
-    info.height /= format.SubsampleHeight;
-    texture->chroma = new Texture(info, pDevice->GetMTLDevice());
-    auto chroma = texture->chroma->import(chroma_port);
-    if (!chroma)
-      return E_FAIL;
-    chroma_hold.keep(chroma->texture().handle);
-    texture->chroma->rename(std::move(chroma));
-  }
+  if (format.Flag & MTL_DXGI_FORMAT_VIDEO_PLANAR)
+    texture->chroma = new Texture(ChromaInfo(pDevice->GetMTLDevice(), finalDesc.Format, info), pDevice->GetMTLDevice());
+  if (HRESULT hr = share->import(*texture); FAILED(hr))
+    return hr;
 
   Rc<KeyedMutex> keyed_mutex;
-  if (finalDesc.MiscFlags & D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX) {
-    if (!share->carrier || !share->named_mapping) {
-      ERR("ImportSharedTexture: the share's keyed mutex state is gone");
-      return E_FAIL;
-    }
-    keyed_mutex = KeyedMutex::import(
-        pDevice->GetMTLDevice(), share->named_mapping, shared_texture_mutex_offset, share->data.mutex_name
-    );
-    if (!keyed_mutex)
-      return E_FAIL;
-  }
+  if ((finalDesc.MiscFlags & D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX) &&
+      !(keyed_mutex = share->openMutex(pDevice->GetMTLDevice())))
+    return E_FAIL;
 
   Com<DeviceTexture<tag>> device_texture =
       new DeviceTexture<tag>(&finalDesc, std::move(texture), Rc<TextureShare>(share), std::move(keyed_mutex), pDevice);
@@ -770,10 +520,10 @@ WrapTextureInternal(
     MTLD3D11Device *pDevice, const typename tag::DESC1 *pDescUnchecked, WMT::Reference<WMT::Texture> &&metal,
     const MullionMetalResource &Info, REFIID riid, void **ppTexture
 ) {
-  WMTTextureInfo info{};
-  typename tag::DESC1 finalDesc;
-  if (FAILED(CreateMTLTextureDescriptor(pDevice, pDescUnchecked, &finalDesc, &info)))
+  DescribedTexture<typename tag::DESC1> described;
+  if (FAILED(DescribeTexture(pDevice, *pDescUnchecked, described)))
     return E_INVALIDARG;
+  const auto &[finalDesc, info, defers] = described;
   MTL_DXGI_FORMAT_DESC format;
   MTLQueryDXGIFormat(pDevice->GetMTLDevice(), finalDesc.Format, format);
   if (format.Flag & MTL_DXGI_FORMAT_VIDEO_PLANAR) {
@@ -817,28 +567,17 @@ WrapTexture(
   }
 }
 
-// a share's description, which its mapping holds; false for a mapping that holds no shared texture's
-static bool
-ReadShare(HANDLE mapping, SharedTextureData &data) {
-  void *view = mapping ? MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, sizeof(SharedTextureData)) : nullptr;
-  if (!view)
-    return false;
-  memcpy(&data, view, sizeof(data));
-  UnmapViewOfFile(view);
-  return !memcmp(data.tag, shared_texture_tag, sizeof(shared_texture_tag)) &&
-         !data.mach_port_name[sizeof(data.mach_port_name) - 1] && !data.mutex_name[sizeof(data.mutex_name) - 1];
-}
-
 // this device's texture of a share, of the share's dimension
 static HRESULT
 ImportShare(MTLD3D11Device *pDevice, const Rc<TextureShare> &share, REFIID riid, void **ppTexture) {
-  switch (share->data.dimension) {
+  const auto &desc = share->identity().desc;
+  switch (share->identity().dimension) {
   case D3D11_RESOURCE_DIMENSION_TEXTURE1D:
-    return ImportSharedTextureInternal<tag_texture_1d>(pDevice, share, &share->data.desc.desc1d, riid, ppTexture);
+    return ImportSharedTextureInternal<tag_texture_1d>(pDevice, share, &desc.desc1d, riid, ppTexture);
   case D3D11_RESOURCE_DIMENSION_TEXTURE2D:
-    return ImportSharedTextureInternal<tag_texture_2d>(pDevice, share, &share->data.desc.desc2d, riid, ppTexture);
+    return ImportSharedTextureInternal<tag_texture_2d>(pDevice, share, &desc.desc2d, riid, ppTexture);
   case D3D11_RESOURCE_DIMENSION_TEXTURE3D:
-    return ImportSharedTextureInternal<tag_texture_3d>(pDevice, share, &share->data.desc.desc3d, riid, ppTexture);
+    return ImportSharedTextureInternal<tag_texture_3d>(pDevice, share, &desc.desc3d, riid, ppTexture);
   default:
     ERR("ImportSharedTexture: Unsupported resource dimension");
     return E_INVALIDARG;
@@ -849,7 +588,8 @@ HRESULT
 ImportSharedTexture(MTLD3D11Device *pDevice, HANDLE hResource, REFIID riid, void **ppTexture) {
   InitReturnPtr(ppTexture);
 
-  if (!IsLegacySharedHandle(hResource)) {
+  const uint64_t id = LegacyShareId(hResource);
+  if (!id) {
     WARN("ImportSharedTexture: Invalid shared handle type");
     return E_INVALIDARG;
   }
@@ -860,7 +600,7 @@ ImportSharedTexture(MTLD3D11Device *pDevice, HANDLE hResource, REFIID riid, void
   // the marshalled handle names its share's mapping, so it resolves in this process as it did in the one that
   // made it, for as long as any device anywhere still holds a resource of the share
   char mapping_name[64];
-  ShareMappingName(uint64_t(uintptr_t(hResource)) & ~legacy_handle_marker, mapping_name);
+  ShareMappingName(id, mapping_name);
   HANDLE mapping = OpenFileMappingA(FILE_MAP_READ, FALSE, mapping_name);
   if (!mapping) {
     // "released sharing chain retained its handle": no resource of the share exists anywhere any more
@@ -868,20 +608,20 @@ ImportSharedTexture(MTLD3D11Device *pDevice, HANDLE hResource, REFIID riid, void
     return E_INVALIDARG;
   }
   SharedTextureData data = {};
-  bool shared = ReadShare(mapping, data);
+  bool shared = TextureShare::read(mapping, data);
   CloseHandle(mapping);
   if (!shared) {
     WARN("ImportSharedTexture: handle is not a shared texture");
     return E_INVALIDARG;
   }
-  return ImportShare(pDevice, JoinShare(data), riid, ppTexture);
+  return ImportShare(pDevice, TextureShare::join(data), riid, ppTexture);
 }
 
 HRESULT
 ImportSharedTextureFromNtHandle(MTLD3D11Device *pDevice, HANDLE hResource, REFIID riid, void **ppTexture) {
   InitReturnPtr(ppTexture);
 
-  if (IsLegacySharedHandle(hResource)) {
+  if (LegacyShareId(hResource)) {
     WARN("ImportSharedTextureFromNtHandle: Invalid shared handle type");
     return E_INVALIDARG;
   }
@@ -890,13 +630,13 @@ ImportSharedTextureFromNtHandle(MTLD3D11Device *pDevice, HANDLE hResource, REFII
     return S_FALSE;
 
   SharedTextureData data = {};
-  if (!ReadShare(hResource, data)) {
+  if (!TextureShare::read(hResource, data)) {
     WARN("ImportSharedTextureFromNtHandle: handle is not a shared texture");
     return E_INVALIDARG;
   }
   // the handle carries the share's object, so this process's entry is that object even where nothing else of the
   // share is left anywhere
-  return ImportShare(pDevice, JoinShare(data, hResource), riid, ppTexture);
+  return ImportShare(pDevice, TextureShare::join(data, hResource), riid, ppTexture);
 }
 
 HRESULT
@@ -913,7 +653,7 @@ ImportSharedTextureByName(
   }
 
   SharedTextureData data = {};
-  if (!ReadShare(mapping, data)) {
+  if (!TextureShare::read(mapping, data)) {
     WARN("ImportSharedTextureByName: the name is no shared texture's");
     CloseHandle(mapping);
     return E_INVALIDARG;

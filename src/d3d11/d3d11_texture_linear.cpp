@@ -97,82 +97,35 @@ HRESULT STDMETHODCALLTYPE TDynamicLinearTexture<tag>::CreateShaderResourceView(c
 
 #pragma endregion
 
+template <typename tag>
 HRESULT
 CreateDynamicLinearTexture(
-    MTLD3D11Device *pDevice, const D3D11_TEXTURE2D_DESC1 *pDesc, const D3D11_SUBRESOURCE_DATA *pInitialData,
-    ID3D11Texture2D1 **ppTexture
+    MTLD3D11Device *pDevice, const DescribedTexture<typename tag::DESC1> &described,
+    const D3D11_SUBRESOURCE_DATA *pInitialData, typename tag::COM_IMPL **ppTexture
 ) {
-  if (pDesc->SampleDesc.Count > 1)
-    return E_FAIL;
-  if (pDesc->MiscFlags & D3D11_RESOURCE_MISC_TEXTURECUBE)
-    return E_FAIL;
-  if (pDesc->ArraySize > 1)
-    return E_FAIL;
+  const auto &[desc, info, defers] = described;
   MTL_DXGI_FORMAT_DESC format;
-  MTLQueryDXGIFormat(pDevice->GetMTLDevice(), pDesc->Format, format);
-  if (format.Flag & (MTL_DXGI_FORMAT_BC | MTL_DXGI_FORMAT_VIDEO_PLANAR | MTL_DXGI_FORMAT_EMULATED_RGB32)) {
+  MTLQueryDXGIFormat(pDevice->GetMTLDevice(), desc.Format, format);
+  if (info.type != WMTTextureType2D || info.mipmap_level_count > 1 ||
+      (format.Flag & (MTL_DXGI_FORMAT_BC | MTL_DXGI_FORMAT_VIDEO_PLANAR | MTL_DXGI_FORMAT_EMULATED_RGB32 |
+                      MTL_DXGI_FORMAT_EMULATED_LINEAR_DEPTH_STENCIL)))
     return E_FAIL;
-  }
-  if (format.Flag & MTL_DXGI_FORMAT_EMULATED_LINEAR_DEPTH_STENCIL) {
-    ERR("CreateDynamicLinearTexture: depth-stencil resource cannot be dynamic");
+  uint32_t row, image, length;
+  if (FAILED(GetLinearTextureLayout(pDevice, desc, 0, row, image, length)))
     return E_FAIL;
-  }
-  if (format.PixelFormat == WMTPixelFormatInvalid) {
-    return E_FAIL;
-  }
-  WMTTextureInfo info{};
-  D3D11_TEXTURE2D_DESC1 finalDesc;
-  if (FAILED(CreateMTLTextureDescriptor(pDevice, pDesc, &finalDesc, &info))) {
-    return E_INVALIDARG;
-  }
-  if (info.mipmap_level_count > 1)
-    return E_FAIL;
-  uint32_t bytesPerRow, bytesPerImage, bufferLen;
-  if (FAILED(GetLinearTextureLayout(pDevice, finalDesc, 0, bytesPerRow, bytesPerImage, bufferLen))) {
-    return E_FAIL;
-  }
-
-  *ppTexture = reinterpret_cast<ID3D11Texture2D1 *>(
-      ref(new TDynamicLinearTexture<tag_texture_2d>(&finalDesc, info, pInitialData, bufferLen, bytesPerRow, pDevice))
+  *ppTexture = reinterpret_cast<typename tag::COM_IMPL *>(
+      ref(new TDynamicLinearTexture<tag>(&desc, info, pInitialData, length, row, pDevice))
   );
   return S_OK;
 }
 
-HRESULT
-CreateDynamicLinearTexture(
-    MTLD3D11Device *pDevice, const D3D11_TEXTURE1D_DESC *pDesc, const D3D11_SUBRESOURCE_DATA *pInitialData,
-    ID3D11Texture1D **ppTexture
-) {
-  if (pDesc->ArraySize > 1)
-    return E_FAIL;
-  MTL_DXGI_FORMAT_DESC format;
-  MTLQueryDXGIFormat(pDevice->GetMTLDevice(), pDesc->Format, format);
-  if (format.Flag & (MTL_DXGI_FORMAT_BC | MTL_DXGI_FORMAT_EMULATED_RGB32)) {
-    return E_FAIL;
-  }
-  if (format.Flag & MTL_DXGI_FORMAT_EMULATED_LINEAR_DEPTH_STENCIL) {
-    ERR("CreateDynamicLinearTexture: depth-stencil resource cannot be dynamic");
-    return E_FAIL;
-  }
-  if (format.PixelFormat == WMTPixelFormatInvalid) {
-    return E_FAIL;
-  }
-  WMTTextureInfo info{};
-  D3D11_TEXTURE1D_DESC finalDesc;
-  if (FAILED(CreateMTLTextureDescriptor(pDevice, pDesc, &finalDesc, &info))) {
-    return E_INVALIDARG;
-  }
-  if (info.mipmap_level_count > 1)
-    return E_FAIL;
-  uint32_t bytesPerRow, bytesPerImage, bufferLen;
-  if (FAILED(GetLinearTextureLayout(pDevice, finalDesc, 0, bytesPerRow, bytesPerImage, bufferLen))) {
-    return E_FAIL;
-  }
-
-  *ppTexture = reinterpret_cast<ID3D11Texture1D *>(
-      ref(new TDynamicLinearTexture<tag_texture_1d>(&finalDesc, info, pInitialData, bufferLen, bytesPerRow, pDevice))
-  );
-  return S_OK;
-}
+template HRESULT CreateDynamicLinearTexture<tag_texture_1d>(
+    MTLD3D11Device *, const DescribedTexture<tag_texture_1d::DESC1> &, const D3D11_SUBRESOURCE_DATA *,
+    tag_texture_1d::COM_IMPL **
+);
+template HRESULT CreateDynamicLinearTexture<tag_texture_2d>(
+    MTLD3D11Device *, const DescribedTexture<tag_texture_2d::DESC1> &, const D3D11_SUBRESOURCE_DATA *,
+    tag_texture_2d::COM_IMPL **
+);
 
 } // namespace mullion

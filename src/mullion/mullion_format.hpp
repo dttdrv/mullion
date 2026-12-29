@@ -135,6 +135,10 @@ bool IsIntegerFormat(WMTPixelFormat format);
 // its inputs (3.3)
 WMTPixelFormat MotionVectorFormat(WMTPixelFormat format);
 
+// depth and exposure as MetalFX reads them: a 32- or 16-bit texture a game created typeless is held as unsigned
+// integers, and MetalFX reads those bits as the float they hold (Starfield's depth and exposure are R32_TYPELESS)
+WMTPixelFormat ScalarFloatFormat(WMTPixelFormat format);
+
 // typeless resources and D11 back buffers take the whole type group. sRGB twins share one Metal layout.
 enum class FormatCasts : uint8_t { None, FamilyOnly, FullyTyped };
 FormatCasts CastsAcrossLayouts(uint32_t format);

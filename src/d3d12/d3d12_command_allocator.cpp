@@ -705,8 +705,8 @@ MTLD3D12CommandAllocatorImpl::EncodeIndirectRenderCommand(
   data->cmd_buf = info.gpu_resource_id;
   data->fragment_inputs = fragment.inputs;
   data->max_count = MaxCount;
-  data->threads_per_patch = pPSO->threads_per_patch;
-  data->tessellation_parts = pPSO->tessellation_parts;
+  data->threads_per_patch = pPSO->tessellation.threads_per_patch;
+  data->tessellation_parts = pPSO->tessellation.parts;
   data->vertex_slots = pPSO->slot_mask;
   data->bind_vertex_base = pPSO->bind_vertex_base;
   if (pPSO->mesh_shader)
@@ -731,7 +731,7 @@ MTLD3D12CommandAllocatorImpl::EncodeIndirectRenderCommand(
         RenderEncoderData::Omitted{gpu_heap_buffer_, offset, words, render->omitted, scratch};
     return gpu_heap_buffer_address_ + offset;
   };
-  if (mesh_draws && !pPSO->threads_per_patch && !pPSO->mesh_shader)
+  if (mesh_draws && !pPSO->tessellation.threads_per_patch && !pPSO->mesh_shader)
     data->omitted = omitted(false);
   if (mesh_draws && pPSO->stream_output)
     data->so_lacked = omitted(true);

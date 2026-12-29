@@ -68,12 +68,10 @@ CommandQueue::ProfilePass(EncoderData *pass, diag::ProfileBuffer *&profiled) {
     target("depth", 0, data->depth.attachment.texture(), data->depth.level, data->depth.slice);
     target("stencil", 0, data->stencil.attachment.texture(), data->stencil.level, data->stencil.slice);
     auto &commands = argument_encoding_ctx.emulated_cmd;
-    if (!data->draw_auto_marshal_tasks.empty())
+    if (!data->draw_auto_marshals.empty())
       run(commands.draw_auto_arguments_marshal);
-    if (!data->gs_arg_marshal_tasks.empty())
-      run(commands.gs_draw_arguments_marshal);
-    if (!data->ts_arg_marshal_tasks.empty())
-      run(commands.ts_draw_arguments_marshal);
+    if (!data->mesh_dispatch_marshals.empty())
+      run(commands.mesh_dispatch_marshal);
     auto drawn = diag::PipelineRuns(data->cmd_head, [](uint64_t pipeline) {
       return str::format("Render:", pipeline);
     });

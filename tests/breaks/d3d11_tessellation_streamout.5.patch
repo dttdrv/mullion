@@ -1,12 +1,12 @@
 # a geometry shader whose emits vary has no counts of its invocations
---- a/src/d3d11/d3d11_pipeline.cpp
-+++ b/src/d3d11/d3d11_pipeline.cpp
-@@ -190,7 +190,7 @@ MTLCompiledGraphicsPipeline::ChooseTessellation() {
+--- a/src/mullion/mullion_tessellation.hpp
++++ b/src/mullion/mullion_tessellation.hpp
+@@ -69,7 +69,7 @@
+           payload + uint64_t(grids.workloads) * pieces * grids.instances * dxbc::mesh_size_limit, UINT32_MAX
+       )),
+       .so_workloads = stream_output ? workloads : 0,
+-      .so_invocations = stream_output && geometry && !geometry->FixedEmits ? pieces * instances : 0,
++      .so_invocations = 0,
    };
-   if (desc.SOLayout) {
-     primitives.so_workloads = workloads;
--    primitives.so_invocations = !geometry || geometry->FixedEmits ? 0 : pieces * instances;
-+    primitives.so_invocations = 0;
-   }
-   compiled_.primitives = primitives;
-   for (bool counting : {false, true}) {
+ }
+ 
