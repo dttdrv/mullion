@@ -16,13 +16,25 @@
 
 namespace mullion {
 
+// an object Rc<T> counts the references of, deleted with the last
 template <class T> class RcObject {
 public:
-  force_inline void incRef() { ++m_refCount; }
+  force_inline void incRef() { m_refCount.fetch_add(1, std::memory_order_relaxed); }
 
   force_inline void decRef() {
-    if (!--m_refCount)
+    if (dropRef())
       delete static_cast<T *>(this);
+  }
+
+  uint32_t refCount() const { return m_refCount.load(std::memory_order_acquire); }
+
+protected:
+  // whether that was the last reference: the thread that lets go of it has seen what the others did to the object
+  force_inline bool dropRef() {
+    if (m_refCount.fetch_sub(1, std::memory_order_release) != 1)
+      return false;
+    std::atomic_thread_fence(std::memory_order_acquire);
+    return true;
   }
 
 private:

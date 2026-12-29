@@ -12,6 +12,7 @@
 
 #include <ostream>
 #include "../util_likely.hpp"
+#include "util_rc.hpp"
 
 namespace mullion {
 

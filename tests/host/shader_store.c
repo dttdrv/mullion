@@ -20,33 +20,41 @@
 #include <time.h>
 #include <unistd.h>
 #define WINEMETAL_API
-#include "winemetal_thunks.h"
+#include "winemetal.h"
 
-int _CacheReader_alloc_init(void *obj);
-int _CacheReader_get(void *obj);
-int _CacheWriter_alloc_init(void *obj);
-int _CacheWriter_set(void *obj);
+obj_handle_t unix_CacheReader_alloc_init(const char *path, uint64_t version);
+obj_handle_t unix_CacheReader_get(obj_handle_t reader, const void *key, uint64_t length);
+obj_handle_t unix_CacheWriter_alloc_init(const char *path, uint64_t version);
+void unix_CacheWriter_set(obj_handle_t writer, const void *key, uint64_t key_length, obj_handle_t value);
 int _CacheWriter_finish(void *obj);
-void cache_index_archive(const struct unixcall_generic_index_archive *params);
-int _WMTRemoveOtherVersions(void *obj);
+obj_handle_t unix_WMTRemoveOtherVersions(const char *stem, const char *kept);
+void unix_CacheWriter_indexArchive(obj_handle_t writer, const void *keys, uint64_t stride, uint64_t count, uint64_t file);
 NSString *resolve_cache_dir(NSString *path, bool path_is_file);
 extern char **environ;
 
 enum { kThreads = 12, kEach = 200, kQueued = 1000 };
+struct archive_index {
+  obj_handle_t writer;
+  const uint64_t *keys;
+  uint64_t stride, count, file;
+};
+
+static void
+index_archive(const struct archive_index *index) {
+  unix_CacheWriter_indexArchive(index->writer, index->keys, index->stride, index->count, index->file);
+}
+
 static obj_handle_t reader, writer;
 static atomic_int wrong;
 
 static void
 put(uint64_t key, dispatch_data_t value) {
-  struct unixcall_cache_set params = {writer, {(void *)&key}, sizeof(key), (obj_handle_t)value};
-  _CacheWriter_set(&params);
+  unix_CacheWriter_set(writer, &key, sizeof(key), (obj_handle_t)value);
 }
 
 static dispatch_data_t
 get(uint64_t key) {
-  struct unixcall_cache_get params = {reader, {(void *)&key}, sizeof(key), 0};
-  _CacheReader_get(&params);
-  return (dispatch_data_t)params.ret_data;
+  return (dispatch_data_t)unix_CacheReader_get(reader, &key, sizeof(key));
 }
 
 static bool
@@ -75,7 +83,7 @@ benchmark_store(int lock) {
   enum { groups = 512, per_group = 32, count = groups * per_group };
   uint64_t elapsed[groups], keys[per_group];
   unsigned unexpected = 0, missing = 0;
-  struct unixcall_generic_index_archive index = {writer, {keys}, sizeof(*keys), per_group, 0};
+  struct archive_index index = {writer, keys, sizeof(*keys), per_group, 0};
   uint64_t started = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
   for (uint64_t group = 0; group < groups; group++) {
     uint64_t begin = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
@@ -92,7 +100,7 @@ benchmark_store(int lock) {
       dispatch_release(value);
     }
     index.file = group + 1;
-    cache_index_archive(&index);
+    index_archive(&index);
     elapsed[group] = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) - begin;
   }
   uint64_t submitted = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
@@ -215,7 +223,7 @@ main(int argc, char **argv) {
   }
   NSString *path = [NSString stringWithFormat:@"%s/shaders_test.db", directory];
   bool other = argc > 1 && !strcmp(argv[1], "other");
-  struct unixcall_cache_alloc_init params = {{(void *)path.UTF8String}, other ? 2 : 1, 0};
+  uint64_t version = other ? 2 : 1;
   if (argc == 1) {
     // The existing table lets a writer open in rollback mode if it ignores the failed switch to WAL.
     NSString *database = [NSString stringWithFormat:@"%s/shaders_test.v1.db", directory];
@@ -226,16 +234,13 @@ main(int argc, char **argv) {
                              "BEGIN SELECT RAISE(ABORT, 'rejected test write'); END;"
                              "BEGIN; SELECT * FROM cache_1;", NULL, NULL, NULL) != SQLITE_OK)
       return printf("failed: setting up a reader in rollback mode: %s\n", sqlite3_errmsg(locked)), 1;
-    _CacheWriter_alloc_init(&params);
+    obj_handle_t rejected = unix_CacheWriter_alloc_init(path.UTF8String, version);
     sqlite3_close(locked);
-    if (params.ret_cache)
+    if (rejected)
       return printf("wrong: a writer opened while another reader prevented WAL mode\n"), 1;
   }
-  _CacheWriter_alloc_init(&params);
-  writer = params.ret_cache;
-  params.ret_cache = 0;
-  _CacheReader_alloc_init(&params);
-  reader = params.ret_cache;
+  writer = unix_CacheWriter_alloc_init(path.UTF8String, version);
+  reader = unix_CacheReader_alloc_init(path.UTF8String, version);
   if (!writer || !reader)
     return printf("failed: the store did not open\n"), 1;
   // the process of another version, which stores one entry and ends
@@ -245,13 +250,13 @@ main(int argc, char **argv) {
   }
   const uint64_t queued = (uint64_t)1 << 40, detached = (uint64_t)1 << 41;
   const uint64_t keys[] = {9010, 9011, 9012, 9013, 9014, 9015};
-  struct unixcall_generic_index_archive index = {writer, {keys}, sizeof(*keys), 1, 9};
+  struct archive_index index = {writer, keys, sizeof(*keys), 1, 9};
   // the process that only queues, and ends
   if (argc > 1 && !strcmp(argv[1], "queue")) {
     for (uint64_t i = 0; i < kQueued; i++)
       store(queued | i, 3);
     // a valid list, an empty BLOB and a partial file number from an older store
-    cache_index_archive(&index);
+    index_archive(&index);
     put(keys[1], dispatch_data_empty);
     dispatch_data_t partial = dispatch_data_create("x", 1, NULL, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
     put(keys[2], partial);
@@ -282,30 +287,30 @@ main(int argc, char **argv) {
       store(detached | i, 4);
     index.count = sizeof(keys) / sizeof(*keys);
     index.file = 11;
-    cache_index_archive(&index);
+    index_archive(&index);
     // neither rejected write may roll back the shaders or archive entries on either side.
     index.count = 1;
     index.file = 0;
-    cache_index_archive(&index);
+    index_archive(&index);
     dispatch_data_t rejected =
         dispatch_data_create(&index.file, sizeof(index.file), NULL, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
     put(detached, rejected);
     dispatch_release(rejected);
     index.file = 12;
-    cache_index_archive(&index);
+    index_archive(&index);
     uint64_t file = 13;
     dispatch_data_t replacement = dispatch_data_create(&file, sizeof(file), NULL, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
     put(keys[3], replacement);
     dispatch_release(replacement);
     put(keys[4], NULL);
-    index.keys.ptr = keys + 3;
+    index.keys = keys + 3;
     index.count = 3;
     index.file = 17;
-    cache_index_archive(&index);
-    index.keys.ptr = keys + 5;
+    index_archive(&index);
+    index.keys = keys + 5;
     index.count = 1;
     for (index.file = 20; index.file <= 20 + WMTArchiveFileLimit; index.file++)
-      cache_index_archive(&index);
+      index_archive(&index);
     close(fd);
     [(id)writer release];
     // Wine can end the Unix process before atexit finishes. Only the bridge's detach handler gets to drain here.
@@ -319,11 +324,11 @@ main(int argc, char **argv) {
     store(detached, 5);
     store(detached + 1, 5);
     store(detached + 2, 5);
-    cache_index_archive(&index);
+    index_archive(&index);
     store(detached, 6);
-    cache_index_archive(&index);
+    index_archive(&index);
     put(detached + 1, NULL);
-    cache_index_archive(&index);
+    index_archive(&index);
     store(detached, 7);
     if (!holds(detached, 7) || get(detached + 1) || !holds(detached + 2, 5)) {
       close(fd);
@@ -450,13 +455,13 @@ main(int argc, char **argv) {
     [files createFileAtPath:[folder stringByAppendingPathComponent:name] contents:contents attributes:nil];
   }
   NSArray<NSString *> *before = [files contentsOfDirectoryAtPath:folder error:nil];
-  struct unixcall_remove_other_versions removal = {
-      {[folder stringByAppendingPathComponent:@"pipelines_400_"].UTF8String},
-      {[folder stringByAppendingPathComponent:@"pipelines_400_v2_"].UTF8String}};
-  _WMTRemoveOtherVersions(&removal);
+  obj_handle_t archives = unix_WMTRemoveOtherVersions(
+      [folder stringByAppendingPathComponent:@"pipelines_400_"].UTF8String,
+      [folder stringByAppendingPathComponent:@"pipelines_400_v2_"].UTF8String
+  );
   const void *bytes;
   size_t size;
-  dispatch_data_t list = dispatch_data_create_map((dispatch_data_t)removal.ret_archives, &bytes, &size);
+  dispatch_data_t list = dispatch_data_create_map((dispatch_data_t)archives, &bytes, &size);
   struct WMTArchiveFile found[2];
   bool sized = size == sizeof(found);
   if (sized) {
@@ -469,7 +474,7 @@ main(int argc, char **argv) {
     wrong++;
   }
   dispatch_release(list);
-  dispatch_release((dispatch_data_t)removal.ret_archives);
+  dispatch_release((dispatch_data_t)archives);
   now = [files contentsOfDirectoryAtPath:folder error:nil];
   for (NSString *name in before)
     if ([now containsObject:name] == [stale containsObject:name]) {

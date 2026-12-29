@@ -1,14 +1,14 @@
 # the archive's thread adds a pipeline outside an autorelease pool: what Metal autoreleases for it stays with the thread
 diff --git a/src/winemetal/unix/winemetal_unix.c b/src/winemetal/unix/winemetal_unix.c
-index 7a5135e..63bd178 100644
+index 587ba59..9e6f21f 100644
 --- a/src/winemetal/unix/winemetal_unix.c
 +++ b/src/winemetal/unix/winemetal_unix.c
-@@ -4076,7 +4076,7 @@ _MTLBinaryArchive_serialize(void *obj) {
- static NTSTATUS
- _MTLBinaryArchive_add(void *obj) {
-   struct unixcall_generic_obj_obj_noret *params = obj;
+@@ -4082,7 +4082,7 @@ static obj_handle_t
+ unix_MTLDevice_newTileRenderPipelineState(
+     obj_handle_t device, const struct WMTTileRenderPipelineInfo *info, obj_handle_t *err_out
+ ) {
 -  @autoreleasepool {
 +  {
-     id<MTLBinaryArchive> archive = (id<MTLBinaryArchive>)params->handle;
-     id pipeline = (id)params->arg, descriptor = objc_getAssociatedObject(pipeline, &archive_descriptor);
-     NSError *err = nil;
+     MTLTileRenderPipelineDescriptor *descriptor = [[MTLTileRenderPipelineDescriptor alloc] init];
+ 
+     for (unsigned i = 0; i < 8; i++) {

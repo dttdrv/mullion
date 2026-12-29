@@ -1,12 +1,14 @@
 # return the MTLDevice_newBinaryArchive error without ownership
+diff --git a/src/winemetal/unix/winemetal_unix.c b/src/winemetal/unix/winemetal_unix.c
+index 587ba59..20e96cc 100644
 --- a/src/winemetal/unix/winemetal_unix.c
 +++ b/src/winemetal/unix/winemetal_unix.c
-@@ -2912,7 +2912,7 @@
-   }
-   NSError *err = NULL;
-   params->ret_archive = (obj_handle_t)[(id<MTLDevice>)params->device newBinaryArchiveWithDescriptor:desc error:&err];
--  params->ret_error = (obj_handle_t)[err retain];
-+  params->ret_error = (obj_handle_t)err;
-   [desc release];
-   if (url)
-     [url release];
+@@ -3293,7 +3293,7 @@ unix_MTLDevice_newBinaryArchive(obj_handle_t device, const char *url_str, obj_ha
+     NSError *err = NULL;
+     obj_handle_t ret = (obj_handle_t)[(id<MTLDevice>)device newBinaryArchiveWithDescriptor:desc error:&err];
+     if (err_out)
+-      *err_out = (obj_handle_t)[err retain];
++      *err_out = (obj_handle_t)err;
+     [desc release];
+     if (url)
+       [url release];

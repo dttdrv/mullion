@@ -33,16 +33,6 @@
 typedef int NTSTATUS;
 #define STATUS_SUCCESS 0
 #define STATUS_UNSUCCESSFUL 0xC0000001
-// a call that makes an object returns it retained, and drains what Metal autoreleased while making it: the calling
-// thread may have no pool, and then all of that, a texture's validation records with the texture among them, leaks
-#define CREATES(name)                                                                                                \
-  name##_made(void *obj);                                                                                            \
-  static NTSTATUS name(void *obj) {                                                                                  \
-    @autoreleasepool {                                                                                               \
-      return name##_made(obj);                                                                                       \
-    }                                                                                                                \
-  }                                                                                                                  \
-  static NTSTATUS name##_made
 
 void
 execute_on_main(dispatch_block_t block) {
@@ -53,19 +43,17 @@ execute_on_main(dispatch_block_t block) {
   }
 }
 
-static NTSTATUS
-_NSObject_retain(NSObject **obj) {
-  [*obj retain];
-  return STATUS_SUCCESS;
+static void
+unix_NSObject_retain(obj_handle_t obj) {
+  [(NSObject *)obj retain];
 }
 
-static NTSTATUS
-_NSObject_release(NSObject **obj) {
-  [*obj release];
-  return STATUS_SUCCESS;
+static void
+unix_NSObject_release(obj_handle_t obj) {
+  [(NSObject *)obj release];
 }
 
-// MULLION_D3D12_GPU_ERRORS, or MULLION_TRACE_GPU=heavy as the process's trace calls say (_WMTTraceWrite): the error of
+// MULLION_D3D12_GPU_ERRORS, or MULLION_TRACE_GPU=heavy as the process's trace calls say (unix_WMTTraceWrite): the error of
 // a command buffer the GPU failed lists its encoders and what became of each
 static bool encoder_errors;
 
@@ -76,27 +64,22 @@ init_encoder_errors(void) {
 
 static NTSTATUS
 _MTLCopyAllDevices(void *obj) {
-  struct unixcall_generic_obj_ret *params = obj;
+  struct unixcall_copy_all_devices *params = obj;
   params->ret = (obj_handle_t)MTLCopyAllDevices();
   return STATUS_SUCCESS;
 }
 
-static NTSTATUS
-_NSString_getCString(void *obj) {
-  struct unixcall_nsstring_getcstring *params = obj;
-  params->ret = (uint32_t)[(NSString *)params->str getCString:(char *)params->buffer_ptr
-                                                    maxLength:params->max_length
-                                                     encoding:params->encoding];
-  return STATUS_SUCCESS;
+static uint32_t
+unix_NSString_getCString(obj_handle_t str, char *buffer, uint64_t maxLength, enum WMTStringEncoding encoding) {
+  return (uint32_t)[(NSString *)str getCString:buffer maxLength:maxLength encoding:(NSStringEncoding)encoding];
 }
 
-// MULLION_SHADER_LOG=1 gives every command queue a log state (macOS 15 on), which hands what the GPU logs while it
-// runs a command buffer's shaders (os_log in a shader, and shader validation's reports under MTL_SHADER_VALIDATION=1)
-// to Mullion's stderr as it comes ("mullion: shader log: <message>"). one
-// state per device, of 1 MB, which Metal fills between command buffers. Metal 4's queues take it per command buffer,
-// so their command buffers have none
+// MULLION_SHADER_LOG=1 gives every command queue a log state, which hands what the GPU logs while it runs a command
+// buffer's shaders (os_log in a shader, and shader validation's reports under MTL_SHADER_VALIDATION=1) to Mullion's
+// stderr as it comes ("mullion: shader log: <message>"). one state per device, of 1 MB, which Metal fills between
+// command buffers. Metal 4's queues take it per command buffer, so their command buffers have none
 static id<MTLLogState>
-queue_log_state(id<MTLDevice> device) API_AVAILABLE(macos(15.0)) {
+queue_log_state(id<MTLDevice> device) {
   static bool asked, on;
   static id<MTLLogState> state;
   static os_unfair_lock lock = OS_UNFAIR_LOCK_INIT;
@@ -125,43 +108,38 @@ queue_log_state(id<MTLDevice> device) API_AVAILABLE(macos(15.0)) {
   return state;
 }
 
-static NTSTATUS
-CREATES(_MTLDevice_newCommandQueue)(void *obj) {
-  struct unixcall_generic_obj_uint64_obj_ret *params = obj;
-  id<MTLDevice> device = (id<MTLDevice>)params->handle;
-  if (@available(macOS 15.0, *)) {
+static obj_handle_t
+unix_MTLDevice_newCommandQueue(obj_handle_t device_handle, uint64_t maxCommandBufferCount) {
+  @autoreleasepool {
+    id<MTLDevice> device = (id<MTLDevice>)device_handle;
     id<MTLLogState> log = queue_log_state(device);
     if (log) {
       MTLCommandQueueDescriptor *desc = [[MTLCommandQueueDescriptor alloc] init];
-      desc.maxCommandBufferCount = params->arg;
+      desc.maxCommandBufferCount = maxCommandBufferCount;
       desc.logState = log;
-      params->ret = (obj_handle_t)[device newCommandQueueWithDescriptor:desc];
+      obj_handle_t ret = (obj_handle_t)[device newCommandQueueWithDescriptor:desc];
       [desc release];
-      return STATUS_SUCCESS;
+      return ret;
     }
+    return (obj_handle_t)[device newCommandQueueWithMaxCommandBufferCount:maxCommandBufferCount];
   }
-  params->ret = (obj_handle_t)[device newCommandQueueWithMaxCommandBufferCount:params->arg];
-  return STATUS_SUCCESS;
 }
 
-static NTSTATUS
-_MTLCommandQueue_commandBuffer(void *obj) {
-  struct unixcall_generic_obj_obj_ret *params = obj;
+static obj_handle_t
+unix_MTLCommandQueue_commandBuffer(obj_handle_t queue) {
   if (__atomic_load_n(&encoder_errors, __ATOMIC_RELAXED)) {
     MTLCommandBufferDescriptor *descriptor = [[[MTLCommandBufferDescriptor alloc] init] autorelease];
     descriptor.errorOptions = MTLCommandBufferErrorOptionEncoderExecutionStatus;
-    params->ret = (obj_handle_t)[(id<MTLCommandQueue>)params->handle commandBufferWithDescriptor:descriptor];
-    return STATUS_SUCCESS;
+    return (obj_handle_t)[(id<MTLCommandQueue>)queue commandBufferWithDescriptor:descriptor];
   }
-  params->ret = (obj_handle_t)[(id<MTLCommandQueue>)params->handle commandBuffer];
-  return STATUS_SUCCESS;
+  return (obj_handle_t)[(id<MTLCommandQueue>)queue commandBuffer];
 }
 
 static void
-commit_signaling(const struct unixcall_generic_obj_obj_uint64_noret *params) {
-  id<MTLCommandBuffer> commands = (id<MTLCommandBuffer>)params->handle;
-  id<MTLSharedEvent> event = (id<MTLSharedEvent>)params->arg0;
-  [commands encodeSignalEvent:event value:params->arg1];
+unix_MTLCommandBuffer_commitSignaling(obj_handle_t cmdbuf, obj_handle_t event_handle, uint64_t value) {
+  id<MTLCommandBuffer> commands = (id<MTLCommandBuffer>)cmdbuf;
+  id<MTLSharedEvent> event = (id<MTLSharedEvent>)event_handle;
+  [commands encodeSignalEvent:event value:value];
   // a failed buffer may never reach the signal. unblock every queue, including those waiting behind a fence.
   [commands addCompletedHandler:^(id<MTLCommandBuffer> completed) {
     if (completed.status == MTLCommandBufferStatusError) {
@@ -172,170 +150,212 @@ commit_signaling(const struct unixcall_generic_obj_obj_uint64_noret *params) {
   [commands commit];
 }
 
-static NTSTATUS
-_MTLCommandBuffer_waitUntilSignaled(void *obj) {
-  struct unixcall_generic_obj_obj_uint64_noret *params = obj;
-  id<MTLCommandBuffer> buffer = (id<MTLCommandBuffer>)params->handle;
+static void
+unix_MTLCommandBuffer_waitUntilSignaled(obj_handle_t cmdbuf, obj_handle_t event, uint64_t value) {
+  id<MTLCommandBuffer> buffer = (id<MTLCommandBuffer>)cmdbuf;
   // the buffer signals the event after its work, which a failed buffer may never reach: its status ends the wait then.
   // what the work wrote is visible to the CPU at the signal, as at a GPU wait for it (Metal, Resource synchronization:
   // events), before Metal calls the buffer completed
   // a buffer that fails before its signal ends the wait within a few milliseconds; a long one costs a status read each
-  while (![(id<MTLSharedEvent>)params->arg0 waitUntilSignaledValue:params->arg1 timeoutMS:4])
+  while (![(id<MTLSharedEvent>)event waitUntilSignaledValue:value timeoutMS:4])
     if ([buffer status] >= MTLCommandBufferStatusCompleted)
       break;
-  return STATUS_SUCCESS;
 }
 
-static NTSTATUS
-CREATES(_MTLDevice_newSharedEvent)(void *obj) {
-  struct unixcall_generic_obj_obj_ret *params = obj;
-  params->ret = (obj_handle_t)[(id<MTLDevice>)params->handle newSharedEvent];
-  return STATUS_SUCCESS;
+static obj_handle_t
+unix_MTLDevice_newSharedEvent(obj_handle_t device) {
+  @autoreleasepool {
+    return (obj_handle_t)[(id<MTLDevice>)device newSharedEvent];
+  }
 }
 
-static NTSTATUS
-CREATES(_MTLDevice_newBuffer)(void *obj) {
-  struct unixcall_mtldevice_newbuffer *params = obj;
-  id<MTLDevice> device = (id<MTLDevice>)params->device;
-  struct WMTBufferInfo *info = params->info.ptr;
-  id<MTLBuffer> buffer;
-  if (info->memory.ptr) {
-    buffer = [device newBufferWithBytesNoCopy:info->memory.ptr
-                                       length:info->length
-                                      options:(enum MTLResourceOptions)info->options
-                                  deallocator:NULL];
-  } else {
-    buffer = [device newBufferWithLength:info->length options:(enum MTLResourceOptions)info->options];
-    info->memory.ptr = [buffer storageMode] == MTLStorageModePrivate ? NULL : [buffer contents];
+static obj_handle_t
+unix_MTLDevice_newBuffer(obj_handle_t device_handle, struct WMTBufferInfo *info) {
+  @autoreleasepool {
+    id<MTLDevice> device = (id<MTLDevice>)device_handle;
+    id<MTLBuffer> buffer;
+    if (info->memory.ptr) {
+      buffer = [device newBufferWithBytesNoCopy:info->memory.ptr
+                                         length:info->length
+                                        options:(enum MTLResourceOptions)info->options
+                                    deallocator:NULL];
+    } else {
+      buffer = [device newBufferWithLength:info->length options:(enum MTLResourceOptions)info->options];
+      info->memory.ptr = [buffer storageMode] == MTLStorageModePrivate ? NULL : [buffer contents];
+    }
+    info->gpu_address = [buffer gpuAddress];
+    return (obj_handle_t)buffer;
   }
-  params->ret = (obj_handle_t)buffer;
-  info->gpu_address = [buffer gpuAddress];
-  return STATUS_SUCCESS;
 }
 
-static NTSTATUS
-CREATES(_MTLDevice_newSamplerState)(void *obj) {
-  struct unixcall_mtldevice_newsamplerstate *params = obj;
-  id<MTLDevice> device = (id<MTLDevice>)params->device;
-  struct WMTSamplerInfo *info = params->info.ptr;
+static obj_handle_t
+unix_MTLDevice_newSamplerState(obj_handle_t device_handle, struct WMTSamplerInfo *info) {
+  @autoreleasepool {
+    id<MTLDevice> device = (id<MTLDevice>)device_handle;
 
-  MTLSamplerDescriptor *sampler_desc = [[MTLSamplerDescriptor alloc] init];
-  sampler_desc.borderColor = (MTLSamplerBorderColor)info->border_color;
-  sampler_desc.rAddressMode = (MTLSamplerAddressMode)info->r_address_mode;
-  sampler_desc.sAddressMode = (MTLSamplerAddressMode)info->s_address_mode;
-  sampler_desc.tAddressMode = (MTLSamplerAddressMode)info->t_address_mode;
-  sampler_desc.magFilter = (MTLSamplerMinMagFilter)info->mag_filter;
-  sampler_desc.minFilter = (MTLSamplerMinMagFilter)info->min_filter;
-  sampler_desc.mipFilter = (MTLSamplerMipFilter)info->mip_filter;
-  sampler_desc.compareFunction = (MTLCompareFunction)info->compare_function;
-  sampler_desc.lodMaxClamp = info->lod_max_clamp;
-  sampler_desc.lodMinClamp = info->lod_min_clamp;
-  sampler_desc.maxAnisotropy = info->max_anisotroy;
-  sampler_desc.lodAverage = info->lod_average;
-  sampler_desc.normalizedCoordinates = info->normalized_coords;
-  sampler_desc.supportArgumentBuffers = info->support_argument_buffers;
-  if (info->reduction_mode != WMTSamplerReductionModeWeightedAverage) {
-    if (@available(macOS 26.0, *))
-      sampler_desc.reductionMode = (MTLSamplerReductionMode)info->reduction_mode;
-  }
-  // the property MoltenVK sets for VK_EXT_non_seamless_cube_map (MTLSamplerDescriptor+MoltenVK.m); a device without it
-  // filters across the faces as before
-  if (info->force_cube_seams) {
-    SEL force_seams = @selector(setForceSeamsOnCubemapFiltering:);
-    if ([sampler_desc respondsToSelector:force_seams])
-      ((void (*)(id, SEL, BOOL))objc_msgSend)(sampler_desc, force_seams, YES);
-  }
+    MTLSamplerDescriptor *sampler_desc = [[MTLSamplerDescriptor alloc] init];
+    sampler_desc.borderColor = (MTLSamplerBorderColor)info->border_color;
+    sampler_desc.rAddressMode = (MTLSamplerAddressMode)info->r_address_mode;
+    sampler_desc.sAddressMode = (MTLSamplerAddressMode)info->s_address_mode;
+    sampler_desc.tAddressMode = (MTLSamplerAddressMode)info->t_address_mode;
+    sampler_desc.magFilter = (MTLSamplerMinMagFilter)info->mag_filter;
+    sampler_desc.minFilter = (MTLSamplerMinMagFilter)info->min_filter;
+    sampler_desc.mipFilter = (MTLSamplerMipFilter)info->mip_filter;
+    sampler_desc.compareFunction = (MTLCompareFunction)info->compare_function;
+    sampler_desc.lodMaxClamp = info->lod_max_clamp;
+    sampler_desc.lodMinClamp = info->lod_min_clamp;
+    sampler_desc.maxAnisotropy = info->max_anisotroy;
+    sampler_desc.lodAverage = info->lod_average;
+    sampler_desc.normalizedCoordinates = info->normalized_coords;
+    sampler_desc.supportArgumentBuffers = info->support_argument_buffers;
+    if (info->reduction_mode != WMTSamplerReductionModeWeightedAverage) {
+      if (@available(macOS 26.0, *))
+        sampler_desc.reductionMode = (MTLSamplerReductionMode)info->reduction_mode;
+    }
+    // the property MoltenVK sets for VK_EXT_non_seamless_cube_map (MTLSamplerDescriptor+MoltenVK.m); a device without it
+    // filters across the faces as before
+    if (info->force_cube_seams) {
+      SEL force_seams = @selector(setForceSeamsOnCubemapFiltering:);
+      if ([sampler_desc respondsToSelector:force_seams])
+        ((void (*)(id, SEL, BOOL))objc_msgSend)(sampler_desc, force_seams, YES);
+    }
 
-  id<MTLSamplerState> sampler = [device newSamplerStateWithDescriptor:sampler_desc];
-  info->gpu_resource_id = info->support_argument_buffers ? [sampler gpuResourceID]._impl : 0;
-  params->ret = (obj_handle_t)sampler;
-  [sampler_desc release];
-  return STATUS_SUCCESS;
+    id<MTLSamplerState> sampler = [device newSamplerStateWithDescriptor:sampler_desc];
+    info->gpu_resource_id = info->support_argument_buffers ? [sampler gpuResourceID]._impl : 0;
+    [sampler_desc release];
+    return (obj_handle_t)sampler;
+  }
 }
 
-static NTSTATUS
-CREATES(_MTLDevice_newDepthStencilState)(void *obj) {
-  struct unixcall_mtldevice_newdepthstencilstate *params = obj;
-  id<MTLDevice> device = (id<MTLDevice>)params->device;
-  const struct WMTDepthStencilInfo *info = params->info.ptr;
+static obj_handle_t
+unix_MTLDevice_newDepthStencilState(obj_handle_t device_handle, const struct WMTDepthStencilInfo *info) {
+  @autoreleasepool {
+    id<MTLDevice> device = (id<MTLDevice>)device_handle;
 
-  MTLDepthStencilDescriptor *desc = [[MTLDepthStencilDescriptor alloc] init];
-  desc.depthCompareFunction = (MTLCompareFunction)info->depth_compare_function;
-  desc.depthWriteEnabled = info->depth_write_enabled;
+    MTLDepthStencilDescriptor *desc = [[MTLDepthStencilDescriptor alloc] init];
+    desc.depthCompareFunction = (MTLCompareFunction)info->depth_compare_function;
+    desc.depthWriteEnabled = info->depth_write_enabled;
 
-  if (info->front_stencil.enabled) {
-    desc.frontFaceStencil.depthStencilPassOperation = (MTLStencilOperation)info->front_stencil.depth_stencil_pass_op;
-    desc.frontFaceStencil.depthFailureOperation = (MTLStencilOperation)info->front_stencil.depth_fail_op;
-    desc.frontFaceStencil.stencilFailureOperation = (MTLStencilOperation)info->front_stencil.stencil_fail_op;
-    desc.frontFaceStencil.stencilCompareFunction = (MTLCompareFunction)info->front_stencil.stencil_compare_function;
-    desc.frontFaceStencil.writeMask = info->front_stencil.write_mask;
-    desc.frontFaceStencil.readMask = info->front_stencil.read_mask;
+    if (info->front_stencil.enabled) {
+      desc.frontFaceStencil.depthStencilPassOperation = (MTLStencilOperation)info->front_stencil.depth_stencil_pass_op;
+      desc.frontFaceStencil.depthFailureOperation = (MTLStencilOperation)info->front_stencil.depth_fail_op;
+      desc.frontFaceStencil.stencilFailureOperation = (MTLStencilOperation)info->front_stencil.stencil_fail_op;
+      desc.frontFaceStencil.stencilCompareFunction = (MTLCompareFunction)info->front_stencil.stencil_compare_function;
+      desc.frontFaceStencil.writeMask = info->front_stencil.write_mask;
+      desc.frontFaceStencil.readMask = info->front_stencil.read_mask;
+    }
+
+    if (info->back_stencil.enabled) {
+      desc.backFaceStencil.depthStencilPassOperation = (MTLStencilOperation)info->back_stencil.depth_stencil_pass_op;
+      desc.backFaceStencil.depthFailureOperation = (MTLStencilOperation)info->back_stencil.depth_fail_op;
+      desc.backFaceStencil.stencilFailureOperation = (MTLStencilOperation)info->back_stencil.stencil_fail_op;
+      desc.backFaceStencil.stencilCompareFunction = (MTLCompareFunction)info->back_stencil.stencil_compare_function;
+      desc.backFaceStencil.writeMask = info->back_stencil.write_mask;
+      desc.backFaceStencil.readMask = info->back_stencil.read_mask;
+    }
+
+    obj_handle_t ret = (obj_handle_t)[device newDepthStencilStateWithDescriptor:desc];
+    [desc release];
+    return ret;
   }
-
-  if (info->back_stencil.enabled) {
-    desc.backFaceStencil.depthStencilPassOperation = (MTLStencilOperation)info->back_stencil.depth_stencil_pass_op;
-    desc.backFaceStencil.depthFailureOperation = (MTLStencilOperation)info->back_stencil.depth_fail_op;
-    desc.backFaceStencil.stencilFailureOperation = (MTLStencilOperation)info->back_stencil.stencil_fail_op;
-    desc.backFaceStencil.stencilCompareFunction = (MTLCompareFunction)info->back_stencil.stencil_compare_function;
-    desc.backFaceStencil.writeMask = info->back_stencil.write_mask;
-    desc.backFaceStencil.readMask = info->back_stencil.read_mask;
-  }
-
-  params->ret = (obj_handle_t)[device newDepthStencilStateWithDescriptor:desc];
-  [desc release];
-  return STATUS_SUCCESS;
 }
 
 MTLPixelFormat to_metal_pixel_format(enum WMTPixelFormat format) {
   return (MTLPixelFormat)ORIGINAL_FORMAT(format);
 }
 
-static dispatch_data_t
-take_bitcode(sm50_bitcode_t bitcode) {
+static obj_handle_t
+unix_DispatchData_takeBitcode(uint64_t bitcode) {
   struct SM50_COMPILED_BITCODE bytes;
-  SM50GetCompiledBitcode(bitcode, &bytes);
+  SM50GetCompiledBitcode((sm50_bitcode_t)bitcode, &bytes);
   // the default destructor copies the bytes before returning, even if the library later fails to load.
   dispatch_data_t data = dispatch_data_create(bytes.Data, bytes.Size, NULL, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
-  SM50DestroyBitcode(bitcode);
-  return data;
+  SM50DestroyBitcode((sm50_bitcode_t)bitcode);
+  return (obj_handle_t)data;
 }
 
 // the caller checks the value again on early return, including memory pressure and interrupted waits.
 static void
-wait_for_cpu_value(void *address, uint64_t value) {
-  if (os_sync_wait_on_address(address, value, sizeof(value), OS_SYNC_WAIT_ON_ADDRESS_NONE) < 0 &&
+unix_WMTWaitForCPUValue(const void *address, uint64_t value) {
+  if (os_sync_wait_on_address((void *)address, value, sizeof(value), OS_SYNC_WAIT_ON_ADDRESS_NONE) < 0 &&
       errno != EINTR && errno != EFAULT && errno != ENOMEM)
     perror("mullion: os_sync_wait_on_address");
 }
 
 static void
-wake_cpu_waiters(void *address) {
-  if (os_sync_wake_by_address_all(address, sizeof(uint64_t), OS_SYNC_WAKE_BY_ADDRESS_NONE) < 0 && errno != ENOENT)
+unix_WMTWakeCPUWaiters(const void *address) {
+  if (os_sync_wake_by_address_all((void *)address, sizeof(uint64_t), OS_SYNC_WAKE_BY_ADDRESS_NONE) < 0 &&
+      errno != ENOENT)
     perror("mullion: os_sync_wake_by_address_all");
 }
 
-void cache_index_archive(const struct unixcall_generic_index_archive *params);
-static void metal_render_pass(const struct unixcall_generic_render_pass *params);
-static void metal4_render_pass(const struct unixcall_generic_render_pass *params);
-
-static void metal4_age_pools(id queue, bool drain);
-static void metal4_commit_and_signal(obj_handle_t handle);
-static struct WMTMetal4Segment metal4_commit_segment(obj_handle_t buffer);
-
-#define WMT_UNPACK_GET(name, type, block, parameters, inputs, unix)                                                    \
-  static NTSTATUS _##name(void *obj) {                                                                                 \
-    struct unixcall_generic_##block *params = obj;                                                                     \
-    params->ret = (__typeof__(params->ret))(unix);                                                                     \
-    return STATUS_SUCCESS;                                                                                             \
-  }
-#define WMT_UNPACK_DO(name, block, parameters, inputs, unix)                                                           \
-  static NTSTATUS _##name(void *obj) {                                                                                 \
-    struct unixcall_generic_##block *params = obj;                                                                     \
-    unix;                                                                                                              \
-    return STATUS_SUCCESS;                                                                                             \
-  }
-#define WMT_UNPACK_NONE(name)
-WMT_UNIX_CALLS(WMT_UNPACK_NONE, WMT_UNPACK_NONE, WMT_UNPACK_GET, WMT_UNPACK_DO)
+static obj_handle_t unix_NSArray_object(obj_handle_t array, uint64_t index) { return (obj_handle_t)[(NSArray *)array objectAtIndex:index]; }
+static uint64_t unix_NSArray_count(obj_handle_t array) { return [(NSArray *)array count]; }
+static uint64_t unix_MTLDevice_recommendedMaxWorkingSetSize(obj_handle_t device) { return [(id<MTLDevice>)device recommendedMaxWorkingSetSize]; }
+static uint64_t unix_MTLDevice_currentAllocatedSize(obj_handle_t device) { return [(id<MTLDevice>)device currentAllocatedSize]; }
+static obj_handle_t unix_MTLDevice_name(obj_handle_t device) { return (obj_handle_t)[(id<MTLDevice>)device name]; }
+static obj_handle_t unix_NSAutoreleasePool_alloc_init(void) { return (obj_handle_t)[[NSAutoreleasePool alloc] init]; }
+static void unix_MTLCommandBuffer_commit(obj_handle_t cmdbuf) { [(id<MTLCommandBuffer>)cmdbuf commit]; }
+static void unix_MTLCommandBuffer_waitUntilCompleted(obj_handle_t cmdbuf) { [(id<MTLCommandBuffer>)cmdbuf waitUntilCompleted]; }
+static enum WMTCommandBufferStatus unix_MTLCommandBuffer_status(obj_handle_t cmdbuf) { return (enum WMTCommandBufferStatus)[(id<MTLCommandBuffer>)cmdbuf status]; }
+static uint64_t unix_MTLSharedEvent_signaledValue(obj_handle_t event) { return [(id<MTLSharedEvent>)event signaledValue]; }
+static void unix_MTLCommandBuffer_encodeSignalEvent(obj_handle_t cmdbuf, obj_handle_t event, uint64_t value) { [(id<MTLCommandBuffer>)cmdbuf encodeSignalEvent:(id<MTLSharedEvent>)event value:value]; }
+static uint64_t unix_MTLDevice_minimumLinearTextureAlignmentForPixelFormat(obj_handle_t device, enum WMTPixelFormat format) { return [(id<MTLDevice>)device minimumLinearTextureAlignmentForPixelFormat:to_metal_pixel_format(format)]; }
+static uint64_t unix_NSString_lengthOfBytesUsingEncoding(obj_handle_t str, enum WMTStringEncoding encoding) { return (uint64_t)[(NSString *)str lengthOfBytesUsingEncoding:(NSStringEncoding)encoding]; }
+static obj_handle_t unix_NSObject_description(obj_handle_t nserror) { return (obj_handle_t)[(NSObject *)nserror description]; }
+static obj_handle_t unix_MTLCommandBuffer_blitCommandEncoder(obj_handle_t cmdbuf) { return (obj_handle_t)[(id<MTLCommandBuffer>)cmdbuf blitCommandEncoder]; }
+static void unix_MTLCommandEncoder_endEncoding(obj_handle_t encoder) { [(id<MTLCommandEncoder>)encoder endEncoding]; }
+static enum WMTPixelFormat unix_MTLTexture_pixelFormat(obj_handle_t texture) { return (enum WMTPixelFormat)[(id<MTLTexture>)texture pixelFormat]; }
+static uint64_t unix_MTLTexture_width(obj_handle_t texture) { return [(id<MTLTexture>)texture width]; }
+static uint64_t unix_MTLTexture_height(obj_handle_t texture) { return [(id<MTLTexture>)texture height]; }
+static uint64_t unix_MTLTexture_depth(obj_handle_t texture) { return [(id<MTLTexture>)texture depth]; }
+static uint64_t unix_MTLTexture_arrayLength(obj_handle_t texture) { return [(id<MTLTexture>)texture arrayLength]; }
+static uint64_t unix_MTLTexture_mipmapLevelCount(obj_handle_t texture) { return [(id<MTLTexture>)texture mipmapLevelCount]; }
+static void unix_MTLBuffer_didModifyRange(obj_handle_t buffer, uint64_t start, uint64_t length) { [(id<MTLBuffer>)buffer didModifyRange:NSMakeRange(start, length)]; }
+static void unix_MTLCommandBuffer_presentDrawable(obj_handle_t cmdbuf, obj_handle_t drawable) { [(id<MTLCommandBuffer>)cmdbuf presentDrawable:(id<MTLDrawable>)drawable]; }
+static bool unix_MTLDevice_supportsFamily(obj_handle_t device, enum WMTGPUFamily gpu_family) { return [(id<MTLDevice>)device supportsFamily:(MTLGPUFamily)gpu_family]; }
+static bool unix_MTLDevice_supportsBCTextureCompression(obj_handle_t device) { return [(id<MTLDevice>)device supportsBCTextureCompression]; }
+static bool unix_MTLDevice_supportsTextureSampleCount(obj_handle_t device, uint8_t sample_count) { return [(id<MTLDevice>)device supportsTextureSampleCount:sample_count]; }
+static bool unix_MTLDevice_hasUnifiedMemory(obj_handle_t device) { return [(id<MTLDevice>)device hasUnifiedMemory]; }
+static obj_handle_t unix_MTLCaptureManager_sharedCaptureManager(void) { return (obj_handle_t)[MTLCaptureManager sharedCaptureManager]; }
+static void unix_MTLCaptureManager_stopCapture(obj_handle_t mgr) { [(MTLCaptureManager *)mgr stopCapture]; }
+static void unix_DeveloperHUDProperties_remove(obj_handle_t obj, obj_handle_t label) { ((void (*)(id, SEL, id))objc_msgSend)((id)obj, @selector(remove:), (id)label); }
+static obj_handle_t unix_MetalDrawable_texture(obj_handle_t drawable) { return (obj_handle_t)[(id<CAMetalDrawable>)drawable texture]; }
+static obj_handle_t unix_MetalLayer_nextDrawable(obj_handle_t layer) { return (obj_handle_t)[(CAMetalLayer *)layer nextDrawable]; }
+static bool unix_MTLDevice_supportsFXSpatialScaler(obj_handle_t device) { return [MTLFXSpatialScalerDescriptor supportsDevice:(id<MTLDevice>)device]; }
+static bool unix_MTLDevice_supportsFXTemporalScaler(obj_handle_t device) { return [MTLFXTemporalScalerDescriptor supportsDevice:(id<MTLDevice>)device]; }
+static void unix_MTLCommandEncoder_setLabel(obj_handle_t encoder, obj_handle_t label) { [(id<MTLCommandEncoder>)encoder setLabel:(NSString *)label]; }
+static void unix_MTLDevice_setShouldMaximizeConcurrentCompilation(obj_handle_t device, bool value) { [(id<MTLDevice>)device setShouldMaximizeConcurrentCompilation:(BOOL)value]; }
+static obj_handle_t unix_MTLCommandBuffer_error(obj_handle_t cmdbuf) { return (obj_handle_t)[(id<MTLCommandBuffer>)cmdbuf error]; }
+static obj_handle_t unix_MTLCommandBuffer_logs(obj_handle_t cmdbuf) { return (obj_handle_t)[(id<MTLCommandBuffer>)cmdbuf logs]; }
+static uint32_t unix_WMTGetPrimaryDisplayId(void) { return CGMainDisplayID(); }
+static void unix_MTLCommandBuffer_encodeWaitForEvent(obj_handle_t cmdbuf, obj_handle_t event, uint64_t value) { [(id<MTLCommandBuffer>)cmdbuf encodeWaitForEvent:(id<MTLSharedEvent>)event value:value]; }
+static void unix_MTLSharedEvent_signalValue(obj_handle_t event, uint64_t value) { [(id<MTLSharedEvent>)event setSignaledValue:value]; }
+static obj_handle_t unix_DispatchData_alloc_init(uint64_t native_ptr, uint64_t length) { return (obj_handle_t)dispatch_data_create((void *)native_ptr, length, NULL, NULL); }
+static uint64_t unix_MTLDevice_registryID(obj_handle_t device) { return [(id<MTLDevice>)device registryID]; }
+static uint64_t unix_MTLComputePipelineState_threadExecutionWidth(obj_handle_t pipeline) { return [(id<MTLComputePipelineState>)pipeline threadExecutionWidth]; }
+static uint64_t unix_MTLDevice_sparseTileSizeInBytes(obj_handle_t device, enum WMTSparsePageSize page_size) { return [(id<MTLDevice>)device sparseTileSizeInBytesForSparsePageSize:(MTLSparsePageSize)page_size]; }
+static obj_handle_t unix_MTLCommandBuffer_accelerationStructureCommandEncoder(obj_handle_t cmdbuf) { return (obj_handle_t)[(id<MTLCommandBuffer>)cmdbuf accelerationStructureCommandEncoder]; }
+static uint64_t unix_MTLComputePipelineState_maxTotalThreadsPerThreadgroup(obj_handle_t pipeline) { return [(id<MTLComputePipelineState>)pipeline maxTotalThreadsPerThreadgroup]; }
+static bool unix_MTLDevice_supports32BitFloatFiltering(obj_handle_t device) { return [(id<MTLDevice>)device supports32BitFloatFiltering]; }
+static uint64_t unix_MTLDevice_maxArgumentBufferSamplerCount(obj_handle_t device) { return [(id<MTLDevice>)device maxArgumentBufferSamplerCount]; }
+static bool unix_MTLDevice_supports32BitMSAA(obj_handle_t device) { return [(id<MTLDevice>)device supports32BitMSAA]; }
+static void unix_MTLCommandBuffer_pushDebugGroup(obj_handle_t cmdbuf, obj_handle_t name) { [(id<MTLCommandBuffer>)cmdbuf pushDebugGroup:(NSString *)name]; }
+static void unix_MTLCommandBuffer_popDebugGroup(obj_handle_t cmdbuf) { [(id<MTLCommandBuffer>)cmdbuf popDebugGroup]; }
+static uint64_t unix_MTLComputePipelineState_staticThreadgroupMemoryLength(obj_handle_t pipeline) { return [(id<MTLComputePipelineState>)pipeline staticThreadgroupMemoryLength]; }
+static uint64_t unix_MTLDevice_maxThreadgroupMemoryLength(obj_handle_t device) { return [(id<MTLDevice>)device maxThreadgroupMemoryLength]; }
+static uint64_t unix_MTLDevice_maxThreadsPerThreadgroup(obj_handle_t device) { return [(id<MTLDevice>)device maxThreadsPerThreadgroup].width; }
+static uint64_t unix_MTLDevice_maxBufferLength(obj_handle_t device) { return [(id<MTLDevice>)device maxBufferLength]; }
+static obj_handle_t unix_MTLDevice_newSharedBufferWithBytes(obj_handle_t device, const void *bytes, uint64_t length) { return (obj_handle_t)[(id<MTLDevice>)device newBufferWithBytes:bytes length:length options:MTLResourceStorageModeShared]; }
+static uint64_t unix_MTLResource_allocatedSize(obj_handle_t resource) { return [(id<MTLResource>)resource allocatedSize]; }
+static uint64_t unix_WMTDiagNow(void) { return clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW); }
+static void unix_MTLCommandBuffer_useResidencySet(obj_handle_t cmdbuf, obj_handle_t set) { [(id<MTLCommandBuffer>)cmdbuf useResidencySet:(id<MTLResidencySet>)set]; }
+static void unix_MTLCommandQueue_removeResidencySet(obj_handle_t queue, obj_handle_t set) { [(id<MTLCommandQueue>)queue removeResidencySet:(id<MTLResidencySet>)set]; }
+static void unix_MTLCommandBuffer_commitAndSignal(obj_handle_t cmdbuf, obj_handle_t event, uint64_t value) {
+  id<MTLCommandBuffer> commands = (id<MTLCommandBuffer>)cmdbuf;
+  [commands encodeSignalEvent:(id<MTLSharedEvent>)event value:value];
+  [commands commit];
+}
 
 void
 fill_texture_descriptor(MTLTextureDescriptor *desc, struct WMTTextureInfo *info) {
@@ -370,38 +390,36 @@ extract_texture_descriptor(id<MTLTexture> desc, struct WMTTextureInfo *info) {
   info->placement_sparse_page_size = 0;
 };
 
-static NTSTATUS
-CREATES(_MTLDevice_newTexture)(void *obj) {
-  struct unixcall_mtldevice_newtexture *params = obj;
-  id<MTLDevice> device = (id<MTLDevice>)params->device;
-  struct WMTTextureInfo *info = params->info.ptr;
-  MTLTextureDescriptor *desc = [[MTLTextureDescriptor alloc] init];
-  fill_texture_descriptor(desc, info);
+static obj_handle_t
+unix_MTLDevice_newTexture(obj_handle_t device_handle, struct WMTTextureInfo *info) {
+  @autoreleasepool {
+    id<MTLDevice> device = (id<MTLDevice>)device_handle;
+    MTLTextureDescriptor *desc = [[MTLTextureDescriptor alloc] init];
+    fill_texture_descriptor(desc, info);
 
-  id<MTLTexture> ret = [device newTextureWithDescriptor:desc];
-  params->ret = (obj_handle_t)ret;
-  info->gpu_resource_id = [ret gpuResourceID]._impl;
-  info->mach_port = 0;
+    id<MTLTexture> ret = [device newTextureWithDescriptor:desc];
+    info->gpu_resource_id = [ret gpuResourceID]._impl;
+    info->mach_port = 0;
 
-  [desc release];
-  return STATUS_SUCCESS;
+    [desc release];
+    return (obj_handle_t)ret;
+  }
 }
 
-static NTSTATUS
-CREATES(_MTLBuffer_newTexture)(void *obj) {
-  struct unixcall_mtlbuffer_newtexture *params = obj;
-  id<MTLBuffer> buffer = (id<MTLBuffer>)params->buffer;
-  struct WMTTextureInfo *info = params->info.ptr;
-  MTLTextureDescriptor *desc = [[MTLTextureDescriptor alloc] init];
-  fill_texture_descriptor(desc, info);
+static obj_handle_t
+unix_MTLBuffer_newTexture(obj_handle_t buffer_handle, struct WMTTextureInfo *info, uint64_t offset, uint64_t bytes_per_row) {
+  @autoreleasepool {
+    id<MTLBuffer> buffer = (id<MTLBuffer>)buffer_handle;
+    MTLTextureDescriptor *desc = [[MTLTextureDescriptor alloc] init];
+    fill_texture_descriptor(desc, info);
 
-  id<MTLTexture> ret = [buffer newTextureWithDescriptor:desc offset:params->offset bytesPerRow:params->bytes_per_row];
-  params->ret = (obj_handle_t)ret;
-  info->gpu_resource_id = [ret gpuResourceID]._impl;
-  info->mach_port = 0;
+    id<MTLTexture> ret = [buffer newTextureWithDescriptor:desc offset:offset bytesPerRow:bytes_per_row];
+    info->gpu_resource_id = [ret gpuResourceID]._impl;
+    info->mach_port = 0;
 
-  [desc release];
-  return STATUS_SUCCESS;
+    [desc release];
+    return (obj_handle_t)ret;
+  }
 }
 
 static inline MTLTextureSwizzleChannels
@@ -414,82 +432,101 @@ to_metal_swizzle(struct WMTTextureSwizzleChannels swizzle, enum WMTPixelFormat f
   );
 }
 
-static NTSTATUS
-CREATES(_MTLTexture_newTextureView)(void *obj) {
-  struct unixcall_mtltexture_newtextureview *params = obj;
-  id<MTLTexture> texture = (id<MTLTexture>)params->texture;
+static obj_handle_t
+unix_MTLTexture_newTextureView(
+    obj_handle_t texture_handle, enum WMTPixelFormat format, enum WMTTextureType texture_type, uint16_t level_start,
+    uint16_t level_count, uint16_t slice_start, uint16_t slice_count, struct WMTTextureSwizzleChannels swizzle,
+    uint64_t *out_gpu_resource_id
+) {
+  @autoreleasepool {
+    id<MTLTexture> texture = (id<MTLTexture>)texture_handle;
 
-  id<MTLTexture> ret = [texture
-      newTextureViewWithPixelFormat:to_metal_pixel_format(params->format)
-                        textureType:(MTLTextureType)params->texture_type
-                             levels:NSMakeRange(params->level_start, params->level_count)
-                             slices:NSMakeRange(params->slice_start, params->slice_count)
-                            swizzle:to_metal_swizzle(params->swizzle, params->format)];
-  params->ret = (obj_handle_t)ret;
-  params->gpu_resource_id = [ret gpuResourceID]._impl;
-  return STATUS_SUCCESS;
+    id<MTLTexture> ret = [texture
+        newTextureViewWithPixelFormat:to_metal_pixel_format(format)
+                          textureType:(MTLTextureType)texture_type
+                               levels:NSMakeRange(level_start, level_count)
+                               slices:NSMakeRange(slice_start, slice_count)
+                              swizzle:to_metal_swizzle(swizzle, format)];
+    *out_gpu_resource_id = [ret gpuResourceID]._impl;
+    return (obj_handle_t)ret;
+  }
 }
 
-static NTSTATUS
-CREATES(_MTLDevice_newLibrary)(void *obj) {
-  struct unixcall_mtldevice_newlibrary *params = obj;
-  id<MTLDevice> device = (id<MTLDevice>)params->device;
-  NSError *err = NULL;
-  params->ret_library = (obj_handle_t)[device newLibraryWithData:(dispatch_data_t)params->data error:&err];
-  params->ret_error = (obj_handle_t)[err retain];
-  return STATUS_SUCCESS;
+static obj_handle_t
+unix_MTLDevice_newLibrary(obj_handle_t device_handle, obj_handle_t data, obj_handle_t *err_out) {
+  @autoreleasepool {
+    id<MTLDevice> device = (id<MTLDevice>)device_handle;
+    NSError *err = NULL;
+    obj_handle_t ret = (obj_handle_t)[device newLibraryWithData:(dispatch_data_t)data error:&err];
+    if (err_out)
+      *err_out = (obj_handle_t)[err retain];
+    return ret;
+  }
 }
 
-static NTSTATUS
-CREATES(_MTLLibrary_newFunction)(void *obj) {
-  struct unixcall_generic_obj_uint64_obj_ret *params = obj;
-  id<MTLLibrary> library = (id<MTLLibrary>)params->handle;
-  NSString *name = [[NSString alloc] initWithCString:(char *)params->arg encoding:NSUTF8StringEncoding];
-  params->ret = (obj_handle_t)[library newFunctionWithName:name];
-  [name release];
-  return STATUS_SUCCESS;
+static obj_handle_t
+unix_MTLLibrary_newFunction(obj_handle_t library_handle, const char *name_str) {
+  @autoreleasepool {
+    id<MTLLibrary> library = (id<MTLLibrary>)library_handle;
+    NSString *name = [[NSString alloc] initWithCString:name_str encoding:NSUTF8StringEncoding];
+    obj_handle_t ret = (obj_handle_t)[library newFunctionWithName:name];
+    [name release];
+    return ret;
+  }
 }
 
 // what a pipeline made with keep_for_binary_archive is made of, kept on it until it is added to an archive
-// (_MTLBinaryArchive_add)
+// (unix_MTLBinaryArchive_add)
 static char archive_descriptor;
 
-static NTSTATUS
-CREATES(_MTLDevice_newComputePipelineState)(void *obj) {
-  struct unixcall_mtldevice_newcomputepso *params = obj;
-  id<MTLDevice> device = (id<MTLDevice>)params->device;
-  const struct WMTComputePipelineInfo *info = params->info.ptr;
-  MTLComputePipelineDescriptor *descriptor = [[MTLComputePipelineDescriptor alloc] init];
-  NSError *err = NULL;
-  descriptor.computeFunction = (id<MTLFunction>)info->compute_function;
-  descriptor.threadGroupSizeIsMultipleOfThreadExecutionWidth = info->tgsize_is_multiple_of_sgwidth;
-  if (info->max_total_threads_per_threadgroup)
-    descriptor.maxTotalThreadsPerThreadgroup = info->max_total_threads_per_threadgroup;
-  descriptor.supportIndirectCommandBuffers = info->support_indirect_command_buffers;
-  for (unsigned i = 0; i < 31; i++) {
-    if (info->immutable_buffers & (1 << i))
-      descriptor.buffers[i].mutability = MTLMutabilityImmutable;
-  }
-  if (info->num_binary_archives_for_lookup && info->binary_archives_for_lookup.ptr)
-    descriptor.binaryArchives = [NSArray arrayWithObjects:(id<MTLBinaryArchive> *)info->binary_archives_for_lookup.ptr
-                                                    count:info->num_binary_archives_for_lookup];
-  MTLPipelineOption options =
-      info->fail_on_binary_archive_miss ? MTLPipelineOptionFailOnBinaryArchiveMiss : MTLPipelineOptionNone;
-  params->ret_pso =
-      (obj_handle_t)[device newComputePipelineStateWithDescriptor:descriptor options:options reflection:nil error:&err];
-  params->ret_error = (obj_handle_t)[err retain];
-  if (params->ret_pso && info->keep_for_binary_archive)
-    objc_setAssociatedObject((id)params->ret_pso, &archive_descriptor, descriptor, OBJC_ASSOCIATION_RETAIN);
-  [descriptor release];
-  return STATUS_SUCCESS;
+// sets the archives a pipeline is looked up in, `count` of them, on its descriptor of any kind
+static MTLPipelineOption
+look_up_in_archives(id descriptor, struct WMTConstMemoryPointer archives, uint16_t count, bool fail_on_miss) {
+  if (count)
+    [descriptor setBinaryArchives:[NSArray arrayWithObjects:(id<MTLBinaryArchive> *)archives.ptr count:count]];
+  return fail_on_miss ? MTLPipelineOptionFailOnBinaryArchiveMiss : MTLPipelineOptionNone;
 }
 
-static NTSTATUS
-_MTLCommandBuffer_computeCommandEncoder(void *obj) {
-  struct unixcall_generic_obj_uint64_obj_ret *params = obj;
-  params->ret = (obj_handle_t)[(id<MTLCommandBuffer>)params->handle
-      computeCommandEncoderWithDispatchType:params->arg ? MTLDispatchTypeConcurrent : MTLDispatchTypeSerial];
-  return STATUS_SUCCESS;
+// a pipeline made of `descriptor`, which it keeps with it if it is to be added to an archive later, or its error
+static obj_handle_t
+finish_pipeline(id pipeline, id descriptor, bool keep, NSError *err, obj_handle_t *err_out) {
+  if (err_out)
+    *err_out = (obj_handle_t)[err retain];
+  if (pipeline && keep)
+    objc_setAssociatedObject(pipeline, &archive_descriptor, descriptor, OBJC_ASSOCIATION_RETAIN);
+  [descriptor release];
+  return (obj_handle_t)pipeline;
+}
+
+static obj_handle_t
+unix_MTLDevice_newComputePipelineState(
+    obj_handle_t device_handle, const struct WMTComputePipelineInfo *info, obj_handle_t *err_out
+) {
+  @autoreleasepool {
+    id<MTLDevice> device = (id<MTLDevice>)device_handle;
+    MTLComputePipelineDescriptor *descriptor = [[MTLComputePipelineDescriptor alloc] init];
+    NSError *err = NULL;
+    descriptor.computeFunction = (id<MTLFunction>)info->compute_function;
+    descriptor.threadGroupSizeIsMultipleOfThreadExecutionWidth = info->tgsize_is_multiple_of_sgwidth;
+    if (info->max_total_threads_per_threadgroup)
+      descriptor.maxTotalThreadsPerThreadgroup = info->max_total_threads_per_threadgroup;
+    descriptor.supportIndirectCommandBuffers = info->support_indirect_command_buffers;
+    for (unsigned i = 0; i < 31; i++) {
+      if (info->immutable_buffers & (1 << i))
+        descriptor.buffers[i].mutability = MTLMutabilityImmutable;
+    }
+    MTLPipelineOption options = look_up_in_archives(
+        descriptor, info->binary_archives_for_lookup, info->num_binary_archives_for_lookup, info->fail_on_binary_archive_miss
+    );
+    id pipeline = [device newComputePipelineStateWithDescriptor:descriptor options:options reflection:nil error:&err];
+    return finish_pipeline(pipeline, descriptor, info->keep_for_binary_archive, err, err_out);
+  }
+}
+
+static obj_handle_t
+unix_MTLCommandBuffer_computeCommandEncoder(obj_handle_t cmdbuf, bool concurrent) {
+  return (obj_handle_t)[(id<MTLCommandBuffer>)cmdbuf
+      computeCommandEncoderWithDispatchType:concurrent ? MTLDispatchTypeConcurrent : MTLDispatchTypeSerial];
 }
 
 // a render pass's own sample positions (WMTRenderPassInfo). one sample lies at the center already, and Metal takes
@@ -532,10 +569,10 @@ SamplesVertexStage(const struct WMTSampleBufferAttachmentInfo *sample) {
          sample->end_of_encoder_sample_index - sample->start_of_encoder_sample_index + 1 == WMTRenderTimestampSamples;
 }
 
-static NTSTATUS
-renderCommandEncoder(void *obj, const struct WMTSampleBufferAttachmentInfo *sample) {
-  struct unixcall_generic_obj_uint64_obj_ret *params = obj;
-  struct WMTRenderPassInfo *info = (struct WMTRenderPassInfo *)params->arg;
+static obj_handle_t
+renderCommandEncoder(
+    obj_handle_t cmdbuf, const struct WMTRenderPassInfo *info, const struct WMTSampleBufferAttachmentInfo *sample
+) {
   MTLRenderPassDescriptor *descriptor = [[MTLRenderPassDescriptor alloc] init];
   fill_render_pass(descriptor, info, (struct WMTRenderAttachments){0});
   // before macOS 26 a pass stores its counts, and a GPU that starts the pass over loses those before
@@ -554,15 +591,15 @@ renderCommandEncoder(void *obj, const struct WMTSampleBufferAttachmentInfo *samp
                                                : sample->start_of_encoder_sample_index;
     samples.endOfFragmentSampleIndex = sample->end_of_encoder_sample_index;
   }
-  params->ret = (obj_handle_t)[(id<MTLCommandBuffer>)params->handle renderCommandEncoderWithDescriptor:descriptor];
+  obj_handle_t ret = (obj_handle_t)[(id<MTLCommandBuffer>)cmdbuf renderCommandEncoderWithDescriptor:descriptor];
 
   [descriptor release];
-  return STATUS_SUCCESS;
+  return ret;
 }
 
-static NTSTATUS
-_MTLCommandBuffer_renderCommandEncoder(void *obj) {
-  return renderCommandEncoder(obj, NULL);
+static obj_handle_t
+unix_MTLCommandBuffer_renderCommandEncoder(obj_handle_t cmdbuf, struct WMTRenderPassInfo *info) {
+  return renderCommandEncoder(cmdbuf, info, NULL);
 }
 
 #ifndef MULLION_NO_PRIVATE_API
@@ -604,25 +641,33 @@ MTLMeshRenderPipelineDescriptor ()
 
 #endif
 
-static NTSTATUS
-CREATES(_MTLDevice_newRenderPipelineState)(void *obj) {
-  struct unixcall_mtldevice_newrenderpso *params = obj;
-  const struct WMTRenderPipelineInfo *info = params->info.ptr;
-  MTLRenderPipelineDescriptor *descriptor = [[MTLRenderPipelineDescriptor alloc] init];
-
+static void
+set_color_attachments(
+    MTLRenderPipelineColorAttachmentDescriptorArray *attachments, const struct WMTColorAttachmentBlendInfo *colors
+) {
   for (unsigned i = 0; i < 8; i++) {
-    descriptor.colorAttachments[i].pixelFormat = to_metal_pixel_format(info->colors[i].pixel_format);
-    descriptor.colorAttachments[i].blendingEnabled = info->colors[i].blending_enabled;
-    descriptor.colorAttachments[i].writeMask = (MTLColorWriteMask)info->colors[i].write_mask;
+    attachments[i].pixelFormat = to_metal_pixel_format(colors[i].pixel_format);
+    attachments[i].blendingEnabled = colors[i].blending_enabled;
+    attachments[i].writeMask = (MTLColorWriteMask)colors[i].write_mask;
 
-    descriptor.colorAttachments[i].alphaBlendOperation = (MTLBlendOperation)info->colors[i].alpha_blend_operation;
-    descriptor.colorAttachments[i].rgbBlendOperation = (MTLBlendOperation)info->colors[i].rgb_blend_operation;
+    attachments[i].alphaBlendOperation = (MTLBlendOperation)colors[i].alpha_blend_operation;
+    attachments[i].rgbBlendOperation = (MTLBlendOperation)colors[i].rgb_blend_operation;
 
-    descriptor.colorAttachments[i].sourceRGBBlendFactor = (MTLBlendFactor)info->colors[i].src_rgb_blend_factor;
-    descriptor.colorAttachments[i].sourceAlphaBlendFactor = (MTLBlendFactor)info->colors[i].src_alpha_blend_factor;
-    descriptor.colorAttachments[i].destinationRGBBlendFactor = (MTLBlendFactor)info->colors[i].dst_rgb_blend_factor;
-    descriptor.colorAttachments[i].destinationAlphaBlendFactor = (MTLBlendFactor)info->colors[i].dst_alpha_blend_factor;
+    attachments[i].sourceRGBBlendFactor = (MTLBlendFactor)colors[i].src_rgb_blend_factor;
+    attachments[i].sourceAlphaBlendFactor = (MTLBlendFactor)colors[i].src_alpha_blend_factor;
+    attachments[i].destinationRGBBlendFactor = (MTLBlendFactor)colors[i].dst_rgb_blend_factor;
+    attachments[i].destinationAlphaBlendFactor = (MTLBlendFactor)colors[i].dst_alpha_blend_factor;
   }
+}
+
+static obj_handle_t
+unix_MTLDevice_newRenderPipelineState(
+    obj_handle_t device, const struct WMTRenderPipelineInfo *info, obj_handle_t *err_out
+) {
+  @autoreleasepool {
+    MTLRenderPipelineDescriptor *descriptor = [[MTLRenderPipelineDescriptor alloc] init];
+
+  set_color_attachments(descriptor.colorAttachments, info->colors);
 
   for (unsigned i = 0; i < 31; i++) {
     if (info->immutable_fragment_buffers & (1 << i))
@@ -650,21 +695,13 @@ CREATES(_MTLDevice_newRenderPipelineState)(void *obj) {
   descriptor.fragmentFunction = (id<MTLFunction>)info->fragment_function;
   descriptor.supportIndirectCommandBuffers = info->support_indirect_command_buffers;
 
-  if (info->num_binary_archives_for_lookup && info->binary_archives_for_lookup.ptr)
-    descriptor.binaryArchives = [NSArray arrayWithObjects:(id<MTLBinaryArchive> *)info->binary_archives_for_lookup.ptr
-                                                    count:info->num_binary_archives_for_lookup];
-  NSError *err = NULL;
-  MTLPipelineOption options =
-      info->fail_on_binary_archive_miss ? MTLPipelineOptionFailOnBinaryArchiveMiss : MTLPipelineOptionNone;
-  params->ret_pso = (obj_handle_t)[(id<MTLDevice>)params->device newRenderPipelineStateWithDescriptor:descriptor
-                                                                                              options:options
-                                                                                           reflection:nil
-                                                                                                error:&err];
-  params->ret_error = (obj_handle_t)[err retain];
-  if (params->ret_pso && info->keep_for_binary_archive)
-    objc_setAssociatedObject((id)params->ret_pso, &archive_descriptor, descriptor, OBJC_ASSOCIATION_RETAIN);
-  [descriptor release];
-  return STATUS_SUCCESS;
+  MTLPipelineOption options = look_up_in_archives(
+      descriptor, info->binary_archives_for_lookup, info->num_binary_archives_for_lookup, info->fail_on_binary_archive_miss
+  );
+  NSError *err = nil;
+  id pipeline = [(id<MTLDevice>)device newRenderPipelineStateWithDescriptor:descriptor options:options reflection:nil error:&err];
+  return finish_pipeline(pipeline, descriptor, info->keep_for_binary_archive, err, err_out);
+  }
 }
 
 // the device's Metal 4 compiler, made once
@@ -701,25 +738,14 @@ empty_fragment_function(id<MTLDevice> device) {
   }
 }
 
-static NTSTATUS
-CREATES(_MTLDevice_newMeshRenderPipelineState)(void *obj) {
-  struct unixcall_mtldevice_newmeshrenderpso *params = obj;
-  const struct WMTMeshRenderPipelineInfo *info = params->info.ptr;
-  MTLMeshRenderPipelineDescriptor *descriptor = [[MTLMeshRenderPipelineDescriptor alloc] init];
+static obj_handle_t
+unix_MTLDevice_newMeshRenderPipelineState(
+    obj_handle_t device, const struct WMTMeshRenderPipelineInfo *info, obj_handle_t *err_out
+) {
+  @autoreleasepool {
+    MTLMeshRenderPipelineDescriptor *descriptor = [[MTLMeshRenderPipelineDescriptor alloc] init];
 
-  for (unsigned i = 0; i < 8; i++) {
-    descriptor.colorAttachments[i].pixelFormat = to_metal_pixel_format(info->colors[i].pixel_format);
-    descriptor.colorAttachments[i].blendingEnabled = info->colors[i].blending_enabled;
-    descriptor.colorAttachments[i].writeMask = (MTLColorWriteMask)info->colors[i].write_mask;
-
-    descriptor.colorAttachments[i].alphaBlendOperation = (MTLBlendOperation)info->colors[i].alpha_blend_operation;
-    descriptor.colorAttachments[i].rgbBlendOperation = (MTLBlendOperation)info->colors[i].rgb_blend_operation;
-
-    descriptor.colorAttachments[i].sourceRGBBlendFactor = (MTLBlendFactor)info->colors[i].src_rgb_blend_factor;
-    descriptor.colorAttachments[i].sourceAlphaBlendFactor = (MTLBlendFactor)info->colors[i].src_alpha_blend_factor;
-    descriptor.colorAttachments[i].destinationRGBBlendFactor = (MTLBlendFactor)info->colors[i].dst_rgb_blend_factor;
-    descriptor.colorAttachments[i].destinationAlphaBlendFactor = (MTLBlendFactor)info->colors[i].dst_alpha_blend_factor;
-  }
+  set_color_attachments(descriptor.colorAttachments, info->colors);
 
   for (unsigned i = 0; i < 31; i++) {
     if (info->immutable_fragment_buffers & (1 << i))
@@ -746,774 +772,41 @@ CREATES(_MTLDevice_newMeshRenderPipelineState)(void *obj) {
   // Metal aborts on a mesh pipeline that rasterizes to a color attachment without a fragment function, which an
   // ordinary pipeline may: one that does nothing stands in, and depth is written as without
   if (info->rasterization_enabled && !info->fragment_function)
-    descriptor.fragmentFunction = empty_fragment_function((id<MTLDevice>)params->device);
+    descriptor.fragmentFunction = empty_fragment_function((id<MTLDevice>)device);
   descriptor.payloadMemoryLength = info->payload_memory_length;
 
   descriptor.meshThreadgroupSizeIsMultipleOfThreadExecutionWidth = info->mesh_tgsize_is_multiple_of_sgwidth;
   descriptor.objectThreadgroupSizeIsMultipleOfThreadExecutionWidth = info->object_tgsize_is_multiple_of_sgwidth;
   descriptor.supportIndirectCommandBuffers = info->support_indirect_command_buffers;
 
-  MTLPipelineOption options = MTLPipelineOptionNone;
-#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 150000
-  if (@available(macOS 15, *)) {
-    if (info->num_binary_archives_for_lookup && info->binary_archives_for_lookup.ptr)
-      descriptor.binaryArchives = [NSArray arrayWithObjects:(id<MTLBinaryArchive> *)info->binary_archives_for_lookup.ptr
-                                                      count:info->num_binary_archives_for_lookup];
-    options = info->fail_on_binary_archive_miss ? MTLPipelineOptionFailOnBinaryArchiveMiss : MTLPipelineOptionNone;
+  MTLPipelineOption options = look_up_in_archives(
+      descriptor, info->binary_archives_for_lookup, info->num_binary_archives_for_lookup, info->fail_on_binary_archive_miss
+  );
+  NSError *err = nil;
+  id pipeline = [(id<MTLDevice>)device newRenderPipelineStateWithMeshDescriptor:descriptor
+                                                                options:options
+                                                             reflection:nil
+                                                                  error:&err];
+  return finish_pipeline(pipeline, descriptor, info->keep_for_binary_archive, err, err_out);
   }
-#endif
-  NSError *err = NULL;
-  params->ret_pso = (obj_handle_t)[(id<MTLDevice>)params->device newRenderPipelineStateWithMeshDescriptor:descriptor
-                                                                                                  options:options
-                                                                                               reflection:nil
-                                                                                                    error:&err];
-  params->ret_error = (obj_handle_t)[err retain];
-#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 150000
-  if (@available(macOS 15, *)) {
-    if (params->ret_pso && info->keep_for_binary_archive)
-      objc_setAssociatedObject((id)params->ret_pso, &archive_descriptor, descriptor, OBJC_ASSOCIATION_RETAIN);
-  }
-#endif
-  [descriptor release];
-  return STATUS_SUCCESS;
 }
 
-static NTSTATUS
-_MTLBlitCommandEncoder_encodeCommands(void *obj) {
-  struct unixcall_generic_obj_cmd_noret *params = obj;
-  const struct wmtcmd_base *next = params->cmd_head.ptr;
-  id<MTLBlitCommandEncoder> encoder = (id<MTLBlitCommandEncoder>)params->encoder;
-  while (next) {
-    switch ((enum WMTBlitCommandType)next->type) {
-    default:
-      assert(!next->type && "unhandled blit command type");
-      break;
-    case WMTBlitCommandCopyFromBufferToScratch:
-    case WMTBlitCommandCopyFromBufferToBuffer: {
-      struct wmtcmd_blit_copy_from_buffer_to_buffer *body = (struct wmtcmd_blit_copy_from_buffer_to_buffer *)next;
-      [encoder copyFromBuffer:(id<MTLBuffer>)body->src
-                 sourceOffset:body->src_offset
-                     toBuffer:(id<MTLBuffer>)body->dst
-            destinationOffset:body->dst_offset
-                         size:body->copy_length];
-      break;
-    }
-    case WMTBlitCommandCopyFromScratchToTexture:
-    case WMTBlitCommandCopyFromBufferToTexture: {
-      struct wmtcmd_blit_copy_from_buffer_to_texture *body = (struct wmtcmd_blit_copy_from_buffer_to_texture *)next;
-      [encoder copyFromBuffer:(id<MTLBuffer>)body->src
-                 sourceOffset:body->src_offset
-            sourceBytesPerRow:body->bytes_per_row
-          sourceBytesPerImage:body->bytes_per_image
-                   sourceSize:MTLSizeMake(body->size.width, body->size.height, body->size.depth)
-                    toTexture:(id<MTLTexture>)body->dst
-             destinationSlice:body->slice
-             destinationLevel:body->level
-            destinationOrigin:MTLOriginMake(body->origin.x, body->origin.y, body->origin.z)
-                      options:(MTLBlitOption)body->options];
-      break;
-    }
-    case WMTBlitCommandCopyFromTextureToScratch:
-    case WMTBlitCommandCopyFromTextureToBuffer: {
-      struct wmtcmd_blit_copy_from_texture_to_buffer *body = (struct wmtcmd_blit_copy_from_texture_to_buffer *)next;
-      [encoder copyFromTexture:(id<MTLTexture>)body->src
-                       sourceSlice:body->slice
-                       sourceLevel:body->level
-                      sourceOrigin:MTLOriginMake(body->origin.x, body->origin.y, body->origin.z)
-                        sourceSize:MTLSizeMake(body->size.width, body->size.height, body->size.depth)
-                          toBuffer:(id<MTLBuffer>)body->dst
-                 destinationOffset:body->offset
-            destinationBytesPerRow:body->bytes_per_row
-          destinationBytesPerImage:body->bytes_per_image
-                           options:(MTLBlitOption)body->options];
-      break;
-    }
-    case WMTBlitCommandCopyFromTextureToTexture: {
-      struct wmtcmd_blit_copy_from_texture_to_texture *body = (struct wmtcmd_blit_copy_from_texture_to_texture *)next;
-      [encoder copyFromTexture:(id<MTLTexture>)body->src
-                   sourceSlice:body->src_slice
-                   sourceLevel:body->src_level
-                  sourceOrigin:MTLOriginMake(body->src_origin.x, body->src_origin.y, body->src_origin.z)
-                    sourceSize:MTLSizeMake(body->src_size.width, body->src_size.height, body->src_size.depth)
-                     toTexture:(id<MTLTexture>)body->dst
-              destinationSlice:body->dst_slice
-              destinationLevel:body->dst_level
-             destinationOrigin:MTLOriginMake(body->dst_origin.x, body->dst_origin.y, body->dst_origin.z)];
-      break;
-    }
-    case WMTBlitCommandGenerateMipmaps: {
-      struct wmtcmd_blit_generate_mipmaps *body = (struct wmtcmd_blit_generate_mipmaps *)next;
-      [encoder generateMipmapsForTexture:(id<MTLTexture>)body->texture];
-      break;
-    }
-    case WMTBlitCommandUpdateFence: {
-      struct wmtcmd_blit_fence_op *body = (struct wmtcmd_blit_fence_op *)next;
-      [encoder updateFence:(id<MTLFence>)body->fence];
-      break;
-    }
-    case WMTBlitCommandWaitForFence: {
-      struct wmtcmd_blit_fence_op *body = (struct wmtcmd_blit_fence_op *)next;
-      [encoder waitForFence:(id<MTLFence>)body->fence];
-      break;
-    }
-    case WMTBlitCommandFillBuffer: {
-      struct wmtcmd_blit_fillbuffer *body = (struct wmtcmd_blit_fillbuffer *)next;
-      [encoder fillBuffer:(id<MTLBuffer>)body->buffer range:NSMakeRange(body->offset, body->length) value:body->value];
-      break;
-    }
-    case WMTBlitCommandResolveCounters: {
-      struct wmtcmd_blit_resolvecounters *body = (struct wmtcmd_blit_resolvecounters *)next;
-      [encoder resolveCounters:(id<MTLCounterSampleBuffer>)body->sample_buffer
-                       inRange:NSMakeRange(body->start, body->len)
-             destinationBuffer:(id<MTLBuffer>)body->dst_buffer
-             destinationOffset:body->dst_offset];
-      break;
-    }
-    case WMTBlitCommandResetCommandsInBuffer: {
-      struct wmtcmd_blit_resetcommands *body = (struct wmtcmd_blit_resetcommands *)next;
-      [encoder resetCommandsInBuffer:(id<MTLIndirectCommandBuffer>)body->indirect_command_buffer
-                           withRange:NSMakeRange(body->location, body->length)];
-      break;
-    }
-    case WMTBlitCommandCopyTexture: {
-      struct wmtcmd_blit_copy_texture *body = (struct wmtcmd_blit_copy_texture *)next;
-      [encoder copyFromTexture:(id<MTLTexture>)body->src toTexture:(id<MTLTexture>)body->dst];
-      break;
-    }
-    }
-
-    next = next->next.ptr;
-  }
-  return STATUS_SUCCESS;
-}
-
-static NTSTATUS
-_MTLComputeCommandEncoder_encodeCommands(void *obj) {
-  struct unixcall_generic_obj_cmd_noret *params = obj;
-  const struct wmtcmd_base *next = params->cmd_head.ptr;
-  id<MTLComputeCommandEncoder> encoder = (id<MTLComputeCommandEncoder>)params->encoder;
-  MTLSize threadgroup_size = {0, 0, 0};
-  while (next) {
-    switch ((enum WMTComputeCommandType)next->type) {
-    default:
-      assert(!next->type && "unhandled compute command type");
-      break;
-    case WMTComputeCommandDispatch: {
-      struct wmtcmd_compute_dispatch *body = (struct wmtcmd_compute_dispatch *)next;
-      // a grid with no groups runs nothing in Direct3D (D3D11.3 18.6.2), and Metal rejects it
-      if (!body->size.width || !body->size.height || !body->size.depth)
-        break;
-      [encoder dispatchThreadgroups:MTLSizeMake(body->size.width, body->size.height, body->size.depth)
-              threadsPerThreadgroup:threadgroup_size];
-      break;
-    }
-    case WMTComputeCommandDispatchPart: {
-      struct wmtcmd_compute_dispatch_part *body = (struct wmtcmd_compute_dispatch_part *)next;
-      if (!body->size.width || !body->size.height || !body->size.depth)
-        break;
-      MTLSize size = MTLSizeMake(body->size.width, body->size.height, body->size.depth);
-      MTLSize group = MTLSizeMake(body->threadgroup_size.width, body->threadgroup_size.height,
-                                  body->threadgroup_size.depth);
-      [encoder setStageInRegion:MTLRegionMake3D(
-                                    body->origin.x, body->origin.y, body->origin.z, size.width, size.height, size.depth
-                                )];
-      [encoder dispatchThreadgroups:size threadsPerThreadgroup:group];
-      // the origin is the encoder's: a dispatch that is not a part starts at none
-      [encoder setStageInRegion:MTLRegionMake3D(0, 0, 0, size.width, size.height, size.depth)];
-      break;
-    }
-    case WMTComputeCommandDispatchThreads: {
-      struct wmtcmd_compute_dispatch *body = (struct wmtcmd_compute_dispatch *)next;
-      [encoder dispatchThreads:MTLSizeMake(body->size.width, body->size.height, body->size.depth)
-          threadsPerThreadgroup:threadgroup_size];
-      break;
-    }
-    case WMTComputeCommandDispatchIndirect: {
-      struct wmtcmd_compute_dispatch_indirect *body = (struct wmtcmd_compute_dispatch_indirect *)next;
-      [encoder dispatchThreadgroupsWithIndirectBuffer:(id<MTLBuffer>)body->indirect_args_buffer
-                                 indirectBufferOffset:body->indirect_args_offset
-                                threadsPerThreadgroup:threadgroup_size];
-      break;
-    }
-    case WMTComputeCommandSetLabel: {
-      const struct wmtcmd_compute_setlabel *body = (const struct wmtcmd_compute_setlabel *)next;
-      encoder.label = (NSString *)body->label;
-      break;
-    }
-    case WMTComputeCommandSetPSO: {
-      struct wmtcmd_compute_setpso *body = (struct wmtcmd_compute_setpso *)next;
-      [encoder setComputePipelineState:(id<MTLComputePipelineState>)body->pso];
-      threadgroup_size.width = body->threadgroup_size.width;
-      threadgroup_size.height = body->threadgroup_size.height;
-      threadgroup_size.depth = body->threadgroup_size.depth;
-      break;
-    }
-    case WMTComputeCommandSetScratch:
-    case WMTComputeCommandSetBuffer: {
-      struct wmtcmd_compute_setbuffer *body = (struct wmtcmd_compute_setbuffer *)next;
-      [encoder setBuffer:(id<MTLBuffer>)body->buffer offset:body->offset atIndex:body->index];
-      break;
-    }
-    case WMTComputeCommandSetBufferOffset: {
-      struct wmtcmd_compute_setbufferoffset *body = (struct wmtcmd_compute_setbufferoffset *)next;
-      [encoder setBufferOffset:body->offset atIndex:body->index];
-      break;
-    }
-    case WMTComputeCommandUseResource: {
-      struct wmtcmd_compute_useresource *body = (struct wmtcmd_compute_useresource *)next;
-      [encoder useResource:(id<MTLResource>)body->resource usage:(MTLResourceUsage)body->usage];
-      break;
-    }
-    case WMTComputeCommandSetBytes: {
-      struct wmtcmd_compute_setbytes *body = (struct wmtcmd_compute_setbytes *)next;
-      [encoder setBytes:body->bytes.ptr length:body->length atIndex:body->index];
-      break;
-    }
-    case WMTComputeCommandSetTexture: {
-      struct wmtcmd_compute_settexture *body = (struct wmtcmd_compute_settexture *)next;
-      [encoder setTexture:(id<MTLTexture>)body->texture atIndex:body->index];
-      break;
-    }
-    case WMTComputeCommandUpdateFence: {
-      struct wmtcmd_compute_fence_op *body = (struct wmtcmd_compute_fence_op *)next;
-      [encoder updateFence:(id<MTLFence>)body->fence];
-      break;
-    }
-    case WMTComputeCommandSetVisibleFunctionTable: {
-      struct wmtcmd_compute_setvisiblefunctiontable *body = (struct wmtcmd_compute_setvisiblefunctiontable *)next;
-      [encoder setVisibleFunctionTable:(id<MTLVisibleFunctionTable>)body->table atBufferIndex:body->index];
-      break;
-    }
-    case WMTComputeCommandWaitForFence: {
-      struct wmtcmd_compute_fence_op *body = (struct wmtcmd_compute_fence_op *)next;
-      [encoder waitForFence:(id<MTLFence>)body->fence];
-      break;
-    }
-    case WMTComputeCommandMemoryBarrier: {
-      struct wmtcmd_compute_memory_barrier *body = (struct wmtcmd_compute_memory_barrier *)next;
-      [encoder memoryBarrierWithScope:(MTLBarrierScope)(body->scope & ~WMTBarrierScopeAliases)];
-      break;
-    }    
-    case WMTComputeCommandExecuteCommandsInBuffer: {
-      struct wmtcmd_compute_executecommands *body = (struct wmtcmd_compute_executecommands *)next;
-      [encoder executeCommandsInBuffer:(id<MTLIndirectCommandBuffer>)body->indirect_command_buffer
-                             withRange:NSMakeRange(body->location, body->length)];
-      break;
-    }
-    case WMTComputeCommandExecuteCommandsInBufferIndirect: {
-      struct wmtcmd_compute_executecommands_indirect *body = (struct wmtcmd_compute_executecommands_indirect *)next;
-      [encoder executeCommandsInBuffer:(id<MTLIndirectCommandBuffer>)body->indirect_command_buffer
-                        indirectBuffer:(id<MTLBuffer>)body->indirect_buffer
-                  indirectBufferOffset:body->indirect_buffer_offset];
-      break;
-    }
-    }
-
-    next = next->next.ptr;
-  }
-  return STATUS_SUCCESS;
-}
-
-/* a geometry draw's `warps` x `instances` object threadgroups, in Metal draws of at most `max` of them (0: one draw),
- * each told its first object threadgroup and instance (SM50_BINDING_INDEX_DRAW_ORIGIN); or mesh threadgroups of a mesh
- * function alone (`mesh_only`, WMTRenderCommandMullionMeshDraw), told theirs in the mesh stage */
 static void
-draw_geometry_parts(id<MTLRenderCommandEncoder> encoder, uint32_t warps, uint32_t instances, uint32_t threads, uint32_t max,
-                    bool mesh_only, uint32_t mesh_threads, bool pack_instances) {
-  uint32_t origin[2] = {0, pack_instances ? SM50_PACKED_INSTANCE_ORIGIN : 0};
-  MTLSize object = MTLSizeMake(mesh_only ? 1 : threads, 1, 1),
-          mesh = MTLSizeMake(mesh_only ? threads : mesh_threads ? mesh_threads : 1, 1, 1);
-  if (!max || (uint64_t)warps * instances <= max) {
-    if (mesh_only)
-      [encoder setMeshBytes:origin length:sizeof(origin) atIndex:SM50_BINDING_INDEX_DRAW_ORIGIN];
-    else
-      [encoder setObjectBytes:origin length:sizeof(origin) atIndex:SM50_BINDING_INDEX_DRAW_ORIGIN];
-    [encoder drawMeshThreadgroups:MTLSizeMake(warps, instances, 1)
-        threadsPerObjectThreadgroup:object
-          threadsPerMeshThreadgroup:mesh];
-    return;
-  }
-  /* whole instances at a time where one fits, otherwise parts of one instance */
-  uint32_t width = warps <= max ? warps : max, height = warps <= max ? max / warps : 1;
-  for (uint64_t instance = 0; instance < instances; instance += height)
-    for (uint64_t warp = 0; warp < warps; warp += width) {
-      origin[0] = warp;
-      origin[1] = pack_instances ? SM50_PACKED_INSTANCE_ORIGIN : (uint32_t)instance;
-      if (mesh_only)
-        [encoder setMeshBytes:origin length:sizeof(origin) atIndex:SM50_BINDING_INDEX_DRAW_ORIGIN];
-      else
-        [encoder setObjectBytes:origin length:sizeof(origin) atIndex:SM50_BINDING_INDEX_DRAW_ORIGIN];
-      [encoder drawMeshThreadgroups:MTLSizeMake(MIN(width, warps - origin[0]), MIN(height, instances - (uint32_t)instance), 1)
-          threadsPerObjectThreadgroup:object
-            threadsPerMeshThreadgroup:mesh];
-    }
+unix_MTLTexture_replaceRegion(
+    obj_handle_t texture, struct WMTOrigin origin, struct WMTSize size, uint64_t level, uint64_t slice,
+    struct WMTMemoryPointer data, uint64_t bytes_per_row, uint64_t bytes_per_image
+) {
+  [(id<MTLTexture>)texture replaceRegion:MTLRegionMake3D(origin.x, origin.y, origin.z, size.width, size.height, size.depth)
+                             mipmapLevel:level
+                                   slice:slice
+                               withBytes:data.ptr
+                             bytesPerRow:bytes_per_row
+                           bytesPerImage:bytes_per_image];
 }
 
-/* an indirect geometry draw's `parts` Metal draws, whose grids and origins the GS dispatch marshal wrote in `args`:
- * grids from `grids` on, 12 bytes apart, origins (SM50_BINDING_INDEX_DRAW_ORIGIN) from `origins` on, 8 bytes apart */
 static void
-draw_geometry_indirect_parts(id<MTLRenderCommandEncoder> encoder, id<MTLBuffer> args, uint64_t grids, uint64_t origins,
-                             uint32_t parts, uint32_t threads, uint32_t mesh_threads) {
-  for (uint32_t i = 0; i < parts; i++) {
-    [encoder setObjectBuffer:args offset:origins + 8 * i atIndex:SM50_BINDING_INDEX_DRAW_ORIGIN];
-    [encoder drawMeshThreadgroupsWithIndirectBuffer:args
-                               indirectBufferOffset:grids + 12 * i
-                        threadsPerObjectThreadgroup:MTLSizeMake(threads, 1, 1)
-                          threadsPerMeshThreadgroup:MTLSizeMake(mesh_threads ? mesh_threads : 1, 1, 1)];
-  }
-}
-
-static NTSTATUS
-_MTLRenderCommandEncoder_encodeCommands(void *obj) {
-  struct unixcall_generic_obj_cmd_noret *params = obj;
-  const struct wmtcmd_base *next = params->cmd_head.ptr;
-  id<MTLRenderCommandEncoder> encoder = (id<MTLRenderCommandEncoder>)params->encoder;
-  // a pipeline that could not be built is set as none: the draws after it are left out until another is set
-  bool pipeline = true;
-  bool has_rs = false;
-  struct wmtcmd_render_setrasterizerstate last_rs = {0};
-  while (next) {
-    enum WMTRenderCommandType type = next->type;
-    if (!pipeline && ((type >= WMTRenderCommandDraw && type <= WMTRenderCommandDrawMeshThreadgroupsIndirect) ||
-                      (type >= WMTRenderCommandMullionGeometryDraw && type <= WMTRenderCommandMullionGeometryDrawIndexedIndirect) ||
-         type == WMTRenderCommandMullionMeshDraw ||
-                      (type >= WMTRenderCommandMullionTessellationMeshDraw &&
-                       type <= WMTRenderCommandExecuteCommandsInBuffer) ||
-                      type == WMTRenderCommandExecuteCommandsInBufferIndirect)) {
-      next = next->next.ptr;
-      continue;
-    }
-    switch (type) {
-    default:
-      assert(!next->type && "unhandled render command type");
-      break;
-    case WMTRenderCommandNop:
-      break;
-    case WMTRenderCommandSetLabel:
-      encoder.label = (NSString *)((const struct wmtcmd_render_setlabel *)next)->label;
-      break;
-    case WMTRenderCommandUseResource: {
-      struct wmtcmd_render_useresource *body = (struct wmtcmd_render_useresource *)next;
-      [encoder useResource:(id<MTLResource>)body->resource
-                     usage:(MTLResourceUsage)body->usage
-                    stages:(MTLRenderStages)body->stages];
-      break;
-    }
-    case WMTRenderCommandSetVertexBuffer: {
-      struct wmtcmd_render_setbuffer *body = (struct wmtcmd_render_setbuffer *)next;
-      [encoder setVertexBuffer:(id<MTLBuffer>)body->buffer offset:body->offset atIndex:body->index];
-      break;
-    }
-    case WMTRenderCommandSetFragmentScratch:
-    case WMTRenderCommandSetFragmentBuffer: {
-      struct wmtcmd_render_setbuffer *body = (struct wmtcmd_render_setbuffer *)next;
-      [encoder setFragmentBuffer:(id<MTLBuffer>)body->buffer offset:body->offset atIndex:body->index];
-      break;
-    }
-    case WMTRenderCommandSetMeshBuffer: {
-      struct wmtcmd_render_setbuffer *body = (struct wmtcmd_render_setbuffer *)next;
-      [encoder setMeshBuffer:(id<MTLBuffer>)body->buffer offset:body->offset atIndex:body->index];
-      break;
-    }
-    case WMTRenderCommandSetObjectBuffer: {
-      struct wmtcmd_render_setbuffer *body = (struct wmtcmd_render_setbuffer *)next;
-      [encoder setObjectBuffer:(id<MTLBuffer>)body->buffer offset:body->offset atIndex:body->index];
-      break;
-    }
-    case WMTRenderCommandDrawWithOffsets:
-    case WMTRenderCommandSetBufferOffsets: {
-      const struct wmtcmd_render_setbufferoffsets *moves = (const struct wmtcmd_render_setbufferoffsets *)next;
-      for (unsigned i = 0; i < moves->count; i++) {
-        uint8_t index = moves->slots[i].index;
-        switch (moves->slots[i].stage) {
-        case WMTRenderStageVertex:
-          [encoder setVertexBufferOffset:moves->offsets[i] atIndex:index];
-          break;
-        case WMTRenderStageFragment:
-          [encoder setFragmentBufferOffset:moves->offsets[i] atIndex:index];
-          break;
-        case WMTRenderStageMesh:
-          [encoder setMeshBufferOffset:moves->offsets[i] atIndex:index];
-          break;
-        case WMTRenderStageObject:
-          [encoder setObjectBufferOffset:moves->offsets[i] atIndex:index];
-          break;
-        default:
-          assert(false && "invalid buffer stage");
-        }
-      }
-      // a missing pipeline suppresses the draw alone. later draws still inherit the offsets.
-      if (type == WMTRenderCommandDrawWithOffsets && pipeline) {
-        const struct WMTDirectDraw *draw = (const struct WMTDirectDraw *)(moves + 1);
-        [encoder drawPrimitives:(MTLPrimitiveType)moves->primitive_type
-                    vertexStart:draw->vertex_start
-                    vertexCount:draw->vertex_count
-                  instanceCount:draw->instance_count
-                   baseInstance:draw->base_instance];
-      }
-      break;
-    }
-    case WMTRenderCommandSetFragmentBytes: {
-      struct wmtcmd_render_setbytes *body = (struct wmtcmd_render_setbytes *)next;
-      [encoder setFragmentBytes:body->bytes.ptr length:body->length atIndex:body->index];
-      break;
-    }
-    case WMTRenderCommandSetVertexBytes: {
-      struct wmtcmd_render_setbytes *body = (struct wmtcmd_render_setbytes *)next;
-      [encoder setVertexBytes:body->bytes.ptr length:body->length atIndex:body->index];
-      break;
-    }
-    case WMTRenderCommandSetMeshBytes: {
-      struct wmtcmd_render_setbytes *body = (struct wmtcmd_render_setbytes *)next;
-      [encoder setMeshBytes:body->bytes.ptr length:body->length atIndex:body->index];
-      break;
-    }
-    case WMTRenderCommandSetFragmentTexture: {
-      struct wmtcmd_render_settexture *body = (struct wmtcmd_render_settexture *)next;
-      [encoder setFragmentTexture:(id<MTLTexture>)body->texture atIndex:body->index];
-      break;
-    }
-    case WMTRenderCommandSetRasterizerState: {
-      struct wmtcmd_render_setrasterizerstate *body = (struct wmtcmd_render_setrasterizerstate *)next;
-      if (!has_rs || body->fill_mode != last_rs.fill_mode)
-        [encoder setTriangleFillMode:(MTLTriangleFillMode)body->fill_mode];
-      if (!has_rs || body->cull_mode != last_rs.cull_mode)
-        [encoder setCullMode:(MTLCullMode)body->cull_mode];
-      if (!has_rs || body->depth_clip_mode != last_rs.depth_clip_mode)
-        [encoder setDepthClipMode:(MTLDepthClipMode)body->depth_clip_mode];
-      if (!has_rs || body->depth_bias != last_rs.depth_bias || body->scole_scale != last_rs.scole_scale ||
-          body->depth_bias_clamp != last_rs.depth_bias_clamp)
-        [encoder setDepthBias:body->depth_bias slopeScale:body->scole_scale clamp:body->depth_bias_clamp];
-      if (!has_rs || body->winding != last_rs.winding)
-        [encoder setFrontFacingWinding:(MTLWinding)body->winding];
-      last_rs = *body;
-      has_rs = true;
-      break;
-    }
-    case WMTRenderCommandSetViewports: {
-      struct wmtcmd_render_setviewports *body = (struct wmtcmd_render_setviewports *)next;
-      [encoder setViewports:(const MTLViewport *)body->viewports.ptr count:body->viewport_count];
-      break;
-    }
-    case WMTRenderCommandSetScissorRects: {
-      struct wmtcmd_render_setscissorrects *body = (struct wmtcmd_render_setscissorrects *)next;
-      [encoder setScissorRects:(const MTLScissorRect *)body->scissor_rects.ptr count:body->rect_count];
-      break;
-    }
-    case WMTRenderCommandSetPSO: {
-      struct wmtcmd_render_setpso *body = (struct wmtcmd_render_setpso *)next;
-      if ((pipeline = body->pso))
-        [encoder setRenderPipelineState:(id<MTLRenderPipelineState>)body->pso];
-      break;
-    }
-    case WMTRenderCommandSetDSSO: {
-      struct wmtcmd_render_setdsso *body = (struct wmtcmd_render_setdsso *)next;
-      [encoder setDepthStencilState:(id<MTLDepthStencilState>)body->dsso];
-      [encoder setStencilFrontReferenceValue:body->stencil_ref backReferenceValue:body->back_stencil_ref];
-      break;
-    }
-    case WMTRenderCommandSetDepthStencilState: {
-      struct wmtcmd_render_setdepthstencilstate *body = (struct wmtcmd_render_setdepthstencilstate *)next;
-      [encoder setDepthStencilState:(id<MTLDepthStencilState>)body->depth_stencil_state];
-      break;
-    }
-    case WMTRenderCommandSetBlendFactorAndStencilRef: {
-      struct wmtcmd_render_setblendcolor *body = (struct wmtcmd_render_setblendcolor *)next;
-      [encoder setBlendColorRed:body->red green:body->green blue:body->blue alpha:body->alpha];
-      [encoder setStencilFrontReferenceValue:body->stencil_ref backReferenceValue:body->back_stencil_ref];
-      break;
-    }
-    case WMTRenderCommandSetBlendFactor: {
-      struct wmtcmd_render_setblendcolor *body = (struct wmtcmd_render_setblendcolor *)next;
-      [encoder setBlendColorRed:body->red green:body->green blue:body->blue alpha:body->alpha];
-      break;
-    }
-    case WMTRenderCommandSetStencilRef: {
-      struct wmtcmd_render_setstencilref *body = (struct wmtcmd_render_setstencilref *)next;
-      [encoder setStencilFrontReferenceValue:body->stencil_ref backReferenceValue:body->back_stencil_ref];
-      break;
-    }
-    case WMTRenderCommandSetDepthTestBounds: {
-      struct wmtcmd_render_setdepthtestbounds *body = (struct wmtcmd_render_setdepthtestbounds *)next;
-      if (@available(macOS 26.0, *))
-        [encoder setDepthTestMinBound:body->min maxBound:body->max];
-      break;
-    }
-    case WMTRenderCommandSetVisibilityMode: {
-      struct wmtcmd_render_setvisibilitymode *body = (struct wmtcmd_render_setvisibilitymode *)next;
-      [encoder setVisibilityResultMode:(MTLVisibilityResultMode)body->mode offset:body->offset];
-      break;
-    }
-    case WMTRenderCommandDraw: {
-      struct wmtcmd_render_draw *body = (struct wmtcmd_render_draw *)next;
-      [encoder drawPrimitives:(MTLPrimitiveType)body->primitive_type
-                  vertexStart:body->vertex_start
-                  vertexCount:body->vertex_count
-                instanceCount:body->instance_count
-                 baseInstance:body->base_instance];
-      break;
-    }
-    case WMTRenderCommandDrawPatches: {
-      struct wmtcmd_render_draw_patches *body = (struct wmtcmd_render_draw_patches *)next;
-      [encoder setTessellationFactorBuffer:(id<MTLBuffer>)body->factor_buffer
-                                    offset:body->factor_buffer_offset
-                            instanceStride:body->factor_instance_stride];
-      [encoder drawPatches:body->control_points
-                patchStart:0
-                patchCount:body->patch_count
-          patchIndexBuffer:nil
-    patchIndexBufferOffset:0
-             instanceCount:body->instance_count
-              baseInstance:0];
-      break;
-    }
-    case WMTRenderCommandDrawIndexed: {
-      struct wmtcmd_render_draw_indexed *body = (struct wmtcmd_render_draw_indexed *)next;
-      [encoder drawIndexedPrimitives:(MTLPrimitiveType)body->primitive_type
-                          indexCount:body->index_count
-                           indexType:(MTLIndexType)body->index_type
-                         indexBuffer:(id<MTLBuffer>)body->index_buffer
-                   indexBufferOffset:body->index_buffer_offset
-                       instanceCount:body->instance_count
-                          baseVertex:body->base_vertex
-                        baseInstance:body->base_instance];
-      break;
-    }
-    case WMTRenderCommandDrawIndirect: {
-      struct wmtcmd_render_draw_indirect *body = (struct wmtcmd_render_draw_indirect *)next;
-      [encoder drawPrimitives:(MTLPrimitiveType)body->primitive_type
-                indirectBuffer:(id<MTLBuffer>)body->indirect_args_buffer
-          indirectBufferOffset:body->indirect_args_offset];
-      break;
-    }
-    case WMTRenderCommandDrawIndexedIndirect: {
-      struct wmtcmd_render_draw_indexed_indirect *body = (struct wmtcmd_render_draw_indexed_indirect *)next;
-      [encoder drawIndexedPrimitives:(MTLPrimitiveType)body->primitive_type
-                           indexType:(MTLIndexType)body->index_type
-                         indexBuffer:(id<MTLBuffer>)body->index_buffer
-                   indexBufferOffset:body->index_buffer_offset
-                      indirectBuffer:(id<MTLBuffer>)body->indirect_args_buffer
-                indirectBufferOffset:body->indirect_args_offset];
-      break;
-    }
-    case WMTRenderCommandDrawMeshThreadgroups: {
-      struct wmtcmd_render_draw_meshthreadgroups *body = (struct wmtcmd_render_draw_meshthreadgroups *)next;
-      [encoder drawMeshThreadgroups:MTLSizeMake(
-                                        body->threadgroup_per_grid.width, body->threadgroup_per_grid.height,
-                                        body->threadgroup_per_grid.depth
-                                    )
-          threadsPerObjectThreadgroup:MTLSizeMake(
-                                          body->object_threadgroup_size.width, body->object_threadgroup_size.height,
-                                          body->object_threadgroup_size.depth
-                                      )
-            threadsPerMeshThreadgroup:MTLSizeMake(
-                                          body->mesh_threadgroup_size.width, body->mesh_threadgroup_size.height,
-                                          body->mesh_threadgroup_size.depth
-                                      )];
-      break;
-    }
-    case WMTRenderCommandDrawMeshThreadgroupsIndirect: {
-      struct wmtcmd_render_draw_meshthreadgroups_indirect *body =
-          (struct wmtcmd_render_draw_meshthreadgroups_indirect *)next;
-      [encoder drawMeshThreadgroupsWithIndirectBuffer:(id<MTLBuffer>)body->indirect_args_buffer
-                                 indirectBufferOffset:body->indirect_args_offset
-                          threadsPerObjectThreadgroup:MTLSizeMake(
-                                                          body->object_threadgroup_size.width,
-                                                          body->object_threadgroup_size.height,
-                                                          body->object_threadgroup_size.depth
-                                                      )
-                            threadsPerMeshThreadgroup:MTLSizeMake(
-                                                          body->mesh_threadgroup_size.width,
-                                                          body->mesh_threadgroup_size.height,
-                                                          body->mesh_threadgroup_size.depth
-                                                      )];
-      break;
-    }
-    case WMTRenderCommandMemoryBarrier: {
-      struct wmtcmd_render_memory_barrier *body = (struct wmtcmd_render_memory_barrier *)next;
-      [encoder memoryBarrierWithScope:(MTLBarrierScope)body->scope
-                          afterStages:(MTLRenderStages)body->stages_after
-                         beforeStages:(MTLRenderStages)body->stages_before];
-      break;
-    }
-    case WMTRenderCommandMullionGeometryDraw: {
-      struct wmtcmd_render_mullion_geometry_draw *body = (struct wmtcmd_render_mullion_geometry_draw *)next;
-      [encoder setObjectBufferOffset:body->draw_arguments_offset atIndex:SM50_BINDING_INDEX_DRAW_ARGUMENTS];
-      draw_geometry_parts(encoder, body->warp_count, body->instance_count, body->vertex_per_warp,
-                          body->max_object_threadgroups, false, body->mesh_threads, body->pack_instances != 0);
-      break;
-    }
-    case WMTRenderCommandMullionMeshDraw: {
-      struct wmtcmd_render_mullion_geometry_draw *body = (struct wmtcmd_render_mullion_geometry_draw *)next;
-      [encoder setMeshBufferOffset:body->draw_arguments_offset atIndex:SM50_BINDING_INDEX_DRAW_ARGUMENTS];
-      draw_geometry_parts(encoder, body->warp_count, body->instance_count, body->vertex_per_warp,
-                          body->max_object_threadgroups, true, body->mesh_threads, false);
-      break;
-    }
-    case WMTRenderCommandMullionGeometryDrawIndexed: {
-      struct wmtcmd_render_mullion_geometry_draw_indexed *body = (struct wmtcmd_render_mullion_geometry_draw_indexed *)next;
-      [encoder setObjectBuffer:(id<MTLBuffer>)body->index_buffer
-                        offset:body->index_buffer_offset
-                       atIndex:SM50_BINDING_INDEX_INDEX_BUFFER];
-      [encoder setObjectBufferOffset:body->draw_arguments_offset atIndex:SM50_BINDING_INDEX_DRAW_ARGUMENTS];
-      draw_geometry_parts(encoder, body->warp_count, body->instance_count, body->vertex_per_warp,
-                          body->max_object_threadgroups, false, body->mesh_threads, body->pack_instances != 0);
-      break;
-    }
-    case WMTRenderCommandMullionGeometryDrawIndirect: {
-      struct wmtcmd_render_mullion_geometry_draw_indirect *body = (struct wmtcmd_render_mullion_geometry_draw_indirect *)next;
-      [encoder setObjectBuffer:(id<MTLBuffer>)body->indirect_args_buffer
-                        offset:body->indirect_args_offset
-                       atIndex:SM50_BINDING_INDEX_INDIRECT_ARGUMENTS];
-      draw_geometry_indirect_parts(encoder, (id<MTLBuffer>)body->dispatch_args_buffer, body->dispatch_args_offset,
-                                   body->origins_offset, body->parts, body->vertex_per_warp, body->mesh_threads);
-      [encoder setObjectBuffer:(id<MTLBuffer>)body->imm_draw_arguments
-                        offset:0
-                       atIndex:SM50_BINDING_INDEX_DRAW_ARGUMENTS];
-      break;
-    }
-    case WMTRenderCommandMullionGeometryDrawIndexedIndirect: {
-      struct wmtcmd_render_mullion_geometry_draw_indexed_indirect *body =
-          (struct wmtcmd_render_mullion_geometry_draw_indexed_indirect *)next;
-      [encoder setObjectBuffer:(id<MTLBuffer>)body->index_buffer
-                        offset:body->index_buffer_offset
-                       atIndex:SM50_BINDING_INDEX_INDEX_BUFFER];
-      [encoder setObjectBuffer:(id<MTLBuffer>)body->indirect_args_buffer
-                        offset:body->indirect_args_offset
-                       atIndex:SM50_BINDING_INDEX_INDIRECT_ARGUMENTS];
-      draw_geometry_indirect_parts(encoder, (id<MTLBuffer>)body->dispatch_args_buffer, body->dispatch_args_offset,
-                                   body->origins_offset, body->parts, body->vertex_per_warp, body->mesh_threads);
-      [encoder setObjectBuffer:(id<MTLBuffer>)body->imm_draw_arguments
-                        offset:0
-                       atIndex:SM50_BINDING_INDEX_DRAW_ARGUMENTS];
-      break;
-    }
-    case WMTRenderCommandMullionTessellationMeshDraw: {
-      struct wmtcmd_render_mullion_tessellation_mesh_draw *body = (struct wmtcmd_render_mullion_tessellation_mesh_draw *)next;
-      [encoder setObjectBufferOffset:body->draw_arguments_offset atIndex:SM50_BINDING_INDEX_DRAW_ARGUMENTS];
-      [encoder drawMeshThreadgroups:MTLSizeMake(body->patch_per_mesh_instance, body->instance_count, body->parts)
-          threadsPerObjectThreadgroup:MTLSizeMake(body->threads_per_patch, body->patch_per_group, 1)
-            threadsPerMeshThreadgroup:MTLSizeMake(32, 1, 1)];
-      break;
-    }
-    case WMTRenderCommandMullionTessellationMeshDrawIndexed: {
-      struct wmtcmd_render_mullion_tessellation_mesh_draw_indexed *body =
-          (struct wmtcmd_render_mullion_tessellation_mesh_draw_indexed *)next;
-      [encoder setObjectBuffer:(id<MTLBuffer>)body->index_buffer
-                        offset:body->index_buffer_offset
-                       atIndex:SM50_BINDING_INDEX_INDEX_BUFFER];
-      [encoder setObjectBufferOffset:body->draw_arguments_offset atIndex:SM50_BINDING_INDEX_DRAW_ARGUMENTS];
-      [encoder drawMeshThreadgroups:MTLSizeMake(body->patch_per_mesh_instance, body->instance_count, body->parts)
-          threadsPerObjectThreadgroup:MTLSizeMake(body->threads_per_patch, body->patch_per_group, 1)
-            threadsPerMeshThreadgroup:MTLSizeMake(32, 1, 1)];
-      break;
-    }
-
-    case WMTRenderCommandMullionTessellationMeshDrawIndirect: {
-      struct wmtcmd_render_mullion_tessellation_mesh_draw_indirect *body = (struct wmtcmd_render_mullion_tessellation_mesh_draw_indirect *)next;
-      [encoder setObjectBuffer:(id<MTLBuffer>)body->indirect_args_buffer
-                        offset:body->indirect_args_offset
-                       atIndex:SM50_BINDING_INDEX_INDIRECT_ARGUMENTS];
-      [encoder drawMeshThreadgroupsWithIndirectBuffer:(id<MTLBuffer>)body->dispatch_args_buffer
-                                 indirectBufferOffset:body->dispatch_args_offset
-                          threadsPerObjectThreadgroup:MTLSizeMake(body->threads_per_patch, body->patch_per_group, 1)
-                            threadsPerMeshThreadgroup:MTLSizeMake(32, 1, 1)];
-      [encoder setObjectBuffer:(id<MTLBuffer>)body->imm_draw_arguments
-                        offset:0
-                       atIndex:SM50_BINDING_INDEX_DRAW_ARGUMENTS];
-      break;
-    }
-    case WMTRenderCommandMullionTessellationMeshDrawIndexedIndirect: {
-      struct wmtcmd_render_mullion_tessellation_mesh_draw_indexed_indirect *body =
-          (struct wmtcmd_render_mullion_tessellation_mesh_draw_indexed_indirect *)next;
-      [encoder setObjectBuffer:(id<MTLBuffer>)body->index_buffer
-                        offset:body->index_buffer_offset
-                       atIndex:SM50_BINDING_INDEX_INDEX_BUFFER];
-      [encoder setObjectBuffer:(id<MTLBuffer>)body->indirect_args_buffer
-                        offset:body->indirect_args_offset
-                       atIndex:SM50_BINDING_INDEX_INDIRECT_ARGUMENTS];
-      [encoder drawMeshThreadgroupsWithIndirectBuffer:(id<MTLBuffer>)body->dispatch_args_buffer
-                                 indirectBufferOffset:body->dispatch_args_offset
-                          threadsPerObjectThreadgroup:MTLSizeMake(body->threads_per_patch, body->patch_per_group, 1)
-                            threadsPerMeshThreadgroup:MTLSizeMake(32, 1, 1)];
-      [encoder setObjectBuffer:(id<MTLBuffer>)body->imm_draw_arguments
-                        offset:0
-                       atIndex:SM50_BINDING_INDEX_DRAW_ARGUMENTS];
-      break;
-    }
-    case WMTRenderCommandUpdateFence: {
-      struct wmtcmd_render_fence_op *body = (struct wmtcmd_render_fence_op *)next;
-      [encoder updateFence:(id<MTLFence>)body->fence afterStages:(MTLRenderStages)body->stages];
-      break;
-    }
-    case WMTRenderCommandWaitForFence: {
-      struct wmtcmd_render_fence_op *body = (struct wmtcmd_render_fence_op *)next;
-      [encoder waitForFence:(id<MTLFence>)body->fence beforeStages:(MTLRenderStages)body->stages];
-      break;
-    }
-    case WMTRenderCommandSetViewport: {
-      struct wmtcmd_render_setviewport *body = (struct wmtcmd_render_setviewport *)next;
-      union {
-        struct WMTViewport src;
-        MTLViewport dst;
-      } u = {.src = body->viewport};
-      [encoder setViewport:u.dst];
-      break;
-    }
-    case WMTRenderCommandSetScissorRect: {
-      struct wmtcmd_render_setscissorrect *body = (struct wmtcmd_render_setscissorrect *)next;
-      union {
-        struct WMTScissorRect src;
-        MTLScissorRect dst;
-      } u = {.src = body->scissor_rect};
-      [encoder setScissorRect:u.dst];
-      break;
-    }
-    case WMTRenderCommandDispatchThreadsPerTile: {
-      struct wmtcmd_render_dispatch_threads_per_tile *body = (struct wmtcmd_render_dispatch_threads_per_tile *)next;
-      [encoder dispatchThreadsPerTile:MTLSizeMake(body->width, body->height, 1)];
-      break;
-    }
-    case WMTRenderCommandExecuteCommandsInBuffer: {
-      struct wmtcmd_render_executecommands *body = (struct wmtcmd_render_executecommands *)next;
-      [encoder executeCommandsInBuffer:(id<MTLIndirectCommandBuffer>)body->indirect_command_buffer
-                             withRange:NSMakeRange(body->location, body->length)];
-      break;
-    }
-    case WMTRenderCommandExecuteCommandsInBufferIndirect: {
-      struct wmtcmd_render_executecommands_indirect *body = (struct wmtcmd_render_executecommands_indirect *)next;
-      [encoder executeCommandsInBuffer:(id<MTLIndirectCommandBuffer>)body->indirect_command_buffer
-                        indirectBuffer:(id<MTLBuffer>)body->indirect_buffer
-                  indirectBufferOffset:body->indirect_buffer_offset];
-      break;
-    }
-    }
-    next = next->next.ptr;
-  }
-  return STATUS_SUCCESS;
-}
-
-static NTSTATUS
-_MTLTexture_replaceRegion(void *obj) {
-  struct unixcall_mtltexture_replaceregion *params = obj;
-  [(id<MTLTexture>)params->texture replaceRegion:MTLRegionMake3D(
-                                                     params->origin.x, params->origin.y, params->origin.z,
-                                                     params->size.width, params->size.height, params->size.depth
-                                                 )
-                                     mipmapLevel:params->level
-                                           slice:params->slice
-                                       withBytes:params->data.ptr
-                                     bytesPerRow:params->bytes_per_row
-                                   bytesPerImage:params->bytes_per_image];
-  return STATUS_SUCCESS;
-}
-
-static NTSTATUS
-_MTLCommandBuffer_presentDrawableAfterMinimumDuration(void *obj) {
-  struct unixcall_generic_obj_obj_double_noret *params = obj;
-  [(id<MTLCommandBuffer>)params->handle presentDrawable:(id<MTLDrawable>)params->arg0
-                                   afterMinimumDuration:params->arg1];
-  return STATUS_SUCCESS;
+unix_MTLCommandBuffer_presentDrawableAfterMinimumDuration(obj_handle_t cmdbuf, obj_handle_t drawable, double after) {
+  [(id<MTLCommandBuffer>)cmdbuf presentDrawable:(id<MTLDrawable>)drawable afterMinimumDuration:after];
 }
 
 
@@ -1578,22 +871,18 @@ vertex_values_work(id<MTLDevice> device) {
 
 /* barycentrics, and the inputs at each vertex D3D12 has with them (BarycentricsSupported): the triangle is drawn the
  * first time a process asks, on the device it asks of (one GPU), and never again */
-static NTSTATUS
-_MTLDevice_supportsShaderBarycentricCoordinates(void *obj) {
-  struct unixcall_generic_obj_uint64_ret *params = obj;
+static bool
+unix_MTLDevice_supportsShaderBarycentricCoordinates(obj_handle_t device_handle) {
   static dispatch_once_t once;
   static bool works;
-  id<MTLDevice> device = (id<MTLDevice>)params->handle;
+  id<MTLDevice> device = (id<MTLDevice>)device_handle;
   // what is asked is whether a pixel reads its inputs at each vertex: "Access to pre-raster per-vertex values", Apple10
-  if (![device supportsShaderBarycentricCoordinates]) {
-    params->ret = false;
-    return STATUS_SUCCESS;
-  }
+  if (![device supportsShaderBarycentricCoordinates])
+    return false;
   dispatch_once(&once, ^{
     works = vertex_values_work(device);
   });
-  params->ret = works;
-  return STATUS_SUCCESS;
+  return works;
 }
 
 // a 2x1 texture of 0 and 1, sampled at its middle with every filter linear, as reductionMode needs: a sampler that
@@ -1655,9 +944,8 @@ probe_sampler_reduction(id<MTLDevice> device) {
   return honoured;
 }
 
-static NTSTATUS
-_MTLDevice_supportsSamplerReduction(void *obj) {
-  struct unixcall_generic_obj_uint64_ret *params = obj;
+static bool
+unix_MTLDevice_supportsSamplerReduction(obj_handle_t device_handle) {
   // the devices measured so far, by their registry IDs
   static pthread_mutex_t mutex = PTHREAD_MUTEX_INITIALIZER;
   static struct {
@@ -1665,46 +953,41 @@ _MTLDevice_supportsSamplerReduction(void *obj) {
     bool honoured;
   } measured[16];
   static unsigned count;
-  id<MTLDevice> device = (id<MTLDevice>)params->handle;
+  id<MTLDevice> device = (id<MTLDevice>)device_handle;
   uint64_t registry = device.registryID;
   // "Sampler minimum and maximum reduction", Apple10
-  if (![device supportsFamily:MTLGPUFamilyApple10]) {
-    params->ret = false;
-    return STATUS_SUCCESS;
-  }
+  if (![device supportsFamily:MTLGPUFamilyApple10])
+    return false;
   pthread_mutex_lock(&mutex);
   unsigned i = 0;
   while (i < count && measured[i].id != registry)
     i++;
+  bool ret;
   if (i == count) {
-    bool honoured = probe_sampler_reduction(device);
+    ret = probe_sampler_reduction(device);
     if (count < sizeof(measured) / sizeof(measured[0]))
-      measured[count++] = (typeof(measured[0])){registry, honoured};
-    params->ret = honoured;
+      measured[count++] = (typeof(measured[0])){registry, ret};
   } else {
-    params->ret = measured[i].honoured;
+    ret = measured[i].honoured;
   }
   pthread_mutex_unlock(&mutex);
-  return STATUS_SUCCESS;
+  return ret;
 }
 
-
-
-static NTSTATUS
-_MTLCaptureManager_startCapture(void *obj) {
-  struct unixcall_mtlcapturemanager_startcapture *params = obj;
+static bool
+unix_MTLCaptureManager_startCapture(obj_handle_t mgr, struct WMTCaptureInfo *info) {
   MTLCaptureDescriptor *desc = [[MTLCaptureDescriptor alloc] init];
-  const struct WMTCaptureInfo *info = params->info.ptr;
   desc.destination = (MTLCaptureDestination)info->destination;
   desc.captureObject = (id)info->capture_object;
   NSString *path_str = [[NSString alloc] initWithCString:info->output_url.ptr encoding:NSUTF8StringEncoding];
   NSURL *url = [[NSURL alloc] initFileURLWithPath:path_str];
   desc.outputURL = url;
   NSError *error = nil;
-  MTLCaptureManager *manager = (MTLCaptureManager *)params->capture_manager;
+  MTLCaptureManager *manager = (MTLCaptureManager *)mgr;
   // a capture that does not start says why in <trace>.error.txt (and on stderr): Metal starts none without
   // MTL_CAPTURE_ENABLED=1 in the process's environment, or where the trace already exists
-  if (![manager startCaptureWithDescriptor:desc error:&error]) {
+  bool started = [manager startCaptureWithDescriptor:desc error:&error];
+  if (!started) {
     NSString *why = [NSString stringWithFormat:@"Metal did not start the capture (trace documents supported: %d): %@\n",
                                                (int)[manager supportsDestination:desc.destination],
                                                error ? error.localizedDescription : @"no error given"];
@@ -1715,7 +998,7 @@ _MTLCaptureManager_startCapture(void *obj) {
   [url release];
   [path_str release];
   [desc release];
-  return STATUS_SUCCESS;
+  return started;
 }
 
 #include <signal.h>
@@ -1855,75 +1138,6 @@ temporal_scaler_warm(id<MTLDevice> device, id<MTLFXTemporalScaler> scaler, const
   }
 }
 
-static NTSTATUS
-CREATES(_MTLDevice_newTemporalScaler)(void *obj) {
-  struct unixcall_mtldevice_newfxtemporalscaler *params = obj;
-  MTLFXTemporalScalerDescriptor *desc = [[MTLFXTemporalScalerDescriptor alloc] init];
-  const struct WMTFXTemporalScalerInfo *info = params->info.ptr;
-  params->ret = NULL_OBJECT_HANDLE;
-  if (!temporal_scaler_motion(desc, info)) {
-    [desc release];
-    return STATUS_SUCCESS;
-  }
-  desc.colorTextureFormat = to_metal_pixel_format(info->color_format);
-  desc.outputTextureFormat = to_metal_pixel_format(info->output_format);
-  desc.depthTextureFormat = to_metal_pixel_format(info->depth_format);
-  desc.motionTextureFormat = to_metal_pixel_format(info->motion_format);
-  desc.inputWidth = info->input_width;
-  desc.inputHeight = info->input_height;
-  desc.outputWidth = info->output_width;
-  desc.outputHeight = info->output_height;
-  desc.inputContentMaxScale = info->input_content_max_scale;
-  desc.inputContentMinScale = info->input_content_min_scale;
-  desc.inputContentPropertiesEnabled = info->input_content_properties_enabled;
-  #if __MAC_OS_X_VERSION_MAX_ALLOWED >= 150000
-  if (@available(macOS 15, *)) {
-    desc.requiresSynchronousInitialization = info->requires_synchronous_initialization;
-  }
-  #endif
-  desc.autoExposureEnabled = info->auto_exposure;
-  temporal_scaler_reactive(desc, info);
-
-  struct sigaction old_action[sizeof(SIGNALS) / sizeof(int)], new_action;
-  if (@available(macOS 16, *)) {} else {
-    new_action.sa_handler = temp_handler;
-    sigemptyset(&new_action.sa_mask);
-    new_action.sa_flags = 0;
-    for (unsigned int i = 0; i < sizeof(SIGNALS) / sizeof(int); i++)
-      sigaction(SIGNALS[i], &new_action, &old_action[i]);
-  }
-
-  params->ret = (obj_handle_t)[desc newTemporalScalerWithDevice:(id<MTLDevice>)params->device];
-  if (params->ret && info->warm_content_width && info->warm_content_height)
-    temporal_scaler_warm((id<MTLDevice>)params->device, (id<MTLFXTemporalScaler>)params->ret, info);
-
-  if (@available(macOS 16, *)) {} else {
-    for (unsigned int i = 0; i < sizeof(SIGNALS) / sizeof(int); i++)
-      sigaction(SIGNALS[i], &old_action[i], NULL);
-  }
-
-  [desc release];
-  return STATUS_SUCCESS;
-}
-
-static NTSTATUS
-CREATES(_MTLDevice_newSpatialScaler)(void *obj) {
-  struct unixcall_mtldevice_newfxspatialscaler *params = obj;
-  MTLFXSpatialScalerDescriptor *desc = [[MTLFXSpatialScalerDescriptor alloc] init];
-  const struct WMTFXSpatialScalerInfo *info = params->info.ptr;
-  desc.colorTextureFormat = to_metal_pixel_format(info->color_format);
-  desc.outputTextureFormat = to_metal_pixel_format(info->output_format);
-  desc.inputWidth = info->input_width;
-  desc.inputHeight = info->input_height;
-  desc.outputWidth = info->output_width;
-  desc.outputHeight = info->output_height;
-  if (info->hdr)
-    desc.colorProcessingMode = MTLFXSpatialScalerColorProcessingModeHDR;
-  params->ret = (obj_handle_t)[desc newSpatialScalerWithDevice:(id<MTLDevice>)params->device];
-  [desc release];
-  return STATUS_SUCCESS;
-}
-
 #if __MAC_OS_X_VERSION_MAX_ALLOWED < 270000
 // the public MTLFXTemporalScalerBase properties are available at runtime even when built with an older SDK.
 @protocol WMTTemporalOffsets <NSObject>
@@ -1954,79 +1168,6 @@ temporal_scaler_offsets(id object, const struct WMTFXTemporalScalerProps *props)
     scaler.reactiveMaskContentOffsetY = props->reactive_offset_y;
   }
 }
-
-static NTSTATUS
-_MTLCommandBuffer_encodeTemporalScale(void *obj) {
-  struct unixcall_mtlcommandbuffer_temporal_scale *params = obj;
-  id<MTLCommandBuffer> cmdbuf = (id<MTLCommandBuffer>)params->cmdbuf;
-  id<MTLFXTemporalScaler> scaler = (id<MTLFXTemporalScaler>)params->scaler;
-  scaler.colorTexture = (id<MTLTexture>)params->color;
-  scaler.outputTexture = (id<MTLTexture>)params->output;
-  scaler.depthTexture = (id<MTLTexture>)params->depth;
-  scaler.motionTexture = (id<MTLTexture>)params->motion;
-  scaler.exposureTexture = (id<MTLTexture>)params->exposure;
-  scaler.reactiveMaskTexture = (id<MTLTexture>)params->reactive;
-  scaler.fence = (id<MTLFence>)params->fence;
-  const struct WMTFXTemporalScalerProps *props = params->props.ptr;
-  scaler.inputContentWidth = props->input_content_width;
-  scaler.inputContentHeight = props->input_content_height;
-  scaler.reset = props->reset;
-  scaler.depthReversed = props->depth_reversed;
-  scaler.motionVectorScaleX = props->motion_vector_scale_x;
-  scaler.motionVectorScaleY = props->motion_vector_scale_y;
-  scaler.jitterOffsetX = props->jitter_offset_x;
-  scaler.jitterOffsetY = props->jitter_offset_y;
-  scaler.preExposure = props->pre_exposure;
-  temporal_scaler_offsets(scaler, props);
-  [scaler encodeToCommandBuffer:cmdbuf];
-  return STATUS_SUCCESS;
-}
-
-static NTSTATUS
-_MTLCommandBuffer_encodeSpatialScale(void *obj) {
-  struct unixcall_mtlcommandbuffer_spatial_scale *params = obj;
-  id<MTLCommandBuffer> cmdbuf = (id<MTLCommandBuffer>)params->cmdbuf;
-  id<MTLFXSpatialScaler> scaler = (id<MTLFXSpatialScaler>)params->scaler;
-  scaler.inputContentWidth = params->content_width ? params->content_width : scaler.inputWidth;
-  scaler.inputContentHeight = params->content_height ? params->content_height : scaler.inputHeight;
-  scaler.colorTexture = (id<MTLTexture>)params->color;
-  scaler.outputTexture = (id<MTLTexture>)params->output;
-  scaler.fence = (id<MTLFence>)params->fence;
-  [scaler encodeToCommandBuffer:cmdbuf];
-  return STATUS_SUCCESS;
-}
-
-static NTSTATUS
-CREATES(_MTLDevice_newSpatialScaler4)(void *obj) {
-  struct unixcall_mtldevice_newfxspatialscaler *params = obj;
-  params->ret = NULL_OBJECT_HANDLE;
-  if (@available(macOS 26.0, *)) {
-    id<MTLDevice> device = (id<MTLDevice>)params->device;
-    const struct WMTFXSpatialScalerInfo *info = params->info.ptr;
-    id<MTL4Compiler> compiler;
-    MTLFXSpatialScalerDescriptor *desc;
-
-    if (![MTLFXSpatialScalerDescriptor supportsMetal4FX:device] || !(compiler = device_compiler(device)))
-      return STATUS_SUCCESS;
-    desc = [[MTLFXSpatialScalerDescriptor alloc] init];
-    desc.colorTextureFormat = to_metal_pixel_format(info->color_format);
-    desc.outputTextureFormat = to_metal_pixel_format(info->output_format);
-    desc.inputWidth = info->input_width;
-    desc.inputHeight = info->input_height;
-    desc.outputWidth = info->output_width;
-    desc.outputHeight = info->output_height;
-    if (info->hdr)
-      desc.colorProcessingMode = MTLFXSpatialScalerColorProcessingModeHDR;
-    params->ret = (obj_handle_t)[desc newSpatialScalerWithDevice:device compiler:compiler];
-    [desc release];
-  }
-  return STATUS_SUCCESS;
-}
-
-static NTSTATUS _MTL4CommandBuffer_encodeSpatialScale(void *obj);
-static NTSTATUS _MTL4CommandBuffer_encodeTemporalScale(void *obj);
-static NTSTATUS _MTLCommandBuffer_encodeDenoisedScale(void *obj);
-static NTSTATUS _MTLCommandBuffer_encodeFrameInterpolation(void *obj);
 
 // As temporal_scaler_warm, for a Metal 4 scaler
 static void
@@ -2074,19 +1215,38 @@ API_AVAILABLE(macos(26.0)) temporal_scaler_warm4(id<MTLDevice> device, id<MTL4FX
   }
 }
 
-static NTSTATUS
-CREATES(_MTLDevice_newTemporalScaler4)(void *obj) {
-  struct unixcall_mtldevice_newfxtemporalscaler *params = obj;
-  params->ret = NULL_OBJECT_HANDLE;
-  if (@available(macOS 26.0, *)) {
-    id<MTLDevice> device = (id<MTLDevice>)params->device;
-    const struct WMTFXTemporalScalerInfo *info = params->info.ptr;
-    MTLFXTemporalScalerDescriptor *desc;
-    id<MTL4Compiler> compiler;
+static obj_handle_t
+unix_MTLDevice_newSpatialScaler(obj_handle_t device_handle, const struct WMTFXSpatialScalerInfo *info, bool metal4) {
+  @autoreleasepool {
+    id<MTLDevice> device = (id<MTLDevice>)device_handle;
+    MTLFXSpatialScalerDescriptor *desc = [[[MTLFXSpatialScalerDescriptor alloc] init] autorelease];
+    desc.colorTextureFormat = to_metal_pixel_format(info->color_format);
+    desc.outputTextureFormat = to_metal_pixel_format(info->output_format);
+    desc.inputWidth = info->input_width;
+    desc.inputHeight = info->input_height;
+    desc.outputWidth = info->output_width;
+    desc.outputHeight = info->output_height;
+    if (info->hdr)
+      desc.colorProcessingMode = MTLFXSpatialScalerColorProcessingModeHDR;
+    if (!metal4)
+      return (obj_handle_t)[desc newSpatialScalerWithDevice:device];
+    if (@available(macOS 26.0, *)) {
+      id<MTL4Compiler> compiler;
+      if ([MTLFXSpatialScalerDescriptor supportsMetal4FX:device] && (compiler = device_compiler(device)))
+        return (obj_handle_t)[desc newSpatialScalerWithDevice:device compiler:compiler];
+    }
+    return NULL_OBJECT_HANDLE;
+  }
+}
 
-    if (![MTLFXTemporalScalerDescriptor supportsMetal4FX:device] || !(compiler = device_compiler(device)))
-      return STATUS_SUCCESS;
-    desc = [[MTLFXTemporalScalerDescriptor alloc] init];
+static obj_handle_t
+unix_MTLDevice_newTemporalScaler(obj_handle_t device_handle, const struct WMTFXTemporalScalerInfo *info, bool metal4) {
+  @autoreleasepool {
+    id<MTLDevice> device = (id<MTLDevice>)device_handle;
+    const bool warm = info->warm_content_width && info->warm_content_height;
+    MTLFXTemporalScalerDescriptor *desc = [[[MTLFXTemporalScalerDescriptor alloc] init] autorelease];
+    if (!temporal_scaler_motion(desc, info))
+      return NULL_OBJECT_HANDLE;
     desc.colorTextureFormat = to_metal_pixel_format(info->color_format);
     desc.outputTextureFormat = to_metal_pixel_format(info->output_format);
     desc.depthTextureFormat = to_metal_pixel_format(info->depth_format);
@@ -2101,112 +1261,136 @@ CREATES(_MTLDevice_newTemporalScaler4)(void *obj) {
     desc.requiresSynchronousInitialization = info->requires_synchronous_initialization;
     desc.autoExposureEnabled = info->auto_exposure;
     temporal_scaler_reactive(desc, info);
-    if (temporal_scaler_motion(desc, info))
-      params->ret = (obj_handle_t)[desc newTemporalScalerWithDevice:device compiler:compiler];
-    if (params->ret && info->warm_content_width && info->warm_content_height)
-      temporal_scaler_warm4(device, (id<MTL4FXTemporalScaler>)params->ret, info);
-    [desc release];
+
+    if (@available(macOS 26.0, *)) {
+      if (metal4) {
+        id<MTL4Compiler> compiler;
+        id<MTL4FXTemporalScaler> scaler;
+        if (![MTLFXTemporalScalerDescriptor supportsMetal4FX:device] || !(compiler = device_compiler(device)))
+          return NULL_OBJECT_HANDLE;
+        scaler = [desc newTemporalScalerWithDevice:device compiler:compiler];
+        if (scaler && warm)
+          temporal_scaler_warm4(device, scaler, info);
+        return (obj_handle_t)scaler;
+      }
+    }
+    if (metal4)
+      return NULL_OBJECT_HANDLE;
+
+    struct sigaction old_action[sizeof(SIGNALS) / sizeof(int)], new_action;
+    if (@available(macOS 16, *)) {} else {
+      new_action.sa_handler = temp_handler;
+      sigemptyset(&new_action.sa_mask);
+      new_action.sa_flags = 0;
+      for (unsigned int i = 0; i < sizeof(SIGNALS) / sizeof(int); i++)
+        sigaction(SIGNALS[i], &new_action, &old_action[i]);
+    }
+
+    id<MTLFXTemporalScaler> scaler = [desc newTemporalScalerWithDevice:device];
+    if (scaler && warm)
+      temporal_scaler_warm(device, scaler, info);
+
+    if (@available(macOS 16, *)) {} else {
+      for (unsigned int i = 0; i < sizeof(SIGNALS) / sizeof(int); i++)
+        sigaction(SIGNALS[i], &old_action[i], NULL);
+    }
+    return (obj_handle_t)scaler;
   }
-  return STATUS_SUCCESS;
 }
 
-static NTSTATUS
-CREATES(_MTLDevice_newDenoisedScaler)(void *obj) {
-  struct unixcall_mtldevice_newfxdenoisedscaler *params = obj;
-  params->ret = NULL_OBJECT_HANDLE;
-  if (@available(macOS 26.0, *)) {
-    id<MTLDevice> device = (id<MTLDevice>)params->device;
-    const struct WMTFXDenoisedScalerInfo *info = params->info.ptr;
-    MTLFXTemporalDenoisedScalerDescriptor *desc;
-    id<MTL4Compiler> compiler = nil;
+static obj_handle_t
+unix_MTLDevice_newDenoisedScaler(obj_handle_t device_handle, const struct WMTFXDenoisedScalerInfo *info, bool metal4) {
+  @autoreleasepool {
+    if (@available(macOS 26.0, *)) {
+      id<MTLDevice> device = (id<MTLDevice>)device_handle;
+      MTLFXTemporalDenoisedScalerDescriptor *desc;
+      id<MTL4Compiler> compiler = nil;
 
-    if (params->metal4 ? ![MTLFXTemporalDenoisedScalerDescriptor supportsMetal4FX:device]
-                                          : ![MTLFXTemporalDenoisedScalerDescriptor supportsDevice:device])
-      return STATUS_SUCCESS;
-    if (params->metal4 && !(compiler = device_compiler(device)))
-      return STATUS_SUCCESS;
-    desc = [[MTLFXTemporalDenoisedScalerDescriptor alloc] init];
-    desc.colorTextureFormat = to_metal_pixel_format(info->color_format);
-    desc.depthTextureFormat = to_metal_pixel_format(info->depth_format);
-    desc.motionTextureFormat = to_metal_pixel_format(info->motion_format);
-    desc.diffuseAlbedoTextureFormat = to_metal_pixel_format(info->diffuse_albedo_format);
-    desc.specularAlbedoTextureFormat = to_metal_pixel_format(info->specular_albedo_format);
-    desc.normalTextureFormat = to_metal_pixel_format(info->normal_format);
-    desc.roughnessTextureFormat = to_metal_pixel_format(info->roughness_format);
-    desc.outputTextureFormat = to_metal_pixel_format(info->output_format);
-    if (info->specular_hit_distance_format != WMTPixelFormatInvalid) {
-      desc.specularHitDistanceTextureEnabled = YES;
-      desc.specularHitDistanceTextureFormat = to_metal_pixel_format(info->specular_hit_distance_format);
+      if (metal4 ? ![MTLFXTemporalDenoisedScalerDescriptor supportsMetal4FX:device]
+                 : ![MTLFXTemporalDenoisedScalerDescriptor supportsDevice:device])
+        return NULL_OBJECT_HANDLE;
+      if (metal4 && !(compiler = device_compiler(device)))
+        return NULL_OBJECT_HANDLE;
+      desc = [[MTLFXTemporalDenoisedScalerDescriptor alloc] init];
+      desc.colorTextureFormat = to_metal_pixel_format(info->color_format);
+      desc.depthTextureFormat = to_metal_pixel_format(info->depth_format);
+      desc.motionTextureFormat = to_metal_pixel_format(info->motion_format);
+      desc.diffuseAlbedoTextureFormat = to_metal_pixel_format(info->diffuse_albedo_format);
+      desc.specularAlbedoTextureFormat = to_metal_pixel_format(info->specular_albedo_format);
+      desc.normalTextureFormat = to_metal_pixel_format(info->normal_format);
+      desc.roughnessTextureFormat = to_metal_pixel_format(info->roughness_format);
+      desc.outputTextureFormat = to_metal_pixel_format(info->output_format);
+      if (info->specular_hit_distance_format != WMTPixelFormatInvalid) {
+        desc.specularHitDistanceTextureEnabled = YES;
+        desc.specularHitDistanceTextureFormat = to_metal_pixel_format(info->specular_hit_distance_format);
+      }
+      desc.inputWidth = info->input_width;
+      desc.inputHeight = info->input_height;
+      desc.outputWidth = info->output_width;
+      desc.outputHeight = info->output_height;
+      desc.autoExposureEnabled = info->auto_exposure;
+      desc.requiresSynchronousInitialization = info->requires_synchronous_initialization;
+      obj_handle_t ret = metal4 ? (obj_handle_t)[desc newTemporalDenoisedScalerWithDevice:device compiler:compiler]
+                                : (obj_handle_t)[desc newTemporalDenoisedScalerWithDevice:device];
+      [desc release];
+      return ret;
     }
-    desc.inputWidth = info->input_width;
-    desc.inputHeight = info->input_height;
-    desc.outputWidth = info->output_width;
-    desc.outputHeight = info->output_height;
-    desc.autoExposureEnabled = info->auto_exposure;
-    desc.requiresSynchronousInitialization = info->requires_synchronous_initialization;
-    params->ret = params->metal4 ? (obj_handle_t)[desc newTemporalDenoisedScalerWithDevice:device compiler:compiler]
-                                 : (obj_handle_t)[desc newTemporalDenoisedScalerWithDevice:device];
-    [desc release];
+    return NULL_OBJECT_HANDLE;
   }
-  return STATUS_SUCCESS;
 }
 
 /* the interpolator keeps the last frame's color itself (requiresPrevColorTexture, macOS 27) */
-static NTSTATUS
-CREATES(_MTLDevice_newFrameInterpolator)(void *obj) {
-  struct unixcall_mtldevice_newfxframeinterpolator *params = obj;
-  params->ret = NULL_OBJECT_HANDLE;
-  if (@available(macOS 27.0, *)) {
-    id<MTLDevice> device = (id<MTLDevice>)params->device;
-    const struct WMTFXFrameInterpolatorInfo *info = params->info.ptr;
-    MTLFXFrameInterpolatorDescriptor *desc;
-    id<MTL4Compiler> compiler = nil;
+static obj_handle_t
+unix_MTLDevice_newFrameInterpolator(
+    obj_handle_t device_handle, const struct WMTFXFrameInterpolatorInfo *info, bool metal4
+) {
+  @autoreleasepool {
+    if (@available(macOS 27.0, *)) {
+      id<MTLDevice> device = (id<MTLDevice>)device_handle;
+      MTLFXFrameInterpolatorDescriptor *desc;
+      id<MTL4Compiler> compiler = nil;
 
-    if (params->metal4 ? ![MTLFXFrameInterpolatorDescriptor supportsMetal4FX:device]
-                       : ![MTLFXFrameInterpolatorDescriptor supportsDevice:device])
-      return STATUS_SUCCESS;
-    if (params->metal4 && !(compiler = device_compiler(device)))
-      return STATUS_SUCCESS;
-    desc = [[MTLFXFrameInterpolatorDescriptor alloc] init];
-    desc.colorTextureFormat = to_metal_pixel_format(info->color_format);
-    desc.outputTextureFormat = to_metal_pixel_format(info->output_format);
-    desc.depthTextureFormat = to_metal_pixel_format(info->depth_format);
-    desc.motionTextureFormat = to_metal_pixel_format(info->motion_format);
-    if (info->ui_format != WMTPixelFormatInvalid)
-      desc.uiTextureFormat = to_metal_pixel_format(info->ui_format);
-    desc.inputWidth = info->input_width;
-    desc.inputHeight = info->input_height;
-    desc.outputWidth = info->output_width;
-    desc.outputHeight = info->output_height;
-    // by name: the property came with the macOS 27 SDK, and a build with an earlier one still makes interpolators
-    // where the system has it. a descriptor without it would want the last frame's color from us, so makes none
-    SEL keeps_color = sel_registerName("setRequiresPrevColorTexture:");
-    if (![desc respondsToSelector:keeps_color]) {
+      if (metal4 ? ![MTLFXFrameInterpolatorDescriptor supportsMetal4FX:device]
+                 : ![MTLFXFrameInterpolatorDescriptor supportsDevice:device])
+        return NULL_OBJECT_HANDLE;
+      if (metal4 && !(compiler = device_compiler(device)))
+        return NULL_OBJECT_HANDLE;
+      desc = [[MTLFXFrameInterpolatorDescriptor alloc] init];
+      desc.colorTextureFormat = to_metal_pixel_format(info->color_format);
+      desc.outputTextureFormat = to_metal_pixel_format(info->output_format);
+      desc.depthTextureFormat = to_metal_pixel_format(info->depth_format);
+      desc.motionTextureFormat = to_metal_pixel_format(info->motion_format);
+      if (info->ui_format != WMTPixelFormatInvalid)
+        desc.uiTextureFormat = to_metal_pixel_format(info->ui_format);
+      desc.inputWidth = info->input_width;
+      desc.inputHeight = info->input_height;
+      desc.outputWidth = info->output_width;
+      desc.outputHeight = info->output_height;
+      // by name: the property came with the macOS 27 SDK, and a build with an earlier one still makes interpolators
+      // where the system has it. a descriptor without it would want the last frame's color from us, so makes none
+      SEL keeps_color = sel_registerName("setRequiresPrevColorTexture:");
+      if (![desc respondsToSelector:keeps_color]) {
+        [desc release];
+        return NULL_OBJECT_HANDLE;
+      }
+      ((void (*)(id, SEL, BOOL))objc_msgSend)(desc, keeps_color, NO);
+      obj_handle_t ret = metal4 ? (obj_handle_t)[desc newFrameInterpolatorWithDevice:device compiler:compiler]
+                                : (obj_handle_t)[desc newFrameInterpolatorWithDevice:device];
       [desc release];
-      return STATUS_SUCCESS;
+      return ret;
     }
-    ((void (*)(id, SEL, BOOL))objc_msgSend)(desc, keeps_color, NO);
-    params->ret = params->metal4 ? (obj_handle_t)[desc newFrameInterpolatorWithDevice:device compiler:compiler]
-                                 : (obj_handle_t)[desc newFrameInterpolatorWithDevice:device];
-    [desc release];
+    return NULL_OBJECT_HANDLE;
   }
-  return STATUS_SUCCESS;
 }
 
-static NTSTATUS
-_NSString_string(void *obj) {
-  struct unixcall_nsstring_string *params = obj;
-  NSString *str = [NSString stringWithCString:params->buffer_ptr.ptr encoding:(NSStringEncoding)params->encoding];
-  params->ret = (obj_handle_t)str;
-  return STATUS_SUCCESS;
+static obj_handle_t
+unix_NSString_string(const char *data, enum WMTStringEncoding encoding) {
+  return (obj_handle_t)[NSString stringWithCString:data encoding:(NSStringEncoding)encoding];
 }
 
-static NTSTATUS
-_NSString_alloc_init(void *obj) {
-  struct unixcall_nsstring_string *params = obj;
-  NSString *str = [[NSString alloc] initWithCString:params->buffer_ptr.ptr encoding:(NSStringEncoding)params->encoding];
-  params->ret = (obj_handle_t)str;
-  return STATUS_SUCCESS;
+static obj_handle_t
+unix_NSString_alloc_init(const char *data, enum WMTStringEncoding encoding) {
+  return (obj_handle_t)[[NSString alloc] initWithCString:data encoding:(NSStringEncoding)encoding];
 }
 
 static bool
@@ -2215,103 +1399,81 @@ developer_hud_uses_metric_service(void) {
   return version.majorVersion >= 27;
 }
 
-static NTSTATUS
-_DeveloperHUDProperties_instance(void *obj) {
-  struct unixcall_generic_obj_ret *params = obj;
+static obj_handle_t
+unix_DeveloperHUDProperties_instance(void) {
   Class cls = objc_lookUpClass(
       developer_hud_uses_metric_service()
           ? "MTLHUDService"
           : "_CADeveloperHUDProperties"
   );
-  params->ret =
-      (obj_handle_t)((id(*)(id, SEL))objc_msgSend)((id)cls, @selector(instance));
-  return STATUS_SUCCESS;
+  return (obj_handle_t)((id(*)(id, SEL))objc_msgSend)((id)cls, @selector(instance));
 }
 
-static NTSTATUS
-_DeveloperHUDProperties_addLabel(void *obj) {
-  struct unixcall_generic_obj_obj_obj_uint64_ret *params = obj;
+static bool
+unix_DeveloperHUDProperties_addLabel(obj_handle_t obj, obj_handle_t label, obj_handle_t after) {
   if (developer_hud_uses_metric_service()) {
-    params->ret =
-        ((bool (*)(id, SEL, id, id, id, id, uint32_t, uint32_t, uint32_t, uint64_t))objc_msgSend)(
-            (id)params->handle,
-            @selector(insertMetric:after:name:unit:nameColor:valueColor:visualType:options:),
-            (id)params->arg0,
-            (id)params->arg1,
-            @"",
-            @"",
-            UINT32_MAX,
-            UINT32_MAX,
-            1u,
-            0u
-        );
+    return ((bool (*)(id, SEL, id, id, id, id, uint32_t, uint32_t, uint32_t, uint64_t))objc_msgSend)(
+        (id)obj,
+        @selector(insertMetric:after:name:unit:nameColor:valueColor:visualType:options:),
+        (id)label,
+        (id)after,
+        @"",
+        @"",
+        UINT32_MAX,
+        UINT32_MAX,
+        1u,
+        0u
+    );
   } else {
-    params->ret =
-        ((bool (*)(id, SEL, id, id))objc_msgSend)(
-            (id)params->handle,
-            @selector(addLabel:after:),
-            (id)params->arg0,
-            (id)params->arg1
-        );
+    return ((bool (*)(id, SEL, id, id))objc_msgSend)(
+        (id)obj,
+        @selector(addLabel:after:),
+        (id)label,
+        (id)after
+    );
   }
-  return STATUS_SUCCESS;
 }
 
-static NTSTATUS
-_DeveloperHUDProperties_updateLabel(void *obj) {
-  struct unixcall_generic_obj_obj_obj_noret *params = obj;
-  ((void (*)(id, SEL, id, id)
-  )objc_msgSend)((id)params->handle, @selector(updateLabel:value:), (id)params->arg0, (id)params->arg1);
-  return STATUS_SUCCESS;
+static void
+unix_DeveloperHUDProperties_updateLabel(obj_handle_t obj, obj_handle_t label, obj_handle_t value) {
+  ((void (*)(id, SEL, id, id))objc_msgSend)((id)obj, @selector(updateLabel:value:), (id)label, (id)value);
 }
 
-static NTSTATUS
-_MTLDevice_supportsFXDenoisedScaler(void *obj) {
-  struct unixcall_generic_obj_uint64_uint64_ret *params = obj;
-  id<MTLDevice> device = (id<MTLDevice>)params->handle;
-  params->ret = 0;
+static bool
+unix_MTLDevice_supportsFXDenoisedScaler(obj_handle_t device_handle, bool metal4) {
+  id<MTLDevice> device = (id<MTLDevice>)device_handle;
   // "MetalFX denoised upscaling", Apple9
   if (@available(macOS 26.0, *))
-    params->ret = (params->arg ? [MTLFXTemporalDenoisedScalerDescriptor supportsMetal4FX:device]
-                                                : [MTLFXTemporalDenoisedScalerDescriptor supportsDevice:device]);
-  return STATUS_SUCCESS;
+    return metal4 ? [MTLFXTemporalDenoisedScalerDescriptor supportsMetal4FX:device]
+                  : [MTLFXTemporalDenoisedScalerDescriptor supportsDevice:device];
+  return false;
 }
 
-static NTSTATUS
-_MTLDevice_temporalScalerSupport(void *obj) {
-  struct unixcall_mtldevice_fxtemporalscalersupport *params = obj;
-  id<MTLDevice> device = (id<MTLDevice>)params->device;
-  // no scale but the output's size where MetalFX does not say (macOS 14)
-  params->support.input_content_min_scale = params->support.input_content_max_scale = 1.0f;
-  if (@available(macOS 14.0, *)) {
-    params->support.input_content_min_scale =
-        [MTLFXTemporalScalerDescriptor supportedInputContentMinScaleForDevice:device];
-    params->support.input_content_max_scale =
-        [MTLFXTemporalScalerDescriptor supportedInputContentMaxScaleForDevice:device];
-  }
-  params->support.content_offsets = params->support.output_resolution_motion_vectors = false;
+static void
+unix_MTLDevice_temporalScalerSupport(obj_handle_t device_handle, struct WMTFXTemporalScalerSupport *support) {
+  id<MTLDevice> device = (id<MTLDevice>)device_handle;
+  support->input_content_min_scale = [MTLFXTemporalScalerDescriptor supportedInputContentMinScaleForDevice:device];
+  support->input_content_max_scale = [MTLFXTemporalScalerDescriptor supportedInputContentMaxScaleForDevice:device];
+  support->content_offsets = support->output_resolution_motion_vectors = false;
   if (@available(macOS 27.0, *)) {
-    params->support.content_offsets = true;
+    support->content_offsets = true;
 #if __MAC_OS_X_VERSION_MAX_ALLOWED >= 270000
-    params->support.output_resolution_motion_vectors =
+    support->output_resolution_motion_vectors =
         [MTLFXTemporalScalerDescriptor instancesRespondToSelector:@selector(setOutputResolutionMotionVectorsEnabled:)];
 #endif
   }
-  return STATUS_SUCCESS;
 }
 
-static NTSTATUS
-_MetalLayer_setProps(void *obj) {
-  struct unixcall_generic_obj_constptr_noret *params = obj;
-  CAMetalLayer *layer = (CAMetalLayer *)params->handle;
-  const struct WMTLayerProps *props = params->arg.ptr;
+static void
+unix_MetalLayer_setProps(obj_handle_t layer_handle, const struct WMTLayerProps *props) {
+  CAMetalLayer *layer = (CAMetalLayer *)layer_handle;
   // a present sets them all each frame, and each setting waits for the main thread: only a change is set
   if (layer.device == (id<MTLDevice>)props->device && layer.opaque == props->opaque &&
       layer.framebufferOnly == props->framebuffer_only && layer.contentsScale == props->contents_scale &&
       layer.displaySyncEnabled == props->display_sync_enabled &&
       CGSizeEqualToSize(layer.drawableSize, CGSizeMake(props->drawable_width, props->drawable_height)) &&
       layer.pixelFormat == to_metal_pixel_format(props->pixel_format))
-    return STATUS_SUCCESS;
+    return;
   execute_on_main(^{
     layer.device = (id<MTLDevice>)props->device;
     layer.opaque = props->opaque;
@@ -2321,14 +1483,11 @@ _MetalLayer_setProps(void *obj) {
     layer.drawableSize = CGSizeMake(props->drawable_width, props->drawable_height);
     layer.pixelFormat = to_metal_pixel_format(props->pixel_format);
   });
-  return STATUS_SUCCESS;
 }
 
-static NTSTATUS
-_MetalLayer_getProps(void *obj) {
-  struct unixcall_generic_obj_ptr_noret *params = obj;
-  CAMetalLayer *layer = (CAMetalLayer *)params->handle;
-  struct WMTLayerProps *props = params->arg.ptr;
+static void
+unix_MetalLayer_getProps(obj_handle_t layer_handle, struct WMTLayerProps *props) {
+  CAMetalLayer *layer = (CAMetalLayer *)layer_handle;
   props->device = (obj_handle_t)layer.device;
   props->opaque = layer.opaque;
   props->framebuffer_only = layer.framebufferOnly;
@@ -2339,7 +1498,6 @@ _MetalLayer_getProps(void *obj) {
   props->pixel_format = layer.pixelFormat;
   props->bounds_width = layer.bounds.size.width;
   props->bounds_height = layer.bounds.size.height;
-  return STATUS_SUCCESS;
 }
 
 typedef struct macdrv_opaque_metal_device *macdrv_metal_device;
@@ -2505,9 +1663,11 @@ MullionPlace(MullionMetalHost *host, struct WMTWindowPlacement placement) {
   NSLog(@"winemetal: no window to present %#llx in", placement.top_level);
 }
 
-static NTSTATUS
-_CreateMetalViewFromHWND(void *obj) {
-  struct unixcall_create_metal_view_from_hwnd *params = obj;
+static obj_handle_t
+unix_CreateMetalViewFromHWND(
+    intptr_t hwnd, const struct WMTWindowPlacement *placement_in, obj_handle_t device, obj_handle_t *layer
+) {
+  *layer = NULL_OBJECT_HANDLE;
 
   struct macdrv_win_data *(*pfn_get_win_data)(HWND hwnd) = NULL;
   void (*pfn_release_win_data)(struct macdrv_win_data *data) = NULL;
@@ -2527,19 +1687,18 @@ _CreateMetalViewFromHWND(void *obj) {
     pfn_macdrv_view_get_metal_layer = dlsym(RTLD_DEFAULT, "macdrv_view_get_metal_layer");
   }
 
+  obj_handle_t ret = NULL_OBJECT_HANDLE;
   if (pfn_get_win_data && pfn_release_win_data && pfn_macdrv_view_create_metal_view &&
       pfn_macdrv_view_get_metal_layer) {
-    struct macdrv_win_data *win_data = pfn_get_win_data((HWND)params->hwnd);
+    struct macdrv_win_data *win_data = pfn_get_win_data((HWND)hwnd);
     macdrv_metal_view view =
-        pfn_macdrv_view_create_metal_view(win_data->client_cocoa_view, (macdrv_metal_device)params->device);
+        pfn_macdrv_view_create_metal_view(win_data->client_cocoa_view, (macdrv_metal_device)device);
     if (view) {
       MullionMetalHost *host = [[MullionMetalHost alloc] init];
       host->macdrv_metal = view;
-      params->ret_view = (obj_handle_t)host;
-      params->ret_layer = (obj_handle_t)pfn_macdrv_view_get_metal_layer(view);
+      ret = (obj_handle_t)host;
+      *layer = (obj_handle_t)pfn_macdrv_view_get_metal_layer(view);
       [host followDriverView];
-    } else {
-      params->ret_view = 0;
     }
     pfn_release_win_data(win_data);
   } else if (objc_getClass("WineWindow")) {
@@ -2549,64 +1708,57 @@ _CreateMetalViewFromHWND(void *obj) {
     // a layer made outside a committed transaction never shows, and this thread has no run loop to commit one
     [CATransaction begin];
     host->layer = [[CAMetalLayer alloc] init];
-    host->layer.device = (id<MTLDevice>)params->device;
+    host->layer.device = (id<MTLDevice>)device;
     [CATransaction commit];
     [CATransaction flush];
-    params->ret_view = (obj_handle_t)host;
-    params->ret_layer = (obj_handle_t)host->layer;
-    struct WMTWindowPlacement placement = params->placement;
+    ret = (obj_handle_t)host;
+    *layer = (obj_handle_t)host->layer;
+    struct WMTWindowPlacement placement = *placement_in;
     dispatch_async(dispatch_get_main_queue(), ^{
       MullionPlace(host, placement);
     });
   }
 
-  return STATUS_SUCCESS;
+  return ret;
 }
 
 // a host's view does not follow its window: whoever presents says where the window is now. winemac.drv's own views
 // follow theirs
-static NTSTATUS
-_MetalView_setPlacement(void *obj) {
-  struct unixcall_metal_view_set_placement *params = obj;
-  MullionMetalHost *host = (MullionMetalHost *)params->view;
+static bool
+unix_MetalView_setPlacement(obj_handle_t view, const struct WMTWindowPlacement *placement_in) {
+  MullionMetalHost *host = (MullionMetalHost *)view;
   // winemac.drv places its own views
-  if (!(params->ret = [host isKindOfClass:[MullionMetalHost class]] && !host->macdrv_metal))
-    return STATUS_SUCCESS;
-  struct WMTWindowPlacement placement = params->placement;
+  if (!([host isKindOfClass:[MullionMetalHost class]] && !host->macdrv_metal))
+    return false;
+  struct WMTWindowPlacement placement = *placement_in;
   // the release of the host waits in the same queue, behind this
   dispatch_async(dispatch_get_main_queue(), ^{
     MullionPlace(host, placement);
   });
-  return STATUS_SUCCESS;
+  return true;
 }
 
-static NTSTATUS
-_MetalView_isOccluded(void *obj) {
-  struct unixcall_metal_view_is_occluded *params = obj;
-  params->ret = 0;
-  if (params->view && [(id)params->view isKindOfClass:[MullionMetalHost class]]) {
-    MullionMetalHost *host = (MullionMetalHost *)params->view;
-    params->ret = WMTOcclusionStateIsOccluded(&host->occlusion) ? 1 : 0;
+static bool
+unix_MetalView_isOccluded(obj_handle_t view) {
+  if (view && [(id)view isKindOfClass:[MullionMetalHost class]]) {
+    MullionMetalHost *host = (MullionMetalHost *)view;
+    return WMTOcclusionStateIsOccluded(&host->occlusion);
   }
-  return STATUS_SUCCESS;
+  return false;
 }
 
-static NTSTATUS
-_MetalView_waitUntilVisible(void *obj) {
-  struct unixcall_metal_view_wait_visible *params = obj;
-  params->ret = 1;
-  if (!params->view || ![(id)params->view isKindOfClass:[MullionMetalHost class]])
-    return STATUS_SUCCESS;
-  MullionMetalHost *host = [(MullionMetalHost *)params->view retain];
-  params->ret = WMTOcclusionStateWaitUntilVisible(&host->occlusion, params->timeout_ms) ? 1 : 0;
+static bool
+unix_MetalView_waitUntilVisible(obj_handle_t view, uint32_t timeout_ms) {
+  if (!view || ![(id)view isKindOfClass:[MullionMetalHost class]])
+    return true;
+  MullionMetalHost *host = [(MullionMetalHost *)view retain];
+  bool visible = WMTOcclusionStateWaitUntilVisible(&host->occlusion, timeout_ms);
   [host release];
-  return STATUS_SUCCESS;
+  return visible;
 }
 
-static NTSTATUS
-_ReleaseMetalView(void *obj) {
-  struct unixcall_generic_obj_noret *params = obj;
-
+static void
+unix_ReleaseMetalView(obj_handle_t view) {
   void (*pfn_macdrv_view_release_metal_view)(macdrv_metal_view v) = NULL;
 
   struct macdrv_functions_t *macdrv_functions;
@@ -2616,8 +1768,8 @@ _ReleaseMetalView(void *obj) {
     pfn_macdrv_view_release_metal_view = dlsym(RTLD_DEFAULT, "macdrv_view_release_metal_view");
   }
 
-  if ([(id)params->handle isKindOfClass:[MullionMetalHost class]]) {
-    MullionMetalHost *host = (MullionMetalHost *)params->handle;
+  if ([(id)view isKindOfClass:[MullionMetalHost class]]) {
+    MullionMetalHost *host = (MullionMetalHost *)view;
     macdrv_metal_view mv = host->macdrv_metal;
     WMTOcclusionStateRelease(&host->occlusion);
     if (mv && pfn_macdrv_view_release_metal_view)
@@ -2631,8 +1783,6 @@ _ReleaseMetalView(void *obj) {
       [host release];
     });
   }
-
-  return STATUS_SUCCESS;
 }
 
 static NTSTATUS
@@ -2699,48 +1849,36 @@ thunk_SM50FreeError(void *args) {
   return STATUS_SUCCESS;
 }
 
+typedef int (*stage_pair_compiler)(
+    sm50_shader_t, sm50_shader_t, struct SM50_SHADER_COMPILATION_ARGUMENT_DATA *, const char *, sm50_bitcode_t *,
+    sm50_error_t *
+);
+
+static NTSTATUS
+compile_pair(struct sm50_compile_pair_params *params, stage_pair_compiler compile) {
+  params->ret =
+      compile(params->first, params->second, params->args, params->func_name, params->bitcode, params->error);
+  return STATUS_SUCCESS;
+}
+
 static NTSTATUS
 thunk_SM50CompileTessellationPipelineHull(void *args) {
-  struct sm50_compile_tessellation_pipeline_hull_params *params = args;
-
-  params->ret = SM50CompileTessellationPipelineHull(
-      params->vertex, params->hull, params->hull_args, params->func_name, params->bitcode, params->error
-  );
-
-  return STATUS_SUCCESS;
+  return compile_pair(args, SM50CompileTessellationPipelineHull);
 }
 
 static NTSTATUS
 thunk_SM50CompileTessellationPipelineDomain(void *args) {
-  struct sm50_compile_tessellation_pipeline_domain_params *params = args;
-
-  params->ret = SM50CompileTessellationPipelineDomain(
-      params->hull, params->domain, params->domain_args, params->func_name, params->bitcode, params->error
-  );
-
-  return STATUS_SUCCESS;
+  return compile_pair(args, SM50CompileTessellationPipelineDomain);
 }
 
 static NTSTATUS
 thunk_SM50CompileGeometryPipelineVertex(void *args) {
-  struct sm50_compile_geometry_pipeline_vertex_params *params = args;
-
-  params->ret = SM50CompileGeometryPipelineVertex(
-      params->vertex, params->geometry, params->vertex_args, params->func_name, params->bitcode, params->error
-  );
-
-  return STATUS_SUCCESS;
+  return compile_pair(args, SM50CompileGeometryPipelineVertex);
 }
 
 static NTSTATUS
 thunk_SM50CompileGeometryPipelineGeometry(void *args) {
-  struct sm50_compile_geometry_pipeline_geometry_params *params = args;
-
-  params->ret = SM50CompileGeometryPipelineGeometry(
-      params->vertex, params->geometry, params->geometry_args, params->func_name, params->bitcode, params->error
-  );
-
-  return STATUS_SUCCESS;
+  return compile_pair(args, SM50CompileGeometryPipelineGeometry);
 }
 
 static NTSTATUS
@@ -2940,7 +2078,7 @@ struct SM50_SHADER_ROOT_CONSTANTS_DATA32 {
   uint32_t values;
 };
 
-// airconv's args_get_data reads the first node of each type. both signatures can be present in one call.
+// airconv's argument() reads the first node of each type. both signatures can be present in one call.
 struct sm50_arguments32 {
   void *first;
   struct SM50_SHADER_COMMON_DATA common;
@@ -3205,63 +2343,35 @@ thunk32_SM50GetErrorMessage(void *args) {
 }
 
 static NTSTATUS
-thunk32_SM50CompileTessellationPipelineHull(void *args) {
-  struct sm50_compile_tessellation_pipeline_hull_params32 *params = args;
+compile_pair32(struct sm50_compile_pair_params32 *params, stage_pair_compiler compile) {
   struct sm50_arguments32 converted;
-  if (!sm50_argument_chain32_convert(&converted, params->hull_args))
+  if (!sm50_argument_chain32_convert(&converted, params->args))
     return STATUS_UNSUCCESSFUL;
-
-  params->ret = SM50CompileTessellationPipelineHull(
-      params->vertex, params->hull, converted.first, UInt32ToPtr(params->func_name), UInt32ToPtr(params->bitcode),
+  params->ret = compile(
+      params->first, params->second, converted.first, UInt32ToPtr(params->func_name), UInt32ToPtr(params->bitcode),
       UInt32ToPtr(params->error)
   );
-
   return STATUS_SUCCESS;
+}
+
+static NTSTATUS
+thunk32_SM50CompileTessellationPipelineHull(void *args) {
+  return compile_pair32(args, SM50CompileTessellationPipelineHull);
 }
 
 static NTSTATUS
 thunk32_SM50CompileTessellationPipelineDomain(void *args) {
-  struct sm50_compile_tessellation_pipeline_domain_params32 *params = args;
-  struct sm50_arguments32 converted;
-  if (!sm50_argument_chain32_convert(&converted, params->domain_args))
-    return STATUS_UNSUCCESSFUL;
-
-  params->ret = SM50CompileTessellationPipelineDomain(
-      params->hull, params->domain, converted.first, UInt32ToPtr(params->func_name), UInt32ToPtr(params->bitcode),
-      UInt32ToPtr(params->error)
-  );
-
-  return STATUS_SUCCESS;
+  return compile_pair32(args, SM50CompileTessellationPipelineDomain);
 }
 
 static NTSTATUS
 thunk32_SM50CompileGeometryPipelineVertex(void *args) {
-  struct sm50_compile_geometry_pipeline_vertex_params32 *params = args;
-  struct sm50_arguments32 converted;
-  if (!sm50_argument_chain32_convert(&converted, params->vertex_args))
-    return STATUS_UNSUCCESSFUL;
-
-  params->ret = SM50CompileGeometryPipelineVertex(
-      params->vertex, params->geometry, converted.first, UInt32ToPtr(params->func_name), UInt32ToPtr(params->bitcode),
-      UInt32ToPtr(params->error)
-  );
-
-  return STATUS_SUCCESS;
+  return compile_pair32(args, SM50CompileGeometryPipelineVertex);
 }
 
 static NTSTATUS
 thunk32_SM50CompileGeometryPipelineGeometry(void *args) {
-  struct sm50_compile_geometry_pipeline_geometry_params32 *params = args;
-  struct sm50_arguments32 converted;
-  if (!sm50_argument_chain32_convert(&converted, params->geometry_args))
-    return STATUS_UNSUCCESSFUL;
-
-  params->ret = SM50CompileGeometryPipelineGeometry(
-      params->vertex, params->geometry, converted.first, UInt32ToPtr(params->func_name), UInt32ToPtr(params->bitcode),
-      UInt32ToPtr(params->error)
-  );
-
-  return STATUS_SUCCESS;
+  return compile_pair32(args, SM50CompileGeometryPipelineGeometry);
 }
 
 static NTSTATUS
@@ -3293,16 +2403,15 @@ thunk32_SM50GetArgumentsInfo(void *args) {
 }
 #endif /* MULLION_NATIVE */
 
-static NTSTATUS
-_MTLLogContainer_enumerate(void *obj) {
-  struct unixcall_enumerate *params = obj;
+static uint64_t
+unix_MTLLogContainer_enumerate(obj_handle_t logs, uint64_t start, uint64_t buffer_size, obj_handle_t *buffer_out) {
   uint64_t count = 0;
   uint64_t read = 0;
-  id *buffer = params->buffer.ptr;
-  for (id _ in (id<MTLLogContainer>)params->enumerable) {
-    if (count >= params->start) {
-      if (count < params->start + params->buffer_size) {
-        buffer[count - params->start] = _;
+  id *buffer = (id *)buffer_out;
+  for (id _ in (id<MTLLogContainer>)logs) {
+    if (count >= start) {
+      if (count < start + buffer_size) {
+        buffer[count - start] = _;
         read++;
       } else {
         break;
@@ -3310,8 +2419,7 @@ _MTLLogContainer_enumerate(void *obj) {
     }
     count++;
   }
-  params->ret_read = read;
-  return STATUS_SUCCESS;
+  return read;
 }
 
 CFStringRef
@@ -3331,9 +2439,8 @@ GetColorSpaceName(enum WMTColorSpace colorspace) {
   }
 }
 
-static NTSTATUS
-_CGColorSpace_checkColorSpaceSupported(void *obj) {
-  struct unixcall_generic_obj_uint64_ret *params = obj;
+static bool
+unix_CGColorSpace_checkColorSpaceSupported(enum WMTColorSpace colorspace) {
   static uint8_t supported_mask = 0;
   static dispatch_once_t once;
   dispatch_once(&once, ^{
@@ -3357,35 +2464,28 @@ _CGColorSpace_checkColorSpaceSupported(void *obj) {
     }
     supported_mask = mask;
   });
-  uint64_t cs = params->handle;
-  params->ret = (cs < 8u) && ((supported_mask & (uint8_t)(1u << cs)) != 0);
-  return STATUS_SUCCESS;
+  uint64_t cs = colorspace;
+  return (cs < 8u) && ((supported_mask & (uint8_t)(1u << cs)) != 0);
 }
 
-static NTSTATUS
-_MetalLayer_setColorSpace(void *obj) {
-  struct unixcall_generic_obj_uint64_uint64_ret *params = obj;
-  CAMetalLayer *layer = (CAMetalLayer *)params->handle;
-  enum WMTColorSpace colorspace = params->arg;
+static bool
+unix_MetalLayer_setColorSpace(obj_handle_t layer_handle, enum WMTColorSpace colorspace) {
+  CAMetalLayer *layer = (CAMetalLayer *)layer_handle;
   CFStringRef name = GetColorSpaceName(colorspace);
-  params->ret = false;
   if (!name)
-    return STATUS_SUCCESS;
+    return false;
   CFStringRef current = layer.colorspace ? CGColorSpaceGetName(layer.colorspace) : NULL;
-  if (current && CFEqual(current, name) && layer.wantsExtendedDynamicRangeContent == WMT_COLORSPACE_IS_HDR(colorspace)) {
-    params->ret = true;
-    return STATUS_SUCCESS;
-  }
+  if (current && CFEqual(current, name) && layer.wantsExtendedDynamicRangeContent == WMT_COLORSPACE_IS_HDR(colorspace))
+    return true;
   CGColorSpaceRef ref = CGColorSpaceCreateWithName(name);
   if (!ref)
-    return STATUS_SUCCESS;
+    return false;
   execute_on_main(^{
     layer.colorspace = ref;
     layer.wantsExtendedDynamicRangeContent = WMT_COLORSPACE_IS_HDR(colorspace);
     CGColorSpaceRelease(ref);
   });
-  params->ret = true;
-  return STATUS_SUCCESS;
+  return true;
 }
 
 static struct WMTDisplayCache g_display_cache;
@@ -3421,17 +2521,14 @@ EnsureDisplayCacheInitialized(void) {
   });
 }
 
-static NTSTATUS
-_WMTGetSecondaryDisplayId(void *obj) {
-  struct unixcall_generic_obj_ret *params = obj;
+static uint32_t
+unix_WMTGetSecondaryDisplayId(void) {
   EnsureDisplayCacheInitialized();
 
   uint32_t cached_id = kCGNullDirectDisplay;
   uint64_t observed_gen = 0;
-  if (WMTDisplayCacheLookupSecondary(&g_display_cache, &cached_id, &observed_gen)) {
-    params->ret = cached_id;
-    return STATUS_SUCCESS;
-  }
+  if (WMTDisplayCacheLookupSecondary(&g_display_cache, &cached_id, &observed_gen))
+    return cached_id;
 
   CGDirectDisplayID result = kCGNullDirectDisplay;
   uint32_t count = 0;
@@ -3454,14 +2551,12 @@ _WMTGetSecondaryDisplayId(void *obj) {
   }
 
   WMTDisplayCacheStoreSecondary(&g_display_cache, observed_gen, result);
-  params->ret = result;
-  return STATUS_SUCCESS;
+  return result;
 }
 
 // Wine numbers the online displays that mirror no other in their order, with the main one and the first exchanged
-static NTSTATUS
-_WMTGetDisplayId(void *obj) {
-  struct unixcall_generic_obj_uint64_ret *params = obj;
+static uint32_t
+unix_WMTGetDisplayId(uint32_t number) {
   CGDirectDisplayID displays[WMT_DISPLAY_CACHE_CAPACITY];
   uint32_t online = 0, count = 0, main_index = 0;
   CGGetOnlineDisplayList(WMT_DISPLAY_CACHE_CAPACITY, displays, &online);
@@ -3472,10 +2567,9 @@ _WMTGetDisplayId(void *obj) {
       main_index = count;
     displays[count++] = displays[i];
   }
-  const uint64_t index = params->handle - 1;
-  params->ret = index >= count ? kCGNullDirectDisplay
-                               : displays[index == 0 ? main_index : index == main_index ? 0 : index];
-  return STATUS_SUCCESS;
+  const uint64_t index = (uint64_t)number - 1;
+  return index >= count ? kCGNullDirectDisplay
+                        : displays[index == 0 ? main_index : index == main_index ? 0 : index];
 }
 
 // the s15Fixed16 numbers of an ICC tag of the type `sig` ('XYZ ' or 'sf32')
@@ -3577,12 +2671,8 @@ GetDisplayProperties(CGDirectDisplayID display_id) {
   return props;
 }
 
-static NTSTATUS
-_WMTGetDisplayDescription(void *obj) {
-  struct unixcall_generic_obj_ptr_noret *params = obj;
-  CGDirectDisplayID display_id = params->handle;
-  struct WMTDisplayDescription *desc_out = params->arg.ptr;
-
+static void
+unix_WMTGetDisplayDescription(uint32_t display_id, struct WMTDisplayDescription *desc_out) {
   struct WMTDisplayCachedProperties props = GetDisplayProperties(display_id);
 
   memcpy(desc_out->red_primaries, props.red_primaries, sizeof(props.red_primaries));
@@ -3605,39 +2695,34 @@ _WMTGetDisplayDescription(void *obj) {
       desc_out->maximum_potential_edr_color_component_value = 1.0;
     }
   }
-  return STATUS_SUCCESS;
 }
 
-static NTSTATUS
-_WMTGetDisplayGeneration(void *obj) {
-  struct unixcall_generic_obj_ret *params = obj;
+static uint64_t
+unix_WMTGetDisplayGeneration(void) {
   EnsureDisplayCacheInitialized();
-  params->ret = WMTDisplayCacheGeneration(&g_display_cache);
-  return STATUS_SUCCESS;
+  return WMTDisplayCacheGeneration(&g_display_cache);
 }
 
-static NTSTATUS
-_WMTGetScreenTiming(void *obj) {
-  struct unixcall_generic_obj_ptr_noret *params = obj;
-  struct WMTScreenTiming *timing = params->arg.ptr;
+static void
+unix_WMTGetScreenTiming(obj_handle_t view, struct WMTScreenTiming *timing) {
   CGDirectDisplayID display_id = timing->display_id;
   memset(timing, 0, sizeof(*timing));
 
   // an application thread presents, and it has no autorelease pool
   @autoreleasepool {
-    if (params->handle && [(id)params->handle isKindOfClass:[MullionMetalHost class]]) {
-      MullionMetalHost *host = (MullionMetalHost *)params->handle;
+    if (view && [(id)view isKindOfClass:[MullionMetalHost class]]) {
+      MullionMetalHost *host = (MullionMetalHost *)view;
       if (host->macdrv_metal)
         [host followDriverView];
       // the window and its view belong to the main thread
       display_id = atomic_load_explicit(&host->display_id, memory_order_relaxed);
     }
     if (!display_id)
-      return STATUS_SUCCESS;
+      return;
 
     NSScreen *screen = GetNSScreenForDisplayID(display_id);
-    if (!params->handle && display_id != CGMainDisplayID() && (!screen || NSScreen.screens.count != 2))
-      return STATUS_SUCCESS;
+    if (!view && display_id != CGMainDisplayID() && (!screen || NSScreen.screens.count != 2))
+      return;
     timing->display_id = display_id;
     timing->mode_refresh_rate = GetDisplayProperties(display_id).refresh_rate;
     if (screen) {
@@ -3648,7 +2733,6 @@ _WMTGetScreenTiming(void *obj) {
     }
     timing->now = CACurrentMediaTime();
   }
-  return STATUS_SUCCESS;
 }
 
 struct DisplaySetting {
@@ -3659,78 +2743,74 @@ struct DisplaySetting {
 
 struct DisplaySetting g_display_settings[2] = {{0, 0, {}}, {0, 0, {}}};
 
-static NTSTATUS
-CREATES(_MTLLibrary_newFunctionWithConstants)(void *obj) {
-  struct unixcall_mtllibrary_newfunction_with_constants *params = obj;
-  id<MTLLibrary> library = (id<MTLLibrary>)params->library;
-  NSString *name = [[NSString alloc] initWithCString:(char *)params->name.ptr encoding:NSUTF8StringEncoding];
-  struct WMTFunctionConstant *constants = (struct WMTFunctionConstant *)params->constants.ptr;
-  NSError *err = NULL;
-  MTLFunctionConstantValues *values = [[MTLFunctionConstantValues alloc] init];
-  for (uint64_t i = 0; i < params->num_constants; i++)
-    [values setConstantValue:constants[i].data.ptr type:(MTLDataType)constants[i].type atIndex:constants[i].index];
+static obj_handle_t
+unix_MTLLibrary_newFunctionWithConstants(
+    obj_handle_t library_handle, const char *name_str, const struct WMTFunctionConstant *constants,
+    uint32_t num_constants, obj_handle_t *err_out
+) {
+  @autoreleasepool {
+    id<MTLLibrary> library = (id<MTLLibrary>)library_handle;
+    NSString *name = [[NSString alloc] initWithCString:name_str encoding:NSUTF8StringEncoding];
+    NSError *err = NULL;
+    MTLFunctionConstantValues *values = [[MTLFunctionConstantValues alloc] init];
+    for (uint32_t i = 0; i < num_constants; i++)
+      [values setConstantValue:constants[i].data.ptr type:(MTLDataType)constants[i].type atIndex:constants[i].index];
 
-  params->ret = (obj_handle_t)[library newFunctionWithName:name constantValues:values error:&err];
-  params->ret_error = (obj_handle_t)[err retain];
-  [name release];
-  [values release];
-  return STATUS_SUCCESS;
+    obj_handle_t ret = (obj_handle_t)[library newFunctionWithName:name constantValues:values error:&err];
+    if (err_out)
+      *err_out = (obj_handle_t)[err retain];
+    [name release];
+    [values release];
+    return ret;
+  }
 }
 
-static NTSTATUS
-_WMTQueryDisplaySetting(void *obj) {
-  struct unixcall_query_display_setting *params = obj;
-  CGDirectDisplayID display_id = params->display_id;
-  struct WMTHDRMetadata *value = params->hdr_metadata.ptr;
-  params->ret = false;
+static bool
+unix_WMTQueryDisplaySetting(uint32_t display_id, enum WMTColorSpace *colorspace, struct WMTHDRMetadata *value) {
   struct DisplaySetting *setting = &g_display_settings[display_id == CGMainDisplayID()];
   if (setting->version) {
     *value = setting->hdr_metadata;
-    params->colorspace = setting->colorspace;
-    params->ret = true;
+    *colorspace = setting->colorspace;
+    return true;
   }
-  return STATUS_SUCCESS;
+  return false;
 }
 
-static NTSTATUS
-_WMTUpdateDisplaySetting(void *obj) {
-  struct unixcall_update_display_setting *params = obj;
-  CGDirectDisplayID display_id = params->display_id;
-  const struct WMTHDRMetadata *value = params->hdr_metadata.ptr;
+static void
+unix_WMTUpdateDisplaySetting(uint32_t display_id, enum WMTColorSpace colorspace, const struct WMTHDRMetadata *value) {
   struct DisplaySetting *setting = &g_display_settings[display_id == CGMainDisplayID()];
   if (value) {
     setting->hdr_metadata = *value;
-    setting->colorspace = params->colorspace;
+    setting->colorspace = colorspace;
     setting->version++;
   } else {
     setting->version = 0;
   }
-  return STATUS_SUCCESS;
 }
 
-static NTSTATUS
-_WMTQueryDisplaySettingForLayer(void *obj) {
-  struct unixcall_query_display_setting_for_layer *params = obj;
-  CAMetalLayer *layer = (CAMetalLayer *)params->layer;
-  struct WMTHDRMetadata *hdr_metadata_out = params->hdr_metadata.ptr;
+static void
+unix_WMTQueryDisplaySettingForLayer(
+    obj_handle_t layer_handle, uint64_t *version, enum WMTColorSpace *colorspace,
+    struct WMTHDRMetadata *hdr_metadata_out, struct WMTEDRValue *edr_value
+) {
+  CAMetalLayer *layer = (CAMetalLayer *)layer_handle;
 
-  // the thunk copies every field back: each is written on every path, the metadata only with a nonzero version
-  params->version = 0;
-  params->colorspace = WMTColorSpaceSRGB;
-  params->edr_value.maximum_edr_color_component_value = 1.0;
-  params->edr_value.maximum_potential_edr_color_component_value = 1.0;
+  *version = 0;
+  *colorspace = WMTColorSpaceSRGB;
+  edr_value->maximum_edr_color_component_value = 1.0;
+  edr_value->maximum_potential_edr_color_component_value = 1.0;
 
   // an application thread presents, and it has no autorelease pool
   @autoreleasepool {
     if (![layer.delegate isKindOfClass:NSView.class])
-      return STATUS_SUCCESS;
+      return;
 
     NSView *view = (NSView *)layer.delegate;
     if (!view.window)
-      return STATUS_SUCCESS;
+      return;
 
     if (!view.window.screen)
-      return STATUS_SUCCESS;
+      return;
 
     NSScreen *screen = view.window.screen;
     // which screen it is matters only once a setting is stored for one, and deviceDescription costs 12 us to ask
@@ -3738,16 +2818,14 @@ _WMTQueryDisplaySettingForLayer(void *obj) {
       CGDirectDisplayID id = [[[screen deviceDescription] objectForKey:@"NSScreenNumber"] unsignedIntValue];
       struct DisplaySetting *setting = &g_display_settings[id == CGMainDisplayID()];
       *hdr_metadata_out = setting->hdr_metadata;
-      params->version = setting->version;
-      params->colorspace = setting->colorspace;
+      *version = setting->version;
+      *colorspace = setting->colorspace;
     }
-    params->edr_value.maximum_edr_color_component_value =
+    edr_value->maximum_edr_color_component_value =
         layer.wantsExtendedDynamicRangeContent ? screen.maximumExtendedDynamicRangeColorComponentValue : 1.0;
-    params->edr_value.maximum_potential_edr_color_component_value =
+    edr_value->maximum_potential_edr_color_component_value =
         screen.maximumPotentialExtendedDynamicRangeColorComponentValue;
   }
-
-  return STATUS_SUCCESS;
 }
 
 #ifndef MULLION_NATIVE
@@ -3832,30 +2910,29 @@ shared_event_listener_take(shared_event_listener_t q, void *handle) {
   return kept;
 }
 
-static NTSTATUS
-_MTLSharedEvent_setWin32EventAtValue(void *obj) {
-  struct unixcall_mtlsharedevent_setevent *params = obj;
-  void *nt_event_handle = (void *)params->event_handle;
-  shared_event_listener_t q = (shared_event_listener_t)params->shared_event_listener;
+static void
+unix_MTLSharedEvent_setWin32EventAtValue(
+    obj_handle_t event, obj_handle_t shared_event_listener, void *nt_event_handle, uint64_t at_value, bool reference
+) {
+  shared_event_listener_t q = (shared_event_listener_t)shared_event_listener;
   // a caller's handle may be closed, and its value given to another object, before the event has the value: the
   // notification sets the event object through a handle of its own (DUPLICATE_SAME_ACCESS, in this process), which
   // it closes once it has. both run on Wine threads: this one and the listener's runloop. a notification Metal drops,
   // as it does when the event goes, or that comes after the listener stopped, leaves its handle to the listener's
   // thread. a handle that names no object has nothing to set
-  bool reference = params->reference;
   void *process = (void *)~(uintptr_t)0;
   if (reference && NtDuplicateObject(process, nt_event_handle, process, &nt_event_handle, 0, 0, 2))
-    return STATUS_SUCCESS;
+    return;
   if (reference && !shared_event_listener_keep(q, nt_event_handle)) {
     NtClose(nt_event_handle);
-    return STATUS_SUCCESS;
+    return;
   }
   WMTListenerHold *hold = [[WMTListenerHold alloc] init];
   atomic_fetch_add_explicit(&q->references, 1, memory_order_relaxed);
   hold->listener = q;
-  [(id<MTLSharedEvent>)params->shared_event
+  [(id<MTLSharedEvent>)event
       notifyListener:q->shared_listener
-             atValue:params->value
+             atValue:at_value
                block:^(id<MTLSharedEvent> _e, uint64_t _v) {
                  shared_event_listener_t q = hold->listener;
                  // the runloop is set once its thread has started, and lives until the listener is stopped: a
@@ -3881,13 +2958,11 @@ _MTLSharedEvent_setWin32EventAtValue(void *obj) {
                  }
                }];
   [hold release];
-  return STATUS_SUCCESS;
 }
 
-static NTSTATUS
-_SharedEventListener_start(void *obj) {
-  struct unixcall_generic_obj_noret *params = obj;
-  shared_event_listener_t q = (shared_event_listener_t)params->handle;
+static void
+unix_SharedEventListener_start(obj_handle_t shared_event_listener) {
+  shared_event_listener_t q = (shared_event_listener_t)shared_event_listener;
   if (q) {
     CFRunLoopRef runloop = CFRunLoopGetCurrent();
     /* Add a dummy source so the runloop stays running */
@@ -3911,12 +2986,10 @@ _SharedEventListener_start(void *obj) {
     CFRelease(source);
     shared_event_listener_release(q);
   }
-  return STATUS_SUCCESS;
 }
 
-static NTSTATUS
-_SharedEventListener_create(void *obj) {
-  struct unixcall_generic_obj_ret *params = obj;
+static obj_handle_t
+unix_SharedEventListener_create(void) {
   shared_event_listener_t q = malloc(sizeof(*q));
   if (q) {
     q->runloop_ref = NULL;
@@ -3927,14 +3000,12 @@ _SharedEventListener_create(void *obj) {
     q->referenced = NULL;
     q->referenced_count = q->referenced_capacity = 0;
   }
-  params->ret = (obj_handle_t)q;
-  return STATUS_SUCCESS;
+  return (obj_handle_t)q;
 }
 
-static NTSTATUS
-_SharedEventListener_destroy(void *obj) {
-  struct unixcall_generic_obj_noret *params = obj;
-  shared_event_listener_t q = (shared_event_listener_t)params->handle;
+static void
+unix_SharedEventListener_destroy(obj_handle_t shared_event_listener) {
+  shared_event_listener_t q = (shared_event_listener_t)shared_event_listener;
   if (q) {
     pthread_mutex_lock(&q->mutex);
     q->stopped = true;
@@ -3947,54 +3018,48 @@ _SharedEventListener_destroy(void *obj) {
     }
     pthread_mutex_unlock(&q->mutex);
   }
-  return STATUS_SUCCESS;
 }
 
 #else
-static NTSTATUS
-_MTLSharedEvent_setWin32EventAtValue(void *obj) {
-  // nop
-  return STATUS_SUCCESS;
+static void
+unix_MTLSharedEvent_setWin32EventAtValue(
+    obj_handle_t event, obj_handle_t shared_event_listener, void *nt_event_handle, uint64_t at_value, bool reference
+) {}
+
+static void
+unix_SharedEventListener_start(obj_handle_t shared_event_listener) {}
+
+static obj_handle_t
+unix_SharedEventListener_create(void) {
+  return NULL_OBJECT_HANDLE;
 }
 
-static NTSTATUS
-_SharedEventListener_start(void *obj) {
-  return STATUS_SUCCESS;
-}
-
-static NTSTATUS
-_SharedEventListener_create(void *obj) {
-  return STATUS_SUCCESS;
-}
-
-static NTSTATUS
-_SharedEventListener_destroy(void *obj) {
-  return STATUS_SUCCESS;
-}
+static void
+unix_SharedEventListener_destroy(obj_handle_t shared_event_listener) {}
 
 #endif
 
-static NTSTATUS
-CREATES(_MTLDevice_newFence)(void *obj) {
-  struct unixcall_generic_obj_obj_ret *params = obj;
-  params->ret = (obj_handle_t)[(id<MTLDevice>)params->handle newFence];
-  return STATUS_SUCCESS;
+static obj_handle_t
+unix_MTLDevice_newFence(obj_handle_t device) {
+  @autoreleasepool {
+    return (obj_handle_t)[(id<MTLDevice>)device newFence];
+  }
 }
 
-static NTSTATUS
-CREATES(_MTLDevice_newEvent)(void *obj) {
-  struct unixcall_generic_obj_obj_ret *params = obj;
-  params->ret = (obj_handle_t)[(id<MTLDevice>)params->handle newEvent];
-  return STATUS_SUCCESS;
+static obj_handle_t
+unix_MTLDevice_newEvent(obj_handle_t device) {
+  @autoreleasepool {
+    return (obj_handle_t)[(id<MTLDevice>)device newEvent];
+  }
 }
 
-static NTSTATUS
-_MTLBuffer_updateContents(void *obj) {
-  struct unixcall_mtlbuffer_updatecontents *params = obj;
-  memcpy((void *)((char *)[(id<MTLBuffer>)params->buffer contents] + params->offset), params->data.ptr, params->length);
-  if ([(id<MTLBuffer>)params->buffer storageMode] == MTLStorageModeManaged)
-    [(id<MTLBuffer>)params->buffer didModifyRange:NSMakeRange(params->offset, params->length)];
-  return STATUS_SUCCESS;
+static void
+unix_MTLBuffer_updateContents(
+    obj_handle_t buffer, uint64_t offset, struct WMTConstMemoryPointer data, uint64_t length
+) {
+  memcpy((void *)((char *)[(id<MTLBuffer>)buffer contents] + offset), data.ptr, length);
+  if ([(id<MTLBuffer>)buffer storageMode] == MTLStorageModeManaged)
+    [(id<MTLBuffer>)buffer didModifyRange:NSMakeRange(offset, length)];
 }
 
 static bool
@@ -4006,69 +3071,71 @@ get_vm_statistics(vm_statistics64_data_t *stats) {
   return result == KERN_SUCCESS;
 }
 
-static NTSTATUS
-_WMTGetMemoryState(void *obj) {
-  struct unixcall_get_memory_state *params = obj;
+static void
+unix_WMTGetMemoryState(uint64_t *pressure, uint64_t *available) {
   int level = 1;
   size_t size = sizeof(level);
   if (sysctlbyname("kern.memorystatus_vm_pressure_level", &level, &size, NULL, 0))
     level = 1;
-  params->ret_pressure = level;
+  if (pressure)
+    *pressure = level;
   vm_statistics64_data_t stats;
-  params->ret_available = 0;
-  if (get_vm_statistics(&stats))
-    // vm_statistics64 already includes speculative pages in free_count
-    params->ret_available =
-        ((uint64_t)stats.free_count + stats.inactive_count + stats.purgeable_count) * vm_kernel_page_size;
-  return STATUS_SUCCESS;
+  if (available) {
+    *available = 0;
+    if (get_vm_statistics(&stats))
+      // vm_statistics64 already includes speculative pages in free_count
+      *available =
+          ((uint64_t)stats.free_count + stats.inactive_count + stats.purgeable_count) * vm_kernel_page_size;
+  }
 }
 
-static NTSTATUS
-_WMTSetThreadQoS(void *obj) {
-  struct unixcall_set_thread_qos *params = obj;
+static bool
+unix_WMTSetThreadQoS(uint32_t level) {
   static const qos_class_t classes[] = {QOS_CLASS_BACKGROUND, QOS_CLASS_UTILITY, QOS_CLASS_USER_INITIATED,
                                         QOS_CLASS_USER_INTERACTIVE};
-  params->ret = params->level < 4 && pthread_set_qos_class_self_np(classes[params->level], 0) == 0;
-  return STATUS_SUCCESS;
+  return level < 4 && pthread_set_qos_class_self_np(classes[level], 0) == 0;
 }
 
-static NTSTATUS
-_WMTGetOSVersion(void *obj) {
-  struct unixcall_get_os_version *params = obj;
+static void
+unix_WMTGetOSVersion(uint64_t *major, uint64_t *minor, uint64_t *patch) {
   static NSOperatingSystemVersion version;
   static dispatch_once_t once;
   dispatch_once(&once, ^{
     version = [NSProcessInfo processInfo].operatingSystemVersion;
   });
-  params->ret_major = version.majorVersion;
-  params->ret_minor = version.minorVersion;
-  params->ret_patch = version.patchVersion;
-  return STATUS_SUCCESS;
+  if (major)
+    *major = version.majorVersion;
+  if (minor)
+    *minor = version.minorVersion;
+  if (patch)
+    *patch = version.patchVersion;
 }
 
 // cache.c: a path under the user's cache directory unless it is absolute, its directory made
 NSString *resolve_cache_dir(NSString *path, bool path_is_file);
 
-static NTSTATUS
-CREATES(_MTLDevice_newBinaryArchive)(void *obj) {
-  struct unixcall_mtldevice_newbinaryarchive *params = obj;
-  NSString *path_str = NULL;
-  NSURL *url = NULL;
-  MTLBinaryArchiveDescriptor *desc = [[MTLBinaryArchiveDescriptor alloc] init];
-  if (params->url.ptr != NULL) {
-    path_str = [[NSString alloc] initWithCString:params->url.ptr encoding:NSUTF8StringEncoding];
-    url = [[NSURL alloc] initFileURLWithPath:resolve_cache_dir(path_str, true)];
-    desc.url = url;
+static obj_handle_t
+unix_MTLDevice_newBinaryArchive(obj_handle_t device, const char *url_str, obj_handle_t *err_out) {
+  @autoreleasepool {
+    NSString *path_str = NULL;
+    NSURL *url = NULL;
+    MTLBinaryArchiveDescriptor *desc = [[MTLBinaryArchiveDescriptor alloc] init];
+    if (url_str != NULL) {
+      path_str = [[NSString alloc] initWithCString:url_str encoding:NSUTF8StringEncoding];
+      url = [[NSURL alloc] initFileURLWithPath:resolve_cache_dir(path_str, true)];
+      desc.url = url;
+    }
+    NSError *err = NULL;
+    obj_handle_t ret = (obj_handle_t)[(id<MTLDevice>)device newBinaryArchiveWithDescriptor:desc error:&err];
+    if (err_out)
+      *err_out = (obj_handle_t)[err retain];
+    [desc release];
+    if (url)
+      [url release];
+    if (path_str)
+      [path_str release];
+    return ret;
   }
-  NSError *err = NULL;
-  params->ret_archive = (obj_handle_t)[(id<MTLDevice>)params->device newBinaryArchiveWithDescriptor:desc error:&err];
-  params->ret_error = (obj_handle_t)[err retain];
-  [desc release];
-  if (url)
-    [url release];
-  if (path_str)
-    [path_str release];
-  return STATUS_SUCCESS;
 }
 
 // the archive's calls run on its own thread, which has no pool: what they autorelease is drained here, or it lives as
@@ -4077,7 +3144,8 @@ static NTSTATUS
 _MTLBinaryArchive_serialize(void *obj) {
   struct unixcall_mtlbinaryarchive_serialize *params = obj;
   @autoreleasepool {
-    NSString *path_str = [[NSString alloc] initWithCString:params->url.ptr encoding:NSUTF8StringEncoding];
+    NSString *path_str = [[NSString alloc] initWithCString:(const char *)(uintptr_t)params->url
+                                                  encoding:NSUTF8StringEncoding];
     NSString *path = resolve_cache_dir(path_str, true);
     NSURL *url = [[NSURL alloc] initFileURLWithPath:path];
     NSError *err = NULL;
@@ -4092,12 +3160,11 @@ _MTLBinaryArchive_serialize(void *obj) {
   return STATUS_SUCCESS;
 }
 
-static NTSTATUS
-_MTLBinaryArchive_add(void *obj) {
-  struct unixcall_generic_obj_obj_noret *params = obj;
+static bool
+unix_MTLBinaryArchive_add(obj_handle_t archive_handle, obj_handle_t pipeline_handle) {
   @autoreleasepool {
-    id<MTLBinaryArchive> archive = (id<MTLBinaryArchive>)params->handle;
-    id pipeline = (id)params->arg, descriptor = objc_getAssociatedObject(pipeline, &archive_descriptor);
+    id<MTLBinaryArchive> archive = (id<MTLBinaryArchive>)archive_handle;
+    id pipeline = (id)pipeline_handle, descriptor = objc_getAssociatedObject(pipeline, &archive_descriptor);
     NSError *err = nil;
     // the archives the pipeline was looked up in are not asked again: one of them may have been lost to a fault in
     // Metal since, and holds whoever asks it
@@ -4107,24 +3174,20 @@ _MTLBinaryArchive_add(void *obj) {
       added = [archive addRenderPipelineFunctionsWithDescriptor:descriptor error:&err];
     else if ([descriptor isKindOfClass:MTLComputePipelineDescriptor.class])
       added = [archive addComputePipelineFunctionsWithDescriptor:descriptor error:&err];
-#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 150000
-    else if (@available(macOS 15, *)) {
-      if ([descriptor isKindOfClass:MTLMeshRenderPipelineDescriptor.class])
-        added = [archive addMeshRenderPipelineFunctionsWithDescriptor:descriptor error:&err];
-      else if ([descriptor isKindOfClass:MTLTileRenderPipelineDescriptor.class])
-        added = [archive addTileRenderPipelineFunctionsWithDescriptor:descriptor error:&err];
-    }
-#endif
+    else if ([descriptor isKindOfClass:MTLMeshRenderPipelineDescriptor.class])
+      added = [archive addMeshRenderPipelineFunctionsWithDescriptor:descriptor error:&err];
+    else if ([descriptor isKindOfClass:MTLTileRenderPipelineDescriptor.class])
+      added = [archive addTileRenderPipelineFunctionsWithDescriptor:descriptor error:&err];
     objc_setAssociatedObject(pipeline, &archive_descriptor, nil, OBJC_ASSOCIATION_RETAIN);
     if (!added) {
       fprintf(
           stderr, "mullion: could not archive pipeline: %s\n",
           err ? err.localizedDescription.UTF8String : "unsupported pipeline descriptor"
       );
-      return STATUS_UNSUCCESSFUL;
+      return false;
     }
   }
-  return STATUS_SUCCESS;
+  return true;
 }
 
 @interface MTLSharedTextureHandle ()
@@ -4134,32 +3197,29 @@ _MTLBinaryArchive_add(void *obj) {
 
 @end
 
-static NTSTATUS
-CREATES(_MTLDevice_newSharedTexture)(void *obj) {
-  struct unixcall_mtldevice_newtexture *params = obj;
-  id<MTLDevice> device = (id<MTLDevice>)params->device;
-  struct WMTTextureInfo *info = params->info.ptr;
-
-  if (info->mach_port) {
-    MTLSharedTextureHandle *handle = [[MTLSharedTextureHandle alloc] initWithMachPort:info->mach_port];
-    id<MTLTexture> ret = [device newSharedTextureWithHandle:handle];
-    extract_texture_descriptor(ret, info);
-    params->ret = (obj_handle_t)ret;
-    info->gpu_resource_id = [ret gpuResourceID]._impl;
-    [handle release];
-  } else {
-    MTLTextureDescriptor *desc = [[MTLTextureDescriptor alloc] init];
-    fill_texture_descriptor(desc, info);
-    id<MTLTexture> ret = [device newSharedTextureWithDescriptor:desc];
-    MTLSharedTextureHandle *handle = [ret newSharedTextureHandle];
-    params->ret = (obj_handle_t)ret;
-    info->gpu_resource_id = [ret gpuResourceID]._impl;
-    info->mach_port = [handle createMachPort]; // implicitly add ref to underlying IOSurface
-    [handle release];
-    [desc release];
+static obj_handle_t
+unix_MTLDevice_newSharedTexture(obj_handle_t device_handle, struct WMTTextureInfo *info) {
+  @autoreleasepool {
+    id<MTLDevice> device = (id<MTLDevice>)device_handle;
+    id<MTLTexture> ret;
+    if (info->mach_port) {
+      MTLSharedTextureHandle *handle = [[MTLSharedTextureHandle alloc] initWithMachPort:info->mach_port];
+      ret = [device newSharedTextureWithHandle:handle];
+      extract_texture_descriptor(ret, info);
+      info->gpu_resource_id = [ret gpuResourceID]._impl;
+      [handle release];
+    } else {
+      MTLTextureDescriptor *desc = [[MTLTextureDescriptor alloc] init];
+      fill_texture_descriptor(desc, info);
+      ret = [device newSharedTextureWithDescriptor:desc];
+      MTLSharedTextureHandle *handle = [ret newSharedTextureHandle];
+      info->gpu_resource_id = [ret gpuResourceID]._impl;
+      info->mach_port = [handle createMachPort]; // implicitly add ref to underlying IOSurface
+      [handle release];
+      [desc release];
+    }
+    return (obj_handle_t)ret;
   }
-
-  return STATUS_SUCCESS;
 }
 
 /* Private API to register a mach port with the bootstrap server */
@@ -4286,23 +3346,22 @@ shared_name_queue(void) {
 }
 
 /* registers the name of `object`, whose port is `mach_port`; the name lasts while object does */
-static NTSTATUS
-_WMTBootstrapRegister(void *obj) {
-  struct unixcall_bootstrap *params = obj;
+static bool
+unix_WMTBootstrapRegister(const char *name, obj_handle_t object, mach_port_t mach_port) {
   mach_port_t bp;
 
-  if (!params->object || task_get_bootstrap_port(mach_task_self(), &bp) != KERN_SUCCESS)
-    return STATUS_UNSUCCESSFUL;
+  if (!object || task_get_bootstrap_port(mach_task_self(), &bp) != KERN_SUCCESS)
+    return false;
   struct shared_name *entry = calloc(1, sizeof(*entry));
   if (!entry || mach_port_allocate(mach_task_self(), MACH_PORT_RIGHT_RECEIVE, &entry->receive) != KERN_SUCCESS) {
     free(entry);
     mach_port_deallocate(mach_task_self(), bp);
-    return STATUS_UNSUCCESSFUL;
+    return false;
   }
-  memcpy(entry->name, params->name, sizeof(entry->name));
+  strncpy(entry->name, name, sizeof(entry->name) - 1);
   entry->name[sizeof(entry->name) - 1] = 0;
   /* the name hands out a send right of its own to the object's port, which must be one */
-  entry->port = params->mach_port;
+  entry->port = mach_port;
   kern_return_t kr = entry->port ? mach_port_mod_refs(mach_task_self(), entry->port, MACH_PORT_RIGHT_SEND, 1)
                                  : KERN_INVALID_NAME;
   /* launchd copies the send right it is given */
@@ -4319,7 +3378,7 @@ _WMTBootstrapRegister(void *obj) {
   if (kr != KERN_SUCCESS) {
     mach_port_mod_refs(mach_task_self(), entry->receive, MACH_PORT_RIGHT_RECEIVE, -1);
     free(entry);
-    return STATUS_UNSUCCESSFUL;
+    return false;
   }
   entry->objects = 1;
   entry->source = dispatch_source_create(DISPATCH_SOURCE_TYPE_MACH_RECV, entry->receive, 0, shared_name_queue());
@@ -4333,40 +3392,41 @@ _WMTBootstrapRegister(void *obj) {
   entry->next = shared_names;
   shared_names = entry;
   pthread_mutex_unlock(&shared_names_lock);
-  shared_name_keep(entry, (id)params->object);
+  shared_name_keep(entry, (id)object);
   dispatch_resume(entry->source);
-  return STATUS_SUCCESS;
+  return true;
 }
 
 /* a send right to the port of the object registered under the name: this process's own, or the answer of the
  * process that registered it. a name of this process's own is held until WMTBootstrapKeep passes the hold to the
  * object made from the port, or drops it, so the name cannot go in between */
-static NTSTATUS
-_WMTBootstrapLookUp(void *obj) {
-  struct unixcall_bootstrap *params = obj;
+static bool
+unix_WMTBootstrapLookUp(const char *name, mach_port_t *mach_port) {
   mach_port_t bp, name_port = 0, reply_port;
+  char key[128];
+  strncpy(key, name, sizeof(key) - 1);
+  key[sizeof(key) - 1] = 0;
 
-  params->mach_port = 0;
-  params->name[sizeof(params->name) - 1] = 0;
+  *mach_port = 0;
   pthread_mutex_lock(&shared_names_lock);
-  struct shared_name *entry = shared_name_find(params->name);
+  struct shared_name *entry = shared_name_find(key);
   if (entry && mach_port_mod_refs(mach_task_self(), entry->port, MACH_PORT_RIGHT_SEND, 1) == KERN_SUCCESS) {
     entry->objects++;
-    params->mach_port = entry->port;
+    *mach_port = entry->port;
   }
   pthread_mutex_unlock(&shared_names_lock);
   if (entry)
-    return params->mach_port ? STATUS_SUCCESS : STATUS_UNSUCCESSFUL;
+    return *mach_port != 0;
 
   if (task_get_bootstrap_port(mach_task_self(), &bp) != KERN_SUCCESS)
-    return STATUS_UNSUCCESSFUL;
-  kern_return_t kr = bootstrap_look_up(bp, params->name, &name_port);
+    return false;
+  kern_return_t kr = bootstrap_look_up(bp, key, &name_port);
   mach_port_deallocate(mach_task_self(), bp);
   if (kr != KERN_SUCCESS)
-    return STATUS_UNSUCCESSFUL;
+    return false;
   if (mach_port_allocate(mach_task_self(), MACH_PORT_RIGHT_RECEIVE, &reply_port) != KERN_SUCCESS) {
     mach_port_deallocate(mach_task_self(), name_port);
-    return STATUS_UNSUCCESSFUL;
+    return false;
   }
   union {
     mach_msg_header_t request;
@@ -4390,30 +3450,30 @@ _WMTBootstrapLookUp(void *obj) {
     if (msg.reply.header.msgh_id == shared_name_reply_id && (msg.reply.header.msgh_bits & MACH_MSGH_BITS_COMPLEX) &&
         msg.reply.body.msgh_descriptor_count == 1 && msg.reply.port.type == MACH_MSG_PORT_DESCRIPTOR &&
         msg.reply.port.disposition == MACH_MSG_TYPE_PORT_SEND)
-      params->mach_port = msg.reply.port.name;
+      *mach_port = msg.reply.port.name;
     else
       mach_msg_destroy(&msg.reply.header);
   }
   mach_port_mod_refs(mach_task_self(), reply_port, MACH_PORT_RIGHT_RECEIVE, -1);
   mach_port_deallocate(mach_task_self(), name_port);
-  return params->mach_port ? STATUS_SUCCESS : STATUS_UNSUCCESSFUL;
+  return *mach_port != 0;
 }
 
 /* passes the hold WMTBootstrapLookUp took on a name of this process to `object`, made from the port, which then
  * keeps the name as its registrant does; without an object the hold is dropped. a name another process registered
  * is kept by that process's objects alone */
-static NTSTATUS
-_WMTBootstrapKeep(void *obj) {
-  struct unixcall_bootstrap *params = obj;
-  params->name[sizeof(params->name) - 1] = 0;
+static void
+unix_WMTBootstrapKeep(const char *name, obj_handle_t object) {
+  char key[128];
+  strncpy(key, name, sizeof(key) - 1);
+  key[sizeof(key) - 1] = 0;
   pthread_mutex_lock(&shared_names_lock);
-  struct shared_name *entry = shared_name_find(params->name);
+  struct shared_name *entry = shared_name_find(key);
   pthread_mutex_unlock(&shared_names_lock);
-  if (entry && params->object)
-    shared_name_keep(entry, (id)params->object);
+  if (entry && object)
+    shared_name_keep(entry, (id)object);
   else if (entry)
     shared_name_release(entry);
-  return STATUS_SUCCESS;
 }
 
 @protocol MTLDeviceSPI <MTLDevice>
@@ -4433,116 +3493,116 @@ _WMTBootstrapKeep(void *obj) {
 
 @end
 
-static NTSTATUS
-CREATES(_MTLSharedEvent_createMachPort)(void *obj) {
-  struct unixcall_mtlsharedevent_createmachport *params = obj;
-  id<MTLSharedEvent> event = (id<MTLSharedEvent>)params->event;
-  MTLSharedEventHandle *handle = [event newSharedEventHandle];
-  mach_port_t port = [handle eventPort];
-  
-  // The eventPort method returns a send right that's owned by the handle.
-  // We need to add our own send right since we're keeping the port but releasing the handle.
-  // This increments the send right count so the port remains valid.
-  mach_port_mod_refs(mach_task_self(), port, MACH_PORT_RIGHT_SEND, 1);
-  
-  params->ret_mach_port = port;
-  [handle release];
-  return STATUS_SUCCESS;
+static mach_port_t
+unix_MTLSharedEvent_createMachPort(obj_handle_t event_handle) {
+  @autoreleasepool {
+    id<MTLSharedEvent> event = (id<MTLSharedEvent>)event_handle;
+    MTLSharedEventHandle *handle = [event newSharedEventHandle];
+    mach_port_t port = [handle eventPort];
+
+    // The eventPort method returns a send right that's owned by the handle.
+    // We need to add our own send right since we're keeping the port but releasing the handle.
+    // This increments the send right count so the port remains valid.
+    mach_port_mod_refs(mach_task_self(), port, MACH_PORT_RIGHT_SEND, 1);
+
+    [handle release];
+    return port;
+  }
 }
 
-static NTSTATUS
-CREATES(_MTLDevice_newSharedEventWithMachPort)(void *obj) {
-  struct unixcall_mtldevice_newsharedeventwithmachport *params = obj;
-  id<MTLDevice> device = (id<MTLDevice>)params->device;
-  id<MTLDeviceSPI> deviceSPI = (id<MTLDeviceSPI>)device;
-  params->ret_event = (obj_handle_t)[deviceSPI newSharedEventWithMachPort:params->mach_port];
-  return STATUS_SUCCESS;
+static obj_handle_t
+unix_MTLDevice_newSharedEventWithMachPort(obj_handle_t device, mach_port_t mach_port) {
+  @autoreleasepool {
+    id<MTLDeviceSPI> deviceSPI = (id<MTLDeviceSPI>)device;
+    return (obj_handle_t)[deviceSPI newSharedEventWithMachPort:mach_port];
+  }
 }
 
-static NTSTATUS
-_MTLRenderPipelineState_maxTotalThreadgroupsPerMeshGrid(void *obj) {
-  struct unixcall_generic_obj_uint64_ret *params = obj;
-  params->ret = [(id<MTLRenderPipelineState>)params->handle maxTotalThreadgroupsPerMeshGrid];
+static uint64_t
+unix_MTLRenderPipelineState_maxTotalThreadgroupsPerMeshGrid(obj_handle_t pipeline) {
+  uint64_t ret = [(id<MTLRenderPipelineState>)pipeline maxTotalThreadgroupsPerMeshGrid];
   // an M4 reports 2^20, yet a grid of 2^20 threadgroups runs none of them: the Metal feature set tables'
   // 1048575 ("Maximum threadgroups per mesh shader grid") is the limit the GPU honours
-  if (params->ret > 1048575)
-    params->ret = 1048575;
-  return STATUS_SUCCESS;
+  if (ret > 1048575)
+    ret = 1048575;
+  return ret;
 }
 
-static NTSTATUS
-_MTLDevice_supportsPlacementSparse(void *obj) {
-  struct unixcall_generic_obj_uint64_ret *params = obj;
-  id<MTLDeviceSPI> device = (id<MTLDeviceSPI>)params->handle;
-  params->ret = 0;
+static bool
+unix_MTLDevice_supportsPlacementSparse(obj_handle_t device_handle) {
+  id<MTLDeviceSPI> device = (id<MTLDeviceSPI>)device_handle;
   if (@available(macOS 26.4, *))
-    params->ret = [device supportsPlacementSparse];
-  return STATUS_SUCCESS;
+    return [device supportsPlacementSparse];
+  return false;
 }
 
-static NTSTATUS
-_MTLDevice_sparseTileSize(void *obj) {
-  struct unixcall_sparse_tile_size *params = obj;
-  MTLSize size = [(id<MTLDevice>)params->device sparseTileSizeWithTextureType:(MTLTextureType)params->type
-                                                                   pixelFormat:to_metal_pixel_format(params->format)
-                                                                   sampleCount:params->sample_count
-                                                                sparsePageSize:(MTLSparsePageSize)params->page_size];
-  params->ret = (struct WMTSize){size.width, size.height, size.depth};
-  return STATUS_SUCCESS;
+static struct WMTSize
+unix_MTLDevice_sparseTileSize(
+    obj_handle_t device, enum WMTTextureType type, enum WMTPixelFormat format, uint32_t sample_count,
+    enum WMTSparsePageSize page_size
+) {
+  MTLSize size = [(id<MTLDevice>)device sparseTileSizeWithTextureType:(MTLTextureType)type
+                                                          pixelFormat:to_metal_pixel_format(format)
+                                                          sampleCount:sample_count
+                                                       sparsePageSize:(MTLSparsePageSize)page_size];
+  return (struct WMTSize){size.width, size.height, size.depth};
 }
 
-static NTSTATUS
-CREATES(_MTLDevice_newPlacementSparseBuffer)(void *obj) {
-  struct unixcall_new_placement_sparse_buffer *params = obj;
-  id<MTLBuffer> buffer = nil;
-  if (@available(macOS 26.0, *))
-    buffer = [(id<MTLDevice>)params->device newBufferWithLength:params->length
-                                                        options:(MTLResourceOptions)params->options
-                                        placementSparsePageSize:(MTLSparsePageSize)params->page_size];
-  params->ret = (obj_handle_t)buffer;
-  params->gpu_address = [buffer gpuAddress];
-  return STATUS_SUCCESS;
+static obj_handle_t
+unix_MTLDevice_newPlacementSparseBuffer(
+    obj_handle_t device, uint64_t length, enum WMTResourceOptions options, enum WMTSparsePageSize page_size,
+    uint64_t *gpu_address
+) {
+  @autoreleasepool {
+    id<MTLBuffer> buffer = nil;
+    if (@available(macOS 26.0, *))
+      buffer = [(id<MTLDevice>)device newBufferWithLength:length
+                                                  options:(MTLResourceOptions)options
+                                  placementSparsePageSize:(MTLSparsePageSize)page_size];
+    *gpu_address = [buffer gpuAddress];
+    return (obj_handle_t)buffer;
+  }
 }
 
-static NTSTATUS
-_MTLTexture_sparseTail(void *obj) {
-  struct unixcall_sparse_tail *params = obj;
-  id<MTLTexture> texture = (id<MTLTexture>)params->texture;
-  params->first_mip = [texture firstMipmapInTail];
-  params->bytes = [texture tailSizeInBytes];
-  return STATUS_SUCCESS;
+static void
+unix_MTLTexture_sparseTail(obj_handle_t texture_handle, uint64_t *first_mip, uint64_t *bytes) {
+  id<MTLTexture> texture = (id<MTLTexture>)texture_handle;
+  *first_mip = [texture firstMipmapInTail];
+  *bytes = [texture tailSizeInBytes];
 }
 
-static NTSTATUS
-_MTLDevice_sparseTailHolds(void *obj) {
-  struct unixcall_sparse_tail_holds *params = obj;
-  params->ret = 1;
-  params->first_mip = 0;
-  params->bytes = 0;
+static bool
+unix_MTLDevice_sparseTailHolds(
+    obj_handle_t device_handle, const struct WMTTextureInfo *info_in, uint32_t block_width, uint32_t block_height,
+    uint32_t block_bytes, uint64_t *first_mip, uint64_t *bytes_out
+) {
+  bool holds = true;
+  *first_mip = 0;
+  *bytes_out = 0;
   if (@available(macOS 26.0, *)) {
     @autoreleasepool {
-      id<MTLDevice> device = (id<MTLDevice>)params->device;
-      struct WMTTextureInfo info = *(const struct WMTTextureInfo *)params->info.ptr;
+      id<MTLDevice> device = (id<MTLDevice>)device_handle;
+      struct WMTTextureInfo info = *info_in;
       MTLSparsePageSize page_size = (MTLSparsePageSize)info.placement_sparse_page_size;
-      if (!page_size || info.sample_count > 1 || !params->block_bytes || !params->block_width || !params->block_height)
-        return STATUS_SUCCESS;
+      if (!page_size || info.sample_count > 1 || !block_bytes || !block_width || !block_height)
+        return holds;
       MTLTextureDescriptor *desc = [[MTLTextureDescriptor alloc] init];
       fill_texture_descriptor(desc, &info);
       desc.storageMode = MTLStorageModePrivate;
       id<MTLTexture> texture = [device newTextureWithDescriptor:desc];
       [desc release];
       if (!texture)
-        return STATUS_SUCCESS;
+        return holds;
       NSUInteger first = texture.firstMipmapInTail, mips = texture.mipmapLevelCount;
-      params->first_mip = first;
-      params->bytes = texture.tailSizeInBytes;
+      *first_mip = first;
+      *bytes_out = texture.tailSizeInBytes;
       NSUInteger page = [device sparseTileSizeInBytesForSparsePageSize:page_size];
-      if (first >= mips || !params->bytes || !page) {
+      if (first >= mips || !*bytes_out || !page) {
         [texture release];
-        return STATUS_SUCCESS;
+        return holds;
       }
       // the tail's pages, along x, as the queue maps a texture's packed tiles (Tiling::place)
-      NSUInteger pages = (params->bytes + page - 1) / page;
+      NSUInteger pages = (*bytes_out + page - 1) / page;
       MTLHeapDescriptor *heap_desc = [[MTLHeapDescriptor alloc] init];
       heap_desc.type = MTLHeapTypePlacement;
       heap_desc.storageMode = MTLStorageModePrivate;
@@ -4561,8 +3621,8 @@ _MTLDevice_sparseTailHolds(void *obj) {
       for (NSUInteger m = first; m < mips && m < 32; m++) {
         NSUInteger w = MAX(1, info.width >> m), h = MAX(1, info.height >> m);
         NSUInteger d = info.type == WMTTextureType3D ? MAX(1, info.depth >> m) : 1;
-        rows[m] = (w + params->block_width - 1) / params->block_width * params->block_bytes;
-        images[m] = (h + params->block_height - 1) / params->block_height * rows[m];
+        rows[m] = (w + block_width - 1) / block_width * block_bytes;
+        images[m] = (h + block_height - 1) / block_height * rows[m];
         offsets[m] = total;
         total += images[m] * d;
       }
@@ -4604,11 +3664,11 @@ _MTLDevice_sparseTailHolds(void *obj) {
         [cmdbuf waitUntilCompleted];
         if (cmdbuf.status == MTLCommandBufferStatusCompleted) {
           const unsigned char *bytes = readback.contents;
-          for (NSUInteger m = first; m < mips && m < 32 && params->ret; m++) {
+          for (NSUInteger m = first; m < mips && m < 32 && holds; m++) {
             NSUInteger d = info.type == WMTTextureType3D ? MAX(1, info.depth >> m) : 1;
             for (NSUInteger i = 0; i < images[m] * d; i++)
               if (bytes[offsets[m] + i] != (unsigned char)(0x40 + m)) {
-                params->ret = 0;
+                holds = false;
                 break;
               }
           }
@@ -4624,16 +3684,16 @@ _MTLDevice_sparseTailHolds(void *obj) {
       [texture release];
     }
   }
-  return STATUS_SUCCESS;
+  return holds;
 }
 
-static NTSTATUS
-CREATES(_MTLDevice_newMTL4CommandQueue)(void *obj) {
-  struct unixcall_generic_obj_uint64_ret *params = obj;
-  params->ret = 0;
-  if (@available(macOS 26.0, *))
-    params->ret = (obj_handle_t)[(id<MTLDevice>)params->handle newMTL4CommandQueue];
-  return STATUS_SUCCESS;
+static obj_handle_t
+unix_MTLDevice_newMTL4CommandQueue(obj_handle_t device) {
+  @autoreleasepool {
+    if (@available(macOS 26.0, *))
+      return (obj_handle_t)[(id<MTLDevice>)device newMTL4CommandQueue];
+    return 0;
+  }
 }
 
 /* the WMTSparse* operations are Metal's MTL4 sparse mapping operations, field for field. a sizeof is answered at
@@ -4646,70 +3706,67 @@ _Static_assert(sizeof(struct WMTSparseBufferMappingCopy) == sizeof(MTL4CopySpars
 _Static_assert(sizeof(struct WMTSparseTextureMappingCopy) == sizeof(MTL4CopySparseTextureMappingOperation), "");
 #pragma clang diagnostic pop
 
-static NTSTATUS
-_MTL4CommandQueue_updateMappings(void *obj) {
-  struct unixcall_mtl4_mappings *params = obj;
+static void
+unix_MTL4CommandQueue_updateMappings(
+    obj_handle_t queue_handle, obj_handle_t resource, bool texture, obj_handle_t heap, const void *operations,
+    uint64_t count
+) {
   if (@available(macOS 26.0, *)) {
-    id<MTL4CommandQueue> queue = (id<MTL4CommandQueue>)params->queue;
-    if (params->texture)
-      [queue updateTextureMappings:(id<MTLTexture>)params->resource
-                              heap:(id<MTLHeap>)params->other
-                        operations:params->operations.ptr
-                             count:params->count];
+    id<MTL4CommandQueue> queue = (id<MTL4CommandQueue>)queue_handle;
+    if (texture)
+      [queue updateTextureMappings:(id<MTLTexture>)resource
+                              heap:(id<MTLHeap>)heap
+                        operations:operations
+                             count:count];
     else
-      [queue updateBufferMappings:(id<MTLBuffer>)params->resource
-                             heap:(id<MTLHeap>)params->other
-                       operations:params->operations.ptr
-                            count:params->count];
+      [queue updateBufferMappings:(id<MTLBuffer>)resource
+                             heap:(id<MTLHeap>)heap
+                       operations:operations
+                            count:count];
   }
-  return STATUS_SUCCESS;
 }
 
-static NTSTATUS
-_MTL4CommandQueue_copyMappings(void *obj) {
-  struct unixcall_mtl4_mappings *params = obj;
+static void
+unix_MTL4CommandQueue_copyMappings(
+    obj_handle_t queue_handle, obj_handle_t source, obj_handle_t destination, bool texture, const void *operations,
+    uint64_t count
+) {
   if (@available(macOS 26.0, *)) {
-    id<MTL4CommandQueue> queue = (id<MTL4CommandQueue>)params->queue;
-    if (params->texture)
-      [queue copyTextureMappingsFromTexture:(id<MTLTexture>)params->resource
-                                  toTexture:(id<MTLTexture>)params->other
-                                 operations:params->operations.ptr
-                                      count:params->count];
+    id<MTL4CommandQueue> queue = (id<MTL4CommandQueue>)queue_handle;
+    if (texture)
+      [queue copyTextureMappingsFromTexture:(id<MTLTexture>)source
+                                  toTexture:(id<MTLTexture>)destination
+                                 operations:operations
+                                      count:count];
     else
-      [queue copyBufferMappingsFromBuffer:(id<MTLBuffer>)params->resource
-                                 toBuffer:(id<MTLBuffer>)params->other
-                               operations:params->operations.ptr
-                                    count:params->count];
+      [queue copyBufferMappingsFromBuffer:(id<MTLBuffer>)source
+                                 toBuffer:(id<MTLBuffer>)destination
+                               operations:operations
+                                    count:count];
   }
-  return STATUS_SUCCESS;
 }
 
-static NTSTATUS
-_MTL4CommandQueue_signalEvent(void *obj) {
-  struct unixcall_generic_obj_obj_uint64_noret *params = obj;
+static void
+unix_MTL4CommandQueue_signalEvent(obj_handle_t queue, obj_handle_t event, uint64_t value) {
   if (@available(macOS 26.0, *))
-    [(id<MTL4CommandQueue>)params->handle signalEvent:(id<MTLEvent>)params->arg0 value:params->arg1];
-  return STATUS_SUCCESS;
+    [(id<MTL4CommandQueue>)queue signalEvent:(id<MTLEvent>)event value:value];
 }
 
-static NTSTATUS
-_MTL4CommandQueue_event(void *obj) {
-  struct unixcall_mtl4_event *params = obj;
+static void
+unix_MTL4CommandQueue_event(obj_handle_t queue_handle, obj_handle_t event_handle, uint64_t value, bool wait) {
   if (@available(macOS 26.0, *)) {
-    id<MTL4CommandQueue> queue = (id<MTL4CommandQueue>)params->queue;
-    id<MTLEvent> event = (id<MTLEvent>)params->event;
-    if (params->wait)
-      [queue waitForEvent:event value:params->value];
+    id<MTL4CommandQueue> queue = (id<MTL4CommandQueue>)queue_handle;
+    id<MTLEvent> event = (id<MTLEvent>)event_handle;
+    if (wait)
+      [queue waitForEvent:event value:value];
     else
-      [queue signalEvent:event value:params->value];
+      [queue signalEvent:event value:value];
   }
-  return STATUS_SUCCESS;
 }
 
-static NTSTATUS
-_MTLDevice_gpuCoreCount(void *obj) {
-  struct unixcall_generic_obj_uint64_ret *params = obj;
-  uint64_t registry_id = [(id<MTLDevice>)params->handle registryID];
+static uint64_t
+unix_MTLDevice_gpuCoreCount(obj_handle_t device) {
+  uint64_t registry_id = [(id<MTLDevice>)device registryID];
 
   struct GpuCoreCountEntry {
     uint64_t registry_id;
@@ -4722,9 +3779,9 @@ _MTLDevice_gpuCoreCount(void *obj) {
   pthread_mutex_lock(&cache_mutex);
   for (size_t i = 0; i < sizeof(cache) / sizeof(cache[0]); i++) {
     if (cache[i].valid && cache[i].registry_id == registry_id) {
-      params->ret = cache[i].core_count;
+      uint64_t ret = cache[i].core_count;
       pthread_mutex_unlock(&cache_mutex);
-      return STATUS_SUCCESS;
+      return ret;
     }
   }
   pthread_mutex_unlock(&cache_mutex);
@@ -4758,391 +3815,346 @@ _MTLDevice_gpuCoreCount(void *obj) {
   cache[slot].valid = true;
   pthread_mutex_unlock(&cache_mutex);
 
-  params->ret = cores;
-  return STATUS_SUCCESS;
+  return cores;
 }
 
-static NTSTATUS
-_MTLDevice_sampleTimestamps(void *obj) {
-  struct unixcall_mtldevice_sampletimestamps *params = obj;
+static void
+unix_MTLDevice_sampleTimestamps(obj_handle_t device, uint64_t *cpu_timestamp, uint64_t *gpu_timestamp) {
   MTLTimestamp cpu, gpu;
-  [(id<MTLDevice>)params->device sampleTimestamps:&cpu gpuTimestamp:&gpu];
-  params->cpu_timestamp = cpu;
-  params->gpu_timestamp = gpu;
-  return STATUS_SUCCESS;
+  [(id<MTLDevice>)device sampleTimestamps:&cpu gpuTimestamp:&gpu];
+  *cpu_timestamp = cpu;
+  *gpu_timestamp = gpu;
 }
 
-static NTSTATUS
-_MTLSharedEvent_waitUntilSignaledValue(void *obj) {
-  struct unixcall_mtlsharedevent_waituntilsignaledvalue *params = obj;
-  bool timeout = [(id<MTLSharedEvent>)params->event waitUntilSignaledValue:params->value timeoutMS:params->timeout_ms];
-  params->ret_timeout = timeout;
-  return STATUS_SUCCESS;
+static bool
+unix_MTLSharedEvent_waitUntilSignaledValue(obj_handle_t event, uint64_t value, uint64_t timeout) {
+  return [(id<MTLSharedEvent>)event waitUntilSignaledValue:value timeoutMS:timeout];
 }
 
-static NTSTATUS
-CREATES(_MTLCounterSampleBuffer_newTimestampBuffer)(void *obj) {
-  struct unixcall_mtlcountersamplebuffer_newtimestampbuffer *params = obj;
-  id<MTLDevice> device = (id<MTLDevice>)params->device;
+static obj_handle_t
+unix_MTLCounterSampleBuffer_newTimestampBuffer(obj_handle_t device_handle, uint32_t sample_count, bool shared) {
+  @autoreleasepool {
+    id<MTLDevice> device = (id<MTLDevice>)device_handle;
 
-  MTLCounterSampleBufferDescriptor *desc = [[MTLCounterSampleBufferDescriptor alloc] init];
-  NSArray<id<MTLCounterSet>> *counter_sets = [device counterSets];
-  id<MTLCounterSet> timestamp_counter_set = nil;
-  for (id<MTLCounterSet> counterSet in counter_sets) {
-    if ([counterSet.name isEqualToString:MTLCommonCounterSetTimestamp]) {
-      timestamp_counter_set = counterSet;
-      break;
+    MTLCounterSampleBufferDescriptor *desc = [[MTLCounterSampleBufferDescriptor alloc] init];
+    NSArray<id<MTLCounterSet>> *counter_sets = [device counterSets];
+    id<MTLCounterSet> timestamp_counter_set = nil;
+    for (id<MTLCounterSet> counterSet in counter_sets) {
+      if ([counterSet.name isEqualToString:MTLCommonCounterSetTimestamp]) {
+        timestamp_counter_set = counterSet;
+        break;
+      }
     }
+    desc.counterSet = timestamp_counter_set;
+    desc.sampleCount = sample_count;
+    desc.storageMode = shared ? MTLStorageModeShared : MTLStorageModePrivate;
+
+    NSError *error = nil;
+    obj_handle_t ret = (obj_handle_t)[device newCounterSampleBufferWithDescriptor:desc error:&error];
+
+    [desc release];
+    return ret;
   }
-  desc.counterSet = timestamp_counter_set;
-  desc.sampleCount = params->sample_count;
-  desc.storageMode = params->shared ? MTLStorageModeShared : MTLStorageModePrivate;
-
-  NSError *error = nil;
-  params->ret = (obj_handle_t)[device newCounterSampleBufferWithDescriptor:desc error:&error];
-
-  [desc release];
-  return STATUS_SUCCESS;
 }
 
-static NTSTATUS
-_MTLCounterSampleBuffer_resolveCounterRange(void *obj) {
-  struct unixcall_mtlcountersamplebuffer_resolvecounterrange *params = obj;
-  id<MTLCounterSampleBuffer> sample_buffer = (id<MTLCounterSampleBuffer>)params->sample_buffer;
+static void
+unix_MTLCounterSampleBuffer_resolveCounterRange(
+    obj_handle_t sample_buffer_handle, uint32_t start, uint32_t len, void *data_out, uint64_t data_length
+) {
+  id<MTLCounterSampleBuffer> sample_buffer = (id<MTLCounterSampleBuffer>)sample_buffer_handle;
 
   @autoreleasepool {
-    NSData *data = [sample_buffer resolveCounterRange:NSMakeRange(params->start, params->len)];
-    if (data && params->data_out.ptr) {
-      [data getBytes:params->data_out.ptr length:params->data_length];
+    NSData *data = [sample_buffer resolveCounterRange:NSMakeRange(start, len)];
+    if (data && data_out) {
+      [data getBytes:data_out length:data_length];
     }
   }
-  return STATUS_SUCCESS;
 }
 
-static NTSTATUS
-_MTLCommandBuffer_blitCommandEncoderWithSampleBuffers(void *obj) {
-  struct unixcall_mtlcommandbuffer_blitcommandencoderwithsamplebuffers *params = obj;
-  id<MTLCommandBuffer> cmdbuf = (id<MTLCommandBuffer>)params->cmdbuf;
-  struct WMTSampleBufferAttachmentInfo *attachments = params->attachments.ptr;
+static obj_handle_t
+unix_MTLCommandBuffer_blitCommandEncoderWithSampleBuffers(
+    obj_handle_t cmdbuf_handle, struct WMTSampleBufferAttachmentInfo *attachments, uint64_t num_attachments
+) {
+  id<MTLCommandBuffer> cmdbuf = (id<MTLCommandBuffer>)cmdbuf_handle;
 
   MTLBlitPassDescriptor *blit_desc = [[MTLBlitPassDescriptor alloc] init];
-  for (uint64_t i = 0; i < params->num_attachments; i++) {
+  for (uint64_t i = 0; i < num_attachments; i++) {
     MTLBlitPassSampleBufferAttachmentDescriptor *desc = blit_desc.sampleBufferAttachments[i];
     desc.sampleBuffer = (id<MTLCounterSampleBuffer>)attachments[i].sample_buffer;
     desc.startOfEncoderSampleIndex = attachments[i].start_of_encoder_sample_index;
     desc.endOfEncoderSampleIndex = attachments[i].end_of_encoder_sample_index;
   }
 
-  params->ret = (obj_handle_t)[cmdbuf blitCommandEncoderWithDescriptor:blit_desc];
+  obj_handle_t ret = (obj_handle_t)[cmdbuf blitCommandEncoderWithDescriptor:blit_desc];
 
   [blit_desc release];
-  return STATUS_SUCCESS;
+  return ret;
 }
 
-static NTSTATUS
-_MTLCommandBuffer_property(void *obj) {
-  struct unixcall_generic_obj_uint64_uint64_ret *params = obj;
-  id<MTLCommandBuffer> cmdbuf = (id<MTLCommandBuffer>)params->handle;
+static uint64_t
+unix_MTLCommandBuffer_property(obj_handle_t cmdbuf_handle, enum WMTCommandBufferProperty prop) {
+  id<MTLCommandBuffer> cmdbuf = (id<MTLCommandBuffer>)cmdbuf_handle;
   double ns = 1000000000;
-  switch (params->arg) {
+  switch (prop) {
   case WMTCommandBufferPropertyKernelStartTime:
-    params->ret = (uint64_t)([cmdbuf kernelStartTime] * ns);
-    break;
+    return (uint64_t)([cmdbuf kernelStartTime] * ns);
   case WMTCommandBufferPropertyKernelEndTime:
-    params->ret = (uint64_t)([cmdbuf kernelEndTime] * ns);
-    break;
+    return (uint64_t)([cmdbuf kernelEndTime] * ns);
   case WMTCommandBufferPropertyGPUStartTime:
-    params->ret = (uint64_t)([cmdbuf GPUStartTime] * ns);
-    break;
+    return (uint64_t)([cmdbuf GPUStartTime] * ns);
   case WMTCommandBufferPropertyGPUEndTime:
-    params->ret = (uint64_t)([cmdbuf GPUEndTime] * ns);
-    break;
+    return (uint64_t)([cmdbuf GPUEndTime] * ns);
   default:
-    params->ret = 0;
-    break;
+    return 0;
   }
-  return STATUS_SUCCESS;
 }
 
-static NTSTATUS
-CREATES(_MTLDevice_newTileRenderPipelineState)(void *obj) {
-  struct unixcall_mtldevice_newrenderpso *params = obj;
-  const struct WMTTileRenderPipelineInfo *info = params->info.ptr;
-  MTLTileRenderPipelineDescriptor *descriptor = [[MTLTileRenderPipelineDescriptor alloc] init];
+static obj_handle_t
+unix_MTLDevice_newTileRenderPipelineState(
+    obj_handle_t device, const struct WMTTileRenderPipelineInfo *info, obj_handle_t *err_out
+) {
+  @autoreleasepool {
+    MTLTileRenderPipelineDescriptor *descriptor = [[MTLTileRenderPipelineDescriptor alloc] init];
 
-  for (unsigned i = 0; i < 8; i++) {
-    descriptor.colorAttachments[i].pixelFormat = to_metal_pixel_format(info->color_formats[i]);
+    for (unsigned i = 0; i < 8; i++) {
+      descriptor.colorAttachments[i].pixelFormat = to_metal_pixel_format(info->color_formats[i]);
+    }
+
+    for (unsigned i = 0; i < 31; i++) {
+      if (info->immutable_tile_buffers & (1 << i))
+        descriptor.tileBuffers[i].mutability = MTLMutabilityImmutable;
+    }
+
+    descriptor.rasterSampleCount = info->raster_sample_count;
+    descriptor.threadgroupSizeMatchesTileSize = info->tgsize_matches_tile_size;
+
+    descriptor.tileFunction = (id<MTLFunction>)info->tile_function;
+
+    MTLPipelineOption options = look_up_in_archives(
+        descriptor, info->binary_archives_for_lookup, info->num_binary_archives_for_lookup, info->fail_on_binary_archive_miss
+    );
+    NSError *err = nil;
+    id pipeline = [(id<MTLDevice>)device newRenderPipelineStateWithTileDescriptor:descriptor
+                                                                  options:options
+                                                               reflection:nil
+                                                                    error:&err];
+    return finish_pipeline(pipeline, descriptor, info->keep_for_binary_archive, err, err_out);
   }
+}
 
-  for (unsigned i = 0; i < 31; i++) {
-    if (info->immutable_tile_buffers & (1 << i))
-      descriptor.tileBuffers[i].mutability = MTLMutabilityImmutable;
+static obj_handle_t
+unix_MTLDevice_newResidencySet(obj_handle_t device, uint64_t init_capacity, obj_handle_t *err_out) {
+  @autoreleasepool {
+    NSError *err = NULL;
+    MTLResidencySetDescriptor *descriptor = [[MTLResidencySetDescriptor alloc] init];
+    descriptor.initialCapacity = init_capacity;
+    obj_handle_t ret = (obj_handle_t)[(id<MTLDevice>)device newResidencySetWithDescriptor:descriptor error:&err];
+    if (err_out)
+      *err_out = (obj_handle_t)[err retain];
+    [descriptor release];
+    return ret;
   }
+}
 
-  descriptor.rasterSampleCount = info->raster_sample_count;
-  descriptor.threadgroupSizeMatchesTileSize = info->tgsize_matches_tile_size;
+static void
+unix_MTLResidencySet_addAllocations(obj_handle_t residency_set, const obj_handle_t *allocations, uint64_t count) {
+  id<MTLResidencySet> set = (id<MTLResidencySet>)residency_set;
+  [set addAllocations:(id<MTLAllocation> const *)allocations count:count];
+}
 
-  descriptor.tileFunction = (id<MTLFunction>)info->tile_function;
+static void
+unix_MTLResidencySet_removeAllocations(obj_handle_t residency_set, const obj_handle_t *allocations, uint64_t count) {
+  id<MTLResidencySet> set = (id<MTLResidencySet>)residency_set;
+  [set removeAllocations:(id<MTLAllocation> const *)allocations count:count];
+}
 
-  MTLPipelineOption options = MTLPipelineOptionNone;
-#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 150000
-  if (@available(macOS 15, *)) {
-    if (info->num_binary_archives_for_lookup && info->binary_archives_for_lookup.ptr)
-      descriptor.binaryArchives = [NSArray arrayWithObjects:(id<MTLBinaryArchive> *)info->binary_archives_for_lookup.ptr
-                                                      count:info->num_binary_archives_for_lookup];
-    options = info->fail_on_binary_archive_miss ? MTLPipelineOptionFailOnBinaryArchiveMiss : MTLPipelineOptionNone;
+static void
+unix_MTLResidencySet_removeAllAllocations(obj_handle_t residency_set) {
+  [(id<MTLResidencySet>)residency_set removeAllAllocations];
+}
+
+static void
+unix_MTLResidencySet_commit(obj_handle_t residency_set) {
+  [(id<MTLResidencySet>)residency_set commit];
+}
+
+static void
+unix_MTLResidencySet_requestResidency(obj_handle_t residency_set) {
+  [(id<MTLResidencySet>)residency_set requestResidency];
+}
+
+static void
+unix_MTLCommandQueue_addResidencySet(obj_handle_t queue, obj_handle_t residency_set) {
+  [(id<MTLCommandQueue>)queue addResidencySet:(id<MTLResidencySet>)residency_set];
+}
+
+static obj_handle_t
+unix_MTLDevice_newHeap(obj_handle_t device_handle, const struct WMTHeapInfo *info) {
+  @autoreleasepool {
+    id<MTLDevice> device = (id<MTLDevice>)device_handle;
+    MTLHeapDescriptor *desc = [[MTLHeapDescriptor alloc] init];
+    desc.resourceOptions = (MTLResourceOptions)info->options;
+    desc.type = (MTLHeapType)info->type;
+    if (desc.type == MTLHeapTypeSparse)
+      desc.sparsePageSize = (MTLSparsePageSize)info->sparse_page_size;
+    else if (@available(macOS 26.0, *))
+      desc.maxCompatiblePlacementSparsePageSize = (MTLSparsePageSize)info->sparse_page_size;
+    desc.size = info->size;
+
+    obj_handle_t ret = (obj_handle_t)[device newHeapWithDescriptor:desc];
+
+    [desc release];
+    return ret;
   }
-#endif
-  NSError *err = NULL;
-  params->ret_pso = (obj_handle_t)[(id<MTLDevice>)params->device newRenderPipelineStateWithTileDescriptor:descriptor
-                                                                                                  options:options
-                                                                                               reflection:nil
-                                                                                                    error:&err];
-  params->ret_error = (obj_handle_t)[err retain];
-#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 150000
-  if (@available(macOS 15, *)) {
-    if (params->ret_pso && info->keep_for_binary_archive)
-      objc_setAssociatedObject((id)params->ret_pso, &archive_descriptor, descriptor, OBJC_ASSOCIATION_RETAIN);
-  }
-#endif
-  [descriptor release];
-  return STATUS_SUCCESS;
 }
 
-static NTSTATUS
-CREATES(_MTLDevice_newResidencySet)(void *obj) {
-  struct unixcall_mtldevice_newresidencyset *params = obj;
-  NSError *err = NULL;
-  MTLResidencySetDescriptor *descriptor = [[MTLResidencySetDescriptor alloc] init];
-  descriptor.initialCapacity = params->init_capacity;
-  params->ret_set = (obj_handle_t)[(id<MTLDevice>)params->device newResidencySetWithDescriptor:descriptor error:&err];
-  params->ret_error = (obj_handle_t)[err retain];
-  [descriptor release];
-  return STATUS_SUCCESS;
-}
-
-static NTSTATUS
-_MTLResidencySet_addAllocations(void *obj) {
-  struct unixcall_mtlresidencyset_addallocations *params = obj;
-  id<MTLResidencySet> set = (id<MTLResidencySet>)params->set;
-  [set addAllocations:(id<MTLAllocation> const *)params->allocations.ptr count:params->count];
-  return STATUS_SUCCESS;
-}
-
-static NTSTATUS
-_MTLResidencySet_removeAllocations(void *obj) {
-  struct unixcall_mtlresidencyset_addallocations *params = obj;
-  id<MTLResidencySet> set = (id<MTLResidencySet>)params->set;
-  [set removeAllocations:(id<MTLAllocation> const *)params->allocations.ptr count:params->count];
-  return STATUS_SUCCESS;
-}
-
-static NTSTATUS
-_MTLResidencySet_removeAllAllocations(void *obj) {
-  struct unixcall_generic_obj_noret *params = obj;
-  id<MTLResidencySet> set = (id<MTLResidencySet>)params->handle;
-  [set removeAllAllocations];
-  return STATUS_SUCCESS;
-}
-
-static NTSTATUS
-_MTLResidencySet_commit(void *obj) {
-  struct unixcall_generic_obj_noret *params = obj;
-  id<MTLResidencySet> set = (id<MTLResidencySet>)params->handle;
-  [set commit];
-  return STATUS_SUCCESS;
-}
-
-static NTSTATUS
-_MTLResidencySet_requestResidency(void *obj) {
-  struct unixcall_generic_obj_noret *params = obj;
-  [(id<MTLResidencySet>)params->handle requestResidency];
-  return STATUS_SUCCESS;
-}
-
-static NTSTATUS
-_MTLCommandQueue_addResidencySet(void *obj) {
-  struct unixcall_generic_obj_obj_noret *params = obj;
-  id<MTLCommandQueue> queue = (id<MTLCommandQueue>)params->handle;
-  id<MTLResidencySet> set = (id<MTLResidencySet>)params->arg;
-  [queue addResidencySet:set];
-  return STATUS_SUCCESS;
-}
-
-static NTSTATUS
-CREATES(_MTLDevice_newHeap)(void *obj) {
-  struct unixcall_mtldevice_newheap *params = obj;
-  id<MTLDevice> device = (id<MTLDevice>)params->device;
-  struct WMTHeapInfo const *info = params->info.ptr;
-  MTLHeapDescriptor *desc = [[MTLHeapDescriptor alloc] init];
-  desc.resourceOptions = (MTLResourceOptions)info->options;
-  desc.type = (MTLHeapType)info->type;
-  if (desc.type == MTLHeapTypeSparse)
-    desc.sparsePageSize = (MTLSparsePageSize)info->sparse_page_size;
-  else if (@available(macOS 26.0, *))
-    desc.maxCompatiblePlacementSparsePageSize = (MTLSparsePageSize)info->sparse_page_size;
-  desc.size = info->size;
-
-  params->ret = (obj_handle_t)[device newHeapWithDescriptor:desc];
-
-  [desc release];
-  return STATUS_SUCCESS;
-}
-
-static NTSTATUS
-_MTLDevice_heapBufferSizeAndAlign(void *obj) {
-  struct unixcall_mtldevice_heapbuffersizeandalign *params = obj;
-  id<MTLDevice> device = (id<MTLDevice>)params->device;
+static struct WMTSizeAndAlign
+unix_MTLDevice_heapBufferSizeAndAlign(obj_handle_t device, uint64_t length, enum WMTResourceOptions options) {
   MTLSizeAndAlign ret =
-      [device heapBufferSizeAndAlignWithLength:params->length options:(MTLResourceOptions)params->options];
-  params->ret = (struct WMTSizeAndAlign){ret.size, ret.align};
-  return STATUS_SUCCESS;
+      [(id<MTLDevice>)device heapBufferSizeAndAlignWithLength:length options:(MTLResourceOptions)options];
+  return (struct WMTSizeAndAlign){ret.size, ret.align};
 }
 
-static NTSTATUS
-_MTLDevice_heapTextureSizeAndAlign(void *obj) {
-  struct unixcall_mtldevice_heaptexturesizeandalign *params = obj;
-  id<MTLDevice> device = (id<MTLDevice>)params->device;
-  struct WMTTextureInfo *info = params->info.ptr;
+static struct WMTSizeAndAlign
+unix_MTLDevice_heapTextureSizeAndAlign(obj_handle_t device, struct WMTTextureInfo *info) {
   MTLTextureDescriptor *desc = [[MTLTextureDescriptor alloc] init];
   fill_texture_descriptor(desc, info);
-  MTLSizeAndAlign ret = [device heapTextureSizeAndAlignWithDescriptor:desc];
-  params->ret = (struct WMTSizeAndAlign){ret.size, ret.align};
+  MTLSizeAndAlign ret = [(id<MTLDevice>)device heapTextureSizeAndAlignWithDescriptor:desc];
   [desc release];
-  return STATUS_SUCCESS;
+  return (struct WMTSizeAndAlign){ret.size, ret.align};
 }
 
-static NTSTATUS
-CREATES(_MTLHeap_newBuffer)(void *obj) {
-  struct unixcall_mtlheap_newbuffer *params = obj;
-  id<MTLHeap> heap = (id<MTLHeap>)params->heap;
-  struct WMTBufferInfo *info = params->info.ptr;
-  id<MTLBuffer> buffer;
-  if (~params->offset == 0)
-    buffer = [heap newBufferWithLength:info->length options:(enum MTLResourceOptions)info->options];
-  else
-    buffer =
-        [heap newBufferWithLength:info->length options:(enum MTLResourceOptions)info->options offset:params->offset];
-  info->memory.ptr = [heap storageMode] == MTLStorageModePrivate ? NULL : [buffer contents];
+static obj_handle_t
+unix_MTLHeap_newBuffer(obj_handle_t heap_handle, struct WMTBufferInfo *info, uint64_t offset) {
+  @autoreleasepool {
+    id<MTLHeap> heap = (id<MTLHeap>)heap_handle;
+    id<MTLBuffer> buffer;
+    if (~offset == 0)
+      buffer = [heap newBufferWithLength:info->length options:(enum MTLResourceOptions)info->options];
+    else
+      buffer = [heap newBufferWithLength:info->length options:(enum MTLResourceOptions)info->options offset:offset];
+    info->memory.ptr = [heap storageMode] == MTLStorageModePrivate ? NULL : [buffer contents];
 
-  params->ret = (obj_handle_t)buffer;
-  info->gpu_address = [buffer gpuAddress];
-  return STATUS_SUCCESS;
+    info->gpu_address = [buffer gpuAddress];
+    return (obj_handle_t)buffer;
+  }
 }
 
-static NTSTATUS
-CREATES(_MTLHeap_newTexture)(void *obj) {
-  struct unixcall_mtlheap_newtexture *params = obj;
-  id<MTLHeap> heap = (id<MTLHeap>)params->heap;
-  struct WMTTextureInfo *info = params->info.ptr;
-  MTLTextureDescriptor *desc = [[MTLTextureDescriptor alloc] init];
-  fill_texture_descriptor(desc, info);
+static obj_handle_t
+unix_MTLHeap_newTexture(obj_handle_t heap_handle, struct WMTTextureInfo *info, uint64_t offset) {
+  @autoreleasepool {
+    id<MTLHeap> heap = (id<MTLHeap>)heap_handle;
+    MTLTextureDescriptor *desc = [[MTLTextureDescriptor alloc] init];
+    fill_texture_descriptor(desc, info);
 
-  id<MTLTexture> ret;
-  if (~params->offset == 0)
-    ret = [heap newTextureWithDescriptor:desc];
-  else
-    ret = [heap newTextureWithDescriptor:desc offset:params->offset];
-  params->ret = (obj_handle_t)ret;
-  info->gpu_resource_id = [ret gpuResourceID]._impl;
-  info->mach_port = 0;
+    id<MTLTexture> ret;
+    if (~offset == 0)
+      ret = [heap newTextureWithDescriptor:desc];
+    else
+      ret = [heap newTextureWithDescriptor:desc offset:offset];
+    info->gpu_resource_id = [ret gpuResourceID]._impl;
+    info->mach_port = 0;
 
-  [desc release];
-  return STATUS_SUCCESS;
+    [desc release];
+    return (obj_handle_t)ret;
+  }
 }
 
-static NTSTATUS
-CREATES(_MTLDevice_newIndirectCommandBuffer)(void *obj) {
-  struct unixcall_mtldevice_newicb *params = obj;
-  id<MTLDevice> device = (id<MTLDevice>)params->device;
+static obj_handle_t
+unix_MTLDevice_newIndirectCommandBuffer(
+    obj_handle_t device_handle, struct WMTIndirectCommandBufferInfo *info, uint64_t max_count,
+    enum WMTResourceOptions options
+) {
+  @autoreleasepool {
+    id<MTLDevice> device = (id<MTLDevice>)device_handle;
 
-  struct WMTIndirectCommandBufferInfo *info = params->info.ptr;
+    MTLIndirectCommandBufferDescriptor *desc = [[MTLIndirectCommandBufferDescriptor alloc] init];
 
-  MTLIndirectCommandBufferDescriptor *desc = [[MTLIndirectCommandBufferDescriptor alloc] init];
+    desc.commandTypes = (MTLIndirectCommandType)info->type;
 
-  desc.commandTypes = (MTLIndirectCommandType)info->type;
+    desc.maxFragmentBufferBindCount = info->max_fragment_buffer_binding;
+    desc.maxKernelBufferBindCount = info->max_kernel_buffer_binding;
+    desc.maxKernelThreadgroupMemoryBindCount = info->max_kernel_threadgroup_memory_binding;
+    desc.maxMeshBufferBindCount = info->max_mesh_buffer_binding;
+    desc.maxObjectBufferBindCount = info->max_object_buffer_binding;
+    desc.maxObjectThreadgroupMemoryBindCount = info->max_object_threadgroup_memory_binding;
+    desc.maxVertexBufferBindCount = info->max_vertex_buffer_binding;
 
-  desc.maxFragmentBufferBindCount = info->max_fragment_buffer_binding;
-  desc.maxKernelBufferBindCount = info->max_kernel_buffer_binding;
-  desc.maxKernelThreadgroupMemoryBindCount = info->max_kernel_threadgroup_memory_binding;
-  desc.maxMeshBufferBindCount = info->max_mesh_buffer_binding;
-  desc.maxObjectBufferBindCount = info->max_object_buffer_binding;
-  desc.maxObjectThreadgroupMemoryBindCount = info->max_object_threadgroup_memory_binding;
-  desc.maxVertexBufferBindCount = info->max_vertex_buffer_binding;
-
-  desc.inheritBuffers = info->inherit_buffers;
-  desc.inheritPipelineState = info->inherit_pso;
-  desc.supportDynamicAttributeStride = info->support_dynamic_attribute_stride;
-  desc.supportRayTracing = info->support_ray_tracing;
+    desc.inheritBuffers = info->inherit_buffers;
+    desc.inheritPipelineState = info->inherit_pso;
+    desc.supportDynamicAttributeStride = info->support_dynamic_attribute_stride;
+    desc.supportRayTracing = info->support_ray_tracing;
 
 #if 0 // needs macOS 26 SDK, and we don't really use it at the moment
-  desc.inheritCullMode = info->inherit_cull_mode;
-  desc.inheritDepthBias = info->inherit_depth_bias;
-  desc.inheritDepthClipMode = info->inherit_depth_clip_mode;
-  desc.inheritDepthStencilState = info->inherit_depth_stencil_state;
-  desc.inheritFrontFacingWinding = info->inherit_front_facing;
-  desc.inheritTriangleFillMode = info->inherit_fill_mode;
-  desc.supportColorAttachmentMapping = info->support_color_attachment_mapping;
+    desc.inheritCullMode = info->inherit_cull_mode;
+    desc.inheritDepthBias = info->inherit_depth_bias;
+    desc.inheritDepthClipMode = info->inherit_depth_clip_mode;
+    desc.inheritDepthStencilState = info->inherit_depth_stencil_state;
+    desc.inheritFrontFacingWinding = info->inherit_front_facing;
+    desc.inheritTriangleFillMode = info->inherit_fill_mode;
+    desc.supportColorAttachmentMapping = info->support_color_attachment_mapping;
 #endif
 
-  id<MTLIndirectCommandBuffer> icb =
-      [device newIndirectCommandBufferWithDescriptor:desc
-                                     maxCommandCount:params->max_count
-                                             options:(MTLResourceOptions)params->options];
-  params->ret = (obj_handle_t)icb;
-  info->gpu_resource_id = [icb gpuResourceID]._impl;
-  [desc release];
-  return STATUS_SUCCESS;
+    id<MTLIndirectCommandBuffer> icb =
+        [device newIndirectCommandBufferWithDescriptor:desc
+                                       maxCommandCount:max_count
+                                               options:(MTLResourceOptions)options];
+    info->gpu_resource_id = [icb gpuResourceID]._impl;
+    [desc release];
+    return (obj_handle_t)icb;
+  }
 }
 
-static NTSTATUS
-CREATES(_MTLDevice_newLibraryWithSource)(void *obj) {
-  struct unixcall_mtldevice_newlibrarywithsource *params = obj;
-  id<MTLDevice> device = (id<MTLDevice>)params->device;
-  NSString *source =
-      [[NSString alloc] initWithBytes:params->source.ptr length:params->length encoding:NSASCIIStringEncoding];
-  NSError *err = NULL;
-  // without options Metal compiles for the language version of the SDK the host program was linked against, which
-  // may predate what the source uses (a Wine loader linked against an old SDK gets MSL 2.4, without mesh shaders):
-  // ask for the newest this macOS has
-  MTLCompileOptions *options = [[MTLCompileOptions alloc] init];
-  if (@available(macOS 26.0, *))
-    options.languageVersion = MTLLanguageVersion4_0;
-  else
-    options.languageVersion = MTLLanguageVersion3_2;
-  params->ret_library = (obj_handle_t)[device newLibraryWithSource:source options:options error:&err];
-  params->ret_error = (obj_handle_t)[err retain];
-  [options release];
-  [source release];
-  return STATUS_SUCCESS;
+static obj_handle_t
+unix_MTLDevice_newLibraryWithSource(
+    obj_handle_t device_handle, const char *source_bytes, uint64_t length, obj_handle_t *err_out
+) {
+  @autoreleasepool {
+    id<MTLDevice> device = (id<MTLDevice>)device_handle;
+    NSString *source = [[NSString alloc] initWithBytes:source_bytes length:length encoding:NSASCIIStringEncoding];
+    NSError *err = NULL;
+    // without options Metal compiles for the language version of the SDK the host program was linked against, which
+    // may predate what the source uses (a Wine loader linked against an old SDK gets MSL 2.4, without mesh shaders):
+    // ask for the newest this macOS has
+    MTLCompileOptions *options = [[MTLCompileOptions alloc] init];
+    if (@available(macOS 26.0, *))
+      options.languageVersion = MTLLanguageVersion4_0;
+    else
+      options.languageVersion = MTLLanguageVersion3_2;
+    obj_handle_t ret = (obj_handle_t)[device newLibraryWithSource:source options:options error:&err];
+    if (err_out)
+      *err_out = (obj_handle_t)[err retain];
+    [options release];
+    [source release];
+    return ret;
+  }
 }
 
-static NTSTATUS
-_MTLTexture_getBytes(void *obj) {
-  struct unixcall_mtltexture_replaceregion *params = obj;
-  [(id<MTLTexture>)params->texture getBytes:params->data.ptr
-                                bytesPerRow:params->bytes_per_row
-                              bytesPerImage:params->bytes_per_image
-                                 fromRegion:MTLRegionMake3D(
-                                                params->origin.x, params->origin.y, params->origin.z,
-                                                params->size.width, params->size.height, params->size.depth
-                                            )
-                                mipmapLevel:params->level
-                                      slice:params->slice];
-  return STATUS_SUCCESS;
+static void
+unix_MTLTexture_getBytes(
+    obj_handle_t texture, struct WMTOrigin origin, struct WMTSize size, uint64_t level, uint64_t slice,
+    struct WMTMemoryPointer data, uint64_t bytes_per_row, uint64_t bytes_per_image
+) {
+  [(id<MTLTexture>)texture getBytes:data.ptr
+                        bytesPerRow:bytes_per_row
+                      bytesPerImage:bytes_per_image
+                         fromRegion:MTLRegionMake3D(origin.x, origin.y, origin.z, size.width, size.height, size.depth)
+                        mipmapLevel:level
+                              slice:slice];
 }
 
 /*
  * Definition from cache.c
  */
 
-NTSTATUS _CacheReader_alloc_init(void *obj);
-NTSTATUS _CacheReader_get(void *obj);
-NTSTATUS _CacheWriter_alloc_init(void *obj);
-NTSTATUS _CacheWriter_set(void *obj);
+obj_handle_t unix_CacheReader_alloc_init(const char *path, uint64_t version);
+obj_handle_t unix_CacheReader_get(obj_handle_t reader, const void *key, uint64_t length);
+obj_handle_t unix_CacheWriter_alloc_init(const char *path, uint64_t version);
+void unix_CacheWriter_set(obj_handle_t writer, const void *key, uint64_t key_length, obj_handle_t value);
+void unix_CacheWriter_indexArchive(obj_handle_t writer, const void *keys, uint64_t stride, uint64_t count, uint64_t file);
 NTSTATUS _CacheWriter_finish(void *obj);
-NTSTATUS _WMTSetMetalShaderCachePath(void *obj);
-NTSTATUS _WMTRemoveOtherVersions(void *obj);
+bool unix_WMTSetMetalShaderCachePath(const char *path);
+obj_handle_t unix_WMTRemoveOtherVersions(const char *stem, const char *kept);
 
 _Static_assert(sizeof(struct SM50_RAY_INSTANCE) == sizeof(MTLIndirectAccelerationStructureInstanceDescriptor), "");
 _Static_assert(
@@ -5209,99 +4221,30 @@ acceleration_structure_descriptor(const struct WMTAccelerationStructureInfo *inf
   return desc;
 }
 
-static NTSTATUS
-_MTLDevice_accelerationStructureSizes(void *obj) {
-  struct unixcall_mtldevice_accelerationstructuresizes *params = obj;
-  struct WMTAccelerationStructureInfo *info = params->info.ptr;
+static void
+unix_MTLDevice_accelerationStructureSizes(obj_handle_t device, struct WMTAccelerationStructureInfo *info) {
   @autoreleasepool {
-    MTLAccelerationStructureSizes sizes = [(id<MTLDevice>)params->device
+    MTLAccelerationStructureSizes sizes = [(id<MTLDevice>)device
         accelerationStructureSizesWithDescriptor:acceleration_structure_descriptor(info)];
     info->size = sizes.accelerationStructureSize;
     info->build_scratch_size = sizes.buildScratchBufferSize;
     info->refit_scratch_size = sizes.refitScratchBufferSize;
   }
-  return STATUS_SUCCESS;
 }
 
-static NTSTATUS
-CREATES(_MTLDevice_newAccelerationStructure)(void *obj) {
-  struct unixcall_mtldevice_newaccelerationstructure *params = obj;
-  id<MTLAccelerationStructure> structure =
-      [(id<MTLDevice>)params->device newAccelerationStructureWithSize:params->size];
-  params->ret = (obj_handle_t)structure;
-  params->ret_gpu_resource_id = structure.gpuResourceID._impl;
-  return STATUS_SUCCESS;
-}
-
-static NTSTATUS
-_MTLAccelerationStructureCommandEncoder_encodeCommands(void *obj) {
-  struct unixcall_generic_obj_cmd_noret *params = obj;
-  const struct wmtcmd_base *next = params->cmd_head.ptr;
-  id<MTLAccelerationStructureCommandEncoder> encoder = (id<MTLAccelerationStructureCommandEncoder>)params->encoder;
-  while (next) {
-    @autoreleasepool {
-      switch ((enum WMTAccelerationStructureCommandType)next->type) {
-      default:
-        assert(!next->type && "unhandled acceleration structure command type");
-        break;
-      case WMTAccelerationStructureCommandBuild: {
-        struct wmtcmd_accelerationstructure_build *body = (struct wmtcmd_accelerationstructure_build *)next;
-        MTLAccelerationStructureDescriptor *desc = acceleration_structure_descriptor(&body->info);
-        if (body->src)
-          [encoder refitAccelerationStructure:(id<MTLAccelerationStructure>)body->src
-                                   descriptor:desc
-                                  destination:(id<MTLAccelerationStructure>)body->dst
-                                scratchBuffer:(id<MTLBuffer>)body->scratch
-                          scratchBufferOffset:body->scratch_offset];
-        else
-          [encoder buildAccelerationStructure:(id<MTLAccelerationStructure>)body->dst
-                                   descriptor:desc
-                                scratchBuffer:(id<MTLBuffer>)body->scratch
-                          scratchBufferOffset:body->scratch_offset];
-        break;
-      }
-      case WMTAccelerationStructureCommandCopy: {
-        struct wmtcmd_accelerationstructure_copy *body = (struct wmtcmd_accelerationstructure_copy *)next;
-        [encoder copyAccelerationStructure:(id<MTLAccelerationStructure>)body->src
-                   toAccelerationStructure:(id<MTLAccelerationStructure>)body->dst];
-        break;
-      }
-      case WMTAccelerationStructureCommandCopyAndCompact: {
-        struct wmtcmd_accelerationstructure_copy *body = (struct wmtcmd_accelerationstructure_copy *)next;
-        [encoder copyAndCompactAccelerationStructure:(id<MTLAccelerationStructure>)body->src
-                             toAccelerationStructure:(id<MTLAccelerationStructure>)body->dst];
-        break;
-      }
-      case WMTAccelerationStructureCommandWriteCompactedSize: {
-        struct wmtcmd_accelerationstructure_write_compacted_size *body =
-            (struct wmtcmd_accelerationstructure_write_compacted_size *)next;
-        [encoder writeCompactedAccelerationStructureSize:(id<MTLAccelerationStructure>)body->structure
-                                                toBuffer:(id<MTLBuffer>)body->buffer
-                                                  offset:body->offset
-                                            sizeDataType:MTLDataTypeULong];
-        break;
-      }
-      case WMTAccelerationStructureCommandWaitForFence: {
-        struct wmtcmd_accelerationstructure_fence_op *body = (struct wmtcmd_accelerationstructure_fence_op *)next;
-        [encoder waitForFence:(id<MTLFence>)body->fence];
-        break;
-      }
-      case WMTAccelerationStructureCommandUpdateFence: {
-        struct wmtcmd_accelerationstructure_fence_op *body = (struct wmtcmd_accelerationstructure_fence_op *)next;
-        [encoder updateFence:(id<MTLFence>)body->fence];
-        break;
-      }
-      }
-    }
-    next = next->next.ptr;
+static obj_handle_t
+unix_MTLDevice_newAccelerationStructure(obj_handle_t device, uint64_t size, uint64_t *gpu_resource_id) {
+  @autoreleasepool {
+    id<MTLAccelerationStructure> structure = [(id<MTLDevice>)device newAccelerationStructureWithSize:size];
+    *gpu_resource_id = structure.gpuResourceID._impl;
+    return (obj_handle_t)structure;
   }
-  return STATUS_SUCCESS;
 }
 
-static NTSTATUS
-_MTLDevice_newLinkedComputePipelineState(void *obj) {
-  struct unixcall_mtldevice_newlinkedcomputepso *params = obj;
-  const struct WMTLinkedComputePipelineInfo *info = params->info.ptr;
+static obj_handle_t
+unix_MTLDevice_newLinkedComputePipelineState(
+    obj_handle_t device, const struct WMTLinkedComputePipelineInfo *info, obj_handle_t *err_out
+) {
   @autoreleasepool {
     MTLComputePipelineDescriptor *descriptor = [[MTLComputePipelineDescriptor alloc] init];
     NSError *err = NULL;
@@ -5310,88 +4253,84 @@ _MTLDevice_newLinkedComputePipelineState(void *obj) {
     descriptor.computeFunction = (id<MTLFunction>)info->compute_function;
     descriptor.linkedFunctions = linked;
     descriptor.maxCallStackDepth = info->max_call_stack_depth;
-    params->ret_pso = (obj_handle_t)[(id<MTLDevice>)params->device newComputePipelineStateWithDescriptor:descriptor
-                                                                                               options:MTLPipelineOptionNone
-                                                                                            reflection:nil
-                                                                                                 error:&err];
-    params->ret_error = (obj_handle_t)[err retain];
+    obj_handle_t ret = (obj_handle_t)[(id<MTLDevice>)device newComputePipelineStateWithDescriptor:descriptor
+                                                                                          options:MTLPipelineOptionNone
+                                                                                       reflection:nil
+                                                                                            error:&err];
+    if (err_out)
+      *err_out = (obj_handle_t)[err retain];
     [descriptor release];
+    return ret;
   }
-  return STATUS_SUCCESS;
 }
 
-static NTSTATUS
-_MTLComputePipelineState_newVisibleFunctionTable(void *obj) {
-  struct unixcall_mtlcomputepso_newvisiblefunctiontable *params = obj;
-  id<MTLComputePipelineState> pso = (id<MTLComputePipelineState>)params->pso;
-  const obj_handle_t *functions = params->functions.ptr;
+static obj_handle_t
+unix_MTLComputePipelineState_newVisibleFunctionTable(
+    obj_handle_t pso_handle, const obj_handle_t *functions, uint64_t function_count
+) {
+  id<MTLComputePipelineState> pso = (id<MTLComputePipelineState>)pso_handle;
   @autoreleasepool {
     MTLVisibleFunctionTableDescriptor *descriptor = [MTLVisibleFunctionTableDescriptor visibleFunctionTableDescriptor];
-    descriptor.functionCount = params->function_count;
+    descriptor.functionCount = function_count;
     id<MTLVisibleFunctionTable> table = [pso newVisibleFunctionTableWithDescriptor:descriptor];
-    for (uint64_t i = 0; i < params->function_count; i++)
+    for (uint64_t i = 0; i < function_count; i++)
       if (functions[i])
         [table setFunction:[pso functionHandleWithFunction:(id<MTLFunction>)functions[i]] atIndex:i];
-    params->ret = (obj_handle_t)table;
+    return (obj_handle_t)table;
   }
-  return STATUS_SUCCESS;
 }
 
-static NTSTATUS
-_MTLCommandBuffer_sampledCommandEncoder(void *obj) {
-  struct unixcall_mtlcommandbuffer_sampledcommandencoder *params = obj;
-  id<MTLCommandBuffer> cmdbuf = (id<MTLCommandBuffer>)params->cmdbuf;
-  const struct WMTSampleBufferAttachmentInfo *samples = params->samples.ptr;
-  if (params->type == WMTSampledRender) {
-    struct unixcall_generic_obj_uint64_obj_ret render = {params->cmdbuf, (uint64_t)params->render_info.ptr, 0};
-    NTSTATUS status = renderCommandEncoder(&render, samples);
-    params->ret = render.ret;
-    return status;
-  }
-  if (params->type == WMTSampledAccelerationStructure) {
+static obj_handle_t
+unix_MTLCommandBuffer_sampledCommandEncoder(
+    obj_handle_t cmdbuf_handle, enum WMTSampledEncoder type, const struct WMTSampleBufferAttachmentInfo *samples,
+    const struct WMTRenderPassInfo *render_info
+) {
+  if (type == WMTSampledRender)
+    return renderCommandEncoder(cmdbuf_handle, render_info, samples);
+  id<MTLCommandBuffer> cmdbuf = (id<MTLCommandBuffer>)cmdbuf_handle;
+  obj_handle_t ret;
+  if (type == WMTSampledAccelerationStructure) {
     MTLAccelerationStructurePassDescriptor *desc = [[MTLAccelerationStructurePassDescriptor alloc] init];
     desc.sampleBufferAttachments[0].sampleBuffer = (id<MTLCounterSampleBuffer>)samples->sample_buffer;
     desc.sampleBufferAttachments[0].startOfEncoderSampleIndex = samples->start_of_encoder_sample_index;
     desc.sampleBufferAttachments[0].endOfEncoderSampleIndex = samples->end_of_encoder_sample_index;
-    params->ret = (obj_handle_t)[cmdbuf accelerationStructureCommandEncoderWithDescriptor:desc];
+    ret = (obj_handle_t)[cmdbuf accelerationStructureCommandEncoderWithDescriptor:desc];
     [desc release];
   } else {
     MTLComputePassDescriptor *desc = [[MTLComputePassDescriptor alloc] init];
-    desc.dispatchType = params->type == WMTSampledConcurrentCompute ? MTLDispatchTypeConcurrent : MTLDispatchTypeSerial;
+    desc.dispatchType = type == WMTSampledConcurrentCompute ? MTLDispatchTypeConcurrent : MTLDispatchTypeSerial;
     desc.sampleBufferAttachments[0].sampleBuffer = (id<MTLCounterSampleBuffer>)samples->sample_buffer;
     desc.sampleBufferAttachments[0].startOfEncoderSampleIndex = samples->start_of_encoder_sample_index;
     desc.sampleBufferAttachments[0].endOfEncoderSampleIndex = samples->end_of_encoder_sample_index;
-    params->ret = (obj_handle_t)[cmdbuf computeCommandEncoderWithDescriptor:desc];
+    ret = (obj_handle_t)[cmdbuf computeCommandEncoderWithDescriptor:desc];
     [desc release];
   }
-  return STATUS_SUCCESS;
+  return ret;
 }
 
-static NTSTATUS
-_WMTDiagWrite(void *obj) {
-  struct unixcall_wmtdiag_write *params = obj;
+static uint32_t
+unix_WMTDiagWrite(const char *directory, const char *lines, uint64_t length) {
   static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
   static FILE *file;
   static bool opened;
-  params->ret = getpid();
-  if (!params->lines.ptr)
-    return STATUS_SUCCESS;
+  uint32_t ret = getpid();
+  if (!lines)
+    return ret;
   pthread_mutex_lock(&lock);
   if (!opened) {
     opened = true;
-    NSString *path =
-        [NSString stringWithFormat:@"%s/mullion-%u.diag", (const char *)params->directory.ptr, params->ret];
+    NSString *path = [NSString stringWithFormat:@"%s/mullion-%u.diag", directory, ret];
     file = fopen(path.fileSystemRepresentation, "w");
     if (!file)
       perror("mullion-diag: open record");
   }
-  if (!file || fwrite(params->lines.ptr, 1, params->length, file) != params->length || fflush(file)) {
-    params->ret = 0;
+  if (!file || fwrite(lines, 1, length, file) != length || fflush(file)) {
+    ret = 0;
     if (file)
       perror("mullion-diag: write record");
   }
   pthread_mutex_unlock(&lock);
-  return STATUS_SUCCESS;
+  return ret;
 }
 
 // MULLION_TRACE's log: one file for the process, whose DLLs each write their categories' lines through here, each line
@@ -5475,16 +4414,17 @@ trace_memory_sampler(void *unused) {
   return NULL;
 }
 
-static NTSTATUS
-_WMTTraceWrite(void *obj) {
+static bool
+unix_WMTTraceWrite(
+    const char *directory_str, const char *lines, uint64_t length, bool enable_encoder_errors, bool memory_samples
+) {
   @autoreleasepool {
-    struct unixcall_wmttrace_write *params = obj;
     static bool opened;
     pthread_mutex_lock(&trace_lock);
     if (!opened) {
       opened = true;
       trace_started = mach_absolute_time();
-      NSString *directory = params->directory.ptr ? [NSString stringWithUTF8String:params->directory.ptr] : nil;
+      NSString *directory = directory_str ? [NSString stringWithUTF8String:directory_str] : nil;
       // an empty directory would rotate files in the game's working directory
       bool valid = directory.length != 0;
       if (valid) {
@@ -5497,8 +4437,7 @@ _WMTTraceWrite(void *obj) {
         trace_file = fopen(path.fileSystemRepresentation, "w");
       }
       if (!trace_file)
-        fprintf(stderr, "mullion: trace log in '%s': %s\n",
-                params->directory.ptr ? (const char *)params->directory.ptr : "",
+        fprintf(stderr, "mullion: trace log in '%s': %s\n", directory_str ? directory_str : "",
                 strerror(valid ? errno : EINVAL));
       else {
         NSString *date = [NSDateFormatter localizedStringFromDate:[NSDate date]
@@ -5509,21 +4448,21 @@ _WMTTraceWrite(void *obj) {
         pthread_t flusher;
         if (!pthread_create(&flusher, NULL, trace_flusher, NULL))
           pthread_detach(flusher);
-        if (params->memory_samples) {
+        if (memory_samples) {
           pthread_t sampler;
           if (!pthread_create(&sampler, NULL, trace_memory_sampler, NULL))
             pthread_detach(sampler);
         }
       }
     }
-    if (params->encoder_errors)
+    if (enable_encoder_errors)
       __atomic_store_n(&encoder_errors, true, __ATOMIC_RELAXED);
-    if (trace_file && params->lines.ptr)
-      trace_lines(params->lines.ptr, params->length);
-    params->ret = trace_file != NULL;
+    if (trace_file && lines)
+      trace_lines(lines, length);
+    bool ret = trace_file != NULL;
     pthread_mutex_unlock(&trace_lock);
+    return ret;
   }
-  return STATUS_SUCCESS;
 }
 
 static int
@@ -5537,8 +4476,8 @@ _WMTFlightWrite(void *obj) {
   @autoreleasepool {
     struct unixcall_wmtflight_write *params = obj;
     static bool written;
-    struct WMTFlightEntry *entries = (struct WMTFlightEntry *)params->records.ptr;
-    const char *given = params->directory.ptr;
+    struct WMTFlightEntry *entries = (struct WMTFlightEntry *)(uintptr_t)params->records;
+    const char *given = (const char *)(uintptr_t)params->directory;
     NSString *directory = (given && *given) ? [NSString stringWithUTF8String:given]
                                             : [NSHomeDirectory() stringByAppendingPathComponent:@"Library/Logs/Mullion"];
     if (!directory) {
@@ -5548,7 +4487,8 @@ _WMTFlightWrite(void *obj) {
     [[NSFileManager defaultManager] createDirectoryAtPath:directory withIntermediateDirectories:YES attributes:nil
                                                     error:nil];
     NSString *path = [directory
-        stringByAppendingPathComponent:[NSString stringWithFormat:@"%s.flight", (const char *)params->executable.ptr]];
+        stringByAppendingPathComponent:[NSString stringWithFormat:@"%s.flight",
+                                                                  (const char *)(uintptr_t)params->executable]];
     FILE *file = fopen(path.fileSystemRepresentation, written ? "a" : "w");
     if (!file) {
       perror("mullion: flight record");
@@ -5560,8 +4500,9 @@ _WMTFlightWrite(void *obj) {
       perror("mullion: flight record order");
     // a dump at the recorder's start has no time to scale its counter by: its records show in ticks
     double frequency = params->frequency ? params->frequency : 1000;
+    const char *reason = (const char *)(uintptr_t)params->reason;
     fprintf(file, "== %s, process %d, %llu records (%llu overwritten, %llu lost), times in ms before the dump\n",
-            (const char *)params->reason.ptr, getpid(), params->count, params->overwritten, params->lost);
+            reason, getpid(), params->count, params->overwritten, params->lost);
     for (uint64_t i = 0; i < params->count; i++) {
       struct WMTFlightEntry *entry = &entries[i];
       fprintf(file, "%12.3f %6u ", ((double)params->now - (double)entry->time) * 1000 / frequency, entry->thread);
@@ -5572,17 +4513,15 @@ _WMTFlightWrite(void *obj) {
       fputc('\n', file);
     }
     fclose(file);
-    fprintf(stderr, "mullion: flight record of %s in %s\n", (const char *)params->reason.ptr,
-            path.fileSystemRepresentation);
+    fprintf(stderr, "mullion: flight record of %s in %s\n", reason, path.fileSystemRepresentation);
     return STATUS_SUCCESS;
   }
 }
 
-static NTSTATUS
-_WMTGPUStatistics(void *obj) {
-  struct unixcall_wmtgpu_statistics *params = obj;
+static uint64_t
+unix_WMTGPUStatistics(obj_handle_t device, char *buffer, uint64_t size) {
   io_service_t entry = IOServiceGetMatchingService(
-      kIOMainPortDefault, IORegistryEntryIDMatching([(id<MTLDevice>)params->device registryID])
+      kIOMainPortDefault, IORegistryEntryIDMatching([(id<MTLDevice>)device registryID])
   );
   NSDictionary *statistics =
       entry ? (NSDictionary *)IORegistryEntryCreateCFProperty(entry, CFSTR("PerformanceStatistics"), kCFAllocatorDefault, 0)
@@ -5591,14 +4530,14 @@ _WMTGPUStatistics(void *obj) {
   for (NSString *name in statistics)
     if ([statistics[name] isKindOfClass:[NSNumber class]])
       [text appendFormat:@"\t%@=%lld", name, [statistics[name] longLongValue]];
-  params->ret = strlen(text.UTF8String);
-  if (params->buffer.ptr && params->size >= params->ret)
-    memcpy(params->buffer.ptr, text.UTF8String, params->ret);
+  uint64_t ret = strlen(text.UTF8String);
+  if (buffer && size >= ret)
+    memcpy(buffer, text.UTF8String, ret);
   [text release];
   [statistics release];
   if (entry)
     IOObjectRelease(entry);
-  return STATUS_SUCCESS;
+  return ret;
 }
 
 /* whether a sparse read of a writable placement sparse texture answers for residency by tile where the shader gave a
@@ -5608,17 +4547,16 @@ _WMTGPUStatistics(void *obj) {
  * middle and the texel whose coordinates are the tile's, (1, 0), which lies in the first tile. where texels are read
  * the first is resident and the second is not, where tiles are read it is the other way round. any other answer, or
  * a GPU without such textures, says texels */
-static NTSTATUS
-_MTLDevice_sparseResidencyInTiles(void *obj) {
-  struct unixcall_generic_obj_uint64_ret *params = obj;
-  id<MTLDeviceSPI> device = (id<MTLDeviceSPI>)params->handle;
-  params->ret = 0;
+static bool
+unix_MTLDevice_sparseResidencyInTiles(obj_handle_t device_handle) {
+  id<MTLDeviceSPI> device = (id<MTLDeviceSPI>)device_handle;
+  bool ret = false;
   if (@available(macOS 26.4, *)) {
     @autoreleasepool {
       const MTLSparsePageSize page_size = MTLSparsePageSize16;
       NSUInteger page = [device supportsPlacementSparse] ? [device sparseTileSizeInBytesForSparsePageSize:page_size] : 0;
       if (!page)
-        return STATUS_SUCCESS;
+        return false;
       MTLSize tile = [device sparseTileSizeWithTextureType:MTLTextureType2D
                                                pixelFormat:MTLPixelFormatR32Uint
                                                sampleCount:1
@@ -5686,7 +4624,7 @@ _MTLDevice_sparseResidencyInTiles(void *obj) {
         [cmdbuf commit];
         [cmdbuf waitUntilCompleted];
         if (cmdbuf.status == MTLCommandBufferStatusCompleted)
-          params->ret = answers[0] == 0 && answers[1] == 1;
+          ret = answers[0] == 0 && answers[1] == 1;
         if (answers[0] + answers[1] != 1)
           fprintf(stderr, "mullion: a sparse read's residency is neither by texel nor by tile here (%u, %u)\n", answers[0],
                   answers[1]);
@@ -5706,15 +4644,13 @@ _MTLDevice_sparseResidencyInTiles(void *obj) {
       [texture release];
     }
   }
-  return STATUS_SUCCESS;
+  return ret;
 }
 
-static NTSTATUS
-_WMTPresentStatistics_new(void *obj) {
-  struct unixcall_generic_obj_ret *params = obj;
+static obj_handle_t
+unix_WMTPresentStatistics_new(void) {
   struct WMTPresentStatistics statistics = {0};
-  params->ret = (obj_handle_t)[[NSMutableData alloc] initWithBytes:&statistics length:sizeof(statistics)];
-  return STATUS_SUCCESS;
+  return (obj_handle_t)[[NSMutableData alloc] initWithBytes:&statistics length:sizeof(statistics)];
 }
 
 static void
@@ -5730,48 +4666,41 @@ count_present(NSMutableData *data, uint64_t number, double time) {
   }
 }
 
-static NTSTATUS
-_MetalDrawable_countPresent(void *obj) {
-  struct unixcall_generic_obj_obj_uint64_noret *params = obj;
-  NSMutableData *data = (NSMutableData *)params->arg0;
-  uint64_t number = params->arg1;
-  if (!params->handle) {
+static void
+unix_MetalDrawable_countPresent(obj_handle_t drawable_handle, obj_handle_t statistics, uint64_t number) {
+  NSMutableData *data = (NSMutableData *)statistics;
+  if (!drawable_handle) {
     count_present(data, number, CACurrentMediaTime());
-    return STATUS_SUCCESS;
+    return;
   }
   // the copied handler keeps `data` until it runs; a drawable that was never shown has a presentedTime of 0
-  [(id<MTLDrawable>)params->handle addPresentedHandler:^(id<MTLDrawable> drawable) {
+  [(id<MTLDrawable>)drawable_handle addPresentedHandler:^(id<MTLDrawable> drawable) {
     if (drawable.presentedTime)
       count_present(data, number, drawable.presentedTime);
   }];
-  return STATUS_SUCCESS;
 }
 
-static NTSTATUS
-_WMTPresentStatistics_get(void *obj) {
-  struct unixcall_generic_obj_ptr_noret *params = obj;
-  NSMutableData *data = (NSMutableData *)params->handle;
-  struct WMTPresentStatistics *out = params->arg.ptr;
+static void
+unix_WMTPresentStatistics_get(obj_handle_t statistics, struct WMTPresentStatistics *out) {
+  NSMutableData *data = (NSMutableData *)statistics;
   @synchronized(data) {
     *out = *(const struct WMTPresentStatistics *)data.bytes;
   }
   out->now = CACurrentMediaTime();
-  return STATUS_SUCCESS;
 }
 
-static NTSTATUS
-_DispatchData_getBytes(void *obj) {
-  struct unixcall_dispatchdata_bytes *params = obj;
-  dispatch_data_t data = (dispatch_data_t)params->data;
-  params->ret = dispatch_data_get_size(data);
-  if (params->buffer.ptr && params->size >= params->ret) {
+static uint64_t
+unix_DispatchData_getBytes(obj_handle_t data_handle, void *buffer, uint64_t size) {
+  dispatch_data_t data = (dispatch_data_t)data_handle;
+  uint64_t ret = dispatch_data_get_size(data);
+  if (buffer && size >= ret) {
     const void *bytes;
     size_t length;
     dispatch_data_t flat = dispatch_data_create_map(data, &bytes, &length);
-    memcpy(params->buffer.ptr, bytes, length);
+    memcpy(buffer, bytes, length);
     dispatch_release(flat);
   }
-  return STATUS_SUCCESS;
+  return ret;
 }
 
 enum {
@@ -6222,19 +5151,22 @@ API_AVAILABLE(macos(26.0)) metal4_texture(
   state->owner->textures_set[stage] = MAX(state->owner->textures_set[stage], index + 1);
 }
 
-static NTSTATUS
-metal4_new(struct unixcall_metal4_new *p, dispatch_group_t group) {
+static obj_handle_t
+metal4_new(
+    obj_handle_t queue, obj_handle_t fence, obj_handle_t event, uint64_t value,
+    struct WMTMetal4BindingLayout bindings, dispatch_group_t group
+) {
   if (@available(macOS 26.0, *)) {
     MullionMetal4Buffer *state = [[MullionMetal4Buffer alloc] init];
     if (!state)
-      return STATUS_SUCCESS;
-    state->queue = [(id<MTL4CommandQueue>)p->queue retain];
+      return 0;
+    state->queue = [(id<MTL4CommandQueue>)queue retain];
     state->device = [state->queue device];
-    state->fence = [(id<MTLFence>)p->fence retain];
-    state->event = [(id<MTLSharedEvent>)p->event retain];
-    state->value = p->value;
-    state->bindings = p->bindings;
-    state->vertex_table = p->bindings.raster == WMTMetal4SeparateRaster ? Metal4VertexBinding : Metal4RasterBinding;
+    state->fence = [(id<MTLFence>)fence retain];
+    state->event = [(id<MTLSharedEvent>)event retain];
+    state->value = value;
+    state->bindings = bindings;
+    state->vertex_table = bindings.raster == WMTMetal4SeparateRaster ? Metal4VertexBinding : Metal4RasterBinding;
     if (group)
       dispatch_retain(group);
     state->feedback_ready = group ? group : dispatch_group_create();
@@ -6245,8 +5177,7 @@ metal4_new(struct unixcall_metal4_new *p, dispatch_group_t group) {
         owner = [[MullionMetal4QueueState alloc] init];
         if (!owner) {
           [state fail:nil];
-          p->ret = (obj_handle_t)state;
-          return STATUS_SUCCESS;
+          return (obj_handle_t)state;
         }
         // feedback is polled on threads without an autorelease pool. an atomic association autoreleases each read.
         objc_setAssociatedObject(state->queue, &metal4_queue_key, owner, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
@@ -6305,19 +5236,23 @@ metal4_new(struct unixcall_metal4_new *p, dispatch_group_t group) {
     if (!state->buffer || !state->allocator || !state->residency || !state->allocations ||
         !state->transient || !state->options) {
       [state fail:nil];
-      p->ret = (obj_handle_t)state;
-      return STATUS_SUCCESS;
+      return (obj_handle_t)state;
     }
     [state->buffer beginCommandBufferWithAllocator:state->allocator];
     [state->buffer useResidencySet:state->residency];
-    p->ret = (obj_handle_t)state;
+    return (obj_handle_t)state;
   }
-  return STATUS_SUCCESS;
+  return 0;
 }
 
-static NTSTATUS
-CREATES(_MTL4CommandBuffer_new)(void *obj) {
-  return metal4_new(obj, NULL);
+static obj_handle_t
+unix_MTL4CommandBuffer_new(
+    obj_handle_t queue, obj_handle_t fence, obj_handle_t event, uint64_t value,
+    struct WMTMetal4BindingLayout bindings
+) {
+  @autoreleasepool {
+    return metal4_new(queue, fence, event, value, bindings, NULL);
+  }
 }
 
 // a kernel that does nothing, made once per device
@@ -6397,22 +5332,24 @@ API_AVAILABLE(macos(26.0)) metal4_begin_samples(
   }
 }
 
-static NTSTATUS
-_MTL4CommandBuffer_encoder(void *obj) {
-  struct unixcall_metal4_encoder *p = obj;
+static obj_handle_t
+unix_MTL4CommandBuffer_encoder(
+    obj_handle_t buffer, enum WMTMetal4Stream kind, const struct WMTRenderPassInfo *render,
+    struct WMTSampleBufferAttachmentInfo *samples
+) {
   if (@available(macOS 26.0, *)) {
-    MullionMetal4Buffer *owner = (MullionMetal4Buffer *)p->buffer;
+    MullionMetal4Buffer *owner = (MullionMetal4Buffer *)buffer;
     // a barrier against the queue's earlier work takes an encoder of its own: the open compute encoder ends first.
     // when that encoder began with one and is all the work since, the barrier is inside it, against its own work
     // (d3d12_alias_chain)
-    bool inside = owner->order_aliases && owner->aliases_inside && owner->compute_aliases && p->kind != WMTMetal4Render;
+    bool inside = owner->order_aliases && owner->aliases_inside && owner->compute_aliases && kind != WMTMetal4Render;
     // so does a pass's first timestamp, which reads where its encoder begins (metal4_stamp_compute_end)
-    const struct WMTSampleBufferAttachmentInfo *sample = p->samples.ptr;
-    if (p->kind == WMTMetal4Render || (owner->order_aliases && !inside) ||
+    const struct WMTSampleBufferAttachmentInfo *sample = samples;
+    if (kind == WMTMetal4Render || (owner->order_aliases && !inside) ||
         (sample && sample->sample_buffer && sample->start_of_encoder_sample_index != MTLCounterDontSample))
       [owner closeCompute];
     if (owner->feedback.error)
-      return STATUS_SUCCESS;
+      return 0;
     MullionMetal4Encoder *state = owner->pass;
     if (state && state->encoder && !state->render) {
       [(id<MTL4ComputeCommandEncoder>)state->encoder
@@ -6423,8 +5360,7 @@ _MTL4CommandBuffer_encoder(void *obj) {
       if (inside)
         owner->order_aliases = false;
       metal4_begin_samples(state, sample);
-      p->ret = (obj_handle_t)state;
-      return STATUS_SUCCESS;
+      return (obj_handle_t)state;
     }
     // each parallel worker has its own command buffer. its passes borrow one wrapper until endEncoding.
     size_t entries = (size_t)owner->bindings.buffers * Metal4BindingStageCount;
@@ -6432,14 +5368,14 @@ _MTL4CommandBuffer_encoder(void *obj) {
       state = owner->pass = [[MullionMetal4Encoder alloc] init];
       if (!state) {
         [owner fail:nil];
-        return STATUS_SUCCESS;
+        return 0;
       }
       state->bases = entries <= sizeof(state->inline_bases) / sizeof(*state->bases)
                          ? state->inline_bases
                          : calloc(entries, sizeof(*state->bases));
       if (!state->bases) {
         [owner fail:nil];
-        return STATUS_SUCCESS;
+        return 0;
       }
     } else {
       assert(!state->encoder);
@@ -6449,10 +5385,9 @@ _MTL4CommandBuffer_encoder(void *obj) {
       state->overlaps = false;
     }
     state->owner = owner;
-    state->render = p->kind == WMTMetal4Render;
-    p->ret = (obj_handle_t)state;
+    state->render = kind == WMTMetal4Render;
     if (state->render) {
-      const struct WMTRenderPassInfo *info = p->render.ptr;
+      const struct WMTRenderPassInfo *info = render;
       MTL4RenderPassDescriptor *descriptor;
       if ((info->tile_height && info->tile_width) || info->programmed_samples > 1) {
         descriptor = [[MTL4RenderPassDescriptor alloc] init];
@@ -6488,7 +5423,7 @@ _MTL4CommandBuffer_encoder(void *obj) {
       [owner fail:[NSError errorWithDomain:MTL4CommandQueueErrorDomain
                                       code:MTL4CommandQueueErrorOutOfMemory
                                   userInfo:nil]];
-      return STATUS_SUCCESS;
+      return (obj_handle_t)state;
     }
     if (state->render)
       owner->feedback.render_passes++;
@@ -6505,28 +5440,26 @@ _MTL4CommandBuffer_encoder(void *obj) {
                                                                     MTL4VisibilityOptionResourceAlias];
     }
     metal4_begin_samples(state, sample);
+    return (obj_handle_t)state;
   }
-  return STATUS_SUCCESS;
+  return 0;
 }
 
-static NTSTATUS
-_MTL4CommandBuffer_orderAliases(void *obj) {
-  struct unixcall_generic_obj_uint64_noret *p = obj;
+static void
+unix_MTL4CommandBuffer_orderAliases(obj_handle_t buffer_handle, bool inside) {
   if (@available(macOS 26.0, *)) {
-    MullionMetal4Buffer *buffer = (MullionMetal4Buffer *)p->handle;
+    MullionMetal4Buffer *buffer = (MullionMetal4Buffer *)buffer_handle;
     buffer->order_aliases = true;
-    buffer->aliases_inside = p->arg;
+    buffer->aliases_inside = inside;
   }
-  return STATUS_SUCCESS;
 }
 
-static NTSTATUS
-_MTL4CommandEncoder_endEncoding(void *obj) {
-  struct unixcall_generic_obj_uint64_noret *p = obj;
+static void
+unix_MTL4CommandEncoder_endEncoding(obj_handle_t encoder_handle, bool segment) {
   if (@available(macOS 26.0, *)) {
-    MullionMetal4Encoder *state = (MullionMetal4Encoder *)p->handle;
+    MullionMetal4Encoder *state = (MullionMetal4Encoder *)encoder_handle;
     if (!state)
-      return STATUS_SUCCESS;
+      return;
     id<MTL4CounterHeap> heap = (id<MTL4CounterHeap>)state->samples.sample_buffer;
     if (state->render) {
       if (heap && SamplesVertexStage(&state->samples)) {
@@ -6549,11 +5482,10 @@ _MTL4CommandEncoder_endEncoding(void *obj) {
     } else if (heap) {
       metal4_stamp_compute_end(state);
       [state->owner closeCompute];
-    } else if (!p->arg)
+    } else if (!segment)
       [state->owner closeCompute];
     state->samples.sample_buffer = 0;
   }
-  return STATUS_SUCCESS;
 }
 
 static bool
@@ -6616,55 +5548,53 @@ metal4_commit(obj_handle_t buffer, obj_handle_t heaps) {
 }
 
 static struct WMTMetal4Segment
-metal4_commit_segment(obj_handle_t buffer) {
+unix_MTL4CommandBuffer_commitSegment(obj_handle_t buffer) {
   if (@available(macOS 26.0, *)) {
     MullionMetal4Buffer *state = (MullionMetal4Buffer *)buffer;
     bool committed = metal4_commit(buffer, 0);
     @autoreleasepool {
-      struct unixcall_metal4_new next = {
-          .queue = (obj_handle_t)state->queue, .fence = (obj_handle_t)state->fence,
-          .event = (obj_handle_t)state->event, .value = state->value, .bindings = state->bindings
-      };
-      metal4_new(&next, state->feedback_ready);
-      return (struct WMTMetal4Segment){next.ret, committed};
+      obj_handle_t next = metal4_new(
+          (obj_handle_t)state->queue, (obj_handle_t)state->fence, (obj_handle_t)state->event, state->value,
+          state->bindings, state->feedback_ready
+      );
+      return (struct WMTMetal4Segment){next, committed};
     }
   }
   return (struct WMTMetal4Segment){0};
 }
 
-static NTSTATUS
-_MTL4CommandBuffer_commit(void *obj) {
-  struct unixcall_generic_obj_obj_noret *p = obj;
-  metal4_commit(p->handle, p->arg);
-  return STATUS_SUCCESS;
+static void
+unix_MTL4CommandBuffer_commit(obj_handle_t buffer, obj_handle_t tiles) {
+  metal4_commit(buffer, tiles);
 }
 
 static void
-metal4_commit_and_signal(obj_handle_t handle) {
+unix_MTL4CommandBuffer_commitAndSignal(obj_handle_t buffer) {
   if (@available(macOS 26.0, *)) {
-    metal4_commit(handle, 0);
-    MullionMetal4Buffer *state = (MullionMetal4Buffer *)handle;
+    metal4_commit(buffer, 0);
+    MullionMetal4Buffer *state = (MullionMetal4Buffer *)buffer;
     [state->queue signalEvent:state->event value:state->value];
   }
 }
 
-static NTSTATUS
-_MTL4CommandBuffer_feedback(void *obj) {
-  struct unixcall_metal4_feedback *p = obj;
+static struct WMTMetal4Feedback
+unix_MTL4CommandBuffer_feedback(obj_handle_t buffer) {
+  struct WMTMetal4Feedback ret = {0};
   if (@available(macOS 26.0, *)) {
-    MullionMetal4Buffer *state = (MullionMetal4Buffer *)p->buffer;
+    MullionMetal4Buffer *state = (MullionMetal4Buffer *)buffer;
     if (state)
       @synchronized(state) {
-        p->ret = state->feedback;
+        ret = state->feedback;
       }
   }
-  return STATUS_SUCCESS;
+  return ret;
 }
 
 // copy and compute queues may never present. only completed buffers have put parts in these lists.
 static void
-metal4_age_pools(id queue, bool drain) {
+unix_MTL4CommandQueue_agePools(obj_handle_t queue_handle, bool drain) {
   if (@available(macOS 26.0, *)) {
+    id queue = (id)queue_handle;
     MullionMetal4Parts *expired, *rest = nil;
     @synchronized(queue) {
       MullionMetal4QueueState *owner = objc_getAssociatedObject(queue, &metal4_queue_key);
@@ -6679,32 +5609,31 @@ metal4_age_pools(id queue, bool drain) {
   }
 }
 
-static NTSTATUS
-_MTL4CommandQueue_feedback(void *obj) {
-  struct unixcall_metal4_queue_feedback *p = obj;
+static struct WMTMetal4QueueFeedback
+unix_MTL4CommandQueue_feedback(obj_handle_t queue) {
+  struct WMTMetal4QueueFeedback ret = {0};
   if (@available(macOS 26.0, *))
-    if (p->queue)
-      @synchronized((id)p->queue) {
-        MullionMetal4QueueState *owner = objc_getAssociatedObject((id)p->queue, &metal4_queue_key);
+    if (queue)
+      @synchronized((id)queue) {
+        MullionMetal4QueueState *owner = objc_getAssociatedObject((id)queue, &metal4_queue_key);
         if (owner)
-          p->ret = owner->feedback;
+          ret = owner->feedback;
       }
-  return STATUS_SUCCESS;
+  return ret;
 }
 
-static NTSTATUS
-_MTL4CommandBuffer_waitUntilCompleted(void *obj) {
+static void
+unix_MTL4CommandBuffer_waitUntilCompleted(obj_handle_t buffer) {
   if (@available(macOS 26.0, *)) {
-    MullionMetal4Buffer *state = (MullionMetal4Buffer *)*(obj_handle_t *)obj;
+    MullionMetal4Buffer *state = (MullionMetal4Buffer *)buffer;
     dispatch_group_wait(state->feedback_ready, DISPATCH_TIME_FOREVER);
   }
-  return STATUS_SUCCESS;
 }
 
-static NTSTATUS
-_MTL4CommandBuffer_waitForGPU(void *obj) {
+static void
+unix_MTL4CommandBuffer_waitForGPU(obj_handle_t buffer) {
   if (@available(macOS 26.0, *)) {
-    MullionMetal4Buffer *state = (MullionMetal4Buffer *)*(obj_handle_t *)obj;
+    MullionMetal4Buffer *state = (MullionMetal4Buffer *)buffer;
     for (;;) {
       @synchronized(state) {
         if (state->finished && state->feedback.error)
@@ -6714,179 +5643,151 @@ _MTL4CommandBuffer_waitForGPU(void *obj) {
       if ([state->event waitUntilSignaledValue:state->value timeoutMS:NSEC_PER_SEC / NSEC_PER_MSEC]) {
         // the next submission can drop this set's old allocations even if feedback still owns the buffer
         [state recycleParts];
-        return STATUS_SUCCESS;
+        return;
       }
     }
     // a rejected tail has no feedback of its own. earlier segments can still be writing.
-    return _MTL4CommandBuffer_waitUntilCompleted(obj);
+    unix_MTL4CommandBuffer_waitUntilCompleted(buffer);
   }
-  return STATUS_SUCCESS;
 }
 
-static NTSTATUS
-_MTL4CounterHeap_new(void *obj) {
-  struct unixcall_generic_obj_uint64_obj_ret *p = obj;
+static obj_handle_t
+unix_MTL4CounterHeap_new(obj_handle_t device, uint64_t count) {
   if (@available(macOS 26.0, *)) {
     _Static_assert(sizeof(MTL4TimestampHeapEntry) == sizeof(uint64_t), "timestamp query layout");
     MTL4CounterHeapDescriptor *desc = [[MTL4CounterHeapDescriptor alloc] init];
     desc.type = MTL4CounterHeapTypeTimestamp;
-    desc.count = p->arg;
+    desc.count = count;
     // the driver writes the error of a heap past its size without checking that one was asked for
     NSError *error = nil;
-    p->ret = (obj_handle_t)[(id<MTLDevice>)p->handle newCounterHeapWithDescriptor:desc error:&error];
+    obj_handle_t ret = (obj_handle_t)[(id<MTLDevice>)device newCounterHeapWithDescriptor:desc error:&error];
     [desc release];
+    return ret;
   }
-  return STATUS_SUCCESS;
+  return 0;
 }
 
-static NTSTATUS
-_MTLDevice_queryTimestampFrequency(void *obj) {
-  struct unixcall_generic_obj_uint64_ret *p = obj;
+static uint64_t
+unix_MTLDevice_queryTimestampFrequency(obj_handle_t device) {
   if (@available(macOS 26.0, *))
-    p->ret = [(id<MTLDevice>)p->handle queryTimestampFrequency];
-  return STATUS_SUCCESS;
-}
-
-static NTSTATUS
-_MTL4CommandBuffer_waitForEvent(void *obj) {
-  struct unixcall_generic_obj_obj_uint64_noret *p = obj;
-  if (@available(macOS 26.0, *)) {
-    MullionMetal4Buffer *state = (MullionMetal4Buffer *)p->handle;
-    [state->wait_event release];
-    state->wait_event = [(id<MTLEvent>)p->arg0 retain];
-    state->wait_value = p->arg1;
-  }
-  return STATUS_SUCCESS;
-}
-
-static NTSTATUS
-_MTL4CommandBuffer_present(void *obj) {
-  struct unixcall_generic_obj_obj_double_noret *p = obj;
-  if (@available(macOS 26.0, *)) {
-    MullionMetal4Buffer *state = (MullionMetal4Buffer *)p->handle;
-    state->drawable = [(id<MTLDrawable>)p->arg0 retain];
-    state->after = p->arg1;
-  }
-  return STATUS_SUCCESS;
+    return [(id<MTLDevice>)device queryTimestampFrequency];
+  return 0;
 }
 
 static void
-API_AVAILABLE(macos(26.0)) metal4_prepare_fx(MullionMetal4Buffer *state) {
-  [state closeCompute];
-  state->external_heaps = true;
-}
-
-/* the scaler encodes its own passes: the buffer's compute encoder ends first (updating the buffer's fence), and the
- * textures are made resident in the buffer's residency set */
-static NTSTATUS
-_MTL4CommandBuffer_encodeSpatialScale(void *obj) {
-  struct unixcall_mtlcommandbuffer_spatial_scale *params = obj;
+unix_MTL4CommandBuffer_waitForEvent(obj_handle_t buffer, obj_handle_t event, uint64_t value) {
   if (@available(macOS 26.0, *)) {
-    MullionMetal4Buffer *state = (MullionMetal4Buffer *)params->cmdbuf;
-    id<MTL4FXSpatialScaler> scaler = (id<MTL4FXSpatialScaler>)params->scaler;
-
-    metal4_prepare_fx(state);
-    metal4_resident(state, (id<MTLTexture>)params->color);
-    metal4_resident(state, (id<MTLTexture>)params->output);
-    scaler.inputContentWidth = params->content_width ? params->content_width : scaler.inputWidth;
-    scaler.inputContentHeight = params->content_height ? params->content_height : scaler.inputHeight;
-    scaler.colorTexture = (id<MTLTexture>)params->color;
-    scaler.outputTexture = (id<MTLTexture>)params->output;
-    scaler.fence = (id<MTLFence>)params->fence;
-    [scaler encodeToCommandBuffer:state->buffer];
+    MullionMetal4Buffer *state = (MullionMetal4Buffer *)buffer;
+    [state->wait_event release];
+    state->wait_event = [(id<MTLEvent>)event retain];
+    state->wait_value = value;
   }
-  return STATUS_SUCCESS;
 }
 
-static NTSTATUS
-_MTL4CommandBuffer_encodeTemporalScale(void *obj) {
-  struct unixcall_mtlcommandbuffer_temporal_scale *params = obj;
+static void
+unix_MTL4CommandBuffer_present(obj_handle_t buffer, obj_handle_t drawable, double after) {
   if (@available(macOS 26.0, *)) {
-    MullionMetal4Buffer *state = (MullionMetal4Buffer *)params->cmdbuf;
-    id<MTL4FXTemporalScaler> scaler = (id<MTL4FXTemporalScaler>)params->scaler;
-    const struct WMTFXTemporalScalerProps *props = params->props.ptr;
-
-    metal4_prepare_fx(state);
-    metal4_resident(state, (id<MTLTexture>)params->color);
-    metal4_resident(state, (id<MTLTexture>)params->output);
-    metal4_resident(state, (id<MTLTexture>)params->depth);
-    metal4_resident(state, (id<MTLTexture>)params->motion);
-    metal4_resident(state, (id<MTLTexture>)params->exposure);
-    metal4_resident(state, (id<MTLTexture>)params->reactive);
-    scaler.colorTexture = (id<MTLTexture>)params->color;
-    scaler.outputTexture = (id<MTLTexture>)params->output;
-    scaler.depthTexture = (id<MTLTexture>)params->depth;
-    scaler.motionTexture = (id<MTLTexture>)params->motion;
-    scaler.exposureTexture = (id<MTLTexture>)params->exposure;
-    scaler.reactiveMaskTexture = (id<MTLTexture>)params->reactive;
-    scaler.fence = (id<MTLFence>)params->fence;
-    scaler.inputContentWidth = props->input_content_width;
-    scaler.inputContentHeight = props->input_content_height;
-    scaler.reset = props->reset;
-    scaler.depthReversed = props->depth_reversed;
-    scaler.motionVectorScaleX = props->motion_vector_scale_x;
-    scaler.motionVectorScaleY = props->motion_vector_scale_y;
-    scaler.jitterOffsetX = props->jitter_offset_x;
-    scaler.jitterOffsetY = props->jitter_offset_y;
-    scaler.preExposure = props->pre_exposure;
-    temporal_scaler_offsets(scaler, props);
-    [scaler encodeToCommandBuffer:state->buffer];
+    MullionMetal4Buffer *state = (MullionMetal4Buffer *)buffer;
+    state->drawable = [(id<MTLDrawable>)drawable retain];
+    state->after = after;
   }
-  return STATUS_SUCCESS;
 }
 
-/* both kinds of scaler share their properties (MTLFXTemporalDenoisedScalerBase) */
-#define SET_DENOISED_SCALER(scaler, a)                                                                                 \
-  do {                                                                                                                 \
-    simd_float4x4 world_to_view, view_to_clip;                                                                         \
-    memcpy(&world_to_view, (a)->world_to_view, sizeof(world_to_view));                                                 \
-    memcpy(&view_to_clip, (a)->view_to_clip, sizeof(view_to_clip));                                                    \
-    (scaler).colorTexture = (id<MTLTexture>)(a)->color;                                                                \
-    (scaler).depthTexture = (id<MTLTexture>)(a)->depth;                                                                \
-    (scaler).motionTexture = (id<MTLTexture>)(a)->motion;                                                              \
-    (scaler).diffuseAlbedoTexture = (id<MTLTexture>)(a)->diffuse_albedo;                                               \
-    (scaler).specularAlbedoTexture = (id<MTLTexture>)(a)->specular_albedo;                                             \
-    (scaler).normalTexture = (id<MTLTexture>)(a)->normal;                                                              \
-    (scaler).roughnessTexture = (id<MTLTexture>)(a)->roughness;                                                        \
-    (scaler).specularHitDistanceTexture = (id<MTLTexture>)(a)->specular_hit_distance;                                  \
-    (scaler).exposureTexture = (id<MTLTexture>)(a)->exposure;                                                          \
-    (scaler).outputTexture = (id<MTLTexture>)(a)->output;                                                              \
-    (scaler).fence = (id<MTLFence>)(a)->fence;                                                                         \
-    (scaler).preExposure = (a)->pre_exposure;                                                                          \
-    (scaler).jitterOffsetX = (a)->jitter_offset_x;                                                                     \
-    (scaler).jitterOffsetY = (a)->jitter_offset_y;                                                                     \
-    (scaler).motionVectorScaleX = (a)->motion_vector_scale_x;                                                          \
-    (scaler).motionVectorScaleY = (a)->motion_vector_scale_y;                                                          \
-    (scaler).shouldResetHistory = (a)->reset;                                                                          \
-    (scaler).depthReversed = (a)->depth_reversed;                                                                      \
-    (scaler).worldToViewMatrix = world_to_view;                                                                        \
-    (scaler).viewToClipMatrix = view_to_clip;                                                                          \
-  } while (0)
-
-static NTSTATUS
-_MTLCommandBuffer_encodeDenoisedScale(void *obj) {
-  struct unixcall_mtlcommandbuffer_denoised_scale *params = obj;
+/* what a scaler encodes its own passes into. for a Metal 4 buffer its compute encoder ends first (updating the
+ * buffer's fence), and the textures are made resident in the buffer's residency set */
+static id
+scaling_commands(obj_handle_t cmdbuf, bool metal4, const obj_handle_t *textures, unsigned count) {
   if (@available(macOS 26.0, *)) {
-    const struct WMTFXDenoisedScaleArgs *args = params->args.ptr;
-    if (params->metal4) {
-      MullionMetal4Buffer *state = (MullionMetal4Buffer *)params->cmdbuf;
-      id<MTL4FXTemporalDenoisedScaler> scaler = (id<MTL4FXTemporalDenoisedScaler>)params->scaler;
-      const obj_handle_t textures[] = {args->color,  args->depth,     args->motion, args->diffuse_albedo,
-                                       args->specular_albedo, args->normal, args->roughness,
-                                       args->specular_hit_distance, args->exposure, args->output};
-
-      metal4_prepare_fx(state);
-      for (unsigned i = 0; i < sizeof(textures) / sizeof(textures[0]); i++)
+    if (metal4) {
+      MullionMetal4Buffer *state = (MullionMetal4Buffer *)cmdbuf;
+      [state closeCompute];
+      state->external_heaps = true;
+      for (unsigned i = 0; i < count; i++)
         metal4_resident(state, (id<MTLTexture>)textures[i]);
-      SET_DENOISED_SCALER(scaler, args);
-      [scaler encodeToCommandBuffer:state->buffer];
-    } else {
-      id<MTLFXTemporalDenoisedScaler> scaler = (id<MTLFXTemporalDenoisedScaler>)params->scaler;
-      SET_DENOISED_SCALER(scaler, args);
-      [scaler encodeToCommandBuffer:(id<MTLCommandBuffer>)params->cmdbuf];
+      return state->buffer;
     }
   }
-  return STATUS_SUCCESS;
+  return (id)cmdbuf;
+}
+
+/* the scalers of the two Metals share their properties and the selector that encodes them (MTLFX...Base) */
+static void
+unix_MTLCommandBuffer_encodeSpatialScale(
+    obj_handle_t cmdbuf, obj_handle_t scaler_handle, obj_handle_t color, obj_handle_t output, obj_handle_t fence,
+    uint32_t content_width, uint32_t content_height, bool metal4
+) {
+  id<MTLFXSpatialScaler> scaler = (id<MTLFXSpatialScaler>)scaler_handle;
+  scaler.inputContentWidth = content_width ? content_width : scaler.inputWidth;
+  scaler.inputContentHeight = content_height ? content_height : scaler.inputHeight;
+  scaler.colorTexture = (id<MTLTexture>)color;
+  scaler.outputTexture = (id<MTLTexture>)output;
+  scaler.fence = (id<MTLFence>)fence;
+  [scaler encodeToCommandBuffer:scaling_commands(cmdbuf, metal4, (const obj_handle_t[]){color, output}, 2)];
+}
+
+static void
+unix_MTLCommandBuffer_encodeTemporalScale(
+    obj_handle_t cmdbuf, obj_handle_t scaler_handle, obj_handle_t color, obj_handle_t output, obj_handle_t depth,
+    obj_handle_t motion, obj_handle_t exposure, obj_handle_t reactive, obj_handle_t fence,
+    const struct WMTFXTemporalScalerProps *props, bool metal4
+) {
+  id<MTLFXTemporalScaler> scaler = (id<MTLFXTemporalScaler>)scaler_handle;
+  const obj_handle_t textures[] = {color, output, depth, motion, exposure, reactive};
+  scaler.colorTexture = (id<MTLTexture>)color;
+  scaler.outputTexture = (id<MTLTexture>)output;
+  scaler.depthTexture = (id<MTLTexture>)depth;
+  scaler.motionTexture = (id<MTLTexture>)motion;
+  scaler.exposureTexture = (id<MTLTexture>)exposure;
+  scaler.reactiveMaskTexture = (id<MTLTexture>)reactive;
+  scaler.fence = (id<MTLFence>)fence;
+  scaler.inputContentWidth = props->input_content_width;
+  scaler.inputContentHeight = props->input_content_height;
+  scaler.reset = props->reset;
+  scaler.depthReversed = props->depth_reversed;
+  scaler.motionVectorScaleX = props->motion_vector_scale_x;
+  scaler.motionVectorScaleY = props->motion_vector_scale_y;
+  scaler.jitterOffsetX = props->jitter_offset_x;
+  scaler.jitterOffsetY = props->jitter_offset_y;
+  scaler.preExposure = props->pre_exposure;
+  temporal_scaler_offsets(scaler, props);
+  [scaler encodeToCommandBuffer:scaling_commands(cmdbuf, metal4, textures, sizeof(textures) / sizeof(textures[0]))];
+}
+
+
+static void
+unix_MTLCommandBuffer_encodeDenoisedScale(
+    obj_handle_t cmdbuf, obj_handle_t scaler_handle, const struct WMTFXDenoisedScaleArgs *args, bool metal4
+) {
+  if (@available(macOS 26.0, *)) {
+    id<MTLFXTemporalDenoisedScaler> scaler = (id<MTLFXTemporalDenoisedScaler>)scaler_handle;
+    const obj_handle_t textures[] = {args->color,  args->depth,     args->motion, args->diffuse_albedo,
+                                     args->specular_albedo, args->normal, args->roughness,
+                                     args->specular_hit_distance, args->exposure, args->output};
+    simd_float4x4 world_to_view, view_to_clip;
+    memcpy(&world_to_view, args->world_to_view, sizeof(world_to_view));
+    memcpy(&view_to_clip, args->view_to_clip, sizeof(view_to_clip));
+    scaler.colorTexture = (id<MTLTexture>)args->color;
+    scaler.depthTexture = (id<MTLTexture>)args->depth;
+    scaler.motionTexture = (id<MTLTexture>)args->motion;
+    scaler.diffuseAlbedoTexture = (id<MTLTexture>)args->diffuse_albedo;
+    scaler.specularAlbedoTexture = (id<MTLTexture>)args->specular_albedo;
+    scaler.normalTexture = (id<MTLTexture>)args->normal;
+    scaler.roughnessTexture = (id<MTLTexture>)args->roughness;
+    scaler.specularHitDistanceTexture = (id<MTLTexture>)args->specular_hit_distance;
+    scaler.exposureTexture = (id<MTLTexture>)args->exposure;
+    scaler.outputTexture = (id<MTLTexture>)args->output;
+    scaler.fence = (id<MTLFence>)args->fence;
+    scaler.preExposure = args->pre_exposure;
+    scaler.jitterOffsetX = args->jitter_offset_x;
+    scaler.jitterOffsetY = args->jitter_offset_y;
+    scaler.motionVectorScaleX = args->motion_vector_scale_x;
+    scaler.motionVectorScaleY = args->motion_vector_scale_y;
+    scaler.shouldResetHistory = args->reset;
+    scaler.depthReversed = args->depth_reversed;
+    scaler.worldToViewMatrix = world_to_view;
+    scaler.viewToClipMatrix = view_to_clip;
+    [scaler encodeToCommandBuffer:scaling_commands(cmdbuf, metal4, textures, sizeof(textures) / sizeof(textures[0]))];
+  }
 }
 
 /* the camera the frame was rendered with, from which MetalFX derives camera motion (macOS 27; by name, as the
@@ -6919,802 +5820,39 @@ frame_interpolator_content(id interpolator, const struct WMTFXFrameInterpolateAr
   }
 }
 
-/* both kinds of interpolator share their properties (MTLFXFrameInterpolatorBase) */
-#define SET_FRAME_INTERPOLATOR(interpolator, a)                                                                        \
-  do {                                                                                                                 \
-    (interpolator).colorTexture = (id<MTLTexture>)(a)->color;                                                          \
-    (interpolator).prevColorTexture = nil;                                                                             \
-    (interpolator).depthTexture = (id<MTLTexture>)(a)->depth;                                                          \
-    (interpolator).motionTexture = (id<MTLTexture>)(a)->motion;                                                        \
-    (interpolator).uiTexture = (id<MTLTexture>)(a)->ui;                                                                \
-    (interpolator).outputTexture = (id<MTLTexture>)(a)->output;                                                        \
-    (interpolator).fence = (id<MTLFence>)(a)->fence;                                                                   \
-    (interpolator).motionVectorScaleX = (a)->motion_vector_scale_x;                                                    \
-    (interpolator).motionVectorScaleY = (a)->motion_vector_scale_y;                                                    \
-    (interpolator).deltaTime = (a)->delta_time;                                                                        \
-    (interpolator).nearPlane = (a)->near_plane;                                                                        \
-    (interpolator).farPlane = (a)->far_plane;                                                                          \
-    (interpolator).fieldOfView = (a)->field_of_view;                                                                   \
-    (interpolator).aspectRatio = (a)->aspect_ratio;                                                                    \
-    (interpolator).jitterOffsetX = (a)->jitter_offset_x;                                                               \
-    (interpolator).jitterOffsetY = (a)->jitter_offset_y;                                                               \
-    (interpolator).shouldResetHistory = (a)->reset;                                                                    \
-    (interpolator).depthReversed = (a)->depth_reversed;                                                                \
-    (interpolator).uiTextureComposited = (a)->ui_composited;                                                           \
-    frame_interpolator_camera((interpolator), (a));                                                                    \
-    frame_interpolator_content((interpolator), (a));                                                                   \
-  } while (0)
 
-static NTSTATUS
-_MTLCommandBuffer_encodeFrameInterpolation(void *obj) {
-  struct unixcall_mtlcommandbuffer_frame_interpolate *params = obj;
+static void
+unix_MTLCommandBuffer_encodeFrameInterpolation(
+    obj_handle_t cmdbuf, obj_handle_t interpolator_handle, const struct WMTFXFrameInterpolateArgs *args, bool metal4
+) {
   if (@available(macOS 27.0, *)) {
-    const struct WMTFXFrameInterpolateArgs *args = params->args.ptr;
-    if (params->metal4) {
-      MullionMetal4Buffer *state = (MullionMetal4Buffer *)params->cmdbuf;
-      id<MTL4FXFrameInterpolator> interpolator = (id<MTL4FXFrameInterpolator>)params->interpolator;
-      const obj_handle_t textures[] = {args->color, args->depth, args->motion, args->ui, args->output};
-
-      metal4_prepare_fx(state);
-      for (unsigned i = 0; i < sizeof(textures) / sizeof(textures[0]); i++)
-        metal4_resident(state, (id<MTLTexture>)textures[i]);
-      SET_FRAME_INTERPOLATOR(interpolator, args);
-      [interpolator encodeToCommandBuffer:state->buffer];
-    } else {
-      id<MTLFXFrameInterpolator> interpolator = (id<MTLFXFrameInterpolator>)params->interpolator;
-      SET_FRAME_INTERPOLATOR(interpolator, args);
-      [interpolator encodeToCommandBuffer:(id<MTLCommandBuffer>)params->cmdbuf];
-    }
-  }
-  return STATUS_SUCCESS;
-}
-
-static void
-API_AVAILABLE(macos(26.0)) metal4_draw_geometry_parts(
-    MullionMetal4Encoder *state, uint32_t warps, uint32_t instances, uint32_t threads, uint32_t max, bool mesh_only,
-    uint32_t mesh_threads, bool pack_instances
-) {
-  id<MTL4RenderCommandEncoder> encoder = (id<MTL4RenderCommandEncoder>)state->encoder;
-  uint32_t origin[2] = {0, pack_instances ? SM50_PACKED_INSTANCE_ORIGIN : 0};
-  MTLSize object = MTLSizeMake(mesh_only ? 1 : threads, 1, 1),
-          mesh = MTLSizeMake(mesh_only ? threads : mesh_threads ? mesh_threads : 1, 1, 1);
-  if (!max || (uint64_t)warps * instances <= max) {
-    metal4_bytes(state, mesh_only ? Metal4MeshBinding : Metal4ObjectBinding, origin, sizeof(origin),
-                 SM50_BINDING_INDEX_DRAW_ORIGIN);
-    [encoder drawMeshThreadgroups:MTLSizeMake(warps, instances, 1)
-        threadsPerObjectThreadgroup:object
-          threadsPerMeshThreadgroup:mesh];
-    return;
-  }
-  /* whole instances at a time where one fits, otherwise parts of one instance */
-  uint32_t width = warps <= max ? warps : max, height = warps <= max ? max / warps : 1;
-  for (uint64_t instance = 0; instance < instances; instance += height)
-    for (uint64_t warp = 0; warp < warps; warp += width) {
-      origin[0] = warp;
-      origin[1] = pack_instances ? SM50_PACKED_INSTANCE_ORIGIN : (uint32_t)instance;
-      metal4_bytes(state, mesh_only ? Metal4MeshBinding : Metal4ObjectBinding, origin, sizeof(origin),
-                   SM50_BINDING_INDEX_DRAW_ORIGIN);
-      [encoder drawMeshThreadgroups:MTLSizeMake(MIN(width, warps - origin[0]), MIN(height, instances - (uint32_t)instance), 1)
-          threadsPerObjectThreadgroup:object
-            threadsPerMeshThreadgroup:mesh];
-    }
-}
-
-/* an indirect geometry draw's `parts` Metal draws, whose grids and origins the GS dispatch marshal wrote in `args`:
- * grids from `grids` on, 12 bytes apart, origins (SM50_BINDING_INDEX_DRAW_ORIGIN) from `origins` on, 8 bytes apart */
-static void
-API_AVAILABLE(macos(26.0)) metal4_draw_geometry_indirect_parts(
-    MullionMetal4Encoder *state, id<MTLBuffer> args, uint64_t grids, uint64_t origins, uint32_t parts, uint32_t threads,
-    uint32_t mesh_threads
-) {
-  id<MTL4RenderCommandEncoder> encoder = (id<MTL4RenderCommandEncoder>)state->encoder;
-  for (uint32_t i = 0; i < parts; i++) {
-    metal4_buffer(state, Metal4ObjectBinding, (obj_handle_t)args, origins + 8 * i, SM50_BINDING_INDEX_DRAW_ORIGIN);
-    [encoder drawMeshThreadgroupsWithIndirectBuffer:metal4_address(state->owner, (obj_handle_t)args) + grids + 12 * i
-                        threadsPerObjectThreadgroup:MTLSizeMake(threads, 1, 1)
-                          threadsPerMeshThreadgroup:MTLSizeMake(mesh_threads ? mesh_threads : 1, 1, 1)];
+    id<MTLFXFrameInterpolator> interpolator = (id<MTLFXFrameInterpolator>)interpolator_handle;
+    const obj_handle_t textures[] = {args->color, args->depth, args->motion, args->ui, args->output};
+    interpolator.colorTexture = (id<MTLTexture>)args->color;
+    interpolator.prevColorTexture = nil;
+    interpolator.depthTexture = (id<MTLTexture>)args->depth;
+    interpolator.motionTexture = (id<MTLTexture>)args->motion;
+    interpolator.uiTexture = (id<MTLTexture>)args->ui;
+    interpolator.outputTexture = (id<MTLTexture>)args->output;
+    interpolator.fence = (id<MTLFence>)args->fence;
+    interpolator.motionVectorScaleX = args->motion_vector_scale_x;
+    interpolator.motionVectorScaleY = args->motion_vector_scale_y;
+    interpolator.deltaTime = args->delta_time;
+    interpolator.nearPlane = args->near_plane;
+    interpolator.farPlane = args->far_plane;
+    interpolator.fieldOfView = args->field_of_view;
+    interpolator.aspectRatio = args->aspect_ratio;
+    interpolator.jitterOffsetX = args->jitter_offset_x;
+    interpolator.jitterOffsetY = args->jitter_offset_y;
+    interpolator.shouldResetHistory = args->reset;
+    interpolator.depthReversed = args->depth_reversed;
+    interpolator.uiTextureComposited = args->ui_composited;
+    frame_interpolator_camera(interpolator, args);
+    frame_interpolator_content(interpolator, args);
+    [interpolator encodeToCommandBuffer:scaling_commands(cmdbuf, metal4, textures, sizeof(textures) / sizeof(textures[0]))];
   }
 }
 
-static void
-API_AVAILABLE(macos(26.0)) metal4_render(MullionMetal4Encoder *state, const struct wmtcmd_base *next) {
-  id<MTL4RenderCommandEncoder> encoder = (id<MTL4RenderCommandEncoder>)state->encoder;
-  // a pipeline that could not be built is set as none: the draws after it are left out until another is set
-  bool pipeline = true;
-  obj_handle_t last_ib = 0;
-  MTLGPUAddress last_ib_addr = 0;
-  NSUInteger last_ib_len = 0;
-  bool has_rs = false;
-  struct wmtcmd_render_setrasterizerstate last_rs = {0};
-  while (next && !state->owner->feedback.error) {
-    enum WMTRenderCommandType type = next->type;
-    if (!pipeline &&
-        ((type >= WMTRenderCommandDraw && type <= WMTRenderCommandDrawMeshThreadgroupsIndirect) ||
-         (type >= WMTRenderCommandMullionGeometryDraw && type <= WMTRenderCommandMullionGeometryDrawIndexedIndirect) ||
-         type == WMTRenderCommandMullionMeshDraw ||
-         (type >= WMTRenderCommandMullionTessellationMeshDraw && type <= WMTRenderCommandExecuteCommandsInBuffer) ||
-         type == WMTRenderCommandExecuteCommandsInBufferIndirect)) {
-      next = next->next.ptr;
-      continue;
-    }
-    switch (type) {
-    default:
-      assert(!next->type && "unhandled render command type");
-      break;
-    case WMTRenderCommandNop:
-      break;
-    case WMTRenderCommandSetLabel:
-      encoder.label = (NSString *)((const struct wmtcmd_render_setlabel *)next)->label;
-      break;
-    case WMTRenderCommandUseResource: {
-      const struct wmtcmd_render_useresource *body = (const struct wmtcmd_render_useresource *)next;
-      metal4_resident(state->owner, (id<MTLResource>)body->resource);
-      break;
-    }
-    case WMTRenderCommandSetFragmentScratch:
-      [state->owner->transient addObject:(id<MTLBuffer>)((const struct wmtcmd_render_setbuffer *)next)->buffer];
-      __attribute__((fallthrough));
-    case WMTRenderCommandSetFragmentBuffer: {
-      struct wmtcmd_render_setbuffer *body = (struct wmtcmd_render_setbuffer *)next;
-      metal4_buffer(state, Metal4RasterBinding, body->buffer, body->offset, body->index);
-      break;
-    }
-    case WMTRenderCommandSetVertexBuffer: {
-      struct wmtcmd_render_setbuffer *body = (struct wmtcmd_render_setbuffer *)next;
-      metal4_buffer(state, state->owner->vertex_table, body->buffer, body->offset, body->index);
-      break;
-    }
-    case WMTRenderCommandSetMeshBuffer: {
-      struct wmtcmd_render_setbuffer *body = (struct wmtcmd_render_setbuffer *)next;
-      metal4_buffer(state, Metal4MeshBinding, body->buffer, body->offset, body->index);
-      break;
-    }
-    case WMTRenderCommandSetObjectBuffer: {
-      struct wmtcmd_render_setbuffer *body = (struct wmtcmd_render_setbuffer *)next;
-      metal4_buffer(state, Metal4ObjectBinding, body->buffer, body->offset, body->index);
-      break;
-    }
-    case WMTRenderCommandDrawWithOffsets:
-    case WMTRenderCommandSetBufferOffsets: {
-      const struct wmtcmd_render_setbufferoffsets *moves = (const struct wmtcmd_render_setbufferoffsets *)next;
-      for (unsigned i = 0; i < moves->count; i++) {
-        enum WMTRenderStages stage = moves->slots[i].stage;
-        unsigned table = stage == WMTRenderStageVertex ? state->owner->vertex_table
-                         : stage == WMTRenderStageObject ? Metal4ObjectBinding
-                         : stage == WMTRenderStageMesh ? Metal4MeshBinding
-                                                       : Metal4RasterBinding;
-        metal4_offset(state, table, moves->offsets[i], moves->slots[i].index);
-      }
-      // a missing pipeline suppresses the draw alone. later draws still inherit the offsets.
-      if (type == WMTRenderCommandDrawWithOffsets && pipeline) {
-        const struct WMTDirectDraw *draw = (const struct WMTDirectDraw *)(moves + 1);
-        [encoder drawPrimitives:(MTLPrimitiveType)moves->primitive_type
-                    vertexStart:draw->vertex_start
-                    vertexCount:draw->vertex_count
-                  instanceCount:draw->instance_count
-                   baseInstance:draw->base_instance];
-      }
-      break;
-    }
-    case WMTRenderCommandSetFragmentBytes: {
-      struct wmtcmd_render_setbytes *body = (struct wmtcmd_render_setbytes *)next;
-      metal4_bytes(state, Metal4RasterBinding, body->bytes.ptr, body->length, body->index);
-      break;
-    }
-    case WMTRenderCommandSetVertexBytes: {
-      struct wmtcmd_render_setbytes *body = (struct wmtcmd_render_setbytes *)next;
-      metal4_bytes(state, state->owner->vertex_table, body->bytes.ptr, body->length, body->index);
-      break;
-    }
-    case WMTRenderCommandSetMeshBytes: {
-      struct wmtcmd_render_setbytes *body = (struct wmtcmd_render_setbytes *)next;
-      metal4_bytes(state, Metal4MeshBinding, body->bytes.ptr, body->length, body->index);
-      break;
-    }
-    case WMTRenderCommandSetFragmentTexture: {
-      struct wmtcmd_render_settexture *body = (struct wmtcmd_render_settexture *)next;
-      metal4_texture(state, Metal4RasterBinding, body->texture, body->index);
-      break;
-    }
-    case WMTRenderCommandSetRasterizerState: {
-      struct wmtcmd_render_setrasterizerstate *body = (struct wmtcmd_render_setrasterizerstate *)next;
-      if (!has_rs || body->fill_mode != last_rs.fill_mode)
-        [encoder setTriangleFillMode:(MTLTriangleFillMode)body->fill_mode];
-      if (!has_rs || body->cull_mode != last_rs.cull_mode)
-        [encoder setCullMode:(MTLCullMode)body->cull_mode];
-      if (!has_rs || body->depth_clip_mode != last_rs.depth_clip_mode)
-        [encoder setDepthClipMode:(MTLDepthClipMode)body->depth_clip_mode];
-      if (!has_rs || body->depth_bias != last_rs.depth_bias || body->scole_scale != last_rs.scole_scale ||
-          body->depth_bias_clamp != last_rs.depth_bias_clamp)
-        [encoder setDepthBias:body->depth_bias slopeScale:body->scole_scale clamp:body->depth_bias_clamp];
-      if (!has_rs || body->winding != last_rs.winding)
-        [encoder setFrontFacingWinding:(MTLWinding)body->winding];
-      last_rs = *body;
-      has_rs = true;
-      break;
-    }
-    case WMTRenderCommandSetViewports: {
-      struct wmtcmd_render_setviewports *body = (struct wmtcmd_render_setviewports *)next;
-      [encoder setViewports:(const MTLViewport *)body->viewports.ptr count:body->viewport_count];
-      break;
-    }
-    case WMTRenderCommandSetScissorRects: {
-      struct wmtcmd_render_setscissorrects *body = (struct wmtcmd_render_setscissorrects *)next;
-      [encoder setScissorRects:(const MTLScissorRect *)body->scissor_rects.ptr count:body->rect_count];
-      break;
-    }
-    case WMTRenderCommandSetPSO: {
-      struct wmtcmd_render_setpso *body = (struct wmtcmd_render_setpso *)next;
-      metal4_resident(state->owner, (id<MTLRenderPipelineState>)body->pso);
-      if ((pipeline = body->pso))
-        [encoder setRenderPipelineState:(id<MTLRenderPipelineState>)body->pso];
-      break;
-    }
-    case WMTRenderCommandSetDSSO: {
-      struct wmtcmd_render_setdsso *body = (struct wmtcmd_render_setdsso *)next;
-      [encoder setDepthStencilState:(id<MTLDepthStencilState>)body->dsso];
-      [encoder setStencilFrontReferenceValue:body->stencil_ref backReferenceValue:body->back_stencil_ref];
-      break;
-    }
-    case WMTRenderCommandSetDepthStencilState: {
-      struct wmtcmd_render_setdepthstencilstate *body = (struct wmtcmd_render_setdepthstencilstate *)next;
-      [encoder setDepthStencilState:(id<MTLDepthStencilState>)body->depth_stencil_state];
-      break;
-    }
-    case WMTRenderCommandSetBlendFactorAndStencilRef: {
-      struct wmtcmd_render_setblendcolor *body = (struct wmtcmd_render_setblendcolor *)next;
-      [encoder setBlendColorRed:body->red green:body->green blue:body->blue alpha:body->alpha];
-      [encoder setStencilFrontReferenceValue:body->stencil_ref backReferenceValue:body->back_stencil_ref];
-      break;
-    }
-    case WMTRenderCommandSetBlendFactor: {
-      struct wmtcmd_render_setblendcolor *body = (struct wmtcmd_render_setblendcolor *)next;
-      [encoder setBlendColorRed:body->red green:body->green blue:body->blue alpha:body->alpha];
-      break;
-    }
-    case WMTRenderCommandSetStencilRef: {
-      struct wmtcmd_render_setstencilref *body = (struct wmtcmd_render_setstencilref *)next;
-      [encoder setStencilFrontReferenceValue:body->stencil_ref backReferenceValue:body->back_stencil_ref];
-      break;
-    }
-    case WMTRenderCommandSetDepthTestBounds: {
-      struct wmtcmd_render_setdepthtestbounds *body = (struct wmtcmd_render_setdepthtestbounds *)next;
-      if (@available(macOS 26.0, *))
-        [encoder setDepthTestMinBound:body->min maxBound:body->max];
-      break;
-    }
-    case WMTRenderCommandSetVisibilityMode: {
-      struct wmtcmd_render_setvisibilitymode *body = (struct wmtcmd_render_setvisibilitymode *)next;
-      [encoder setVisibilityResultMode:(MTLVisibilityResultMode)body->mode offset:body->offset];
-      break;
-    }
-    case WMTRenderCommandDraw: {
-      struct wmtcmd_render_draw *body = (struct wmtcmd_render_draw *)next;
-      [encoder drawPrimitives:(MTLPrimitiveType)body->primitive_type
-                  vertexStart:body->vertex_start
-                  vertexCount:body->vertex_count
-                instanceCount:body->instance_count
-                 baseInstance:body->base_instance];
-      break;
-    }
-    case WMTRenderCommandDrawIndexed: {
-      struct wmtcmd_render_draw_indexed *body = (struct wmtcmd_render_draw_indexed *)next;
-      if (body->index_buffer != last_ib) {
-        last_ib = body->index_buffer;
-        last_ib_addr = metal4_address(state->owner, last_ib);
-        last_ib_len = [(id<MTLBuffer>)last_ib length];
-      }
-      NSUInteger index_size = body->index_type == WMTIndexTypeUInt32 ? 4 : 2;
-      [encoder drawIndexedPrimitives:(MTLPrimitiveType)body->primitive_type
-                          indexCount:body->index_count
-                           indexType:(MTLIndexType)body->index_type
-                         indexBuffer:last_ib_addr + body->index_buffer_offset
-                   indexBufferLength:last_ib ? last_ib_len - body->index_buffer_offset : body->index_count * index_size
-                       instanceCount:body->instance_count
-                          baseVertex:body->base_vertex
-                        baseInstance:body->base_instance];
-      break;
-    }
-    case WMTRenderCommandDrawIndirect: {
-      struct wmtcmd_render_draw_indirect *body = (struct wmtcmd_render_draw_indirect *)next;
-      [encoder drawPrimitives:(MTLPrimitiveType)body->primitive_type
-               indirectBuffer:metal4_address(state->owner, body->indirect_args_buffer) + body->indirect_args_offset];
-      break;
-    }
-    case WMTRenderCommandDrawIndexedIndirect: {
-      struct wmtcmd_render_draw_indexed_indirect *body = (struct wmtcmd_render_draw_indexed_indirect *)next;
-      metal4_resident(state->owner, (id<MTLAllocation>)body->index_buffer);
-      [encoder
-          drawIndexedPrimitives:(MTLPrimitiveType)body->primitive_type
-                      indexType:(MTLIndexType)body->index_type
-                    indexBuffer:metal4_address(state->owner, body->index_buffer) + body->index_buffer_offset
-              indexBufferLength:body->index_buffer
-                                    ? [(id<MTLBuffer>)body->index_buffer length] - body->index_buffer_offset
-                                    : body->index_buffer_length
-                 indirectBuffer:metal4_address(state->owner, body->indirect_args_buffer) + body->indirect_args_offset];
-      break;
-    }
-    case WMTRenderCommandDrawMeshThreadgroups: {
-      struct wmtcmd_render_draw_meshthreadgroups *body = (struct wmtcmd_render_draw_meshthreadgroups *)next;
-      [encoder drawMeshThreadgroups:MTLSizeMake(
-                                        body->threadgroup_per_grid.width, body->threadgroup_per_grid.height,
-                                        body->threadgroup_per_grid.depth
-                                    )
-          threadsPerObjectThreadgroup:MTLSizeMake(
-                                          body->object_threadgroup_size.width, body->object_threadgroup_size.height,
-                                          body->object_threadgroup_size.depth
-                                      )
-            threadsPerMeshThreadgroup:MTLSizeMake(
-                                          body->mesh_threadgroup_size.width, body->mesh_threadgroup_size.height,
-                                          body->mesh_threadgroup_size.depth
-                                      )];
-      break;
-    }
-    case WMTRenderCommandDrawMeshThreadgroupsIndirect: {
-      struct wmtcmd_render_draw_meshthreadgroups_indirect *body =
-          (struct wmtcmd_render_draw_meshthreadgroups_indirect *)next;
-      [encoder drawMeshThreadgroupsWithIndirectBuffer:metal4_address(state->owner, body->indirect_args_buffer) +
-                                                      body->indirect_args_offset
-                          threadsPerObjectThreadgroup:MTLSizeMake(
-                                                          body->object_threadgroup_size.width,
-                                                          body->object_threadgroup_size.height,
-                                                          body->object_threadgroup_size.depth
-                                                      )
-                            threadsPerMeshThreadgroup:MTLSizeMake(
-                                                          body->mesh_threadgroup_size.width,
-                                                          body->mesh_threadgroup_size.height,
-                                                          body->mesh_threadgroup_size.depth
-                                                      )];
-      break;
-    }
-    case WMTRenderCommandMemoryBarrier: {
-      struct wmtcmd_render_memory_barrier *body = (struct wmtcmd_render_memory_barrier *)next;
-      [encoder barrierAfterEncoderStages:(MTLStages)body->stages_after
-                     beforeEncoderStages:(MTLStages)body->stages_before
-                       visibilityOptions:MTL4VisibilityOptionDevice];
-      break;
-    }
-    case WMTRenderCommandMullionGeometryDraw:
-    case WMTRenderCommandMullionMeshDraw: {
-      struct wmtcmd_render_mullion_geometry_draw *body = (struct wmtcmd_render_mullion_geometry_draw *)next;
-      bool mesh_only = type == WMTRenderCommandMullionMeshDraw;
-      metal4_offset(state, mesh_only ? Metal4MeshBinding : Metal4ObjectBinding, body->draw_arguments_offset,
-                    SM50_BINDING_INDEX_DRAW_ARGUMENTS);
-      metal4_draw_geometry_parts(
-          state, body->warp_count, body->instance_count, body->vertex_per_warp, body->max_object_threadgroups, mesh_only,
-          body->mesh_threads, !mesh_only && body->pack_instances != 0
-      );
-      break;
-    }
-    case WMTRenderCommandMullionGeometryDrawIndexed: {
-      struct wmtcmd_render_mullion_geometry_draw_indexed *body =
-          (struct wmtcmd_render_mullion_geometry_draw_indexed *)next;
-      metal4_buffer(
-          state, Metal4ObjectBinding, body->index_buffer, body->index_buffer_offset, SM50_BINDING_INDEX_INDEX_BUFFER
-      );
-      metal4_offset(state, Metal4ObjectBinding, body->draw_arguments_offset, SM50_BINDING_INDEX_DRAW_ARGUMENTS);
-      metal4_draw_geometry_parts(
-          state, body->warp_count, body->instance_count, body->vertex_per_warp, body->max_object_threadgroups, false,
-          body->mesh_threads, body->pack_instances != 0
-      );
-      break;
-    }
-    case WMTRenderCommandMullionGeometryDrawIndirect: {
-      struct wmtcmd_render_mullion_geometry_draw_indirect *body =
-          (struct wmtcmd_render_mullion_geometry_draw_indirect *)next;
-      metal4_resident(state->owner, (id<MTLAllocation>)body->dispatch_args_buffer);
-      metal4_buffer(
-          state, Metal4ObjectBinding, body->indirect_args_buffer, body->indirect_args_offset,
-          SM50_BINDING_INDEX_INDIRECT_ARGUMENTS
-      );
-      metal4_draw_geometry_indirect_parts(
-          state, (id<MTLBuffer>)body->dispatch_args_buffer, body->dispatch_args_offset, body->origins_offset,
-          body->parts, body->vertex_per_warp, body->mesh_threads
-      );
-      metal4_buffer(state, Metal4ObjectBinding, body->imm_draw_arguments, 0, SM50_BINDING_INDEX_DRAW_ARGUMENTS);
-      break;
-    }
-    case WMTRenderCommandMullionGeometryDrawIndexedIndirect: {
-      struct wmtcmd_render_mullion_geometry_draw_indexed_indirect *body =
-          (struct wmtcmd_render_mullion_geometry_draw_indexed_indirect *)next;
-      metal4_buffer(
-          state, Metal4ObjectBinding, body->index_buffer, body->index_buffer_offset, SM50_BINDING_INDEX_INDEX_BUFFER
-      );
-      metal4_buffer(
-          state, Metal4ObjectBinding, body->indirect_args_buffer, body->indirect_args_offset,
-          SM50_BINDING_INDEX_INDIRECT_ARGUMENTS
-      );
-      metal4_draw_geometry_indirect_parts(
-          state, (id<MTLBuffer>)body->dispatch_args_buffer, body->dispatch_args_offset, body->origins_offset,
-          body->parts, body->vertex_per_warp, body->mesh_threads
-      );
-      metal4_buffer(state, Metal4ObjectBinding, body->imm_draw_arguments, 0, SM50_BINDING_INDEX_DRAW_ARGUMENTS);
-      break;
-    }
-    case WMTRenderCommandMullionTessellationMeshDraw: {
-      struct wmtcmd_render_mullion_tessellation_mesh_draw *body =
-          (struct wmtcmd_render_mullion_tessellation_mesh_draw *)next;
-      metal4_offset(state, Metal4ObjectBinding, body->draw_arguments_offset, SM50_BINDING_INDEX_DRAW_ARGUMENTS);
-      [encoder drawMeshThreadgroups:MTLSizeMake(body->patch_per_mesh_instance, body->instance_count, body->parts)
-          threadsPerObjectThreadgroup:MTLSizeMake(body->threads_per_patch, body->patch_per_group, 1)
-            threadsPerMeshThreadgroup:MTLSizeMake(32, 1, 1)];
-      break;
-    }
-    case WMTRenderCommandMullionTessellationMeshDrawIndexed: {
-      struct wmtcmd_render_mullion_tessellation_mesh_draw_indexed *body =
-          (struct wmtcmd_render_mullion_tessellation_mesh_draw_indexed *)next;
-      metal4_buffer(
-          state, Metal4ObjectBinding, body->index_buffer, body->index_buffer_offset, SM50_BINDING_INDEX_INDEX_BUFFER
-      );
-      metal4_offset(state, Metal4ObjectBinding, body->draw_arguments_offset, SM50_BINDING_INDEX_DRAW_ARGUMENTS);
-      [encoder drawMeshThreadgroups:MTLSizeMake(body->patch_per_mesh_instance, body->instance_count, body->parts)
-          threadsPerObjectThreadgroup:MTLSizeMake(body->threads_per_patch, body->patch_per_group, 1)
-            threadsPerMeshThreadgroup:MTLSizeMake(32, 1, 1)];
-      break;
-    }
-
-    case WMTRenderCommandMullionTessellationMeshDrawIndirect: {
-      struct wmtcmd_render_mullion_tessellation_mesh_draw_indirect *body =
-          (struct wmtcmd_render_mullion_tessellation_mesh_draw_indirect *)next;
-      metal4_buffer(
-          state, Metal4ObjectBinding, body->indirect_args_buffer, body->indirect_args_offset,
-          SM50_BINDING_INDEX_INDIRECT_ARGUMENTS
-      );
-      [encoder drawMeshThreadgroupsWithIndirectBuffer:metal4_address(state->owner, body->dispatch_args_buffer) +
-                                                      body->dispatch_args_offset
-                          threadsPerObjectThreadgroup:MTLSizeMake(body->threads_per_patch, body->patch_per_group, 1)
-                            threadsPerMeshThreadgroup:MTLSizeMake(32, 1, 1)];
-      metal4_buffer(state, Metal4ObjectBinding, body->imm_draw_arguments, 0, SM50_BINDING_INDEX_DRAW_ARGUMENTS);
-      break;
-    }
-    case WMTRenderCommandMullionTessellationMeshDrawIndexedIndirect: {
-      struct wmtcmd_render_mullion_tessellation_mesh_draw_indexed_indirect *body =
-          (struct wmtcmd_render_mullion_tessellation_mesh_draw_indexed_indirect *)next;
-      metal4_buffer(
-          state, Metal4ObjectBinding, body->index_buffer, body->index_buffer_offset, SM50_BINDING_INDEX_INDEX_BUFFER
-      );
-      metal4_buffer(
-          state, Metal4ObjectBinding, body->indirect_args_buffer, body->indirect_args_offset,
-          SM50_BINDING_INDEX_INDIRECT_ARGUMENTS
-      );
-      [encoder drawMeshThreadgroupsWithIndirectBuffer:metal4_address(state->owner, body->dispatch_args_buffer) +
-                                                      body->dispatch_args_offset
-                          threadsPerObjectThreadgroup:MTLSizeMake(body->threads_per_patch, body->patch_per_group, 1)
-                            threadsPerMeshThreadgroup:MTLSizeMake(32, 1, 1)];
-      metal4_buffer(state, Metal4ObjectBinding, body->imm_draw_arguments, 0, SM50_BINDING_INDEX_DRAW_ARGUMENTS);
-      break;
-    }
-    case WMTRenderCommandUpdateFence: {
-      struct wmtcmd_render_fence_op *body = (struct wmtcmd_render_fence_op *)next;
-      [encoder updateFence:(id<MTLFence>)body->fence afterEncoderStages:(MTLStages)body->stages];
-      break;
-    }
-    case WMTRenderCommandWaitForFence: {
-      struct wmtcmd_render_fence_op *body = (struct wmtcmd_render_fence_op *)next;
-      [encoder waitForFence:(id<MTLFence>)body->fence beforeEncoderStages:(MTLStages)body->stages];
-      break;
-    }
-    case WMTRenderCommandSetViewport: {
-      struct wmtcmd_render_setviewport *body = (struct wmtcmd_render_setviewport *)next;
-      union {
-        struct WMTViewport src;
-        MTLViewport dst;
-      } u = {.src = body->viewport};
-      [encoder setViewport:u.dst];
-      break;
-    }
-    case WMTRenderCommandSetScissorRect: {
-      struct wmtcmd_render_setscissorrect *body = (struct wmtcmd_render_setscissorrect *)next;
-      union {
-        struct WMTScissorRect src;
-        MTLScissorRect dst;
-      } u = {.src = body->scissor_rect};
-      [encoder setScissorRect:u.dst];
-      break;
-    }
-    case WMTRenderCommandDispatchThreadsPerTile: {
-      struct wmtcmd_render_dispatch_threads_per_tile *body = (struct wmtcmd_render_dispatch_threads_per_tile *)next;
-      [encoder dispatchThreadsPerTile:MTLSizeMake(body->width, body->height, 1)];
-      break;
-    }
-    case WMTRenderCommandExecuteCommandsInBuffer: {
-      struct wmtcmd_render_executecommands *body = (struct wmtcmd_render_executecommands *)next;
-      metal4_resident(state->owner, (id<MTLAllocation>)body->indirect_command_buffer);
-      [encoder executeCommandsInBuffer:(id<MTLIndirectCommandBuffer>)body->indirect_command_buffer
-                             withRange:NSMakeRange(body->location, body->length)];
-      break;
-    }
-    case WMTRenderCommandExecuteCommandsInBufferIndirect: {
-      struct wmtcmd_render_executecommands_indirect *body = (struct wmtcmd_render_executecommands_indirect *)next;
-      metal4_resident(state->owner, (id<MTLAllocation>)body->indirect_command_buffer);
-      [encoder
-          executeCommandsInBuffer:(id<MTLIndirectCommandBuffer>)body->indirect_command_buffer
-                   indirectBuffer:metal4_address(state->owner, body->indirect_buffer) + body->indirect_buffer_offset];
-      break;
-    }
-    }
-    next = next->next.ptr;
-  }
-}
-static void
-API_AVAILABLE(macos(26.0)) metal4_compute(MullionMetal4Encoder *state, const struct wmtcmd_base *next) {
-  id<MTL4ComputeCommandEncoder> encoder = (id<MTL4ComputeCommandEncoder>)state->encoder;
-  MTLSize threadgroup_size = state->threadgroup;
-  while (next && !state->owner->feedback.error) {
-    switch ((enum WMTComputeCommandType)next->type) {
-    default:
-      assert(!next->type && "unhandled compute command type");
-      break;
-    case WMTComputeCommandDispatch: {
-      struct wmtcmd_compute_dispatch *body = (struct wmtcmd_compute_dispatch *)next;
-      // a grid with no groups runs nothing in Direct3D (D3D11.3 18.6.2), and Metal rejects it
-      if (!body->size.width || !body->size.height || !body->size.depth)
-        break;
-      [encoder dispatchThreadgroups:MTLSizeMake(body->size.width, body->size.height, body->size.depth)
-              threadsPerThreadgroup:threadgroup_size];
-      break;
-    }
-    case WMTComputeCommandDispatchPart: {
-      struct wmtcmd_compute_dispatch_part *body = (struct wmtcmd_compute_dispatch_part *)next;
-      if (!body->size.width || !body->size.height || !body->size.depth)
-        break;
-      MTLSize size = MTLSizeMake(body->size.width, body->size.height, body->size.depth);
-      MTLSize group =
-          MTLSizeMake(body->threadgroup_size.width, body->threadgroup_size.height, body->threadgroup_size.depth);
-      // MTL4ComputeCommandEncoder has no stage-in region; MTLIndirectComputeCommand retains this API. the parts of
-      // a command buffer take the commands of indirect command buffers it keeps, each twice the last
-      MullionMetal4Buffer *owner = state->owner;
-      if (!owner->parts || owner->parts_used == owner->parts.size) {
-        MTLIndirectCommandBufferDescriptor *desc = [[[MTLIndirectCommandBufferDescriptor alloc] init] autorelease];
-        desc.commandTypes = MTLIndirectCommandTypeConcurrentDispatch;
-        desc.inheritBuffers = YES;
-        desc.inheritPipelineState = YES;
-        id<MTLIndirectCommandBuffer> commands =
-            [owner->device newIndirectCommandBufferWithDescriptor:desc
-                                                  maxCommandCount:MAX(2 * owner->parts.size, 1)
-                                                          options:MTLResourceStorageModeShared];
-        if (!commands) {
-          [owner fail:nil];
-          break;
-        }
-        metal4_resident(owner, commands);
-        [commands release];
-        owner->parts = commands;
-        owner->parts_used = 0;
-      }
-      id<MTLIndirectComputeCommand> command = [owner->parts indirectComputeCommandAtIndex:owner->parts_used];
-      [command setStageInRegion:MTLRegionMake3D(
-                                    body->origin.x, body->origin.y, body->origin.z, size.width, size.height, size.depth
-                                )];
-      [command concurrentDispatchThreadgroups:size threadsPerThreadgroup:group];
-      [encoder executeCommandsInBuffer:owner->parts withRange:NSMakeRange(owner->parts_used++, 1)];
-      break;
-    }
-    case WMTComputeCommandDispatchThreads: {
-      struct wmtcmd_compute_dispatch *body = (struct wmtcmd_compute_dispatch *)next;
-      [encoder dispatchThreads:MTLSizeMake(body->size.width, body->size.height, body->size.depth)
-          threadsPerThreadgroup:threadgroup_size];
-      break;
-    }
-    case WMTComputeCommandDispatchIndirect: {
-      struct wmtcmd_compute_dispatch_indirect *body = (struct wmtcmd_compute_dispatch_indirect *)next;
-      [encoder dispatchThreadgroupsWithIndirectBuffer:metal4_address(state->owner, body->indirect_args_buffer) +
-                                                      body->indirect_args_offset
-                                threadsPerThreadgroup:threadgroup_size];
-      break;
-    }
-    case WMTComputeCommandSetLabel: {
-      const struct wmtcmd_compute_setlabel *body = (const struct wmtcmd_compute_setlabel *)next;
-      encoder.label = (NSString *)body->label;
-      break;
-    }
-    case WMTComputeCommandSetPSO: {
-      struct wmtcmd_compute_setpso *body = (struct wmtcmd_compute_setpso *)next;
-      [encoder setComputePipelineState:(id<MTLComputePipelineState>)body->pso];
-      threadgroup_size.width = body->threadgroup_size.width;
-      threadgroup_size.height = body->threadgroup_size.height;
-      threadgroup_size.depth = body->threadgroup_size.depth;
-      state->threadgroup = threadgroup_size;
-      metal4_resident(state->owner, (id<MTLComputePipelineState>)body->pso);
-      break;
-    }
-    case WMTComputeCommandSetScratch:
-      [state->owner->transient addObject:(id<MTLBuffer>)((const struct wmtcmd_compute_setbuffer *)next)->buffer];
-      __attribute__((fallthrough));
-    case WMTComputeCommandSetBuffer: {
-      struct wmtcmd_compute_setbuffer *body = (struct wmtcmd_compute_setbuffer *)next;
-      metal4_buffer(state, Metal4ComputeBinding, body->buffer, body->offset, body->index);
-      break;
-    }
-    case WMTComputeCommandSetBufferOffset: {
-      struct wmtcmd_compute_setbufferoffset *body = (struct wmtcmd_compute_setbufferoffset *)next;
-      metal4_offset(state, Metal4ComputeBinding, body->offset, body->index);
-      break;
-    }
-    case WMTComputeCommandUseResource: {
-      const struct wmtcmd_compute_useresource *body = (const struct wmtcmd_compute_useresource *)next;
-      metal4_resident(state->owner, (id<MTLResource>)body->resource);
-      break;
-    }
-    case WMTComputeCommandSetBytes: {
-      struct wmtcmd_compute_setbytes *body = (struct wmtcmd_compute_setbytes *)next;
-      metal4_bytes(state, Metal4ComputeBinding, body->bytes.ptr, body->length, body->index);
-      break;
-    }
-    case WMTComputeCommandSetTexture: {
-      struct wmtcmd_compute_settexture *body = (struct wmtcmd_compute_settexture *)next;
-      metal4_texture(state, Metal4ComputeBinding, body->texture, body->index);
-      break;
-    }
-    case WMTComputeCommandUpdateFence: {
-      struct wmtcmd_compute_fence_op *body = (struct wmtcmd_compute_fence_op *)next;
-      [encoder updateFence:(id<MTLFence>)body->fence
-          afterEncoderStages:MTLStageDispatch | MTLStageBlit | MTLStageAccelerationStructure];
-      state->overlaps = true;
-      break;
-    }
-    case WMTComputeCommandSetVisibleFunctionTable: {
-      struct wmtcmd_compute_setvisiblefunctiontable *body = (struct wmtcmd_compute_setvisiblefunctiontable *)next;
-      metal4_resident(state->owner, (id<MTLVisibleFunctionTable>)body->table);
-      [metal4_table(state, Metal4ComputeBinding) setResource:[(id<MTLVisibleFunctionTable>)body->table gpuResourceID]
-                                               atBufferIndex:body->index];
-      break;
-    }
-    case WMTComputeCommandWaitForFence: {
-      struct wmtcmd_compute_fence_op *body = (struct wmtcmd_compute_fence_op *)next;
-      // the encoder runs blits and acceleration structure builds as well (Metal4CommandBuffer)
-      [encoder waitForFence:(id<MTLFence>)body->fence
-          beforeEncoderStages:MTLStageDispatch | MTLStageBlit | MTLStageAccelerationStructure];
-      break;
-    }
-    case WMTComputeCommandMemoryBarrier: {
-      struct wmtcmd_compute_memory_barrier *body = (struct wmtcmd_compute_memory_barrier *)next;
-      [encoder barrierAfterEncoderStages:MTLStageDispatch
-                     beforeEncoderStages:MTLStageDispatch
-                       visibilityOptions:body->scope & WMTBarrierScopeAliases
-                                             ? MTL4VisibilityOptionDevice | MTL4VisibilityOptionResourceAlias
-                                             : MTL4VisibilityOptionDevice];
-      break;
-    }
-    case WMTComputeCommandExecuteCommandsInBuffer: {
-      struct wmtcmd_compute_executecommands *body = (struct wmtcmd_compute_executecommands *)next;
-      metal4_resident(state->owner, (id<MTLAllocation>)body->indirect_command_buffer);
-      [encoder executeCommandsInBuffer:(id<MTLIndirectCommandBuffer>)body->indirect_command_buffer
-                             withRange:NSMakeRange(body->location, body->length)];
-      break;
-    }
-    case WMTComputeCommandExecuteCommandsInBufferIndirect: {
-      struct wmtcmd_compute_executecommands_indirect *body = (struct wmtcmd_compute_executecommands_indirect *)next;
-      metal4_resident(state->owner, (id<MTLAllocation>)body->indirect_command_buffer);
-      [encoder
-          executeCommandsInBuffer:(id<MTLIndirectCommandBuffer>)body->indirect_command_buffer
-                   indirectBuffer:metal4_address(state->owner, body->indirect_buffer) + body->indirect_buffer_offset];
-      break;
-    }
-    }
-
-    next = next->next.ptr;
-  }
-}
-static void
-API_AVAILABLE(macos(26.0)) metal4_blit(MullionMetal4Encoder *state, const struct wmtcmd_base *next) {
-  id<MTL4ComputeCommandEncoder> encoder = (id<MTL4ComputeCommandEncoder>)state->encoder;
-  while (next && !state->owner->feedback.error) {
-    switch ((enum WMTBlitCommandType)next->type) {
-    default:
-      assert(!next->type && "unhandled blit command type");
-      break;
-    case WMTBlitCommandCopyFromBufferToScratch:
-      [state->owner->transient addObject:(id<MTLBuffer>)((const struct wmtcmd_blit_copy_from_buffer_to_buffer *)next)->dst];
-      __attribute__((fallthrough));
-    case WMTBlitCommandCopyFromBufferToBuffer: {
-      struct wmtcmd_blit_copy_from_buffer_to_buffer *body = (struct wmtcmd_blit_copy_from_buffer_to_buffer *)next;
-      metal4_resident(state->owner, (id<MTLAllocation>)body->dst);
-      metal4_resident(state->owner, (id<MTLAllocation>)body->src);
-      [encoder copyFromBuffer:(id<MTLBuffer>)body->src
-                 sourceOffset:body->src_offset
-                     toBuffer:(id<MTLBuffer>)body->dst
-            destinationOffset:body->dst_offset
-                         size:body->copy_length];
-      break;
-    }
-    case WMTBlitCommandCopyFromScratchToTexture:
-    case WMTBlitCommandCopyFromBufferToTexture: {
-      struct wmtcmd_blit_copy_from_buffer_to_texture *body = (struct wmtcmd_blit_copy_from_buffer_to_texture *)next;
-      if (body->type == WMTBlitCommandCopyFromScratchToTexture)
-        [state->owner->transient addObject:(id<MTLBuffer>)body->src];
-      metal4_resident(state->owner, (id<MTLAllocation>)body->dst);
-      metal4_resident(state->owner, (id<MTLAllocation>)body->src);
-      [encoder copyFromBuffer:(id<MTLBuffer>)body->src
-                 sourceOffset:body->src_offset
-            sourceBytesPerRow:body->bytes_per_row
-          sourceBytesPerImage:body->bytes_per_image
-                   sourceSize:MTLSizeMake(body->size.width, body->size.height, body->size.depth)
-                    toTexture:(id<MTLTexture>)body->dst
-             destinationSlice:body->slice
-             destinationLevel:body->level
-            destinationOrigin:MTLOriginMake(body->origin.x, body->origin.y, body->origin.z)
-                      options:(MTLBlitOption)body->options];
-      break;
-    }
-    case WMTBlitCommandCopyFromTextureToScratch:
-    case WMTBlitCommandCopyFromTextureToBuffer: {
-      struct wmtcmd_blit_copy_from_texture_to_buffer *body = (struct wmtcmd_blit_copy_from_texture_to_buffer *)next;
-      if (body->type == WMTBlitCommandCopyFromTextureToScratch)
-        [state->owner->transient addObject:(id<MTLBuffer>)body->dst];
-      metal4_resident(state->owner, (id<MTLAllocation>)body->dst);
-      metal4_resident(state->owner, (id<MTLAllocation>)body->src);
-      [encoder copyFromTexture:(id<MTLTexture>)body->src
-                       sourceSlice:body->slice
-                       sourceLevel:body->level
-                      sourceOrigin:MTLOriginMake(body->origin.x, body->origin.y, body->origin.z)
-                        sourceSize:MTLSizeMake(body->size.width, body->size.height, body->size.depth)
-                          toBuffer:(id<MTLBuffer>)body->dst
-                 destinationOffset:body->offset
-            destinationBytesPerRow:body->bytes_per_row
-          destinationBytesPerImage:body->bytes_per_image
-                           options:(MTLBlitOption)body->options];
-      break;
-    }
-    case WMTBlitCommandCopyFromTextureToTexture: {
-      struct wmtcmd_blit_copy_from_texture_to_texture *body = (struct wmtcmd_blit_copy_from_texture_to_texture *)next;
-      metal4_resident(state->owner, (id<MTLAllocation>)body->dst);
-      metal4_resident(state->owner, (id<MTLAllocation>)body->src);
-      [encoder copyFromTexture:(id<MTLTexture>)body->src
-                   sourceSlice:body->src_slice
-                   sourceLevel:body->src_level
-                  sourceOrigin:MTLOriginMake(body->src_origin.x, body->src_origin.y, body->src_origin.z)
-                    sourceSize:MTLSizeMake(body->src_size.width, body->src_size.height, body->src_size.depth)
-                     toTexture:(id<MTLTexture>)body->dst
-              destinationSlice:body->dst_slice
-              destinationLevel:body->dst_level
-             destinationOrigin:MTLOriginMake(body->dst_origin.x, body->dst_origin.y, body->dst_origin.z)];
-      break;
-    }
-    case WMTBlitCommandGenerateMipmaps: {
-      struct wmtcmd_blit_generate_mipmaps *body = (struct wmtcmd_blit_generate_mipmaps *)next;
-      metal4_resident(state->owner, (id<MTLAllocation>)body->texture);
-      [encoder generateMipmapsForTexture:(id<MTLTexture>)body->texture];
-      break;
-    }
-    case WMTBlitCommandUpdateFence: {
-      struct wmtcmd_blit_fence_op *body = (struct wmtcmd_blit_fence_op *)next;
-      [encoder updateFence:(id<MTLFence>)body->fence afterEncoderStages:MTLStageBlit];
-      break;
-    }
-    case WMTBlitCommandWaitForFence: {
-      struct wmtcmd_blit_fence_op *body = (struct wmtcmd_blit_fence_op *)next;
-      [encoder waitForFence:(id<MTLFence>)body->fence beforeEncoderStages:MTLStageBlit];
-      break;
-    }
-    case WMTBlitCommandFillBuffer: {
-      struct wmtcmd_blit_fillbuffer *body = (struct wmtcmd_blit_fillbuffer *)next;
-      metal4_resident(state->owner, (id<MTLAllocation>)body->buffer);
-      [encoder fillBuffer:(id<MTLBuffer>)body->buffer range:NSMakeRange(body->offset, body->length) value:body->value];
-      break;
-    }
-    case WMTBlitCommandResetCommandsInBuffer: {
-      struct wmtcmd_blit_resetcommands *body = (struct wmtcmd_blit_resetcommands *)next;
-      metal4_resident(state->owner, (id<MTLAllocation>)body->indirect_command_buffer);
-      [encoder resetCommandsInBuffer:(id<MTLIndirectCommandBuffer>)body->indirect_command_buffer
-                           withRange:NSMakeRange(body->location, body->length)];
-      break;
-    }
-    case WMTBlitCommandCopyTexture: {
-      struct wmtcmd_blit_copy_texture *body = (struct wmtcmd_blit_copy_texture *)next;
-      metal4_resident(state->owner, (id<MTLAllocation>)body->dst);
-      metal4_resident(state->owner, (id<MTLAllocation>)body->src);
-      [encoder copyFromTexture:(id<MTLTexture>)body->src toTexture:(id<MTLTexture>)body->dst];
-      break;
-    }
-    }
-
-    [encoder barrierAfterEncoderStages:MTLStageBlit
-                   beforeEncoderStages:MTLStageBlit
-                     visibilityOptions:MTL4VisibilityOptionDevice];
-    next = next->next.ptr;
-  }
-}
 static MTL4AccelerationStructureDescriptor *
 API_AVAILABLE(macos(26.0)) metal4_structure_descriptor(
     MullionMetal4Buffer *state, const struct WMTAccelerationStructureInfo *info
@@ -7769,197 +5907,1254 @@ API_AVAILABLE(macos(26.0)) metal4_structure_descriptor(
   return desc;
 }
 
+/* a command stream has one reader for both Metals. `metal4` is the encoder's Metal 4 state, nil for Metal 3: each reader
+ * is inlined into one caller of each, where that is known, and compiles to the calls of that Metal alone. a call both
+ * encoders have goes through the Metal 3 type, whatever the encoder is */
+#define WMT_READER static inline __attribute__((always_inline)) void
+// Metal 4 state only exists where Metal 4 does
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wunguarded-availability-new"
+
+static inline __attribute__((always_inline)) bool
+stream_goes_on(MullionMetal4Encoder *metal4, const struct wmtcmd_base *next) {
+  return next && !(metal4 && metal4->owner->feedback.error);
+}
+
+// Metal 3 keeps what an encoder names itself
+WMT_READER
+use_allocation(MullionMetal4Encoder *metal4, obj_handle_t resource) {
+  if (metal4)
+    metal4_resident(metal4->owner, (id<MTLAllocation>)resource);
+}
+
+// scratch must not outlast the Metal 4 command buffer
+WMT_READER
+use_scratch(MullionMetal4Encoder *metal4, obj_handle_t buffer) {
+  if (metal4)
+    [metal4->owner->transient addObject:(id<MTLBuffer>)buffer];
+}
+
+static inline MTLSize
+metal_size(struct WMTSize size) {
+  return MTLSizeMake(size.width, size.height, size.depth);
+}
+
+static inline MTLOrigin
+metal_origin(struct WMTOrigin origin) {
+  return MTLOriginMake(origin.x, origin.y, origin.z);
+}
+
+static inline unsigned
+API_AVAILABLE(macos(26.0)) metal4_render_table(MullionMetal4Encoder *state, enum WMTRenderStages stage) {
+  return stage == WMTRenderStageVertex   ? state->owner->vertex_table
+         : stage == WMTRenderStageObject ? Metal4ObjectBinding
+         : stage == WMTRenderStageMesh   ? Metal4MeshBinding
+                                         : Metal4RasterBinding;
+}
+
+WMT_READER
+set_render_buffer(
+    id<MTLRenderCommandEncoder> encoder, MullionMetal4Encoder *metal4, enum WMTRenderStages stage, obj_handle_t buffer,
+    uint64_t offset, unsigned index
+) {
+  if (metal4) {
+    metal4_buffer(metal4, metal4_render_table(metal4, stage), buffer, offset, index);
+    return;
+  }
+  switch (stage) {
+  case WMTRenderStageVertex:
+    [encoder setVertexBuffer:(id<MTLBuffer>)buffer offset:offset atIndex:index];
+    break;
+  case WMTRenderStageFragment:
+    [encoder setFragmentBuffer:(id<MTLBuffer>)buffer offset:offset atIndex:index];
+    break;
+  case WMTRenderStageMesh:
+    [encoder setMeshBuffer:(id<MTLBuffer>)buffer offset:offset atIndex:index];
+    break;
+  case WMTRenderStageObject:
+    [encoder setObjectBuffer:(id<MTLBuffer>)buffer offset:offset atIndex:index];
+    break;
+  default:
+    assert(false && "invalid buffer stage");
+  }
+}
+
+WMT_READER
+set_render_offset(
+    id<MTLRenderCommandEncoder> encoder, MullionMetal4Encoder *metal4, enum WMTRenderStages stage, uint64_t offset,
+    unsigned index
+) {
+  if (metal4) {
+    metal4_offset(metal4, metal4_render_table(metal4, stage), offset, index);
+    return;
+  }
+  switch (stage) {
+  case WMTRenderStageVertex:
+    [encoder setVertexBufferOffset:offset atIndex:index];
+    break;
+  case WMTRenderStageFragment:
+    [encoder setFragmentBufferOffset:offset atIndex:index];
+    break;
+  case WMTRenderStageMesh:
+    [encoder setMeshBufferOffset:offset atIndex:index];
+    break;
+  case WMTRenderStageObject:
+    [encoder setObjectBufferOffset:offset atIndex:index];
+    break;
+  default:
+    assert(false && "invalid buffer stage");
+  }
+}
+
+WMT_READER
+set_render_bytes(
+    id<MTLRenderCommandEncoder> encoder, MullionMetal4Encoder *metal4, enum WMTRenderStages stage, const void *bytes,
+    uint64_t length, unsigned index
+) {
+  if (metal4) {
+    metal4_bytes(metal4, metal4_render_table(metal4, stage), bytes, length, index);
+    return;
+  }
+  switch (stage) {
+  case WMTRenderStageVertex:
+    [encoder setVertexBytes:bytes length:length atIndex:index];
+    break;
+  case WMTRenderStageFragment:
+    [encoder setFragmentBytes:bytes length:length atIndex:index];
+    break;
+  case WMTRenderStageMesh:
+    [encoder setMeshBytes:bytes length:length atIndex:index];
+    break;
+  case WMTRenderStageObject:
+    [encoder setObjectBytes:bytes length:length atIndex:index];
+    break;
+  default:
+    assert(false && "invalid buffer stage");
+  }
+}
+
+WMT_READER
+draw_mesh_indirect(
+    id<MTLRenderCommandEncoder> encoder, MullionMetal4Encoder *metal4, obj_handle_t args, uint64_t offset, MTLSize object,
+    MTLSize mesh
+) {
+  if (metal4)
+    [(id<MTL4RenderCommandEncoder>)encoder
+        drawMeshThreadgroupsWithIndirectBuffer:metal4_address(metal4->owner, args) + offset
+                   threadsPerObjectThreadgroup:object
+                     threadsPerMeshThreadgroup:mesh];
+  else
+    [encoder drawMeshThreadgroupsWithIndirectBuffer:(id<MTLBuffer>)args
+                               indirectBufferOffset:offset
+                        threadsPerObjectThreadgroup:object
+                          threadsPerMeshThreadgroup:mesh];
+}
+
+/* a geometry draw's `warps` x `instances` object threadgroups, in Metal draws of at most `max` of them (0: one draw),
+ * each told its first object threadgroup and instance (SM50_BINDING_INDEX_DRAW_ORIGIN); or mesh threadgroups of a mesh
+ * function alone (WMTRenderCommandMullionMeshDraw), told theirs in the mesh stage */
+WMT_READER
+draw_geometry_parts(
+    id<MTLRenderCommandEncoder> encoder, MullionMetal4Encoder *metal4, uint32_t warps, uint32_t instances,
+    uint32_t threads, uint32_t max, enum WMTRenderStages stage, uint32_t mesh_threads, bool pack_instances
+) {
+  const bool mesh_only = stage == WMTRenderStageMesh;
+  const MTLSize object = MTLSizeMake(mesh_only ? 1 : threads, 1, 1),
+                mesh = MTLSizeMake(mesh_only ? threads : MAX(mesh_threads, 1), 1, 1);
+  /* whole instances at a time where one fits, otherwise parts of one instance */
+  const bool whole = !max || (uint64_t)warps * instances <= max;
+  const uint32_t width = whole || warps <= max ? warps : max,
+                 height = whole ? instances : warps <= max ? max / warps : 1;
+  uint64_t instance = 0;
+  do {
+    uint64_t warp = 0;
+    do {
+      const uint32_t origin[2] = {warp, pack_instances ? SM50_PACKED_INSTANCE_ORIGIN : (uint32_t)instance};
+      set_render_bytes(encoder, metal4, stage, origin, sizeof(origin), SM50_BINDING_INDEX_DRAW_ORIGIN);
+      [encoder drawMeshThreadgroups:MTLSizeMake(MIN(width, warps - warp), MIN(height, instances - instance), 1)
+          threadsPerObjectThreadgroup:object
+            threadsPerMeshThreadgroup:mesh];
+      warp += width;
+    } while (warp < warps);
+    instance += height;
+  } while (instance < instances);
+}
+
+/* an indirect geometry draw's `parts` Metal draws, whose grids and origins the GS dispatch marshal wrote in `args`:
+ * grids from `grids` on, 12 bytes apart, origins (SM50_BINDING_INDEX_DRAW_ORIGIN) from `origins` on, 8 bytes apart */
+WMT_READER
+draw_geometry_indirect_parts(
+    id<MTLRenderCommandEncoder> encoder, MullionMetal4Encoder *metal4, obj_handle_t args, uint64_t grids,
+    uint64_t origins, uint32_t parts, uint32_t threads, uint32_t mesh_threads
+) {
+  for (uint32_t i = 0; i < parts; i++) {
+    set_render_buffer(encoder, metal4, WMTRenderStageObject, args, origins + 8 * i, SM50_BINDING_INDEX_DRAW_ORIGIN);
+    draw_mesh_indirect(
+        encoder, metal4, args, grids + 12 * i, MTLSizeMake(threads, 1, 1), MTLSizeMake(MAX(mesh_threads, 1), 1, 1)
+    );
+  }
+}
+
+static inline bool
+render_command_needs_pipeline(enum WMTRenderCommandType type) {
+  return (type >= WMTRenderCommandDraw && type <= WMTRenderCommandDrawMeshThreadgroupsIndirect) ||
+         (type >= WMTRenderCommandMullionGeometryDraw && type <= WMTRenderCommandMullionGeometryDrawIndexedIndirect) ||
+         type == WMTRenderCommandMullionMeshDraw ||
+         (type >= WMTRenderCommandMullionTessellationMeshDraw && type <= WMTRenderCommandExecuteCommandsInBuffer) ||
+         type == WMTRenderCommandExecuteCommandsInBufferIndirect;
+}
+
+WMT_READER
+read_render_commands(
+    id<MTLRenderCommandEncoder> encoder, MullionMetal4Encoder *metal4, const struct wmtcmd_base *next
+) {
+  // a pipeline that could not be built is set as none: the draws after it are left out until another is set
+  bool pipeline = true;
+  obj_handle_t last_ib = 0;
+  MTLGPUAddress last_ib_addr = 0;
+  NSUInteger last_ib_len = 0;
+  bool has_rs = false;
+  struct wmtcmd_render_setrasterizerstate last_rs = {0};
+  for (; stream_goes_on(metal4, next); next = next->next.ptr) {
+    enum WMTRenderCommandType type = next->type;
+    if (!pipeline && render_command_needs_pipeline(type))
+      continue;
+    switch (type) {
+    default:
+      assert(!next->type && "unhandled render command type");
+      break;
+    case WMTRenderCommandNop:
+      break;
+    case WMTRenderCommandSetLabel:
+      encoder.label = (NSString *)((const struct wmtcmd_render_setlabel *)next)->label;
+      break;
+    case WMTRenderCommandUseResource: {
+      const struct wmtcmd_render_useresource *body = (const void *)next;
+      if (metal4)
+        use_allocation(metal4, body->resource);
+      else
+        [encoder useResource:(id<MTLResource>)body->resource
+                       usage:(MTLResourceUsage)body->usage
+                      stages:(MTLRenderStages)body->stages];
+      break;
+    }
+    case WMTRenderCommandSetFragmentScratch:
+      use_scratch(metal4, ((const struct wmtcmd_render_setbuffer *)next)->buffer);
+      __attribute__((fallthrough));
+    case WMTRenderCommandSetFragmentBuffer: {
+      const struct wmtcmd_render_setbuffer *body = (const void *)next;
+      set_render_buffer(encoder, metal4, WMTRenderStageFragment, body->buffer, body->offset, body->index);
+      break;
+    }
+    case WMTRenderCommandSetVertexBuffer: {
+      const struct wmtcmd_render_setbuffer *body = (const void *)next;
+      set_render_buffer(encoder, metal4, WMTRenderStageVertex, body->buffer, body->offset, body->index);
+      break;
+    }
+    case WMTRenderCommandSetMeshBuffer: {
+      const struct wmtcmd_render_setbuffer *body = (const void *)next;
+      set_render_buffer(encoder, metal4, WMTRenderStageMesh, body->buffer, body->offset, body->index);
+      break;
+    }
+    case WMTRenderCommandSetObjectBuffer: {
+      const struct wmtcmd_render_setbuffer *body = (const void *)next;
+      set_render_buffer(encoder, metal4, WMTRenderStageObject, body->buffer, body->offset, body->index);
+      break;
+    }
+    case WMTRenderCommandDrawWithOffsets:
+    case WMTRenderCommandSetBufferOffsets: {
+      const struct wmtcmd_render_setbufferoffsets *moves = (const void *)next;
+      for (unsigned i = 0; i < moves->count; i++)
+        set_render_offset(encoder, metal4, moves->slots[i].stage, moves->offsets[i], moves->slots[i].index);
+      // a missing pipeline suppresses the draw alone. later draws still inherit the offsets.
+      if (type == WMTRenderCommandDrawWithOffsets && pipeline) {
+        const struct WMTDirectDraw *draw = (const struct WMTDirectDraw *)(moves + 1);
+        [encoder drawPrimitives:(MTLPrimitiveType)moves->primitive_type
+                    vertexStart:draw->vertex_start
+                    vertexCount:draw->vertex_count
+                  instanceCount:draw->instance_count
+                   baseInstance:draw->base_instance];
+      }
+      break;
+    }
+    case WMTRenderCommandSetFragmentBytes: {
+      const struct wmtcmd_render_setbytes *body = (const void *)next;
+      set_render_bytes(encoder, metal4, WMTRenderStageFragment, body->bytes.ptr, body->length, body->index);
+      break;
+    }
+    case WMTRenderCommandSetVertexBytes: {
+      const struct wmtcmd_render_setbytes *body = (const void *)next;
+      set_render_bytes(encoder, metal4, WMTRenderStageVertex, body->bytes.ptr, body->length, body->index);
+      break;
+    }
+    case WMTRenderCommandSetMeshBytes: {
+      const struct wmtcmd_render_setbytes *body = (const void *)next;
+      set_render_bytes(encoder, metal4, WMTRenderStageMesh, body->bytes.ptr, body->length, body->index);
+      break;
+    }
+    case WMTRenderCommandSetFragmentTexture: {
+      const struct wmtcmd_render_settexture *body = (const void *)next;
+      if (metal4)
+        metal4_texture(metal4, Metal4RasterBinding, body->texture, body->index);
+      else
+        [encoder setFragmentTexture:(id<MTLTexture>)body->texture atIndex:body->index];
+      break;
+    }
+    case WMTRenderCommandSetRasterizerState: {
+      const struct wmtcmd_render_setrasterizerstate *body = (const void *)next;
+      if (!has_rs || body->fill_mode != last_rs.fill_mode)
+        [encoder setTriangleFillMode:(MTLTriangleFillMode)body->fill_mode];
+      if (!has_rs || body->cull_mode != last_rs.cull_mode)
+        [encoder setCullMode:(MTLCullMode)body->cull_mode];
+      if (!has_rs || body->depth_clip_mode != last_rs.depth_clip_mode)
+        [encoder setDepthClipMode:(MTLDepthClipMode)body->depth_clip_mode];
+      if (!has_rs || body->depth_bias != last_rs.depth_bias || body->scole_scale != last_rs.scole_scale ||
+          body->depth_bias_clamp != last_rs.depth_bias_clamp)
+        [encoder setDepthBias:body->depth_bias slopeScale:body->scole_scale clamp:body->depth_bias_clamp];
+      if (!has_rs || body->winding != last_rs.winding)
+        [encoder setFrontFacingWinding:(MTLWinding)body->winding];
+      last_rs = *body;
+      has_rs = true;
+      break;
+    }
+    case WMTRenderCommandSetViewports: {
+      const struct wmtcmd_render_setviewports *body = (const void *)next;
+      [encoder setViewports:(const MTLViewport *)body->viewports.ptr count:body->viewport_count];
+      break;
+    }
+    case WMTRenderCommandSetScissorRects: {
+      const struct wmtcmd_render_setscissorrects *body = (const void *)next;
+      [encoder setScissorRects:(const MTLScissorRect *)body->scissor_rects.ptr count:body->rect_count];
+      break;
+    }
+    case WMTRenderCommandSetPSO: {
+      const struct wmtcmd_render_setpso *body = (const void *)next;
+      use_allocation(metal4, body->pso);
+      if ((pipeline = body->pso))
+        [encoder setRenderPipelineState:(id<MTLRenderPipelineState>)body->pso];
+      break;
+    }
+    case WMTRenderCommandSetDSSO: {
+      const struct wmtcmd_render_setdsso *body = (const void *)next;
+      [encoder setDepthStencilState:(id<MTLDepthStencilState>)body->dsso];
+      [encoder setStencilFrontReferenceValue:body->stencil_ref backReferenceValue:body->back_stencil_ref];
+      break;
+    }
+    case WMTRenderCommandSetDepthStencilState: {
+      const struct wmtcmd_render_setdepthstencilstate *body = (const void *)next;
+      [encoder setDepthStencilState:(id<MTLDepthStencilState>)body->depth_stencil_state];
+      break;
+    }
+    case WMTRenderCommandSetBlendFactorAndStencilRef: {
+      const struct wmtcmd_render_setblendcolor *body = (const void *)next;
+      [encoder setBlendColorRed:body->red green:body->green blue:body->blue alpha:body->alpha];
+      [encoder setStencilFrontReferenceValue:body->stencil_ref backReferenceValue:body->back_stencil_ref];
+      break;
+    }
+    case WMTRenderCommandSetBlendFactor: {
+      const struct wmtcmd_render_setblendcolor *body = (const void *)next;
+      [encoder setBlendColorRed:body->red green:body->green blue:body->blue alpha:body->alpha];
+      break;
+    }
+    case WMTRenderCommandSetStencilRef: {
+      const struct wmtcmd_render_setstencilref *body = (const void *)next;
+      [encoder setStencilFrontReferenceValue:body->stencil_ref backReferenceValue:body->back_stencil_ref];
+      break;
+    }
+    case WMTRenderCommandSetDepthTestBounds: {
+      const struct wmtcmd_render_setdepthtestbounds *body = (const void *)next;
+      if (@available(macOS 26.0, *))
+        [encoder setDepthTestMinBound:body->min maxBound:body->max];
+      break;
+    }
+    case WMTRenderCommandSetVisibilityMode: {
+      const struct wmtcmd_render_setvisibilitymode *body = (const void *)next;
+      [encoder setVisibilityResultMode:(MTLVisibilityResultMode)body->mode offset:body->offset];
+      break;
+    }
+    case WMTRenderCommandDraw: {
+      const struct wmtcmd_render_draw *body = (const void *)next;
+      [encoder drawPrimitives:(MTLPrimitiveType)body->primitive_type
+                  vertexStart:body->vertex_start
+                  vertexCount:body->vertex_count
+                instanceCount:body->instance_count
+                 baseInstance:body->base_instance];
+      break;
+    }
+    case WMTRenderCommandDrawPatches: {
+      const struct wmtcmd_render_draw_patches *body = (const void *)next;
+      assert(!metal4 && "Metal 4 has no tessellator");
+      [encoder setTessellationFactorBuffer:(id<MTLBuffer>)body->factor_buffer
+                                    offset:body->factor_buffer_offset
+                            instanceStride:body->factor_instance_stride];
+      [encoder drawPatches:body->control_points
+                patchStart:0
+                patchCount:body->patch_count
+          patchIndexBuffer:nil
+    patchIndexBufferOffset:0
+             instanceCount:body->instance_count
+              baseInstance:0];
+      break;
+    }
+    case WMTRenderCommandDrawIndexed: {
+      const struct wmtcmd_render_draw_indexed *body = (const void *)next;
+      if (!metal4) {
+        [encoder drawIndexedPrimitives:(MTLPrimitiveType)body->primitive_type
+                            indexCount:body->index_count
+                             indexType:(MTLIndexType)body->index_type
+                           indexBuffer:(id<MTLBuffer>)body->index_buffer
+                     indexBufferOffset:body->index_buffer_offset
+                         instanceCount:body->instance_count
+                            baseVertex:body->base_vertex
+                          baseInstance:body->base_instance];
+        break;
+      }
+      if (body->index_buffer != last_ib) {
+        last_ib = body->index_buffer;
+        last_ib_addr = metal4_address(metal4->owner, last_ib);
+        last_ib_len = [(id<MTLBuffer>)last_ib length];
+      }
+      NSUInteger index_size = body->index_type == WMTIndexTypeUInt32 ? 4 : 2;
+      [(id<MTL4RenderCommandEncoder>)encoder
+          drawIndexedPrimitives:(MTLPrimitiveType)body->primitive_type
+                     indexCount:body->index_count
+                      indexType:(MTLIndexType)body->index_type
+                    indexBuffer:last_ib_addr + body->index_buffer_offset
+              indexBufferLength:last_ib ? last_ib_len - body->index_buffer_offset : body->index_count * index_size
+                  instanceCount:body->instance_count
+                     baseVertex:body->base_vertex
+                   baseInstance:body->base_instance];
+      break;
+    }
+    case WMTRenderCommandDrawIndirect: {
+      const struct wmtcmd_render_draw_indirect *body = (const void *)next;
+      if (metal4)
+        [(id<MTL4RenderCommandEncoder>)encoder
+            drawPrimitives:(MTLPrimitiveType)body->primitive_type
+            indirectBuffer:metal4_address(metal4->owner, body->indirect_args_buffer) + body->indirect_args_offset];
+      else
+        [encoder drawPrimitives:(MTLPrimitiveType)body->primitive_type
+                  indirectBuffer:(id<MTLBuffer>)body->indirect_args_buffer
+            indirectBufferOffset:body->indirect_args_offset];
+      break;
+    }
+    case WMTRenderCommandDrawIndexedIndirect: {
+      const struct wmtcmd_render_draw_indexed_indirect *body = (const void *)next;
+      if (metal4)
+        [(id<MTL4RenderCommandEncoder>)encoder
+            drawIndexedPrimitives:(MTLPrimitiveType)body->primitive_type
+                        indexType:(MTLIndexType)body->index_type
+                      indexBuffer:metal4_address(metal4->owner, body->index_buffer) + body->index_buffer_offset
+                indexBufferLength:body->index_buffer
+                                      ? [(id<MTLBuffer>)body->index_buffer length] - body->index_buffer_offset
+                                      : body->index_buffer_length
+                   indirectBuffer:metal4_address(metal4->owner, body->indirect_args_buffer) + body->indirect_args_offset];
+      else
+        [encoder drawIndexedPrimitives:(MTLPrimitiveType)body->primitive_type
+                             indexType:(MTLIndexType)body->index_type
+                           indexBuffer:(id<MTLBuffer>)body->index_buffer
+                     indexBufferOffset:body->index_buffer_offset
+                        indirectBuffer:(id<MTLBuffer>)body->indirect_args_buffer
+                  indirectBufferOffset:body->indirect_args_offset];
+      break;
+    }
+    case WMTRenderCommandDrawMeshThreadgroups: {
+      const struct wmtcmd_render_draw_meshthreadgroups *body = (const void *)next;
+      [encoder drawMeshThreadgroups:metal_size(body->threadgroup_per_grid)
+          threadsPerObjectThreadgroup:metal_size(body->object_threadgroup_size)
+            threadsPerMeshThreadgroup:metal_size(body->mesh_threadgroup_size)];
+      break;
+    }
+    case WMTRenderCommandDrawMeshThreadgroupsIndirect: {
+      const struct wmtcmd_render_draw_meshthreadgroups_indirect *body = (const void *)next;
+      draw_mesh_indirect(
+          encoder, metal4, body->indirect_args_buffer, body->indirect_args_offset,
+          metal_size(body->object_threadgroup_size), metal_size(body->mesh_threadgroup_size)
+      );
+      break;
+    }
+    case WMTRenderCommandMemoryBarrier: {
+      const struct wmtcmd_render_memory_barrier *body = (const void *)next;
+      if (metal4)
+        [(id<MTL4RenderCommandEncoder>)encoder barrierAfterEncoderStages:(MTLStages)body->stages_after
+                                                     beforeEncoderStages:(MTLStages)body->stages_before
+                                                       visibilityOptions:MTL4VisibilityOptionDevice];
+      else
+        [encoder memoryBarrierWithScope:(MTLBarrierScope)body->scope
+                            afterStages:(MTLRenderStages)body->stages_after
+                           beforeStages:(MTLRenderStages)body->stages_before];
+      break;
+    }
+    case WMTRenderCommandMullionGeometryDraw:
+    case WMTRenderCommandMullionMeshDraw: {
+      const struct wmtcmd_render_mullion_geometry_draw *body = (const void *)next;
+      const bool mesh_only = type == WMTRenderCommandMullionMeshDraw;
+      const enum WMTRenderStages stage = mesh_only ? WMTRenderStageMesh : WMTRenderStageObject;
+      set_render_offset(encoder, metal4, stage, body->draw_arguments_offset, SM50_BINDING_INDEX_DRAW_ARGUMENTS);
+      draw_geometry_parts(
+          encoder, metal4, body->warp_count, body->instance_count, body->vertex_per_warp, body->max_object_threadgroups,
+          stage, body->mesh_threads, !mesh_only && body->pack_instances
+      );
+      break;
+    }
+    case WMTRenderCommandMullionGeometryDrawIndexed: {
+      const struct wmtcmd_render_mullion_geometry_draw_indexed *body = (const void *)next;
+      set_render_buffer(
+          encoder, metal4, WMTRenderStageObject, body->index_buffer, body->index_buffer_offset,
+          SM50_BINDING_INDEX_INDEX_BUFFER
+      );
+      set_render_offset(
+          encoder, metal4, WMTRenderStageObject, body->draw_arguments_offset, SM50_BINDING_INDEX_DRAW_ARGUMENTS
+      );
+      draw_geometry_parts(
+          encoder, metal4, body->warp_count, body->instance_count, body->vertex_per_warp, body->max_object_threadgroups,
+          WMTRenderStageObject, body->mesh_threads, body->pack_instances
+      );
+      break;
+    }
+    case WMTRenderCommandMullionGeometryDrawIndirect: {
+      const struct wmtcmd_render_mullion_geometry_draw_indirect *body = (const void *)next;
+      set_render_buffer(
+          encoder, metal4, WMTRenderStageObject, body->indirect_args_buffer, body->indirect_args_offset,
+          SM50_BINDING_INDEX_INDIRECT_ARGUMENTS
+      );
+      draw_geometry_indirect_parts(
+          encoder, metal4, body->dispatch_args_buffer, body->dispatch_args_offset, body->origins_offset, body->parts,
+          body->vertex_per_warp, body->mesh_threads
+      );
+      set_render_buffer(
+          encoder, metal4, WMTRenderStageObject, body->imm_draw_arguments, 0, SM50_BINDING_INDEX_DRAW_ARGUMENTS
+      );
+      break;
+    }
+    case WMTRenderCommandMullionGeometryDrawIndexedIndirect: {
+      const struct wmtcmd_render_mullion_geometry_draw_indexed_indirect *body = (const void *)next;
+      set_render_buffer(
+          encoder, metal4, WMTRenderStageObject, body->index_buffer, body->index_buffer_offset,
+          SM50_BINDING_INDEX_INDEX_BUFFER
+      );
+      set_render_buffer(
+          encoder, metal4, WMTRenderStageObject, body->indirect_args_buffer, body->indirect_args_offset,
+          SM50_BINDING_INDEX_INDIRECT_ARGUMENTS
+      );
+      draw_geometry_indirect_parts(
+          encoder, metal4, body->dispatch_args_buffer, body->dispatch_args_offset, body->origins_offset, body->parts,
+          body->vertex_per_warp, body->mesh_threads
+      );
+      set_render_buffer(
+          encoder, metal4, WMTRenderStageObject, body->imm_draw_arguments, 0, SM50_BINDING_INDEX_DRAW_ARGUMENTS
+      );
+      break;
+    }
+    case WMTRenderCommandMullionTessellationMeshDraw: {
+      const struct wmtcmd_render_mullion_tessellation_mesh_draw *body = (const void *)next;
+      set_render_offset(
+          encoder, metal4, WMTRenderStageObject, body->draw_arguments_offset, SM50_BINDING_INDEX_DRAW_ARGUMENTS
+      );
+      [encoder drawMeshThreadgroups:MTLSizeMake(body->patch_per_mesh_instance, body->instance_count, body->parts)
+          threadsPerObjectThreadgroup:MTLSizeMake(body->threads_per_patch, body->patch_per_group, 1)
+            threadsPerMeshThreadgroup:MTLSizeMake(32, 1, 1)];
+      break;
+    }
+    case WMTRenderCommandMullionTessellationMeshDrawIndexed: {
+      const struct wmtcmd_render_mullion_tessellation_mesh_draw_indexed *body = (const void *)next;
+      set_render_buffer(
+          encoder, metal4, WMTRenderStageObject, body->index_buffer, body->index_buffer_offset,
+          SM50_BINDING_INDEX_INDEX_BUFFER
+      );
+      set_render_offset(
+          encoder, metal4, WMTRenderStageObject, body->draw_arguments_offset, SM50_BINDING_INDEX_DRAW_ARGUMENTS
+      );
+      [encoder drawMeshThreadgroups:MTLSizeMake(body->patch_per_mesh_instance, body->instance_count, body->parts)
+          threadsPerObjectThreadgroup:MTLSizeMake(body->threads_per_patch, body->patch_per_group, 1)
+            threadsPerMeshThreadgroup:MTLSizeMake(32, 1, 1)];
+      break;
+    }
+    case WMTRenderCommandMullionTessellationMeshDrawIndirect: {
+      const struct wmtcmd_render_mullion_tessellation_mesh_draw_indirect *body = (const void *)next;
+      set_render_buffer(
+          encoder, metal4, WMTRenderStageObject, body->indirect_args_buffer, body->indirect_args_offset,
+          SM50_BINDING_INDEX_INDIRECT_ARGUMENTS
+      );
+      draw_mesh_indirect(
+          encoder, metal4, body->dispatch_args_buffer, body->dispatch_args_offset,
+          MTLSizeMake(body->threads_per_patch, body->patch_per_group, 1), MTLSizeMake(32, 1, 1)
+      );
+      set_render_buffer(
+          encoder, metal4, WMTRenderStageObject, body->imm_draw_arguments, 0, SM50_BINDING_INDEX_DRAW_ARGUMENTS
+      );
+      break;
+    }
+    case WMTRenderCommandMullionTessellationMeshDrawIndexedIndirect: {
+      const struct wmtcmd_render_mullion_tessellation_mesh_draw_indexed_indirect *body = (const void *)next;
+      set_render_buffer(
+          encoder, metal4, WMTRenderStageObject, body->index_buffer, body->index_buffer_offset,
+          SM50_BINDING_INDEX_INDEX_BUFFER
+      );
+      set_render_buffer(
+          encoder, metal4, WMTRenderStageObject, body->indirect_args_buffer, body->indirect_args_offset,
+          SM50_BINDING_INDEX_INDIRECT_ARGUMENTS
+      );
+      draw_mesh_indirect(
+          encoder, metal4, body->dispatch_args_buffer, body->dispatch_args_offset,
+          MTLSizeMake(body->threads_per_patch, body->patch_per_group, 1), MTLSizeMake(32, 1, 1)
+      );
+      set_render_buffer(
+          encoder, metal4, WMTRenderStageObject, body->imm_draw_arguments, 0, SM50_BINDING_INDEX_DRAW_ARGUMENTS
+      );
+      break;
+    }
+    case WMTRenderCommandUpdateFence: {
+      const struct wmtcmd_render_fence_op *body = (const void *)next;
+      if (metal4)
+        [(id<MTL4RenderCommandEncoder>)encoder updateFence:(id<MTLFence>)body->fence
+                                        afterEncoderStages:(MTLStages)body->stages];
+      else
+        [encoder updateFence:(id<MTLFence>)body->fence afterStages:(MTLRenderStages)body->stages];
+      break;
+    }
+    case WMTRenderCommandWaitForFence: {
+      const struct wmtcmd_render_fence_op *body = (const void *)next;
+      if (metal4)
+        [(id<MTL4RenderCommandEncoder>)encoder waitForFence:(id<MTLFence>)body->fence
+                                        beforeEncoderStages:(MTLStages)body->stages];
+      else
+        [encoder waitForFence:(id<MTLFence>)body->fence beforeStages:(MTLRenderStages)body->stages];
+      break;
+    }
+    case WMTRenderCommandSetViewport: {
+      const struct wmtcmd_render_setviewport *body = (const void *)next;
+      union {
+        struct WMTViewport src;
+        MTLViewport dst;
+      } u = {.src = body->viewport};
+      [encoder setViewport:u.dst];
+      break;
+    }
+    case WMTRenderCommandSetScissorRect: {
+      const struct wmtcmd_render_setscissorrect *body = (const void *)next;
+      union {
+        struct WMTScissorRect src;
+        MTLScissorRect dst;
+      } u = {.src = body->scissor_rect};
+      [encoder setScissorRect:u.dst];
+      break;
+    }
+    case WMTRenderCommandDispatchThreadsPerTile: {
+      const struct wmtcmd_render_dispatch_threads_per_tile *body = (const void *)next;
+      [encoder dispatchThreadsPerTile:MTLSizeMake(body->width, body->height, 1)];
+      break;
+    }
+    case WMTRenderCommandExecuteCommandsInBuffer: {
+      const struct wmtcmd_render_executecommands *body = (const void *)next;
+      use_allocation(metal4, body->indirect_command_buffer);
+      [encoder executeCommandsInBuffer:(id<MTLIndirectCommandBuffer>)body->indirect_command_buffer
+                             withRange:NSMakeRange(body->location, body->length)];
+      break;
+    }
+    case WMTRenderCommandExecuteCommandsInBufferIndirect: {
+      const struct wmtcmd_render_executecommands_indirect *body = (const void *)next;
+      use_allocation(metal4, body->indirect_command_buffer);
+      if (metal4)
+        [(id<MTL4RenderCommandEncoder>)encoder
+            executeCommandsInBuffer:(id<MTLIndirectCommandBuffer>)body->indirect_command_buffer
+                     indirectBuffer:metal4_address(metal4->owner, body->indirect_buffer) + body->indirect_buffer_offset];
+      else
+        [encoder executeCommandsInBuffer:(id<MTLIndirectCommandBuffer>)body->indirect_command_buffer
+                          indirectBuffer:(id<MTLBuffer>)body->indirect_buffer
+                    indirectBufferOffset:body->indirect_buffer_offset];
+      break;
+    }
+    }
+  }
+}
+
+// MTL4ComputeCommandEncoder has no stage-in region; MTLIndirectComputeCommand retains this API. the parts of
+// a command buffer take the commands of indirect command buffers it keeps, each twice the last
 static void
-API_AVAILABLE(macos(26.0)) metal4_acceleration(MullionMetal4Encoder *state, const struct wmtcmd_base *next) {
-  id<MTL4ComputeCommandEncoder> encoder = (id<MTL4ComputeCommandEncoder>)state->encoder;
-  while (next && !state->owner->feedback.error) {
+API_AVAILABLE(macos(26.0)) metal4_dispatch_part(MullionMetal4Encoder *state, MTLRegion region, MTLSize group) {
+  MullionMetal4Buffer *owner = state->owner;
+  if (!owner->parts || owner->parts_used == owner->parts.size) {
+    MTLIndirectCommandBufferDescriptor *desc = [[[MTLIndirectCommandBufferDescriptor alloc] init] autorelease];
+    desc.commandTypes = MTLIndirectCommandTypeConcurrentDispatch;
+    desc.inheritBuffers = YES;
+    desc.inheritPipelineState = YES;
+    id<MTLIndirectCommandBuffer> commands =
+        [owner->device newIndirectCommandBufferWithDescriptor:desc
+                                              maxCommandCount:MAX(2 * owner->parts.size, 1)
+                                                      options:MTLResourceStorageModeShared];
+    if (!commands) {
+      [owner fail:nil];
+      return;
+    }
+    metal4_resident(owner, commands);
+    [commands release];
+    owner->parts = commands;
+    owner->parts_used = 0;
+  }
+  id<MTLIndirectComputeCommand> command = [owner->parts indirectComputeCommandAtIndex:owner->parts_used];
+  [command setStageInRegion:region];
+  [command concurrentDispatchThreadgroups:region.size threadsPerThreadgroup:group];
+  [(id<MTL4ComputeCommandEncoder>)state->encoder executeCommandsInBuffer:owner->parts
+                                                               withRange:NSMakeRange(owner->parts_used++, 1)];
+}
+
+WMT_READER
+read_compute_commands(
+    id<MTLComputeCommandEncoder> encoder, MullionMetal4Encoder *metal4, const struct wmtcmd_base *next
+) {
+  // the encoder runs blits and acceleration structure builds as well (Metal4CommandBuffer)
+  const MTLStages all = MTLStageDispatch | MTLStageBlit | MTLStageAccelerationStructure;
+  MTLSize threadgroup_size = metal4 ? metal4->threadgroup : MTLSizeMake(0, 0, 0);
+  for (; stream_goes_on(metal4, next); next = next->next.ptr) {
+    switch ((enum WMTComputeCommandType)next->type) {
+    default:
+      assert(!next->type && "unhandled compute command type");
+      break;
+    case WMTComputeCommandDispatch: {
+      const struct wmtcmd_compute_dispatch *body = (const void *)next;
+      // a grid with no groups runs nothing in Direct3D (D3D11.3 18.6.2), and Metal rejects it
+      if (!body->size.width || !body->size.height || !body->size.depth)
+        break;
+      [encoder dispatchThreadgroups:metal_size(body->size) threadsPerThreadgroup:threadgroup_size];
+      break;
+    }
+    case WMTComputeCommandDispatchPart: {
+      const struct wmtcmd_compute_dispatch_part *body = (const void *)next;
+      if (!body->size.width || !body->size.height || !body->size.depth)
+        break;
+      const MTLRegion region = {metal_origin(body->origin), metal_size(body->size)};
+      const MTLSize group = metal_size(body->threadgroup_size);
+      if (metal4) {
+        metal4_dispatch_part(metal4, region, group);
+        break;
+      }
+      [encoder setStageInRegion:region];
+      [encoder dispatchThreadgroups:region.size threadsPerThreadgroup:group];
+      // the origin is the encoder's: a dispatch that is not a part starts at none
+      [encoder setStageInRegion:(MTLRegion){{0, 0, 0}, region.size}];
+      break;
+    }
+    case WMTComputeCommandDispatchThreads: {
+      const struct wmtcmd_compute_dispatch *body = (const void *)next;
+      [encoder dispatchThreads:metal_size(body->size) threadsPerThreadgroup:threadgroup_size];
+      break;
+    }
+    case WMTComputeCommandDispatchIndirect: {
+      const struct wmtcmd_compute_dispatch_indirect *body = (const void *)next;
+      if (metal4)
+        [(id<MTL4ComputeCommandEncoder>)encoder
+            dispatchThreadgroupsWithIndirectBuffer:metal4_address(metal4->owner, body->indirect_args_buffer) +
+                                                   body->indirect_args_offset
+                             threadsPerThreadgroup:threadgroup_size];
+      else
+        [encoder dispatchThreadgroupsWithIndirectBuffer:(id<MTLBuffer>)body->indirect_args_buffer
+                                   indirectBufferOffset:body->indirect_args_offset
+                                  threadsPerThreadgroup:threadgroup_size];
+      break;
+    }
+    case WMTComputeCommandSetLabel: {
+      const struct wmtcmd_compute_setlabel *body = (const void *)next;
+      encoder.label = (NSString *)body->label;
+      break;
+    }
+    case WMTComputeCommandSetPSO: {
+      const struct wmtcmd_compute_setpso *body = (const void *)next;
+      [encoder setComputePipelineState:(id<MTLComputePipelineState>)body->pso];
+      threadgroup_size = metal_size(body->threadgroup_size);
+      if (metal4)
+        metal4->threadgroup = threadgroup_size;
+      use_allocation(metal4, body->pso);
+      break;
+    }
+    case WMTComputeCommandSetScratch:
+      use_scratch(metal4, ((const struct wmtcmd_compute_setbuffer *)next)->buffer);
+      __attribute__((fallthrough));
+    case WMTComputeCommandSetBuffer: {
+      const struct wmtcmd_compute_setbuffer *body = (const void *)next;
+      if (metal4)
+        metal4_buffer(metal4, Metal4ComputeBinding, body->buffer, body->offset, body->index);
+      else
+        [encoder setBuffer:(id<MTLBuffer>)body->buffer offset:body->offset atIndex:body->index];
+      break;
+    }
+    case WMTComputeCommandSetBufferOffset: {
+      const struct wmtcmd_compute_setbufferoffset *body = (const void *)next;
+      if (metal4)
+        metal4_offset(metal4, Metal4ComputeBinding, body->offset, body->index);
+      else
+        [encoder setBufferOffset:body->offset atIndex:body->index];
+      break;
+    }
+    case WMTComputeCommandUseResource: {
+      const struct wmtcmd_compute_useresource *body = (const void *)next;
+      if (metal4)
+        use_allocation(metal4, body->resource);
+      else
+        [encoder useResource:(id<MTLResource>)body->resource usage:(MTLResourceUsage)body->usage];
+      break;
+    }
+    case WMTComputeCommandSetBytes: {
+      const struct wmtcmd_compute_setbytes *body = (const void *)next;
+      if (metal4)
+        metal4_bytes(metal4, Metal4ComputeBinding, body->bytes.ptr, body->length, body->index);
+      else
+        [encoder setBytes:body->bytes.ptr length:body->length atIndex:body->index];
+      break;
+    }
+    case WMTComputeCommandSetTexture: {
+      const struct wmtcmd_compute_settexture *body = (const void *)next;
+      if (metal4)
+        metal4_texture(metal4, Metal4ComputeBinding, body->texture, body->index);
+      else
+        [encoder setTexture:(id<MTLTexture>)body->texture atIndex:body->index];
+      break;
+    }
+    case WMTComputeCommandSetVisibleFunctionTable: {
+      const struct wmtcmd_compute_setvisiblefunctiontable *body = (const void *)next;
+      id<MTLVisibleFunctionTable> table = (id<MTLVisibleFunctionTable>)body->table;
+      use_allocation(metal4, body->table);
+      if (metal4)
+        [metal4_table(metal4, Metal4ComputeBinding) setResource:[table gpuResourceID] atBufferIndex:body->index];
+      else
+        [encoder setVisibleFunctionTable:table atBufferIndex:body->index];
+      break;
+    }
+    case WMTComputeCommandUpdateFence: {
+      const struct wmtcmd_compute_fence_op *body = (const void *)next;
+      if (metal4) {
+        [(id<MTL4ComputeCommandEncoder>)encoder updateFence:(id<MTLFence>)body->fence afterEncoderStages:all];
+        metal4->overlaps = true;
+      } else {
+        [encoder updateFence:(id<MTLFence>)body->fence];
+      }
+      break;
+    }
+    case WMTComputeCommandWaitForFence: {
+      const struct wmtcmd_compute_fence_op *body = (const void *)next;
+      if (metal4)
+        [(id<MTL4ComputeCommandEncoder>)encoder waitForFence:(id<MTLFence>)body->fence beforeEncoderStages:all];
+      else
+        [encoder waitForFence:(id<MTLFence>)body->fence];
+      break;
+    }
+    case WMTComputeCommandMemoryBarrier: {
+      const struct wmtcmd_compute_memory_barrier *body = (const void *)next;
+      if (metal4)
+        [(id<MTL4ComputeCommandEncoder>)encoder
+            barrierAfterEncoderStages:MTLStageDispatch
+                  beforeEncoderStages:MTLStageDispatch
+                    visibilityOptions:body->scope & WMTBarrierScopeAliases
+                                          ? MTL4VisibilityOptionDevice | MTL4VisibilityOptionResourceAlias
+                                          : MTL4VisibilityOptionDevice];
+      else
+        [encoder memoryBarrierWithScope:(MTLBarrierScope)(body->scope & ~WMTBarrierScopeAliases)];
+      break;
+    }
+    case WMTComputeCommandExecuteCommandsInBuffer: {
+      const struct wmtcmd_compute_executecommands *body = (const void *)next;
+      use_allocation(metal4, body->indirect_command_buffer);
+      [encoder executeCommandsInBuffer:(id<MTLIndirectCommandBuffer>)body->indirect_command_buffer
+                             withRange:NSMakeRange(body->location, body->length)];
+      break;
+    }
+    case WMTComputeCommandExecuteCommandsInBufferIndirect: {
+      const struct wmtcmd_compute_executecommands_indirect *body = (const void *)next;
+      use_allocation(metal4, body->indirect_command_buffer);
+      if (metal4)
+        [(id<MTL4ComputeCommandEncoder>)encoder
+            executeCommandsInBuffer:(id<MTLIndirectCommandBuffer>)body->indirect_command_buffer
+                     indirectBuffer:metal4_address(metal4->owner, body->indirect_buffer) + body->indirect_buffer_offset];
+      else
+        [encoder executeCommandsInBuffer:(id<MTLIndirectCommandBuffer>)body->indirect_command_buffer
+                          indirectBuffer:(id<MTLBuffer>)body->indirect_buffer
+                    indirectBufferOffset:body->indirect_buffer_offset];
+      break;
+    }
+    }
+  }
+}
+
+WMT_READER
+read_blit_commands(id<MTLBlitCommandEncoder> encoder, MullionMetal4Encoder *metal4, const struct wmtcmd_base *next) {
+  for (; stream_goes_on(metal4, next); next = next->next.ptr) {
+    switch ((enum WMTBlitCommandType)next->type) {
+    default:
+      assert(!next->type && "unhandled blit command type");
+      break;
+    case WMTBlitCommandCopyFromBufferToScratch:
+      use_scratch(metal4, ((const struct wmtcmd_blit_copy_from_buffer_to_buffer *)next)->dst);
+      __attribute__((fallthrough));
+    case WMTBlitCommandCopyFromBufferToBuffer: {
+      const struct wmtcmd_blit_copy_from_buffer_to_buffer *body = (const void *)next;
+      use_allocation(metal4, body->dst);
+      use_allocation(metal4, body->src);
+      [encoder copyFromBuffer:(id<MTLBuffer>)body->src
+                 sourceOffset:body->src_offset
+                     toBuffer:(id<MTLBuffer>)body->dst
+            destinationOffset:body->dst_offset
+                         size:body->copy_length];
+      break;
+    }
+    case WMTBlitCommandCopyFromScratchToTexture:
+      use_scratch(metal4, ((const struct wmtcmd_blit_copy_from_buffer_to_texture *)next)->src);
+      __attribute__((fallthrough));
+    case WMTBlitCommandCopyFromBufferToTexture: {
+      const struct wmtcmd_blit_copy_from_buffer_to_texture *body = (const void *)next;
+      use_allocation(metal4, body->dst);
+      use_allocation(metal4, body->src);
+      [encoder copyFromBuffer:(id<MTLBuffer>)body->src
+                 sourceOffset:body->src_offset
+            sourceBytesPerRow:body->bytes_per_row
+          sourceBytesPerImage:body->bytes_per_image
+                   sourceSize:metal_size(body->size)
+                    toTexture:(id<MTLTexture>)body->dst
+             destinationSlice:body->slice
+             destinationLevel:body->level
+            destinationOrigin:metal_origin(body->origin)
+                      options:(MTLBlitOption)body->options];
+      break;
+    }
+    case WMTBlitCommandCopyFromTextureToScratch:
+      use_scratch(metal4, ((const struct wmtcmd_blit_copy_from_texture_to_buffer *)next)->dst);
+      __attribute__((fallthrough));
+    case WMTBlitCommandCopyFromTextureToBuffer: {
+      const struct wmtcmd_blit_copy_from_texture_to_buffer *body = (const void *)next;
+      use_allocation(metal4, body->dst);
+      use_allocation(metal4, body->src);
+      [encoder copyFromTexture:(id<MTLTexture>)body->src
+                       sourceSlice:body->slice
+                       sourceLevel:body->level
+                      sourceOrigin:metal_origin(body->origin)
+                        sourceSize:metal_size(body->size)
+                          toBuffer:(id<MTLBuffer>)body->dst
+                 destinationOffset:body->offset
+            destinationBytesPerRow:body->bytes_per_row
+          destinationBytesPerImage:body->bytes_per_image
+                           options:(MTLBlitOption)body->options];
+      break;
+    }
+    case WMTBlitCommandCopyFromTextureToTexture: {
+      const struct wmtcmd_blit_copy_from_texture_to_texture *body = (const void *)next;
+      use_allocation(metal4, body->dst);
+      use_allocation(metal4, body->src);
+      [encoder copyFromTexture:(id<MTLTexture>)body->src
+                   sourceSlice:body->src_slice
+                   sourceLevel:body->src_level
+                  sourceOrigin:metal_origin(body->src_origin)
+                    sourceSize:metal_size(body->src_size)
+                     toTexture:(id<MTLTexture>)body->dst
+              destinationSlice:body->dst_slice
+              destinationLevel:body->dst_level
+             destinationOrigin:metal_origin(body->dst_origin)];
+      break;
+    }
+    case WMTBlitCommandGenerateMipmaps: {
+      const struct wmtcmd_blit_generate_mipmaps *body = (const void *)next;
+      use_allocation(metal4, body->texture);
+      [encoder generateMipmapsForTexture:(id<MTLTexture>)body->texture];
+      break;
+    }
+    case WMTBlitCommandUpdateFence: {
+      const struct wmtcmd_blit_fence_op *body = (const void *)next;
+      if (metal4)
+        [(id<MTL4ComputeCommandEncoder>)encoder updateFence:(id<MTLFence>)body->fence afterEncoderStages:MTLStageBlit];
+      else
+        [encoder updateFence:(id<MTLFence>)body->fence];
+      break;
+    }
+    case WMTBlitCommandWaitForFence: {
+      const struct wmtcmd_blit_fence_op *body = (const void *)next;
+      if (metal4)
+        [(id<MTL4ComputeCommandEncoder>)encoder waitForFence:(id<MTLFence>)body->fence beforeEncoderStages:MTLStageBlit];
+      else
+        [encoder waitForFence:(id<MTLFence>)body->fence];
+      break;
+    }
+    case WMTBlitCommandFillBuffer: {
+      const struct wmtcmd_blit_fillbuffer *body = (const void *)next;
+      use_allocation(metal4, body->buffer);
+      [encoder fillBuffer:(id<MTLBuffer>)body->buffer range:NSMakeRange(body->offset, body->length) value:body->value];
+      break;
+    }
+    case WMTBlitCommandResolveCounters: {
+      const struct wmtcmd_blit_resolvecounters *body = (const void *)next;
+      assert(!metal4 && "Metal 4 resolves a counter heap from its command buffer");
+      [encoder resolveCounters:(id<MTLCounterSampleBuffer>)body->sample_buffer
+                       inRange:NSMakeRange(body->start, body->len)
+             destinationBuffer:(id<MTLBuffer>)body->dst_buffer
+             destinationOffset:body->dst_offset];
+      break;
+    }
+    case WMTBlitCommandResetCommandsInBuffer: {
+      const struct wmtcmd_blit_resetcommands *body = (const void *)next;
+      use_allocation(metal4, body->indirect_command_buffer);
+      [encoder resetCommandsInBuffer:(id<MTLIndirectCommandBuffer>)body->indirect_command_buffer
+                           withRange:NSMakeRange(body->location, body->length)];
+      break;
+    }
+    case WMTBlitCommandCopyTexture: {
+      const struct wmtcmd_blit_copy_texture *body = (const void *)next;
+      use_allocation(metal4, body->dst);
+      use_allocation(metal4, body->src);
+      [encoder copyFromTexture:(id<MTLTexture>)body->src toTexture:(id<MTLTexture>)body->dst];
+      break;
+    }
+    }
+    if (metal4)
+      [(id<MTL4ComputeCommandEncoder>)encoder barrierAfterEncoderStages:MTLStageBlit
+                                                    beforeEncoderStages:MTLStageBlit
+                                                      visibilityOptions:MTL4VisibilityOptionDevice];
+  }
+}
+
+WMT_READER
+read_acceleration_commands(
+    id<MTLAccelerationStructureCommandEncoder> encoder, MullionMetal4Encoder *metal4, const struct wmtcmd_base *next
+) {
+  id<MTL4ComputeCommandEncoder> encoder4 = (id<MTL4ComputeCommandEncoder>)encoder;
+  for (; stream_goes_on(metal4, next); next = next->next.ptr) {
     @autoreleasepool {
       switch ((enum WMTAccelerationStructureCommandType)next->type) {
       default:
         assert(!next->type && "unhandled acceleration structure command type");
         break;
       case WMTAccelerationStructureCommandBuild: {
-        struct wmtcmd_accelerationstructure_build *body = (struct wmtcmd_accelerationstructure_build *)next;
-        metal4_resident(state->owner, (id<MTLAllocation>)body->dst);
-        metal4_resident(state->owner, (id<MTLAllocation>)body->src);
-        if (body->scratch)
-          [state->owner->transient addObject:(id<MTLBuffer>)body->scratch];
-        MTL4AccelerationStructureDescriptor *desc = metal4_structure_descriptor(state->owner, &body->info);
-        if (body->src)
-          [encoder refitAccelerationStructure:(id<MTLAccelerationStructure>)body->src
+        const struct wmtcmd_accelerationstructure_build *body = (const void *)next;
+        id<MTLAccelerationStructure> src = (id<MTLAccelerationStructure>)body->src,
+                                     dst = (id<MTLAccelerationStructure>)body->dst;
+        if (metal4) {
+          use_allocation(metal4, body->dst);
+          use_allocation(metal4, body->src);
+          if (body->scratch)
+            use_scratch(metal4, body->scratch);
+          MTL4AccelerationStructureDescriptor *desc = metal4_structure_descriptor(metal4->owner, &body->info);
+          MTL4BufferRange scratch = metal4_range(metal4->owner, body->scratch, body->scratch_offset);
+          if (src)
+            [encoder4 refitAccelerationStructure:src descriptor:desc destination:dst scratchBuffer:scratch];
+          else
+            [encoder4 buildAccelerationStructure:dst descriptor:desc scratchBuffer:scratch];
+          break;
+        }
+        MTLAccelerationStructureDescriptor *desc = acceleration_structure_descriptor(&body->info);
+        id<MTLBuffer> scratch = (id<MTLBuffer>)body->scratch;
+        if (src)
+          [encoder refitAccelerationStructure:src
                                    descriptor:desc
-                                  destination:(id<MTLAccelerationStructure>)body->dst
-                                scratchBuffer:metal4_range(state->owner, body->scratch, body->scratch_offset)];
+                                  destination:dst
+                                scratchBuffer:scratch
+                          scratchBufferOffset:body->scratch_offset];
         else
-          [encoder buildAccelerationStructure:(id<MTLAccelerationStructure>)body->dst
+          [encoder buildAccelerationStructure:dst
                                    descriptor:desc
-                                scratchBuffer:metal4_range(state->owner, body->scratch, body->scratch_offset)];
+                                scratchBuffer:scratch
+                          scratchBufferOffset:body->scratch_offset];
         break;
       }
       case WMTAccelerationStructureCommandCopy: {
-        struct wmtcmd_accelerationstructure_copy *body = (struct wmtcmd_accelerationstructure_copy *)next;
-        metal4_resident(state->owner, (id<MTLAllocation>)body->dst);
-        metal4_resident(state->owner, (id<MTLAllocation>)body->src);
+        const struct wmtcmd_accelerationstructure_copy *body = (const void *)next;
+        use_allocation(metal4, body->dst);
+        use_allocation(metal4, body->src);
         [encoder copyAccelerationStructure:(id<MTLAccelerationStructure>)body->src
                    toAccelerationStructure:(id<MTLAccelerationStructure>)body->dst];
         break;
       }
       case WMTAccelerationStructureCommandCopyAndCompact: {
-        struct wmtcmd_accelerationstructure_copy *body = (struct wmtcmd_accelerationstructure_copy *)next;
-        metal4_resident(state->owner, (id<MTLAllocation>)body->dst);
-        metal4_resident(state->owner, (id<MTLAllocation>)body->src);
+        const struct wmtcmd_accelerationstructure_copy *body = (const void *)next;
+        use_allocation(metal4, body->dst);
+        use_allocation(metal4, body->src);
         [encoder copyAndCompactAccelerationStructure:(id<MTLAccelerationStructure>)body->src
                              toAccelerationStructure:(id<MTLAccelerationStructure>)body->dst];
         break;
       }
       case WMTAccelerationStructureCommandWriteCompactedSize: {
-        struct wmtcmd_accelerationstructure_write_compacted_size *body =
-            (struct wmtcmd_accelerationstructure_write_compacted_size *)next;
-        metal4_resident(state->owner, (id<MTLAllocation>)body->structure);
-        [encoder writeCompactedAccelerationStructureSize:(id<MTLAccelerationStructure>)body->structure
-                                                toBuffer:metal4_range(state->owner, body->buffer, body->offset)];
+        const struct wmtcmd_accelerationstructure_write_compacted_size *body = (const void *)next;
+        id<MTLAccelerationStructure> structure = (id<MTLAccelerationStructure>)body->structure;
+        use_allocation(metal4, body->structure);
+        if (metal4)
+          [encoder4 writeCompactedAccelerationStructureSize:structure
+                                                   toBuffer:metal4_range(metal4->owner, body->buffer, body->offset)];
+        else
+          [encoder writeCompactedAccelerationStructureSize:structure
+                                                  toBuffer:(id<MTLBuffer>)body->buffer
+                                                    offset:body->offset
+                                              sizeDataType:MTLDataTypeULong];
         break;
       }
       case WMTAccelerationStructureCommandWaitForFence: {
-        struct wmtcmd_accelerationstructure_fence_op *body = (struct wmtcmd_accelerationstructure_fence_op *)next;
-        [encoder waitForFence:(id<MTLFence>)body->fence beforeEncoderStages:MTLStageAccelerationStructure];
+        const struct wmtcmd_accelerationstructure_fence_op *body = (const void *)next;
+        if (metal4)
+          [encoder4 waitForFence:(id<MTLFence>)body->fence beforeEncoderStages:MTLStageAccelerationStructure];
+        else
+          [encoder waitForFence:(id<MTLFence>)body->fence];
         break;
       }
       case WMTAccelerationStructureCommandUpdateFence: {
-        struct wmtcmd_accelerationstructure_fence_op *body = (struct wmtcmd_accelerationstructure_fence_op *)next;
-        [encoder updateFence:(id<MTLFence>)body->fence afterEncoderStages:MTLStageAccelerationStructure];
+        const struct wmtcmd_accelerationstructure_fence_op *body = (const void *)next;
+        if (metal4)
+          [encoder4 updateFence:(id<MTLFence>)body->fence afterEncoderStages:MTLStageAccelerationStructure];
+        else
+          [encoder updateFence:(id<MTLFence>)body->fence];
         break;
       }
       }
     }
-    [encoder barrierAfterEncoderStages:MTLStageAccelerationStructure
-                   beforeEncoderStages:MTLStageAccelerationStructure
-                     visibilityOptions:MTL4VisibilityOptionDevice];
-    next = next->next.ptr;
+    if (metal4)
+      [encoder4 barrierAfterEncoderStages:MTLStageAccelerationStructure
+                      beforeEncoderStages:MTLStageAccelerationStructure
+                        visibilityOptions:MTL4VisibilityOptionDevice];
   }
 }
 
-static NTSTATUS
-_MTL4CommandEncoder_encodeCommands(void *obj) {
-  struct unixcall_metal4_commands *p = obj;
-  if (@available(macOS 26.0, *)) {
-    MullionMetal4Encoder *state = (MullionMetal4Encoder *)p->encoder;
-    if (!state || state->owner->feedback.error)
-      return STATUS_SUCCESS;
-    switch (p->kind) {
-    case WMTMetal4Render:
-      metal4_render(state, p->head.ptr);
-      break;
-    case WMTMetal4Compute:
-      metal4_compute(state, p->head.ptr);
-      break;
-    case WMTMetal4Blit:
-      metal4_blit(state, p->head.ptr);
-      break;
-    case WMTMetal4AccelerationStructure:
-      metal4_acceleration(state, p->head.ptr);
-      break;
-    default:
-      return STATUS_UNSUCCESSFUL;
-    }
+static void
+unix_MTLRenderCommandEncoder_encodeCommands(obj_handle_t encoder, const struct wmtcmd_base *head) {
+  read_render_commands((id<MTLRenderCommandEncoder>)encoder, nil, head);
+}
+
+static void
+unix_MTLComputeCommandEncoder_encodeCommands(obj_handle_t encoder, const struct wmtcmd_base *head) {
+  read_compute_commands((id<MTLComputeCommandEncoder>)encoder, nil, head);
+}
+
+static void
+unix_MTLBlitCommandEncoder_encodeCommands(obj_handle_t encoder, const struct wmtcmd_base *head) {
+  read_blit_commands((id<MTLBlitCommandEncoder>)encoder, nil, head);
+}
+
+static void
+unix_MTLAccelerationStructureCommandEncoder_encodeCommands(obj_handle_t encoder, const struct wmtcmd_base *head) {
+  read_acceleration_commands((id<MTLAccelerationStructureCommandEncoder>)encoder, nil, head);
+}
+
+static void
+unix_MTL4CommandEncoder_encodeCommands(obj_handle_t encoder, enum WMTMetal4Stream kind, const struct wmtcmd_base *head) {
+  MullionMetal4Encoder *state = (MullionMetal4Encoder *)encoder;
+  if (!state)
+    return;
+  switch (kind) {
+  case WMTMetal4Render:
+    read_render_commands((id<MTLRenderCommandEncoder>)state->encoder, state, head);
+    break;
+  case WMTMetal4Compute:
+    read_compute_commands((id<MTLComputeCommandEncoder>)state->encoder, state, head);
+    break;
+  case WMTMetal4Blit:
+    read_blit_commands((id<MTLBlitCommandEncoder>)state->encoder, state, head);
+    break;
+  case WMTMetal4AccelerationStructure:
+    read_acceleration_commands((id<MTLAccelerationStructureCommandEncoder>)state->encoder, state, head);
+    break;
+  default:
+    assert(false && "invalid Metal 4 stream");
+    break;
   }
-  return STATUS_SUCCESS;
+}
+
+#pragma clang diagnostic pop
+#undef WMT_READER
+
+static void
+unix_MTLCommandBuffer_encodeRenderPass(
+    obj_handle_t buffer, const struct WMTRenderPassInfo *render, struct WMTSampleBufferAttachmentInfo *samples,
+    const struct wmtcmd_render_nop *commands, obj_handle_t update
+) {
+  obj_handle_t encoder = renderCommandEncoder(buffer, render, samples);
+  unix_MTLRenderCommandEncoder_encodeCommands(encoder, (const struct wmtcmd_base *)commands);
+  if (update)
+    [(id<MTLRenderCommandEncoder>)encoder updateFence:(id<MTLFence>)update afterStages:MTLRenderStageFragment];
+  [(id<MTLRenderCommandEncoder>)encoder endEncoding];
 }
 
 static void
-metal_render_pass(const struct unixcall_generic_render_pass *p) {
-  struct unixcall_generic_obj_uint64_obj_ret render = {p->buffer, (uint64_t)p->render.ptr, 0};
-  renderCommandEncoder(&render, p->samples.ptr);
-  struct unixcall_generic_obj_cmd_noret commands = {.encoder = render.ret, .cmd_head = p->commands};
-  _MTLRenderCommandEncoder_encodeCommands(&commands);
-  id<MTLRenderCommandEncoder> encoder = (id<MTLRenderCommandEncoder>)render.ret;
-  if (p->update)
-    [encoder updateFence:(id<MTLFence>)p->update afterStages:MTLRenderStageFragment];
-  [encoder endEncoding];
-}
-
-static void
-metal4_render_pass(const struct unixcall_generic_render_pass *p) {
-  struct unixcall_metal4_encoder encoder = {
-      .buffer = p->buffer, .render = p->render, .samples = p->samples, .kind = WMTMetal4Render
-  };
-  _MTL4CommandBuffer_encoder(&encoder);
-  struct unixcall_metal4_commands commands = {.encoder = encoder.ret, .head = p->commands, .kind = WMTMetal4Render};
-  _MTL4CommandEncoder_encodeCommands(&commands);
+unix_MTL4CommandBuffer_encodeRenderPass(
+    obj_handle_t buffer, const struct WMTRenderPassInfo *render, struct WMTSampleBufferAttachmentInfo *samples,
+    const struct wmtcmd_render_nop *commands, obj_handle_t update
+) {
+  obj_handle_t encoder = unix_MTL4CommandBuffer_encoder(buffer, WMTMetal4Render, render, samples);
+  unix_MTL4CommandEncoder_encodeCommands(encoder, WMTMetal4Render, (const struct wmtcmd_base *)commands);
   // the recorded list can be executing on another queue. leave its tail where it is.
-  if (p->update) {
-    struct wmtcmd_render_fence_op update = {
-        .type = WMTRenderCommandUpdateFence, .fence = p->update, .stages = WMTRenderStageFragment
+  if (update) {
+    struct wmtcmd_render_fence_op fence_op = {
+        .type = WMTRenderCommandUpdateFence, .fence = update, .stages = WMTRenderStageFragment
     };
-    commands.head.ptr = &update;
-    _MTL4CommandEncoder_encodeCommands(&commands);
+    unix_MTL4CommandEncoder_encodeCommands(encoder, WMTMetal4Render, (const struct wmtcmd_base *)&fence_op);
   }
-  struct unixcall_generic_obj_uint64_noret end = {.handle = encoder.ret};
-  _MTL4CommandEncoder_endEncoding(&end);
+  unix_MTL4CommandEncoder_endEncoding(encoder, false);
 }
 
-static NTSTATUS
-_MTLCommandBuffer_encodeComputePass(void *obj) {
-  const struct WMTComputePassInfo *pass = obj;
+static void
+unix_MTLCommandBuffer_encodeComputePass(struct WMTComputePassInfo *pass) {
   const struct WMTConstMemoryPointer *heads = pass->heads.ptr;
   id<MTLCommandBuffer> buffer = (id<MTLCommandBuffer>)pass->buffer;
   id<MTLCommandEncoder> encoder;
   const bool copy = pass->type == WMTBlitPass;
   if (copy) {
     if (pass->samples.ptr) {
-      struct unixcall_mtlcommandbuffer_blitcommandencoderwithsamplebuffers blit = {
-          .cmdbuf = pass->buffer, .attachments = pass->samples, .num_attachments = 1
-      };
-      _MTLCommandBuffer_blitCommandEncoderWithSampleBuffers(&blit);
-      encoder = (id<MTLBlitCommandEncoder>)blit.ret;
+      encoder = (id<MTLBlitCommandEncoder>)unix_MTLCommandBuffer_blitCommandEncoderWithSampleBuffers(
+          pass->buffer, pass->samples.ptr, 1
+      );
     } else {
       encoder = [buffer blitCommandEncoder];
     }
   } else {
     bool concurrent = pass->type == WMTConcurrentCompute;
     if (pass->samples.ptr) {
-      struct unixcall_mtlcommandbuffer_sampledcommandencoder compute = {
-          .cmdbuf = pass->buffer,
-          .type = concurrent ? WMTSampledConcurrentCompute : WMTSampledCompute,
-          .samples = {.ptr = pass->samples.ptr}
-      };
-      _MTLCommandBuffer_sampledCommandEncoder(&compute);
-      encoder = (id<MTLComputeCommandEncoder>)compute.ret;
+      encoder = (id<MTLComputeCommandEncoder>)unix_MTLCommandBuffer_sampledCommandEncoder(
+          pass->buffer, concurrent ? WMTSampledConcurrentCompute : WMTSampledCompute, pass->samples.ptr, NULL
+      );
     } else {
       encoder = [buffer computeCommandEncoderWithDispatchType:concurrent ? MTLDispatchTypeConcurrent : MTLDispatchTypeSerial];
     }
   }
   for (uint32_t i = 0; i < pass->count; ++i) {
-    struct unixcall_generic_obj_cmd_noret commands = {.encoder = (obj_handle_t)encoder, .cmd_head = heads[i]};
     if (copy)
-      _MTLBlitCommandEncoder_encodeCommands(&commands);
+      unix_MTLBlitCommandEncoder_encodeCommands((obj_handle_t)encoder, heads[i].ptr);
     else
-      _MTLComputeCommandEncoder_encodeCommands(&commands);
+      unix_MTLComputeCommandEncoder_encodeCommands((obj_handle_t)encoder, heads[i].ptr);
   }
   [encoder endEncoding];
-  return STATUS_SUCCESS;
 }
 
-static NTSTATUS
-_MTL4CommandBuffer_encodeComputePass(void *obj) {
-  struct unixcall_metal4_compute_pass *p = obj;
-  struct unixcall_metal4_encoder encoder = {.buffer = p->buffer, .samples = p->samples, .kind = WMTMetal4Compute};
-  _MTL4CommandBuffer_encoder(&encoder);
-  const struct WMTConstMemoryPointer *heads = p->heads.ptr;
-  const uint32_t *kinds = p->kinds.ptr;
-  for (uint32_t i = 0; i < p->count; i++) {
-    struct unixcall_metal4_commands commands = {.encoder = encoder.ret, .kind = kinds[i]};
-    commands.head = heads[i];
-    _MTL4CommandEncoder_encodeCommands(&commands);
-  }
-  struct unixcall_generic_obj_uint64_noret end = {.handle = encoder.ret, .arg = p->segment};
-  return _MTL4CommandEncoder_endEncoding(&end);
+static void
+unix_MTL4CommandBuffer_encodeComputePass(
+    obj_handle_t buffer, struct WMTSampleBufferAttachmentInfo *samples, const struct WMTConstMemoryPointer *heads,
+    const uint32_t *kinds, uint32_t count, bool segment
+) {
+  obj_handle_t encoder = unix_MTL4CommandBuffer_encoder(buffer, WMTMetal4Compute, NULL, samples);
+  for (uint32_t i = 0; i < count; i++)
+    unix_MTL4CommandEncoder_encodeCommands(encoder, kinds[i], heads[i].ptr);
+  unix_MTL4CommandEncoder_endEncoding(encoder, segment);
 }
+
+#define WMT_UNPACK_VAL(type, name) _p->name
+#define WMT_UNPACK_PTR(type, name) ((type)(uintptr_t)_p->name)
+#define WMT_UNPACK_EMPTY
+
+#define WMT_UNPACK_R(name, ret, params)                                                                                \
+  static NTSTATUS _##name(void *obj) {                                                                                 \
+    struct wmt_call_##name *_p = obj;                                                                                  \
+    _p->_ret = unix_##name(WMT_MAP(WMT_UNPACK_, WMT_COMMA, params));                                                   \
+    return STATUS_SUCCESS;                                                                                             \
+  }
+#define WMT_UNPACK_D(name, params)                                                                                     \
+  static NTSTATUS _##name(void *obj) {                                                                                 \
+    struct wmt_call_##name *_p = obj;                                                                                  \
+    (void)_p;                                                                                                          \
+    unix_##name(WMT_MAP(WMT_UNPACK_, WMT_COMMA, params));                                                              \
+    return STATUS_SUCCESS;                                                                                             \
+  }
+#define WMT_UNPACK_NONE(name)
+
+WMT_UNIX_CALLS(WMT_UNPACK_R, WMT_UNPACK_D, WMT_UNPACK_NONE, WMT_UNPACK_NONE)
+
+#undef WMT_UNPACK_R
+#undef WMT_UNPACK_D
+#undef WMT_UNPACK_NONE
 
 #define WMT_UNIX_FUNC(name, ...) &_##name,
 #define WMT_UNIX_THUNK(name) &thunk_##name,
 const void *__wine_unix_call_funcs[] = {
-    WMT_UNIX_CALLS(WMT_UNIX_FUNC, WMT_UNIX_THUNK, WMT_UNIX_FUNC, WMT_UNIX_FUNC)
+    WMT_UNIX_CALLS(WMT_UNIX_FUNC, WMT_UNIX_FUNC, WMT_UNIX_FUNC, WMT_UNIX_THUNK)
 };
 
 #ifndef MULLION_NATIVE
@@ -7968,6 +7163,6 @@ const void *__wine_unix_call_funcs[] = {
 #define thunk32_SM50FreeError thunk_SM50FreeError
 #define WMT_UNIX_THUNK32(name) &thunk32_##name,
 const void *__wine_unix_call_wow64_funcs[] = {
-    WMT_UNIX_CALLS(WMT_UNIX_FUNC, WMT_UNIX_THUNK32, WMT_UNIX_FUNC, WMT_UNIX_FUNC)
+    WMT_UNIX_CALLS(WMT_UNIX_FUNC, WMT_UNIX_FUNC, WMT_UNIX_FUNC, WMT_UNIX_THUNK32)
 };
 #endif

@@ -1,16 +1,13 @@
 #pragma once
 
 #include "Metal.hpp"
+#include "rc/util_rc.hpp"
 #include "thread.hpp"
-#include <atomic>
 
 namespace mullion {
 
-class SpatialScaler {
+class SpatialScaler : public RcObject<SpatialScaler> {
 public:
-  void incRef();
-  void decRef();
-
   // metal4: a scaler for Metal 4 command buffers (MTL4FXSpatialScaler)
   SpatialScaler(WMT::Device device, const WMTFXSpatialScalerInfo &info, bool metal4 = false);
 
@@ -25,14 +22,10 @@ public:
 private:
   WMT::Reference<WMT::FXSpatialScaler> scaler_;
   WMT::Reference<WMT::Fence> fence_;
-  std::atomic<uint32_t> refcount_;
 };
 
-class TemporalScaler {
+class TemporalScaler : public RcObject<TemporalScaler> {
 public:
-  void incRef();
-  void decRef();
-
   // the current size and the last two used by dynamic resolution
   static constexpr size_t kKept = 2;
 
@@ -77,15 +70,11 @@ private:
   TemporalScaler(WMT::Device, const WMTFXTemporalScalerInfo &, bool metal4);
   WMT::Reference<WMT::FXTemporalScaler> scaler_;
   WMT::Reference<WMT::Fence> fence_;
-  std::atomic<uint32_t> refcount_;
 };
 
 // MetalFX temporal denoised upscaling (MTLFXTemporalDenoisedScaler)
-class DenoisedScaler {
+class DenoisedScaler : public RcObject<DenoisedScaler> {
 public:
-  void incRef();
-  void decRef();
-
   DenoisedScaler(WMT::Device device, const WMTFXDenoisedScalerInfo &info, bool metal4);
 
   WMT::FXDenoisedScaler scaler() {
@@ -99,15 +88,11 @@ public:
 private:
   WMT::Reference<WMT::FXDenoisedScaler> scaler_;
   WMT::Reference<WMT::Fence> fence_;
-  std::atomic<uint32_t> refcount_;
 };
 
 // MetalFX frame interpolation (MTLFXFrameInterpolator)
-class FrameInterpolator {
+class FrameInterpolator : public RcObject<FrameInterpolator> {
 public:
-  void incRef();
-  void decRef();
-
   FrameInterpolator(WMT::Device device, const WMTFXFrameInterpolatorInfo &info, bool metal4);
 
   WMT::FXFrameInterpolator interpolator() {
@@ -121,7 +106,6 @@ public:
 private:
   WMT::Reference<WMT::FXFrameInterpolator> interpolator_;
   WMT::Reference<WMT::Fence> fence_;
-  std::atomic<uint32_t> refcount_;
 };
 
 } // namespace mullion
