@@ -304,6 +304,26 @@ static int child(const char *directory, ComPtr<ID3DBlob> vs_code, const ComPtr<I
         expect(row[x] == (x < width / 2 ? 1u : 2u), "batched draw missed pixel %u/%u", x, y);
     }
     context->Unmap(staging.Get(), 0);
+
+    step("a dispatch and its staging copy each cross the bridge as one list");
+    UINT clear[4]{};
+    context->ClearUnorderedAccessViewUint(uav.Get(), clear);
+    if (!expect(read(device.Get(), context.Get(), output.Get()) == std::vector<uint32_t>{0}, "compute control was not clear"))
+      return verdict();
+    auto view = uav.Get();
+    context->CSSetShader(cs.Get(), nullptr, 0);
+    context->CSSetUnorderedAccessViews(0, 1, &view, nullptr);
+    take(calls, std::size(calls));
+    context->Dispatch(1, 1, 1);
+    auto result = read(device.Get(), context.Get(), output.Get());
+    take(calls, std::size(calls));
+    expect(result == std::vector<uint32_t>{3}, "dispatch or staging copy lost its result");
+    auto lists = calls[WMTUnix_MTLCommandBuffer_encodeComputePass].count +
+                 calls[WMTUnix_MTLComputeCommandEncoder_encodeCommands].count +
+                 calls[WMTUnix_MTLBlitCommandEncoder_encodeCommands].count +
+                 calls[WMTUnix_MTL4CommandBuffer_encodeComputePass].count +
+                 calls[WMTUnix_MTL4CommandEncoder_encodeCommands].count;
+    expect(lists == 2, "one dispatch and its staging copy made %llu command list calls", (unsigned long long)lists);
   }
   DestroyWindow(window);
   return verdict();

@@ -298,19 +298,10 @@ Presenter::encodeCommandsToTarget(
   if constexpr (std::is_same_v<CommandBuffer, WMT::Metal4CommandBuffer>)
     if (window_fence_)
       encoder.waitForFence(window_fence_, WMTRenderStageFragment);
-  encoder.setFragmentTexture(backbuffer, 0);
-  encoder.setFragmentTexture(state.gamma_lut, 1);
-
-  encoder.setFragmentBytes(&metadata, sizeof(metadata), 0);
-  // a back buffer as large as the target is read texel for texel, when all of it is presented as it is
-  if (backbuffer.width() == (uint64_t)width && backbuffer.height() == (uint64_t)height &&
-      metadata.presentation.plain()) {
-    encoder.setRenderPipelineState(state.blit);
-  } else {
-    encoder.setRenderPipelineState(state.scale);
-  }
-  encoder.setViewport({0, 0, width, height, 0, 1});
-  encoder.drawPrimitives(WMTPrimitiveTypeTriangle, 0, 3);
+  // a complete, untransformed image the size of the target can be read texel for texel.
+  const bool blit = backbuffer.width() == uint64_t(width) && backbuffer.height() == uint64_t(height) &&
+                    metadata.presentation.plain();
+  EncodePresentDraw(encoder, backbuffer, &state.gamma_lut, metadata, blit ? state.blit : state.scale, state.layer_props);
   update_fences(encoder);
   if constexpr (std::is_same_v<CommandBuffer, WMT::Metal4CommandBuffer>)
     if (window_fence_)

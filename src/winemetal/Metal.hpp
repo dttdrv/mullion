@@ -448,17 +448,6 @@ public:
   }
 
   void
-  setVertexBuffer(Buffer buffer, uint64_t offset, uint8_t index) {
-    struct wmtcmd_render_setbuffer cmd;
-    cmd.type = WMTRenderCommandSetVertexBuffer;
-    cmd.next.set(nullptr);
-    cmd.buffer = buffer;
-    cmd.offset = offset;
-    cmd.index = index;
-    encodeCommands(reinterpret_cast<const wmtcmd_render_nop *>(&cmd));
-  }
-
-  void
   memoryBarrier(WMTBarrierScope scope, WMTRenderStages stages_after, WMTRenderStages stages_before) {
     struct wmtcmd_render_memory_barrier cmd;
     cmd.type = WMTRenderCommandMemoryBarrier;
@@ -477,59 +466,6 @@ public:
     cmd.resource = resource;
     cmd.usage = usage;
     cmd.stages = stages;
-    encodeCommands(reinterpret_cast<const wmtcmd_render_nop *>(&cmd));
-  };
-
-  void
-  setRenderPipelineState(RenderPipelineState pso) {
-    struct wmtcmd_render_setpso cmd;
-    cmd.type = WMTRenderCommandSetPSO;
-    cmd.next.set(nullptr);
-    cmd.pso = pso;
-    encodeCommands(reinterpret_cast<const wmtcmd_render_nop *>(&cmd));
-  }
-
-  void
-  drawPrimitives(WMTPrimitiveType primitive_type, uint32_t vertex_start, uint32_t vertex_count) {
-    struct wmtcmd_render_draw cmd;
-    cmd.type = WMTRenderCommandDraw;
-    cmd.next.set(nullptr);
-    cmd.primitive_type = primitive_type;
-    cmd.vertex_start = vertex_start;
-    cmd.vertex_count = vertex_count;
-    cmd.base_instance = 0;
-    cmd.instance_count = 1;
-    encodeCommands(reinterpret_cast<const wmtcmd_render_nop *>(&cmd));
-  }
-
-  void
-  setFragmentTexture(Texture texture, uint8_t index) {
-    struct wmtcmd_render_settexture cmd;
-    cmd.type = WMTRenderCommandSetFragmentTexture;
-    cmd.next.set(nullptr);
-    cmd.texture = texture;
-    cmd.index = index;
-    encodeCommands(reinterpret_cast<const wmtcmd_render_nop *>(&cmd));
-  };
-
-  void
-  setFragmentBytes(const void *buf, uint64_t length, uint8_t index) {
-    struct wmtcmd_render_setbytes cmd;
-    cmd.type = WMTRenderCommandSetFragmentBytes;
-    cmd.next.set(nullptr);
-    cmd.bytes.set((void *)buf);
-    cmd.length = length;
-    cmd.index = index;
-    encodeCommands(reinterpret_cast<const wmtcmd_render_nop *>(&cmd));
-  }
-
-  void
-  setViewport(WMTViewport viewport) {
-    struct wmtcmd_render_setviewports cmd;
-    cmd.type = WMTRenderCommandSetViewports;
-    cmd.next.set(nullptr);
-    cmd.viewports.set(&viewport);
-    cmd.viewport_count = 1;
     encodeCommands(reinterpret_cast<const wmtcmd_render_nop *>(&cmd));
   };
 
@@ -571,14 +507,6 @@ public:
     cmd.next.set(nullptr);
     cmd.fence = fence.handle;
     MTLBlitCommandEncoder_encodeCommands(handle, (const wmtcmd_base *)&cmd);
-  }
-
-  template <size_t N>
-  void
-  waitForFences(const std::array<Fence, N> &fences, unsigned count) {
-    auto ops = fenceWaits<wmtcmd_blit_fence_op>(WMTBlitCommandWaitForFence, fences, count);
-    if (count)
-      encodeCommands(reinterpret_cast<const wmtcmd_blit_nop *>(ops.data()));
   }
 
   void
@@ -1059,38 +987,6 @@ public:
   Metal4RenderCommandEncoder
   renderCommandEncoder(WMTRenderPassInfo &info, WMTSampleBufferAttachmentInfo &sample) {
     return Metal4RenderCommandEncoder{MTL4CommandBuffer_encoder(handle, WMTMetal4Render, &info, &sample)};
-  }
-  // a pass of the buffer's compute encoder in one call of the bridge's: it waits for the first `wait_count` of
-  // `waits`, encodes each run of commands (a head and its kind) and ends, after an update of `update` if it has one,
-  // or as a segment of the encoder
-  template <size_t N, size_t R>
-  void
-  encodeComputePass(
-      WMTSampleBufferAttachmentInfo *sample, const std::array<Fence, N> &waits, unsigned wait_count,
-      const std::array<std::pair<const void *, uint32_t>, R> &runs, Fence update
-  ) {
-    std::array<wmtcmd_compute_fence_op, N + 1> ops{};
-    std::array<const wmtcmd_base *, R + 2> heads;
-    std::array<uint32_t, R + 2> kinds;
-    uint32_t count = 0;
-    auto add = [&](const void *head, uint32_t kind) {
-      if (head)
-        heads[count] = static_cast<const wmtcmd_base *>(head), kinds[count++] = kind;
-    };
-    for (unsigned i = 0; i < wait_count; i++) {
-      ops[i].type = WMTComputeCommandWaitForFence;
-      ops[i].fence = waits[i].handle;
-      ops[i].next.set(i + 1 < wait_count ? &ops[i + 1] : nullptr);
-    }
-    add(wait_count ? &ops[0] : nullptr, WMTMetal4Compute);
-    for (auto [head, kind] : runs)
-      add(head, kind);
-    if (update.handle) {
-      ops[N] = {.type = WMTComputeCommandUpdateFence, .fence = update.handle};
-      ops[N].next.set(nullptr);
-      add(&ops[N], WMTMetal4Compute);
-    }
-    MTL4CommandBuffer_encodeComputePass(handle, sample, heads.data(), kinds.data(), count, !update.handle);
   }
   Metal4ComputeCommandEncoder
   computeCommandEncoder(bool) {

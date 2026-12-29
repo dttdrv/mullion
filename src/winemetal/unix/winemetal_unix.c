@@ -951,6 +951,11 @@ _MTLComputeCommandEncoder_encodeCommands(void *obj) {
                                 threadsPerThreadgroup:threadgroup_size];
       break;
     }
+    case WMTComputeCommandSetLabel: {
+      const struct wmtcmd_compute_setlabel *body = (const struct wmtcmd_compute_setlabel *)next;
+      encoder.label = (NSString *)body->label;
+      break;
+    }
     case WMTComputeCommandSetPSO: {
       struct wmtcmd_compute_setpso *body = (struct wmtcmd_compute_setpso *)next;
       [encoder setComputePipelineState:(id<MTLComputePipelineState>)body->pso];
@@ -7594,6 +7599,11 @@ API_AVAILABLE(macos(26.0)) metal4_compute(MullionMetal4Encoder *state, const str
                                 threadsPerThreadgroup:threadgroup_size];
       break;
     }
+    case WMTComputeCommandSetLabel: {
+      const struct wmtcmd_compute_setlabel *body = (const struct wmtcmd_compute_setlabel *)next;
+      encoder.label = (NSString *)body->label;
+      break;
+    }
     case WMTComputeCommandSetPSO: {
       struct wmtcmd_compute_setpso *body = (struct wmtcmd_compute_setpso *)next;
       [encoder setComputePipelineState:(id<MTLComputePipelineState>)body->pso];
@@ -7973,15 +7983,57 @@ metal4_render_pass(const struct unixcall_generic_metal4_render_pass *p) {
 }
 
 static NTSTATUS
+_MTLCommandBuffer_encodeComputePass(void *obj) {
+  const struct WMTComputePassInfo *pass = obj;
+  const struct WMTConstMemoryPointer *heads = pass->heads.ptr;
+  id<MTLCommandBuffer> buffer = (id<MTLCommandBuffer>)pass->buffer;
+  id<MTLCommandEncoder> encoder;
+  const bool copy = pass->type == WMTBlitPass;
+  if (copy) {
+    if (pass->samples.ptr) {
+      struct unixcall_mtlcommandbuffer_blitcommandencoderwithsamplebuffers blit = {
+          .cmdbuf = pass->buffer, .attachments = pass->samples, .num_attachments = 1
+      };
+      _MTLCommandBuffer_blitCommandEncoderWithSampleBuffers(&blit);
+      encoder = (id<MTLBlitCommandEncoder>)blit.ret;
+    } else {
+      encoder = [buffer blitCommandEncoder];
+    }
+  } else {
+    bool concurrent = pass->type == WMTConcurrentCompute;
+    if (pass->samples.ptr) {
+      struct unixcall_mtlcommandbuffer_sampledcommandencoder compute = {
+          .cmdbuf = pass->buffer,
+          .type = concurrent ? WMTSampledConcurrentCompute : WMTSampledCompute,
+          .samples = {.ptr = pass->samples.ptr}
+      };
+      _MTLCommandBuffer_sampledCommandEncoder(&compute);
+      encoder = (id<MTLComputeCommandEncoder>)compute.ret;
+    } else {
+      encoder = [buffer computeCommandEncoderWithDispatchType:concurrent ? MTLDispatchTypeConcurrent : MTLDispatchTypeSerial];
+    }
+  }
+  for (uint32_t i = 0; i < pass->count; ++i) {
+    struct unixcall_generic_obj_cmd_noret commands = {.encoder = (obj_handle_t)encoder, .cmd_head = heads[i]};
+    if (copy)
+      _MTLBlitCommandEncoder_encodeCommands(&commands);
+    else
+      _MTLComputeCommandEncoder_encodeCommands(&commands);
+  }
+  [encoder endEncoding];
+  return STATUS_SUCCESS;
+}
+
+static NTSTATUS
 _MTL4CommandBuffer_encodeComputePass(void *obj) {
   struct unixcall_metal4_compute_pass *p = obj;
   struct unixcall_metal4_encoder encoder = {.buffer = p->buffer, .samples = p->samples, .kind = WMTMetal4Compute};
   _MTL4CommandBuffer_encoder(&encoder);
-  const struct wmtcmd_base *const *heads = p->heads.ptr;
+  const struct WMTConstMemoryPointer *heads = p->heads.ptr;
   const uint32_t *kinds = p->kinds.ptr;
   for (uint32_t i = 0; i < p->count; i++) {
     struct unixcall_metal4_commands commands = {.encoder = encoder.ret, .kind = kinds[i]};
-    commands.head.ptr = heads[i];
+    commands.head = heads[i];
     _MTL4CommandEncoder_encodeCommands(&commands);
   }
   struct unixcall_generic_obj_uint64_noret end = {.handle = encoder.ret, .arg = p->segment};

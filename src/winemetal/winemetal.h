@@ -1048,6 +1048,14 @@ enum WMTComputeCommandType : uint16_t {
   WMTComputeCommandDispatchPart,
   WMTComputeCommandExecuteCommandsInBufferIndirect,
   WMTComputeCommandSetScratch,
+  WMTComputeCommandSetLabel,
+};
+
+struct wmtcmd_compute_setlabel {
+  enum WMTComputeCommandType type;
+  uint16_t reserved[3];
+  struct WMTMemoryPointer next;
+  obj_handle_t label;
 };
 
 struct wmtcmd_compute_setvisiblefunctiontable {
@@ -1290,7 +1298,7 @@ struct wmtcmd_render_setbytes {
   enum WMTRenderCommandType type;
   uint16_t reserved[3];
   struct WMTMemoryPointer next;
-  struct WMTMemoryPointer bytes;
+  struct WMTConstMemoryPointer bytes;
   uint64_t length;
   uint8_t index;
 };
@@ -2670,6 +2678,19 @@ WINEMETAL_API obj_handle_t MTLComputePipelineState_newVisibleFunctionTable(
 
 // Metal, Sampling GPU data into counter sample buffers: two bounds per stage, vertex then fragment for render
 enum { WMTTimestampSamplesPerStage = 2, WMTRenderTimestampSamples = 2 * WMTTimestampSamplesPerStage };
+enum WMTComputePassType : uint32_t { WMTSerialCompute, WMTConcurrentCompute, WMTBlitPass };
+
+// the command lists and samples are borrowed until the call returns.
+struct WMTComputePassInfo {
+  obj_handle_t buffer;
+  struct WMTMemoryPointer samples;
+  struct WMTConstMemoryPointer heads;
+  enum WMTComputePassType type;
+  uint32_t count;
+};
+STATIC_ASSERT(sizeof(struct WMTComputePassInfo) == 32);
+WINEMETAL_API void MTLCommandBuffer_encodeComputePass(struct WMTComputePassInfo *pass);
+
 enum WMTSampledEncoder {
   WMTSampledCompute, WMTSampledAccelerationStructure, WMTSampledRender, WMTSampledConcurrentCompute
 };
@@ -2781,7 +2802,7 @@ WINEMETAL_API void MTL4CommandBuffer_orderAliases(obj_handle_t buffer, bool insi
 // commands `heads[i]` of kind `kinds[i]` as MTL4CommandEncoder_encodeCommands encodes it, and its end, a segment's when
 // `segment` (MTL4CommandEncoder_endEncoding)
 WINEMETAL_API void MTL4CommandBuffer_encodeComputePass(
-    obj_handle_t buffer, struct WMTSampleBufferAttachmentInfo *samples, const struct wmtcmd_base *const *heads,
+    obj_handle_t buffer, struct WMTSampleBufferAttachmentInfo *samples, const struct WMTConstMemoryPointer *heads,
     const uint32_t *kinds, uint32_t count, bool segment
 );
 
