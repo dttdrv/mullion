@@ -17,11 +17,13 @@ Mullion runs as Windows DLLs inside Wine, which call into a native macOS library
 - [`src/d3d9`](../src/d3d9), [`src/d3d10`](../src/d3d10), [`src/d3d11`](../src/d3d11), [`src/d3d12`](../src/d3d12)
   and [`src/dxgi`](../src/dxgi) implement the Direct3D and DXGI interfaces. Direct3D 9 and 10 share the Direct3D 11
   device. Direct3D 9On12 uses the Direct3D 11On12 device.
-- [`src/mullion`](../src/mullion) holds what the APIs share: devices, command encoding, resources, queues,
-  presentation.
-- [`src/airconv`](../src/airconv) converts shaders, DXBC and DXIL, to Metal IR.
+- [`src/mullion`](../src/mullion) holds the shared state conversions, command recording and submission,
+  texture pool and presentation code. Direct3D 12 owns its device, list replay and queue scheduling.
+- [`src/airconv`](../src/airconv) converts DXBC and DXIL to Metal IR through
+  [`AIRBuilder`](../src/airconv/nt/air_builder.hpp).
 - [`src/winemetal`](../src/winemetal) is the bridge. `Metal.hpp` wraps Metal objects for the Windows side, and
-  `unix/` is the native half, written against Metal's Objective-C API, that does the work.
+  `unix/` calls Metal's Objective-C API. Append new calls to [the call list](../src/winemetal/winemetal_calls.h)
+  to preserve the [call numbers and argument layouts](ARCHITECTURE.md#6-the-bridge).
   [`src/nativemetal`](../src/nativemetal) builds the bridge's native sources into a macOS build without Wine,
   when Mullion is not cross-compiled.
 - [`src/nvapi`](../src/nvapi) and [`src/nvngx`](../src/nvngx) answer NVIDIA's NVAPI and NGX for the games that ask

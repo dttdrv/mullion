@@ -4,9 +4,8 @@
 // comes after, so a blend whose alpha result differs from o0.a does not change which samples are written. a target
 // of every sample count it supports, holding (0, 0, 0, `held`), takes (1, 1, 1, o0.a) with ONE/ZERO for color and
 // ZERO/ONE for alpha, so a written sample has color 1 and the blended alpha is the target's own; o0.a of 0 over a
-// target alpha of 1 writes no sample, and 1 over 0 writes all. R16G16B16A16_FLOAT and R32G32B32A32_FLOAT go above 1,
-// which Mullion blends in the pixel shader; R8G8B8A8_UNORM is blended by Metal. each sample is read back through a
-// Texture2DMS. the blend states are made through ID3D11Device::CreateBlendState and ID3D11Device1::CreateBlendState1.
+// target alpha of 1 writes no sample, and 1 over 0 writes all. each sample is read back through a Texture2DMS for
+// float and unorm targets, using both ID3D11Device::CreateBlendState and ID3D11Device1::CreateBlendState1.
 // https://microsoft.github.io/DirectX-Specs/d3d/archive/D3D11_3_FunctionalSpec.htm
 #include "d3d11_test.hpp"
 #include <d3d11_1.h>

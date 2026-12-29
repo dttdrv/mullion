@@ -23,9 +23,9 @@
 #include "mullion_buffer.hpp"
 #include "mullion_dynamic.hpp"
 #include "mullion_format.hpp"
+#include "mullion_shared_texture.hpp"
 #include "d3d11_resource.hpp"
 #include "util_env.hpp"
-#include <random>
 
 namespace mullion {
 
@@ -37,7 +37,7 @@ namespace mullion {
 // that id and no kernel handle, resolves in any process of the session for as long as a buffer of the share lives
 // anywhere: "If no resource objects exist on any devices that refer to this resource, the handle is no longer
 // valid" (Microsoft Learn, IDXGIResource::GetSharedHandle). Shared textures work the same way
-// (d3d11_texture_device.cpp) and their handles carry the same marker bit.
+// (mullion_shared_texture.hpp) and their handles are of the same kind.
 //
 // Only a VR runtime needs this (SteamVR's compositor and its applications pass each other a frame's bookkeeping in
 // shared constant buffers), so it is on only with MULLION_METALVR (env::metalVR). Without it a buffer created
@@ -49,7 +49,6 @@ struct SharedBufferData {
 };
 
 static constexpr char shared_buffer_tag[16] = "MULLION_buffer";
-static constexpr uint64_t shared_buffer_handle_marker = uint64_t(1) << 30;
 // a view of a mapping starts on a multiple of the allocation granularity (MapViewOfFile, dwFileOffsetLow), which
 // is also a multiple of every page size a Metal buffer over the view has to be aligned to
 static constexpr uint64_t shared_buffer_granule = 65536;
@@ -227,7 +226,7 @@ public:
       return TResourceBase<tag_buffer>::GetSharedHandle(pSharedHandle);
     if (!pSharedHandle)
       return E_INVALIDARG;
-    *pSharedHandle = reinterpret_cast<HANDLE>(static_cast<uintptr_t>(share_id_ | shared_buffer_handle_marker));
+    *pSharedHandle = LegacyShareHandle(share_id_);
     return S_OK;
   }
 
@@ -406,26 +405,10 @@ CreateSharedBuffer(
     ID3D11Buffer **ppBuffer
 ) {
   const uint64_t length = align(uint64_t(pDesc->ByteWidth), shared_buffer_granule);
-  const uint64_t size = shared_buffer_granule + length;
-  std::random_device rd;
-  std::mt19937_64 gen(rd());
-  HANDLE mapping = nullptr;
-  uint64_t id = 0;
-  // an id is 30 random bits: one already in use anywhere in the session is drawn again
-  for (int attempt = 0; attempt < 8 && !mapping; attempt++) {
-    id = gen() & (shared_buffer_handle_marker - 1);
-    char name[64];
-    SharedBufferName(id, name);
-    mapping = CreateFileMappingA(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, DWORD(size >> 32), DWORD(size), name);
-    if (mapping && GetLastError() == ERROR_ALREADY_EXISTS) {
-      CloseHandle(mapping);
-      mapping = nullptr;
-    }
-  }
-  if (!mapping) {
-    ERR("D3D11Buffer: Failed to create a shared buffer's mapping: ", GetLastError());
+  uint64_t id;
+  HANDLE mapping = CreateShareObject(SharedBufferName, shared_buffer_granule + length, id);
+  if (!mapping)
     return E_OUTOFMEMORY;
-  }
   auto *data = static_cast<SharedBufferData *>(MapViewOfFile(mapping, FILE_MAP_WRITE, 0, 0, sizeof(SharedBufferData)));
   if (!data) {
     ERR("D3D11Buffer: Failed to write a shared buffer's identity: ", GetLastError());
@@ -470,9 +453,9 @@ CreateBuffer(
 
 HRESULT
 ImportSharedBuffer(MTLD3D11Device *pDevice, HANDLE hResource, REFIID riid, void **ppBuffer) {
-  if (!env::metalVR() || !(uint64_t(uintptr_t(hResource)) & shared_buffer_handle_marker))
+  const uint64_t id = LegacyShareId(hResource);
+  if (!env::metalVR() || !id)
     return DXGI_ERROR_NOT_FOUND;
-  const uint64_t id = uint64_t(uintptr_t(hResource)) & (shared_buffer_handle_marker - 1);
   char name[64];
   SharedBufferName(id, name);
   HANDLE mapping = OpenFileMappingA(FILE_MAP_ALL_ACCESS, FALSE, name);

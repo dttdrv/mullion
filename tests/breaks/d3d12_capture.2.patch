@@ -2,11 +2,11 @@
 --- a/src/d3d12/d3d12_command_queue.cpp
 +++ b/src/d3d12/d3d12_command_queue.cpp
 @@ -2762,8 +2762,6 @@
-       auto &open = k ? groups[k] : scope.inflight->groups;
+       OpenPass render;
        for (auto i = bounds[k]; i < bounds[k + 1] && !lost; i++) {
          auto [pass, list] = passes[i];
 -        if (diag::events && !render.encoder.handle)
--          open.Enter(buffers[k], queue_events_ + (pass->event_path ? pass->event_path : ""));
+-          inflight.groups.Enter(inflight.cmdbuf, queue_events_ + (pass->event_path ? pass->event_path : ""));
          auto following = list < joins.size() ? joins.subspan(list) : std::span<const ListJoin>{};
          WMTSampleBufferAttachmentInfo attachment{};
          if (pass->stamps)

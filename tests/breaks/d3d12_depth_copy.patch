@@ -1,12 +1,12 @@
 # swaps the depth and stencil planes when copying a buffer footprint into a texture.
 --- a/src/d3d12/d3d12_command_list.cpp
 +++ b/src/d3d12/d3d12_command_list.cpp
-@@ -3363,7 +3363,7 @@
+@@ -3127,7 +3127,7 @@ public:
+         cmd_cp.dst = dst->current()->texture();
          cmd_cp.level = dst_level;
          cmd_cp.slice = dst_slice;
-         cmd_cp.options = (dst_planar_count > 1)
--                             ? (dst_planar ? WMTBlitOptionStencilFromDepthStencil : WMTBlitOptionDepthFromDepthStencil)
-+                             ? (!dst_planar ? WMTBlitOptionStencilFromDepthStencil : WMTBlitOptionDepthFromDepthStencil)
-                              : WMTBlitOptionNone;
+-        cmd_cp.options = PlaneOption(dst_planar_count, dst_planar);
++        cmd_cp.options = PlaneOption(dst_planar_count, !dst_planar);
          cmd_cp.origin = {DstX, DstY, DstZ};
          if (upload == source && dst_planar_count == 1 && dst->textureType() == WMTTextureType2D &&
+             !dst->isSparse() && JoinUpload(cmd_cp, dst_block_width == 1 ? dst_format.BytesPerTexel : 0))

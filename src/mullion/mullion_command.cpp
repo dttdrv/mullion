@@ -7,10 +7,6 @@
 
 #include "mullion_command.h"
 
-#define CREATE_PIPELINE(name)                                                                                          \
-  auto name##_function = library.newFunction(#name);           \
-  name##_pipeline = device.newComputePipelineState(name##_function, error);
-
 namespace mullion {
 
 WMT::Reference<WMT::Buffer>
@@ -40,47 +36,16 @@ EmulatedCommandContext::EmulatedCommandContext(WMT::Device device, InternalComma
 
   WMT::Reference<WMT::Error> error;
 
-  CREATE_PIPELINE(clear_texture_1d_uint);
-  CREATE_PIPELINE(clear_texture_1d_array_uint);
-  CREATE_PIPELINE(clear_texture_2d_uint);
-  CREATE_PIPELINE(clear_texture_2d_array_uint);
-  CREATE_PIPELINE(clear_texture_3d_uint);
-  CREATE_PIPELINE(clear_texture_buffer_uint);
-  CREATE_PIPELINE(clear_buffer_uint);
-  CREATE_PIPELINE(clear_texture_1d_float);
-  CREATE_PIPELINE(clear_texture_1d_array_float);
-  CREATE_PIPELINE(clear_texture_2d_float);
-  CREATE_PIPELINE(clear_texture_2d_array_float);
-  CREATE_PIPELINE(clear_texture_3d_float);
-  CREATE_PIPELINE(clear_texture_buffer_float);
-
-
-  auto gs_draw_arguments_marshal_vs = library.newFunction("gs_draw_arguments_marshal");
-  {
-    WMTRenderPipelineInfo gs_marshal_pipeline;
-    WMT::InitializeRenderPipelineInfo(gs_marshal_pipeline);
-    gs_marshal_pipeline.vertex_function = gs_draw_arguments_marshal_vs;
-    gs_marshal_pipeline.rasterization_enabled = false;
-    gs_draw_arguments_marshal = device.newRenderPipelineState(gs_marshal_pipeline, error);
-  }
-
-  auto draw_auto_arguments_marshal_vs = library.newFunction("draw_auto_arguments_marshal");
-  {
-    WMTRenderPipelineInfo draw_auto_marshal_pipeline;
-    WMT::InitializeRenderPipelineInfo(draw_auto_marshal_pipeline);
-    draw_auto_marshal_pipeline.vertex_function = draw_auto_arguments_marshal_vs;
-    draw_auto_marshal_pipeline.rasterization_enabled = false;
-    draw_auto_arguments_marshal = device.newRenderPipelineState(draw_auto_marshal_pipeline, error);
-  }
-
-  auto ts_draw_arguments_marshal_vs = library.newFunction("ts_draw_arguments_marshal");
-  {
-    WMTRenderPipelineInfo ts_marshal_pipeline;
-    WMT::InitializeRenderPipelineInfo(ts_marshal_pipeline);
-    ts_marshal_pipeline.vertex_function = ts_draw_arguments_marshal_vs;
-    ts_marshal_pipeline.rasterization_enabled = false;
-    ts_draw_arguments_marshal = device.newRenderPipelineState(ts_marshal_pipeline, error);
-  }
+  auto marshal = [&](const char *name) {
+    auto function = library.newFunction(name);
+    WMTRenderPipelineInfo pipeline;
+    WMT::InitializeRenderPipelineInfo(pipeline);
+    pipeline.vertex_function = function;
+    pipeline.rasterization_enabled = false;
+    return device.newRenderPipelineState(pipeline, error);
+  };
+  mesh_dispatch_marshal = marshal("mesh_dispatch_marshal");
+  draw_auto_arguments_marshal = marshal("draw_auto_arguments_marshal");
 }
 
 WMT::RenderPipelineState InternalCommandLibrary::PipelineStatistics(bool scan) {
@@ -326,23 +291,6 @@ EmulatedCommandContext::setComputeBuffer(WMT::Buffer buffer, uint64_t offset, ui
   cmd.index = index;
 }
 
-void
-EmulatedCommandContext::setComputeTexture(WMT::Texture texture, uint8_t index) {
-  auto &cmd = RecordCommand<wmtcmd_compute_settexture>(ctx, WMTComputeCommandSetTexture);
-  cmd.texture = texture;
-  cmd.index = index;
-}
-
-void
-EmulatedCommandContext::setComputeBytes(const void *buf, uint64_t length, uint8_t index) {
-  auto &cmd = RecordCommand<wmtcmd_compute_setbytes>(ctx, WMTComputeCommandSetBytes);
-  void *temp = ctx.AllocateCPUHeap(length, 8);
-  memcpy(temp, buf, length);
-  cmd.bytes.set(temp);
-  cmd.length = length;
-  cmd.index = index;
-}
-
 DepthStencilBlitContext::DepthStencilBlitContext(
     WMT::Device device, InternalCommandLibrary &lib, ArgumentEncodingContext &ctx
 ) :
@@ -554,62 +502,6 @@ DepthStencilBlitContext::copyFromTexture(
 
   auto width = depth_stencil->width(depth_view);
   auto height = depth_stencil->height(depth_view);
-  auto &dispatch = RecordCommand<wmtcmd_compute_dispatch>(ctx_, WMTComputeCommandDispatchThreads);
-  dispatch.size = {width, height, 1};
-
-  ctx_.endPass();
-}
-
-MTLFXMVScaleContext::MTLFXMVScaleContext(
-    WMT::Device device, InternalCommandLibrary &lib, ArgumentEncodingContext &ctx
-) :
-    ctx_(ctx),
-    device_(device) {
-  WMT::Reference<WMT::Error> err;
-
-  auto library = lib.getLibrary();
-
-  auto cs_ = library.newFunction("cs_downscale_dilated_mv");
-
-  pso_downscale_dilated_mv_ = device_.newComputePipelineState(cs_, err);
-}
-
-struct downscale_dilated_mv_desc {
-  float scale_x;
-  float scale_y;
-};
-
-void
-MTLFXMVScaleContext::dispatch(
-    const Rc<Texture> &dilated, TextureViewKey view_dilated, const Rc<Texture> &downscaled,
-    TextureViewKey view_downscaled, float mv_scale_x, float mv_scale_y
-) {
-  ctx_.startComputePass(0);
-  auto tex_dilated = ctx_.access(dilated, view_dilated, ResourceAccess::Read).texture;
-  auto tex_downscaled = ctx_.access(downscaled, view_downscaled, ResourceAccess::Write).texture;
-
-  auto &setpso = RecordCommand<wmtcmd_compute_setpso>(ctx_, WMTComputeCommandSetPSO);
-  setpso.pso = pso_downscale_dilated_mv_;
-  setpso.threadgroup_size = {8, 4, 1};
-
-  auto &setdepth = RecordCommand<wmtcmd_compute_settexture>(ctx_, WMTComputeCommandSetTexture);
-  setdepth.texture = tex_dilated;
-  setdepth.index = 0;
-
-  auto &setstencil = RecordCommand<wmtcmd_compute_settexture>(ctx_, WMTComputeCommandSetTexture);
-  setstencil.texture = tex_downscaled;
-  setstencil.index = 1;
-
-  downscale_dilated_mv_desc desc{mv_scale_x, mv_scale_y};
-  auto &setdesc = RecordCommand<wmtcmd_compute_setbytes>(ctx_, WMTComputeCommandSetBytes);
-  void *temp = ctx_.AllocateCPUHeap(sizeof(desc), 16);
-  memcpy(temp, &desc, sizeof(desc));
-  setdesc.bytes.set(temp);
-  setdesc.length = sizeof(desc);
-  setdesc.index = 0;
-
-  auto width = downscaled->width(view_downscaled);
-  auto height = downscaled->height(view_downscaled);
   auto &dispatch = RecordCommand<wmtcmd_compute_dispatch>(ctx_, WMTComputeCommandDispatchThreads);
   dispatch.size = {width, height, 1};
 

@@ -1,19 +1,9 @@
 // contract: extra fixed-function stages, linear table fog, FVF-fed programmable draws, and SetStreamSourceFreq
 // instancing. Microsoft Learn, Texture Blending, D3DRS_FOGTABLEMODE, SetFVF, SetStreamSourceFreq.
-#include <windows.h>
-#include <d3d9.h>
+#include "d3d9_frame.hpp"
 #include <d3dcompiler.h>
-#include <wrl/client.h>
-#include <cstdio>
-#include <cstring>
 
 using Microsoft::WRL::ComPtr;
-
-#define CHECK(x)                                                                                                       \
-  if (FAILED(x)) {                                                                                                     \
-    printf("failed: %s (line %d)\n", #x, __LINE__);                                                                    \
-    return 1;                                                                                                          \
-  }
 
 static const UINT kClient = 64;
 static const D3DCOLOR kClear = D3DCOLOR_XRGB(0, 0, 255);
@@ -99,24 +89,12 @@ main() {
       {(float)kClient, (float)kClient, 1, 1, kCyan, 1, 1},
   };
 
-  auto pixel = [&](UINT x, UINT y) -> DWORD {
-    ComPtr<IDirect3DSurface9> back, staging;
-    if (FAILED(device->GetBackBuffer(0, 0, D3DBACKBUFFER_TYPE_MONO, &back)))
-      return 0;
-    D3DSURFACE_DESC desc{};
-    back->GetDesc(&desc);
-    if (FAILED(device->CreateOffscreenPlainSurface(desc.Width, desc.Height, desc.Format, D3DPOOL_SYSTEMMEM, &staging,
-                                                    nullptr)))
-      return 0;
-    if (FAILED(device->GetRenderTargetData(back.Get(), staging.Get())))
-      return 0;
-    D3DLOCKED_RECT locked{};
-    if (FAILED(staging->LockRect(&locked, nullptr, D3DLOCK_READONLY)))
-      return 0;
-    const DWORD value = *(DWORD *)((char *)locked.pBits + y * locked.Pitch + x * 4) & 0x00FFFFFF;
-    staging->UnlockRect();
-    return value;
-  };
+  ComPtr<IDirect3DSurface9> back, staging;
+  CHECK(device->GetBackBuffer(0, 0, D3DBACKBUFFER_TYPE_MONO, &back));
+  D3DSURFACE_DESC desc{};
+  CHECK(back->GetDesc(&desc));
+  CHECK(device->CreateOffscreenPlainSurface(desc.Width, desc.Height, desc.Format, D3DPOOL_SYSTEMMEM, &staging, nullptr));
+  auto pixel = d3d9_test::pixel_reader(device, back, staging, expect);
 
   auto draw_quad = [&]() -> HRESULT {
     CHECK(device->BeginScene());
@@ -340,7 +318,7 @@ main() {
     memcpy(bytes, strip, sizeof(strip));
     CHECK(indices->Unlock());
     CHECK(device->SetIndices(indices.Get()));
-    auto blend_frame = [&](bool indexed) -> DWORD {
+    auto blend_frame = [&](bool indexed, DWORD &result) -> HRESULT {
       CHECK(device->Clear(0, nullptr, D3DCLEAR_TARGET, D3DCOLOR_XRGB(0, 0, 0), 1.0f, 0));
       CHECK(device->BeginScene());
       // not an if/else: CHECK is an if with a return, and the two would dangle
@@ -348,25 +326,24 @@ main() {
                               : device->DrawPrimitive(D3DPT_TRIANGLESTRIP, 0, 2);
       CHECK(drawn);
       CHECK(device->EndScene());
-      return pixel(32, 32);
+      result = pixel(32, 32);
+      return S_OK;
     };
 
     CHECK(device->SetStreamSourceFreq(0, 1));
-    const DWORD single = blend_frame(false);
+    DWORD single, non_indexed;
+    CHECK(blend_frame(false, single));
     CHECK(device->SetStreamSourceFreq(0, D3DSTREAMSOURCE_INDEXEDDATA | 2));
-    const DWORD non_indexed = blend_frame(false);
+    CHECK(blend_frame(false, non_indexed));
     printf("probe: non-indexed once=%06lx under a frequency=%06lx\n", (unsigned long)single, (unsigned long)non_indexed);
     expect(((single >> 16) & 0xFF) >= 32, "the one-instance additive draw did not draw");
     expect(non_indexed == single, "a non-indexed draw repeated the instance the frequency named");
 
-    const DWORD indexed_once = [&]() -> DWORD {
-      CHECK(device->SetStreamSourceFreq(0, 1));
-      return blend_frame(true);
-    }();
-    const DWORD indexed_twice = [&]() -> DWORD {
-      CHECK(device->SetStreamSourceFreq(0, D3DSTREAMSOURCE_INDEXEDDATA | 2));
-      return blend_frame(true);
-    }();
+    DWORD indexed_once, indexed_twice;
+    CHECK(device->SetStreamSourceFreq(0, 1));
+    CHECK(blend_frame(true, indexed_once));
+    CHECK(device->SetStreamSourceFreq(0, D3DSTREAMSOURCE_INDEXEDDATA | 2));
+    CHECK(blend_frame(true, indexed_twice));
     printf("probe: indexed once=%06lx twice=%06lx\n", (unsigned long)indexed_once, (unsigned long)indexed_twice);
     expect(((indexed_twice >> 16) & 0xFF) >= 2 * ((indexed_once >> 16) & 0xFF) && ((indexed_once >> 16) & 0xFF) >= 32,
            "INDEXEDDATA | 2 did not draw two additive instances with an indexed draw");

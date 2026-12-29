@@ -31,7 +31,6 @@ namespace mullion::d3d9 {
 
 class MTLD3D9Device final : private Object9,
                           public IDirect3DDevice9Ex,
-                          public IMTLD3D9DeviceLifetime,
                           public IMTLD3D9DeviceResources {
 public:
   // ps_3_0 has s0 through s15 independently of the fixed-function texture caps.
@@ -59,7 +58,7 @@ public:
       DestroyWindow(window_);
   }
 
-  HRESULT init(IDXGIFactory2 *factory, ComPtr<ID3D11Device> prepared);
+  HRESULT init(IDXGIFactory2 *factory);
   void adopt_focus_window() { owns_focus_ = true; }
 
   // IUnknown
@@ -73,14 +72,8 @@ public:
       *object = static_cast<IDirect3DDevice9Ex *>(this);
     } else if (riid == IID_IDirect3DDevice9On12 && adapter_.on12) {
       return query_on12(object);
-    } else if (riid == IID_IMTLD3D9DeviceLifetime) {
-      // a child's reference, not the application's: it keeps the object alive but does not make the device usable again
-      child_refs_++;
-      *object = static_cast<IMTLD3D9DeviceLifetime *>(this);
-      return S_OK;
     } else if (riid == IID_IMTLD3D9DeviceResources) {
-      // a registered resource's reference, which is a child's as well (DeviceResourceRef releases it through
-      // release_device_ref)
+      // a child's or registered resource's reference (released through release_device_ref)
       child_refs_++;
       *object = static_cast<IMTLD3D9DeviceResources *>(this);
       return S_OK;
@@ -670,6 +663,10 @@ private:
   // D3DERR_DEVICELOST while the D3D11 device under this one is removed, S_OK otherwise: the calls that draw or present
   // answer it, and TestCooperativeLevel is it
   HRESULT lost_reason() const;
+  HRESULT check_texture_pool(D3DPOOL pool, DWORD usage, DWORD usages) const;
+  HRESULT create_sampled_texture(D3D11_TEXTURE2D_DESC desc, DXGI_FORMAT read_format, bool cpu_pool, DWORD usage,
+                                 UINT chain, bool &generate, ComPtr<ID3D11Texture2D> &texture,
+                                 ComPtr<ID3D11ShaderResourceView> &view);
   // a surface of this device's, of the kind a target or a depth-stencil surface has to be; reached through
   // QueryInterface, so a surface of someone else's is refused rather than misread
   HRESULT device_surface(IDirect3DSurface9 *surface, bool depth_stencil, IMTLD3D9Surface **out);
@@ -731,7 +728,6 @@ private:
   void apply_fullscreen_window_state(bool fullscreen);
   void save_device_window_styles_if_needed();
   RECT fullscreen_monitor_rect() const;
-  WNDPROC focus_wndproc_for_forward() const { return focus_wndproc_; }
 
 public:
   void notify_focus_lost();
@@ -827,10 +823,7 @@ private:
   };
   StreamSlot streams_[kMaxStreams];
   UINT dirty_streams_ = 0;
-  // read by the buffers' locks (Buffer9Storage)
-  std::atomic<UINT> draws_ = 0;
-  HRESULT upload_open_buffers();
-  void bind_streams();
+  HRESULT bind_streams(BufferRead vertices);
   // stream zero of one draw: what vertex_ring_ was last given
   void bind_ring_vertices(UINT stride);
   void release_stream(UINT stream);
@@ -840,6 +833,12 @@ private:
   void release_indices();
   // the vertices a UP draw carries, and its indices and the triangle list a fan is expanded into
   UploadRing vertex_ring_{D3D11_BIND_VERTEX_BUFFER}, index_ring_{D3D11_BIND_INDEX_BUFFER};
+  // ProcessVertices completes its readback before returning, so every shader can reuse one pair.
+  struct VertexReadback {
+    ComPtr<ID3D11Buffer> output, staging;
+    UINT capacity = 0;
+    HRESULT reserve(ID3D11Device *device, UINT bytes);
+  } vertex_readback_;
   // SetTexture holds a private reference: the application's public count is unchanged (Wine's test_refcount)
   IDirect3DBaseTexture9 *textures_[kTotalTextureStages]{};
   IMTLD3D9Texture *texture_sources_[kTotalTextureStages]{};
@@ -910,6 +909,10 @@ private:
   // the states a state block records: every call a block of that kind carries adds its state while the device is in
   // BeginStateBlock's recording mode (d3d9_state_block.cpp)
   void record(StateKey key);
+  template <typename T, UINT Width>
+  HRESULT set_constants(
+      ConstantTable<T, Width> &table, StateKey::Kind kind, UINT start, const T *data, UINT count
+  );
   bool recording_ = false;
   std::vector<StateKey> recorded_keys_;
   // the state the device had when BeginStateBlock was called: every recorded setter captures its new value and then
@@ -1006,7 +1009,7 @@ private:
 // makes a device over `adapter` for `window`, with the implicit swap chain
 // CreateDevice's present parameters ask for
 HRESULT create_device(IDirect3D9 *direct3d, IDXGIFactory2 *factory, const Adapter9 &adapter, UINT adapter_ordinal,
-                      ComPtr<ID3D11Device> prepared, HWND window, DWORD behavior_flags,
+                      HWND window, DWORD behavior_flags,
                       D3DPRESENT_PARAMETERS &present,
                       IDirect3DDevice9 **device, bool extended = false);
 

@@ -7,150 +7,76 @@
 
 namespace mullion {
 
-/* designed to be used as an aggregated object*/
-template <typename IResource> class MTLDXGIResource : public IDXGIResource1 {
+template <typename Interface, typename IResource>
+class MTLDXGIDeviceSubObject : public Interface {
 public:
-  MTLDXGIResource(IResource *pResource) : resource_(pResource) {}
-  ~MTLDXGIResource() {}
+  explicit MTLDXGIDeviceSubObject(IResource *pResource) : resource_(pResource) {}
 
-  HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid,
-                                           void **ppvObject) final {
+  HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void **ppvObject) final {
     return resource_->QueryInterface(riid, ppvObject);
   }
-
   ULONG STDMETHODCALLTYPE AddRef() final { return resource_->AddRef(); }
-
   ULONG STDMETHODCALLTYPE Release() final { return resource_->Release(); }
 
-  HRESULT
-  STDMETHODCALLTYPE
-  SetPrivateData(REFGUID guid, UINT data_size, const void *data) final {
+  HRESULT STDMETHODCALLTYPE SetPrivateData(REFGUID guid, UINT data_size, const void *data) final {
     return resource_->SetPrivateData(guid, data_size, data);
   }
-
-  HRESULT
-  STDMETHODCALLTYPE
-  SetPrivateDataInterface(REFGUID guid, const IUnknown *object) final {
+  HRESULT STDMETHODCALLTYPE SetPrivateDataInterface(REFGUID guid, const IUnknown *object) final {
     return resource_->SetPrivateDataInterface(guid, object);
   }
-
-  HRESULT
-  STDMETHODCALLTYPE
-  GetPrivateData(REFGUID guid, UINT *data_size, void *data) final {
+  HRESULT STDMETHODCALLTYPE GetPrivateData(REFGUID guid, UINT *data_size, void *data) final {
     return resource_->GetPrivateData(guid, data_size, data);
   }
-
-  HRESULT
-  STDMETHODCALLTYPE
-  GetParent(REFIID riid, void **parent) final {
-    return GetDevice(riid, parent);
-  }
-
-  HRESULT
-  STDMETHODCALLTYPE
-  GetDevice(REFIID riid, void **ppDevice) final {
+  HRESULT STDMETHODCALLTYPE GetParent(REFIID riid, void **parent) final { return GetDevice(riid, parent); }
+  HRESULT STDMETHODCALLTYPE GetDevice(REFIID riid, void **ppDevice) final {
     return resource_->GetDeviceInterface(riid, ppDevice);
   }
 
-  HRESULT
-  STDMETHODCALLTYPE
-  GetSharedHandle(HANDLE *pSharedHandle) final {
-    return resource_->GetSharedHandle(pSharedHandle);
-  }
-
-  HRESULT
-  STDMETHODCALLTYPE
-  GetUsage(DXGI_USAGE *pUsage) final {
-    return resource_->GetDXGIUsage(pUsage);
-  }
-
-  HRESULT
-  STDMETHODCALLTYPE
-  SetEvictionPriority(UINT EvictionPriority) final {
-    resource_->SetEvictionPriority(EvictionPriority);
-    return S_OK;
-  }
-
-  HRESULT
-  STDMETHODCALLTYPE
-  GetEvictionPriority(UINT *pEvictionPriority) final {
-    *pEvictionPriority = resource_->GetEvictionPriority();
-    return S_OK;
-  }
-
-  HRESULT
-  STDMETHODCALLTYPE
-  CreateSubresourceSurface(UINT index, IDXGISurface2 **surface) final {
-    return resource_->CreateSubresourceSurface(index, surface);
-  }
-
-  HRESULT
-  STDMETHODCALLTYPE
-  CreateSharedHandle(const SECURITY_ATTRIBUTES *attributes, DWORD access,
-                     const WCHAR *name, HANDLE *handle) final {
-    return resource_->CreateSharedHandle(attributes, access, name, handle);
-  }
-
-private:
+protected:
   IResource *resource_; // since it's aggregated, no extra reference is needed
 };
 
-template <typename IResource, typename IDeviceContext>
-class MTLDXGIKeyedMutex : public IDXGIKeyedMutex {
+/* designed to be used as an aggregated object */
+template <typename IResource>
+class MTLDXGIResource : public MTLDXGIDeviceSubObject<IDXGIResource1, IResource> {
 public:
-  MTLDXGIKeyedMutex(IResource *pResource, IDeviceContext *pContext)
-      : resource_(pResource), context_(pContext) {}
+  using MTLDXGIDeviceSubObject<IDXGIResource1, IResource>::MTLDXGIDeviceSubObject;
 
-  HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid,
-                                           void **ppvObject) final {
-    return resource_->QueryInterface(riid, ppvObject);
+  HRESULT STDMETHODCALLTYPE GetSharedHandle(HANDLE *pSharedHandle) final {
+    return this->resource_->GetSharedHandle(pSharedHandle);
   }
-
-  ULONG STDMETHODCALLTYPE AddRef() final { return resource_->AddRef(); }
-
-  ULONG STDMETHODCALLTYPE Release() final { return resource_->Release(); }
-
-  HRESULT
-  STDMETHODCALLTYPE
-  SetPrivateData(REFGUID guid, UINT data_size, const void *data) final {
-    return resource_->SetPrivateData(guid, data_size, data);
+  HRESULT STDMETHODCALLTYPE GetUsage(DXGI_USAGE *pUsage) final { return this->resource_->GetDXGIUsage(pUsage); }
+  HRESULT STDMETHODCALLTYPE SetEvictionPriority(UINT EvictionPriority) final {
+    this->resource_->SetEvictionPriority(EvictionPriority);
+    return S_OK;
   }
-
-  HRESULT
-  STDMETHODCALLTYPE
-  SetPrivateDataInterface(REFGUID guid, const IUnknown *object) final {
-    return resource_->SetPrivateDataInterface(guid, object);
+  HRESULT STDMETHODCALLTYPE GetEvictionPriority(UINT *pEvictionPriority) final {
+    *pEvictionPriority = this->resource_->GetEvictionPriority();
+    return S_OK;
   }
-
-  HRESULT
-  STDMETHODCALLTYPE
-  GetPrivateData(REFGUID guid, UINT *data_size, void *data) final {
-    return resource_->GetPrivateData(guid, data_size, data);
+  HRESULT STDMETHODCALLTYPE CreateSubresourceSurface(UINT index, IDXGISurface2 **surface) final {
+    return this->resource_->CreateSubresourceSurface(index, surface);
   }
-
-  HRESULT
-  STDMETHODCALLTYPE
-  GetParent(REFIID riid, void **parent) final {
-    return GetDevice(riid, parent);
+  HRESULT STDMETHODCALLTYPE CreateSharedHandle(
+      const SECURITY_ATTRIBUTES *attributes, DWORD access, const WCHAR *name, HANDLE *handle
+  ) final {
+    return this->resource_->CreateSharedHandle(attributes, access, name, handle);
   }
+};
 
-  HRESULT
-  STDMETHODCALLTYPE
-  GetDevice(REFIID riid, void **ppDevice) final {
-    return resource_->GetDeviceInterface(riid, ppDevice);
-  }
+template <typename IResource, typename IDeviceContext>
+class MTLDXGIKeyedMutex : public MTLDXGIDeviceSubObject<IDXGIKeyedMutex, IResource> {
+public:
+  MTLDXGIKeyedMutex(IResource *pResource, IDeviceContext *pContext) :
+      MTLDXGIDeviceSubObject<IDXGIKeyedMutex, IResource>(pResource),
+      context_(pContext) {}
 
-  HRESULT STDMETHODCALLTYPE AcquireSync(UINT64 Key,
-                                        DWORD dwMilliseconds) final {
-    return context_->AcquireSync(resource_, Key, dwMilliseconds);
+  HRESULT STDMETHODCALLTYPE AcquireSync(UINT64 Key, DWORD dwMilliseconds) final {
+    return context_->AcquireSync(this->resource_, Key, dwMilliseconds);
   }
-
-  HRESULT STDMETHODCALLTYPE ReleaseSync(UINT64 Key) final {
-    return context_->ReleaseSync(resource_, Key);
-  }
+  HRESULT STDMETHODCALLTYPE ReleaseSync(UINT64 Key) final { return context_->ReleaseSync(this->resource_, Key); }
 
 private:
-  IResource *resource_;
   IDeviceContext *context_;
 };
 

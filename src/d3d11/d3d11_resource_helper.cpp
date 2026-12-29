@@ -1,6 +1,7 @@
 #include "d3d11_device.hpp"
 #include "d3d11_private.h"
 #include "mullion_format.hpp"
+#include "mullion_texture_info.hpp"
 #include "mullion_whole_view.hpp"
 #include "d3d11_resource.hpp"
 #include "d3d11_1.h"
@@ -125,12 +126,21 @@ MULLION_WHOLE_VIEWS(D3D11_TEXTURE2D_DESC1)
 MULLION_WHOLE_VIEWS(D3D11_TEXTURE3D_DESC1)
 #undef MULLION_WHOLE_VIEWS
 
-HRESULT
-CreateMTLTextureDescriptorInternal(
-    MTLD3D11Device *pDevice, D3D11_RESOURCE_DIMENSION Dimension, UINT Width,
-    UINT Height, UINT Depth, UINT ArraySize, UINT SampleCount, UINT BindFlags,
-    UINT CPUAccessFlags, UINT MiscFlags, D3D11_USAGE Usage, UINT MipLevels,
-    DXGI_FORMAT Format, WMTTextureInfo *pDescOut, bool *pDefersFormatView) {
+// what the descriptions of the three kinds of texture have in common, with 1 for what a kind has not
+struct TextureDescription {
+  D3D11_RESOURCE_DIMENSION Dimension;
+  UINT Width, Height, Depth, ArraySize, SampleCount, BindFlags, MiscFlags;
+  D3D11_USAGE Usage;
+  UINT MipLevels;
+  DXGI_FORMAT Format;
+};
+
+static HRESULT
+DescribeMetalTexture(
+    MTLD3D11Device *pDevice, const TextureDescription &desc, WMTTextureInfo *pDescOut, bool &DefersFormatView
+) {
+  const auto &[Dimension, Width, Height, Depth, ArraySize, SampleCount, BindFlags, MiscFlags, Usage, MipLevels, Format] =
+      desc;
   if (Width == 0 || Height == 0 || Depth == 0 || ArraySize == 0 || SampleCount == 0)
     return E_INVALIDARG;
 
@@ -170,9 +180,7 @@ CreateMTLTextureDescriptorInternal(
   MTL_DXGI_FORMAT_DESC metal_format;
   if (FAILED(MTLQueryDXGIFormat(pDevice->GetMTLDevice(), Format, metal_format)) ||
       metal_format.PixelFormat == WMTPixelFormatInvalid) {
-    ERR("CreateMTLTextureDescriptorInternal: creating a texture of invalid "
-        "format: ",
-        Format);
+    ERR("DescribeTexture: creating a texture of invalid format: ", Format);
     return E_FAIL;
   }
 
@@ -206,28 +214,22 @@ CreateMTLTextureDescriptorInternal(
     switch (Format) {
     case DXGI_FORMAT_R32_TYPELESS:
     case DXGI_FORMAT_D32_FLOAT:
-      metal_format.PixelFormat = WMTPixelFormatDepth32Float;
-      break;
     case DXGI_FORMAT_R16_TYPELESS:
     case DXGI_FORMAT_D16_UNORM:
-      metal_format.PixelFormat = WMTPixelFormatDepth16Unorm;
-      break;
     case DXGI_FORMAT_D32_FLOAT_S8X24_UINT:
     case DXGI_FORMAT_D24_UNORM_S8_UINT:
     case DXGI_FORMAT_R32G8X24_TYPELESS:
     case DXGI_FORMAT_R24G8_TYPELESS:
+      metal_format.PixelFormat = DepthFormat(metal_format.PixelFormat);
       break;
     default:
       return E_INVALIDARG;
     }
   }
-  pDescOut->pixel_format = ORIGINAL_FORMAT(metal_format.PixelFormat);
-  // a stencil view's format is not one Metal makes textures in: the texture is the depth stencil one it is a view of
-  if (pDescOut->pixel_format == WMTPixelFormatX32_Stencil8)
-    pDescOut->pixel_format = WMTPixelFormatDepth32Float_Stencil8;
+  pDescOut->pixel_format = StoredFormat(WMTPixelFormat(ORIGINAL_FORMAT(metal_format.PixelFormat)));
 
   auto capability =
-      MTLGetDXGIFormatCapability(metal_format, pDevice->GetMTLPixelFormatCapability(pDescOut->pixel_format));
+      MTLGetDXGIFormatCapability(metal_format, pDevice->format_caps[pDescOut->pixel_format]);
   if ((BindFlags & D3D11_BIND_RENDER_TARGET) && !any_bit_set(capability & FormatCapability::Color))
     return E_INVALIDARG;
   // an sRGB format is asked as the format it encodes: Windows makes an sRGB texture with the flag (Wine's
@@ -240,8 +242,8 @@ CreateMTLTextureDescriptorInternal(
       return E_INVALIDARG;
     if (!WritableBGRATexture(pDevice, srgb ? Forget_sRGB(metal_format.PixelFormat) : metal_format.PixelFormat) &&
         !TypedUnorderedAccess(
-            srgb ? MTLGetDXGIFormatCapability(metal_format, pDevice->GetMTLPixelFormatCapability(encoded)) : capability,
-            pDevice->GetMTLPixelFormatCapability(srgb ? encoded : metal_format.BufferPixelFormat)
+            srgb ? MTLGetDXGIFormatCapability(metal_format, pDevice->format_caps[encoded]) : capability,
+            pDevice->format_caps[srgb ? encoded : metal_format.BufferPixelFormat]
         ))
       return E_INVALIDARG;
   }
@@ -257,55 +259,35 @@ CreateMTLTextureDescriptorInternal(
 
   if (BindFlags & ~(D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET | D3D11_BIND_DEPTH_STENCIL |
                     D3D11_BIND_UNORDERED_ACCESS)) {
-    ERR("CreateMTLTextureDescriptorInternal: invalid bind flags");
+    ERR("DescribeTexture: invalid bind flags");
     return E_INVALIDARG;
   }
   if (BindFlags & (D3D11_BIND_RENDER_TARGET | D3D11_BIND_DEPTH_STENCIL))
     metal_usage |= WMTTextureUsageRenderTarget;
   // no shader writes an sRGB texture: it has no view for unordered access
   if ((BindFlags & D3D11_BIND_UNORDERED_ACCESS) && !srgb) {
-    metal_usage |= WMTTextureUsageShaderRead | WMTTextureUsageShaderWrite;
-    // Metal's format view takes the texture's lossless compression, which Apple's GPUs from the M5 keep for a
-    // texture shaders write: only a texture that needs a view in another layout gets it. An R32 view of a 32-bit
-    // typeless texture is one (CastsToR32UnorderedAccess), and so is a uint clear's integer view, but for a format
-    // whose values hold all its bit patterns, which ClearUnorderedAccessViewUint writes as those values instead
-    // (GetUIntClearWrite's Unorm and Float, as ClearUAV::begin does for Direct3D 12)
-    auto pixel = pDescOut->pixel_format;
-    auto write = GetUIntClearWrite(pixel);
-    if (CastsToR32UnorderedAccess(Format) ||
-        (MTLGetUnsignedIntegerFormat(pixel) != pixel && write != UIntClearWrite::Unorm && write != UIntClearWrite::Float))
+    metal_usage |= UnorderedAccessUsage(pDevice->format_caps, Format, pDescOut->pixel_format);
+    // a uint clear of RG11B10Float writes a NaN's bits through the integer view alone, where Direct3D 12 blits them
+    if (GetUIntClearWrite(pDescOut->pixel_format) == UIntClearWrite::SmallFloat)
       metal_usage |= WMTTextureUsagePixelFormatView;
-    // NOTE: R32/RG32_TYPELESS format should be mapped to uint pixel format
-    if (metal_format.PixelFormat == WMTPixelFormatR32Uint ||
-        metal_format.PixelFormat == WMTPixelFormatR32Sint ||
-        (metal_format.PixelFormat == WMTPixelFormatRG32Uint &&
-         pDevice->GetMTLDevice().supportsFamily(WMTGPUFamilyApple8))) {
-      metal_usage |= WMTTextureUsageShaderAtomic;
-    }
   }
   // decoder not supported: D3D11_BIND_DECODER, D3D11_BIND_VIDEO_ENCODER
 
 
-  // a copy into a staging depth stencil reads the stencil through an X32_Stencil8 view, as D3D12 does. A typeless
-  // depth texture keeps the view its planes are read through
+  // a depth stencil texture's stencil is read through an X32_Stencil8 view. one of depth alone is viewed in its own
+  // format (FixDepthStencilFormat)
   if ((metal_format.Flag & (MTL_DXGI_FORMAT_VIDEO_PLANAR | MTL_DXGI_FORMAT_EMULATED_RGB32)) ||
-      pDescOut->pixel_format == WMTPixelFormatDepth32Float_Stencil8 ||
-      ((metal_format.Flag & MTL_DXGI_FORMAT_TYPELESS) && DepthStencilPlanarFlags(pDescOut->pixel_format))) {
+      pDescOut->pixel_format == WMTPixelFormatDepth32Float_Stencil8) {
     metal_usage |= WMTTextureUsagePixelFormatView;
   }
-  // a typeless color texture's views need Metal's format view only where its family's formats differ in layout, not
-  // where they are sRGB twins (CastsAcrossLayouts, as Direct3D 12 decides): B8G8R8A8_TYPELESS and the block-compressed
-  // families keep their lossless compression. a texture a pass can write motion vectors to needs it as well where an
-  // upscaler reads them through a view of another format (MotionVectorFormat), and so does one a copy fills where it
-  // can defer, as that costs nothing until an upscale. either keeps its lossless compression until such a view, where
-  // the caller can move the texture to an allocation with the usage then (pDefersFormatView, Texture::deferFormatView)
-  // Apple10 GPUs (the M6) read and write a view in another layout of a texture without it, as Direct3D 12 finds
-  // (PopulateWMTTextureInfo): there no typeless texture needs it
+  // a private allocation can keep lossless compression until a view needs another layout: a texture the device alone
+  // uses, of no depth stencil (renamed whole: RenamableTexturePool), moves then (Texture::deferFormatView)
+  const bool movable = Usage == D3D11_USAGE_DEFAULT && !(BindFlags & D3D11_BIND_DEPTH_STENCIL) &&
+                       !(MiscFlags & kSharedResourceFlags) && !pDevice->shares_with_d3d12;
   auto motion = MotionVectorFormat(pDescOut->pixel_format);
   bool casts = ((metal_format.Flag & MTL_DXGI_FORMAT_TYPELESS) && !DepthStencilPlanarFlags(pDescOut->pixel_format) &&
-                !pDevice->GetMTLDevice().supportsFamily(WMTGPUFamilyApple10) &&
-                CastsAcrossLayouts(pDevice->GetMTLDevice(), Format, false)) ||
-               ((pDefersFormatView || (BindFlags & (D3D11_BIND_RENDER_TARGET | D3D11_BIND_UNORDERED_ACCESS))) &&
+                CastsAcrossLayouts(Format) != FormatCasts::None) ||
+               ((movable || (BindFlags & (D3D11_BIND_RENDER_TARGET | D3D11_BIND_UNORDERED_ACCESS))) &&
                 motion != WMTPixelFormatInvalid && motion != pDescOut->pixel_format);
 
   // a resolve Metal cannot do renders its destination, any single-sampled default texture (ResolveSubresource)
@@ -321,150 +303,66 @@ CreateMTLTextureDescriptorInternal(
   }
 
   if (casts && !(metal_usage & WMTTextureUsagePixelFormatView)) {
-    if (pDefersFormatView)
-      *pDefersFormatView = true;
+    if (movable)
+      DefersFormatView = true;
     else
       metal_usage |= WMTTextureUsagePixelFormatView;
   }
   pDescOut->usage = metal_usage;
 
-  WMTResourceOptions options = (WMTResourceOptions)0;
-  switch (Usage) {
-  case D3D11_USAGE_DEFAULT:
-    options |= WMTResourceStorageModeManaged;
-    break;
-  case D3D11_USAGE_IMMUTABLE:
-    options |= WMTResourceStorageModeManaged | // FIXME: switch to
-                                                 // ResourceStorageModePrivate
-               WMTResourceHazardTrackingModeUntracked;
-    break;
-  case D3D11_USAGE_DYNAMIC:
-    options |=
-        WMTResourceStorageModeShared | WMTResourceCPUCacheModeWriteCombined;
-    break;
-  case D3D11_USAGE_STAGING:
-    options |= WMTResourceStorageModeShared;
-    break;
+  // the allocation's flags give its storage mode (Texture::allocate)
+  pDescOut->options = WMTResourceHazardTrackingModeUntracked;
+  pDescOut->mipmap_level_count = MipLevels ? MipLevels : mip_limit;
+
+  if (Dimension == D3D11_RESOURCE_DIMENSION_TEXTURE3D)
+    DescribeVolume(*pDescOut, Width, Height, Depth);
+  else
+    DescribePlanes(*pDescOut, pDevice->GetMTLDevice(), Width, Height, ArraySize, SampleCount);
+  if (!pDescOut->sample_count) {
+    ERR("DescribeTexture: sample count ", SampleCount, " is not supported.");
+    return E_INVALIDARG;
   }
-
-  pDescOut->options = options;
-
-  if (MipLevels == 0) {
-    pDescOut->mipmap_level_count = mip_limit;
-  } else {
-    pDescOut->mipmap_level_count = MipLevels;
-  }
-
-  pDescOut->sample_count = 1;
-  pDescOut->array_length = 1;
-
-  switch (Dimension) {
-  default: {
-    ERR("CreateMTLTextureDescriptorInternal: invalid texture dimension");
-    return E_FAIL;
-  }
-  case D3D11_RESOURCE_DIMENSION_TEXTURE1D:
-    if (ArraySize > 1) {
-      pDescOut->type = WMTTextureType2DArray;
-      pDescOut->array_length = ArraySize;
-    } else {
-      pDescOut->type = WMTTextureType2D;
-    }
-    break;
-  case D3D11_RESOURCE_DIMENSION_TEXTURE2D:
-    if (SampleCount > 1) {
-      pDescOut->sample_count = RasterSampleCount(pDevice->GetMTLDevice(), SampleCount);
-      if (!pDescOut->sample_count) {
-        ERR("CreateMTLTextureDescriptorInternal: sample count ", SampleCount,
-            " is not supported.");
-        return E_INVALIDARG;
-      }
-      if (ArraySize > 1) {
-        pDescOut->type = WMTTextureType2DMultisampleArray;
-        pDescOut->array_length = ArraySize;
-      } else {
-        pDescOut->type = WMTTextureType2DMultisample;
-      }
-    } else {
-      if (ArraySize > 1) {
-        pDescOut->type = WMTTextureType2DArray;
-        pDescOut->array_length = ArraySize;
-      } else {
-        pDescOut->type = WMTTextureType2D;
-      }
-    }
-    break;
-  case D3D11_RESOURCE_DIMENSION_TEXTURE3D:
-    pDescOut->type = WMTTextureType3D;
-    break;
-  }
-  pDescOut->width = Width;
-  pDescOut->height = Height;
-  pDescOut->depth = Depth;
-
   return S_OK;
-};
+}
 
-template <>
-HRESULT CreateMTLTextureDescriptor(MTLD3D11Device *pDevice,
-                                   const D3D11_TEXTURE1D_DESC *pDesc,
-                                   D3D11_TEXTURE1D_DESC *pOutDesc,
-                                   WMTTextureInfo *pMtlDescOut, bool *pDefersFormatView) {
-  auto hr = CreateMTLTextureDescriptorInternal(
-      pDevice, D3D11_RESOURCE_DIMENSION_TEXTURE1D, pDesc->Width, 1, 1,
-      pDesc->ArraySize, 1, pDesc->BindFlags, pDesc->CPUAccessFlags,
-      pDesc->MiscFlags, pDesc->Usage, pDesc->MipLevels, pDesc->Format,
-      pMtlDescOut, pDefersFormatView);
-  if (SUCCEEDED(hr)) {
-    *pOutDesc = *pDesc;
-    pOutDesc->MipLevels = (*pMtlDescOut).mipmap_level_count;
+template <typename DESC>
+HRESULT
+DescribeTexture(MTLD3D11Device *pDevice, const DESC &Desc, DescribedTexture<DESC> &Described) {
+  TextureDescription desc{
+      D3D11_RESOURCE_DIMENSION_TEXTURE1D, Desc.Width, 1, 1, 1, 1, Desc.BindFlags, Desc.MiscFlags, Desc.Usage,
+      Desc.MipLevels, Desc.Format
+  };
+  if constexpr (requires { Desc.ArraySize; })
+    desc.ArraySize = Desc.ArraySize;
+  if constexpr (requires { Desc.Height; })
+    desc.Height = Desc.Height;
+  if constexpr (requires { Desc.Depth; }) {
+    desc.Dimension = D3D11_RESOURCE_DIMENSION_TEXTURE3D;
+    desc.Depth = Desc.Depth;
   }
+  if constexpr (requires { Desc.SampleDesc; }) {
+    desc.Dimension = D3D11_RESOURCE_DIMENSION_TEXTURE2D;
+    desc.SampleCount = Desc.SampleDesc.Count;
+    if (Desc.Format == DXGI_FORMAT_NV12 && Desc.SampleDesc.Quality)
+      return E_INVALIDARG;
+    UINT quality_levels = 0;
+    if (FAILED(pDevice->CheckMultisampleQualityLevels(Desc.Format, Desc.SampleDesc.Count, &quality_levels)) ||
+        !quality_levels ||
+        (Desc.SampleDesc.Quality >= quality_levels &&
+         (pDevice->GetFeatureLevel() < D3D_FEATURE_LEVEL_10_1 ||
+          (Desc.SampleDesc.Quality != D3D11_STANDARD_MULTISAMPLE_PATTERN &&
+           Desc.SampleDesc.Quality != D3D11_CENTER_MULTISAMPLE_PATTERN))))
+      return E_INVALIDARG;
+  }
+  Described.desc = Desc;
+  HRESULT hr = DescribeMetalTexture(pDevice, desc, &Described.info, Described.defers_format_view);
+  Described.desc.MipLevels = Described.info.mipmap_level_count;
   return hr;
 }
 
-template <>
-HRESULT CreateMTLTextureDescriptor(MTLD3D11Device *pDevice,
-                                   const D3D11_TEXTURE2D_DESC1 *pDesc,
-                                   D3D11_TEXTURE2D_DESC1 *pOutDesc,
-                                   WMTTextureInfo *pMtlDescOut, bool *pDefersFormatView) {
-  if (pDesc->Format == DXGI_FORMAT_NV12 && pDesc->SampleDesc.Quality)
-    return E_INVALIDARG;
-  UINT quality_levels = 0;
-  if (FAILED(pDevice->CheckMultisampleQualityLevels(pDesc->Format, pDesc->SampleDesc.Count, &quality_levels)) ||
-      !quality_levels ||
-      (pDesc->SampleDesc.Quality >= quality_levels &&
-       (pDevice->GetFeatureLevel() < D3D_FEATURE_LEVEL_10_1 ||
-        (pDesc->SampleDesc.Quality != D3D11_STANDARD_MULTISAMPLE_PATTERN &&
-         pDesc->SampleDesc.Quality != D3D11_CENTER_MULTISAMPLE_PATTERN))))
-    return E_INVALIDARG;
-  auto hr = CreateMTLTextureDescriptorInternal(
-      pDevice, D3D11_RESOURCE_DIMENSION_TEXTURE2D, pDesc->Width, pDesc->Height,
-      1, pDesc->ArraySize, pDesc->SampleDesc.Count, pDesc->BindFlags,
-      pDesc->CPUAccessFlags, pDesc->MiscFlags, pDesc->Usage, pDesc->MipLevels,
-      pDesc->Format, pMtlDescOut, pDefersFormatView);
-  if (SUCCEEDED(hr)) {
-    *pOutDesc = *pDesc;
-    pOutDesc->MipLevels = (*pMtlDescOut).mipmap_level_count;
-  }
-  return hr;
-}
-
-template <>
-HRESULT CreateMTLTextureDescriptor(MTLD3D11Device *pDevice,
-                                   const D3D11_TEXTURE3D_DESC1 *pDesc,
-                                   D3D11_TEXTURE3D_DESC1 *pOutDesc,
-                                   WMTTextureInfo *pMtlDescOut, bool *pDefersFormatView) {
-  auto hr = CreateMTLTextureDescriptorInternal(
-      pDevice, D3D11_RESOURCE_DIMENSION_TEXTURE3D, pDesc->Width, pDesc->Height,
-      pDesc->Depth, 1, 1, pDesc->BindFlags, pDesc->CPUAccessFlags,
-      pDesc->MiscFlags, pDesc->Usage, pDesc->MipLevels, pDesc->Format,
-      pMtlDescOut, pDefersFormatView);
-  if (SUCCEEDED(hr)) {
-    *pOutDesc = *pDesc;
-    pOutDesc->MipLevels = (*pMtlDescOut).mipmap_level_count;
-  }
-  return hr;
-}
+template HRESULT DescribeTexture(MTLD3D11Device *, const D3D11_TEXTURE1D_DESC &, DescribedTexture<D3D11_TEXTURE1D_DESC> &);
+template HRESULT DescribeTexture(MTLD3D11Device *, const D3D11_TEXTURE2D_DESC1 &, DescribedTexture<D3D11_TEXTURE2D_DESC1> &);
+template HRESULT DescribeTexture(MTLD3D11Device *, const D3D11_TEXTURE3D_DESC1 &, DescribedTexture<D3D11_TEXTURE3D_DESC1> &);
 
 // a texture's subresource as rows of bytes: a row of blocks for a compressed format, and after a video format's luma
 // its chroma's rows. `Aligned` rows start where Metal's linear textures may

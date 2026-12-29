@@ -25,7 +25,7 @@
 #include "mullion_counter.hpp"
 #include "mullion_pass.hpp"
 #include "mullion_query.hpp"
-#include "mullion_presenter.hpp"
+#include "mullion_async_presenter.hpp"
 #include "mullion_residency.hpp"
 #include "mullion_ring_bump_allocator.hpp"
 #include "mullion_sampler.hpp"
@@ -121,8 +121,6 @@ struct StreamOutputBinding {
   Rc<Buffer> buffer;
   Rc<Counter> filled;
 };
-
-class AsyncPresenter;
 
 struct PresentData : EncoderData {
   WMT::Reference<WMT::Texture> backbuffer;
@@ -399,8 +397,8 @@ public:
 
   // a geometry pipeline's draw with stream output (SM50_STREAM_OUTPUT_TARGETS): `draw` encodes it, and it runs twice,
   // once counting each geometry invocation's primitives (at most `invocations` per object threadgroup) and, after a
-  // barrier, again writing them. no `warps` is an indirect draw's, whose object threadgroups and scratch the GS
-  // dispatch marshal sets. a tessellated draw's object threadgroups have `workloads` each, of `invocations` each.
+  // barrier, again writing them. no `warps` is an indirect draw's, whose object threadgroups and scratch the
+  // mesh dispatch marshal sets. a tessellated draw's object threadgroups have `workloads` each, of `invocations` each.
   // returns the targets' GPU address
   template <typename Draw>
   uint64_t
@@ -540,41 +538,18 @@ public:
   std::atomic_uint64_t indirect_geometry_bound{1};
   uint64_t indirectGeometryBound(uint32_t invocations);
 
+  // `task` makes an indirect mesh draw's grid in `dispatch_arguments` from its `draw_arguments`
   void
-  encodeGSDispatchArgumentsMarshal(
-      WMT::Buffer draw_args, uint64_t draw_args_resource_id, uint32_t draw_args_offset, uint32_t vertex_count_per_warp,
-      WMT::Buffer dispatch_args, uint64_t dispatch_args_resource_id, uint32_t write_offset, uint64_t max_object_threadgroups,
-      uint32_t parts, uint64_t origins_va, uint64_t so_targets_va = 0, uint32_t so_invocations = 0,
-      uint32_t control_points = 0, uint32_t patch_per_group = 0, uint32_t so_workloads = 0
-  ) {
-    assert(encoder_current->type == EncoderType::Render);
-    auto data = static_cast<RenderEncoderData *>(encoder_current);
-    data->gs_arg_marshal_tasks.push_back(
-        {draw_args, draw_args_resource_id + draw_args_offset, max_object_threadgroups, dispatch_args,
-         dispatch_args_resource_id + write_offset, vertex_count_per_warp, parts, origins_va,
-         so_targets_va ? data->so_targets : WMT::Buffer{}, so_targets_va, so_invocations, control_points,
-         patch_per_group, so_workloads}
+  encodeMeshDispatchMarshal(WMT::Buffer draw_arguments, WMT::Buffer dispatch_arguments, const MeshDispatchTask &task) {
+    auto encoder = currentRenderEncoder();
+    encoder->mesh_dispatch_marshals.push_back(
+        {task, draw_arguments, dispatch_arguments, task.so_targets ? encoder->so_targets : WMT::Buffer{}}
     );
   }
 
   void
-  encodeDrawAutoArgumentsMarshal(DrawAutoArgumentsMarshal &&task) {
-    assert(encoder_current->type == EncoderType::Render);
-    static_cast<RenderEncoderData *>(encoder_current)->draw_auto_marshal_tasks.push_back(std::move(task));
-  }
-
-  void
-  encodeTSDispatchArgumentsMarshal(
-      WMT::Buffer draw_args, uint64_t draw_args_resource_id, uint32_t draw_args_offset, uint32_t control_point_count,
-      uint32_t patch_per_group, uint32_t parts, WMT::Buffer dispatch_args, uint64_t dispatch_args_resource_id,
-      uint32_t write_offset, uint64_t max_object_threadgroups
-  ) {
-    assert(encoder_current->type == EncoderType::Render);
-    auto data = static_cast<RenderEncoderData *>(encoder_current);
-    data->ts_arg_marshal_tasks.push_back(
-        {draw_args, draw_args_resource_id + draw_args_offset, max_object_threadgroups, dispatch_args,
-         dispatch_args_resource_id + write_offset, control_point_count, patch_per_group, parts}
-    );
+  encodeDrawAutoMarshal(WMT::Buffer filled, WMT::Buffer draw_arguments, const DrawAutoTask &task) {
+    currentRenderEncoder()->draw_auto_marshals.push_back({task, filled, draw_arguments});
   }
 
   template <typename T>
@@ -600,8 +575,13 @@ public:
   void upscale(Rc<Texture> &texture, TextureViewKey view, Rc<Texture> &upscaled, Rc<SpatialScaler> &scaler);
 
   void upscaleTemporal(
-      Rc<Texture> &input, Rc<Texture> &output, Rc<Texture> &depth, Rc<Texture> &motion_vector, TextureViewKey mvViewId,
-      Rc<Texture> &exposure, Rc<TemporalScaler> &scaler, const WMTFXTemporalScalerProps &props
+      Rc<Texture> &input, Rc<Texture> &output, Rc<Texture> &depth, TextureViewKey depth_view,
+      Rc<Texture> &motion_vector, TextureViewKey motion_view, Rc<Texture> &exposure, TextureViewKey exposure_view,
+      Rc<TemporalScaler> &scaler, const WMTFXTemporalScalerProps &props
+  );
+  // writes a temporal scaler's depth from `source`, or its motion vectors, which `motion_scale` makes pixels
+  void convertUpscaleInput(
+      const Rc<Texture> &source, TextureViewKey view, const Rc<Texture> &result, const float *motion_scale = nullptr
   );
 
   void signalEvent(uint64_t value);
@@ -703,7 +683,7 @@ public:
   AllocatedTempBufferSlice allocateTempBuffer1(size_t size, size_t alignment);
 
   template <bool Profile, typename CommandBuffer>
-  QueryReadbacks flushCommands(CommandBuffer cmdbuf, uint64_t seqId);
+  QueryReadbacks flushCommands(CommandBuffer cmdbuf, uint64_t seqId, AsyncPresenter::Write &present);
 
   uint64_t currentSeqId() {return seq_id_;}
 
@@ -758,20 +738,12 @@ public:
 
   ArgumentEncodingContext(CommandQueue &queue, WMT::Device device, InternalCommandLibrary &lib);
 
-  uint32_t tess_num_output_control_point_element;
-  uint32_t tess_threads_per_patch;
-  // the object threadgroups that share a patch group's mesh threadgroups (tessellation_parts)
-  uint32_t tess_parts;
-  // the arguments of the last DrawAuto, which a second draw of it reads again
-  AllocatedTempBufferSlice draw_auto_arguments;
-
   InternalCommandLibrary &lib;
   RGB32Copy<ArgumentEncodingContext> rgb32_copy_cmd{*this};
   EmulatedCommandContext emulated_cmd;
   ClearRTV<ArgumentEncodingContext> clear_rt_cmd;
   DepthStencilBlitContext blit_depth_stencil_cmd;
   ClearUAV<ArgumentEncodingContext> clear_uav_cmd;
-  MTLFXMVScaleContext mv_scale_cmd;
   TileBarrierContext tile_barrier_cmd;
 
 private:
@@ -827,7 +799,12 @@ private:
   
   uint64_t encoder_id_ = kParityLane; // actually important to not start from 0
   std::array<WMT::Reference<WMT::Fence>, kParityLane> fence_pool_;
-  std::array<wmtcmd_render_fence_op, 2 * kParityLane> render_fences_;
+  union {
+    // presentation can also wait on and signal the window readback fence
+    std::array<wmtcmd_render_fence_op, 2 * kParityLane + 2> render_fences_;
+    std::array<wmtcmd_compute_fence_op, 2 * kParityLane> compute_fences_;
+    std::array<wmtcmd_blit_fence_op, 2 * kParityLane> blit_fences_;
+  };
   FenceLocalityCheck fence_locality_;
 
   uint64_t seq_id_;
@@ -848,6 +825,7 @@ private:
   std::vector<Rc<VisibilityResultQuery>> pipeline_queries_;
   Rc<Buffer> statistics_page_;
   uint32_t statistics_offset_ = 0;
+  WMT::ComputePipelineState statisticsDispatchPipeline();
   WMT::Reference<WMT::ComputePipelineState> dispatch_statistics_pso_;
   uint64_t visibility_result_size_;
   std::vector<uint64_t> visibility_result_offsets_;

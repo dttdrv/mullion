@@ -6,7 +6,7 @@
 #ifndef __AIRCONV_H
 #define __AIRCONV_H
 
-#define AIRCONV_VERSION 242
+#define AIRCONV_VERSION 245
 
 #ifdef __cplusplus
 #include <string>
@@ -38,7 +38,7 @@ enum SM50_BINDING_INDEX: uint32_t {
   SM50_BINDING_INDEX_DRAW_ORIGIN = 9,
   SM50_BINDING_INDEX_PIPELINE_STATISTICS = SM50_BINDING_INDEX_DRAW_ORIGIN + 1,
   /* each of the SM50_VIEWPORTS viewports' MinDepth and MaxDepth (float2), for a pixel shader that writes depth, then
-     the blend factor (float4), for one that blends with it (SM50_SHADER_BLEND); then, at SM50_SAMPLE_PATTERN,
+     at SM50_SAMPLE_PATTERN,
      SetSamplePositions' sample count (uint) and its positions (uint4), a byte each, x in the low four bits and y in
      the high, for one that finds the forced samples covered itself (forced_samples) */
   SM50_BINDING_INDEX_DEPTH_RANGES = SM50_BINDING_INDEX_PIPELINE_STATISTICS + 1,
@@ -71,7 +71,7 @@ enum SM50_BINDING_INDEX: uint32_t {
 
 /* the viewports a primitive may choose from (D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE) */
 #define SM50_VIEWPORTS 16
-#define SM50_SAMPLE_PATTERN (2 * SM50_VIEWPORTS + 4)
+#define SM50_SAMPLE_PATTERN (2 * SM50_VIEWPORTS)
 #define SM50_SAMPLE_PATTERN_WORDS 5
 /* the word of SM50_BINDING_INDEX_RASTER_SCALE's buffer where scale_y, bias_x, bias_y start, then the mesh group origin */
 #define SM50_RASTER_SCALE_TRANSFORM (1 + 2 * SM50_VIEWPORTS)
@@ -669,21 +669,25 @@ struct SM50_SHADER_COMMON_DATA {
 #define SM50_PIXEL_FORMAT_CHANNELS (1u << 16)
 #define SM50_PIXEL_FORMAT_CHANNEL(format, channel) (((format) >> (8 + 2 * (channel))) & 3)
 
-/* a render target the pixel shader blends with what it holds, where Metal's blender cannot keep D3D's results: a
-   float target, through whose every weight D3D propagates NaNs and signed zeros (D3D11.3 17.5), and logic ops, whose
-   results keep the channel's own bits (D3D11.3 17.4). the operations and weights are D3D12_BLEND_OP, D3D12_BLEND and
-   D3D12_LOGIC_OP values, which D3D11's equal; a weight of the blend factor reads it after the depth ranges at
-   SM50_BINDING_INDEX_DEPTH_RANGES */
-struct SM50_SHADER_BLEND {
-  uint8_t blend, logic;
-  uint8_t src, dst, op, src_alpha, dst_alpha, op_alpha, logic_op;
-  /* the bits of each stored channel of a logic op's target, in the target's order */
-  uint8_t bits[4];
+enum SM50_BLEND_MODE : uint8_t {
+  SM50_BLEND_NATIVE,
+  SM50_BLEND_PRECISE, /* preserve NaNs and signed zeros in the fixed-function blend (D3D11.3 17.5) */
+  SM50_BLEND_LOGIC,
 };
 
-struct SM50_SHADER_PSO_PIXEL_SHADER_DATA {
-  void *next;
-  enum SM50_SHADER_COMPILATION_ARGUMENT_TYPE type;
+/* a logic op applies to all UINT targets. each channel keeps its own low bits (D3D11.3 17.7) */
+struct SM50_SHADER_BLEND {
+  enum SM50_BLEND_MODE mode;
+  uint8_t logic_op;
+  uint8_t logic_targets;
+  uint8_t bits[8][4];
+#ifdef __cplusplus
+  bool operator==(const SM50_SHADER_BLEND &) const = default;
+#endif
+};
+
+/* pointer-free so a WoW64 argument carries the same state */
+struct SM50_PIXEL_SHADER_STATE {
   uint32_t sample_mask;
   bool dual_source_blending;
   bool disable_depth_output;
@@ -707,7 +711,7 @@ struct SM50_SHADER_PSO_PIXEL_SHADER_DATA {
   /* and writes the depth it would take, where the pipeline clamps depth (DepthClipEnable off): Metal clamps what a
      function that may discard interpolates past the depth range wrongly, and what one writes as it should */
   bool cull_depth;
-  struct SM50_SHADER_BLEND blend[8];
+  struct SM50_SHADER_BLEND blend;
   /* the depth bounds test, which a GPU without it has the pixel shader do: at SM50_BINDING_INDEX_DEPTH_BOUNDS_SAMPLES a
      byte for each pixel holds, a bit for each sample, the samples whose depth is in the bounds, and at
      SM50_BINDING_INDEX_DEPTH_BOUNDS whether the draw tests and the bytes' row pitch; a pixel of none is discarded and
@@ -753,6 +757,15 @@ struct SM50_SHADER_PSO_PIXEL_SHADER_DATA {
   /* the depth attachment is D24, which Metal keeps in Depth32Float: a written depth is rounded to 24 bits after its
      clamp, as the output merger does before its test (D3D11.3 17.11) */
   bool unorm24_depth;
+#ifdef __cplusplus
+  bool operator==(const SM50_PIXEL_SHADER_STATE &) const = default;
+#endif
+};
+
+struct SM50_SHADER_PSO_PIXEL_SHADER_DATA {
+  void *next;
+  enum SM50_SHADER_COMPILATION_ARGUMENT_TYPE type;
+  struct SM50_PIXEL_SHADER_STATE state;
 };
 
 /* conservative rasterization's per-primitive varyings, flat floats named "mullion_conservative0" and on: the corners
@@ -800,7 +813,7 @@ struct SM50_IA_INPUT_ELEMENT {
   uint32_t reg;
   uint32_t slot;
   uint32_t aligned_byte_offset;
-  /** MTLAttributeFormat */
+  /** WMTAttributeFormat */
   uint32_t format;
   uint32_t step_function;
   uint32_t step_rate;

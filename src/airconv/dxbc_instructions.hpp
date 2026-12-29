@@ -340,77 +340,38 @@ struct InstSwapConditional {
 #pragma mark resource instructions
 
 struct InstSample {
-  DstOperand dst;
-  SrcOperand src_address;
-  SrcOperandResource src_resource;
-  SrcOperandSampler src_sampler;
-  int32_t offsets[3];
-  std::optional<SrcOperand> min_lod_clamp;
-  std::optional<DstOperand> feedback;
-};
+  // how it chooses its level (D3D11.3 7.18.11)
+  struct Quad {}; // from its quad's derivatives
+  struct Biased {
+    SrcOperand bias;
+  };
+  struct Gradients {
+    SrcOperand x, y;
+  };
+  struct Level {
+    SrcOperand level;
+  };
+  struct LevelZero {};
 
-struct InstSampleCompare {
   DstOperand dst;
+  std::optional<DstOperand> feedback;
   SrcOperand src_address;
-  SrcOperandResource src_resource; // swizzle must be .r channel
+  SrcOperandResource src_resource; // swizzle must be .r channel where it compares
   SrcOperandSampler src_sampler;
-  SrcOperand src_reference;
   int32_t offsets[3];
+  std::optional<SrcOperand> src_reference; // single component
+  std::variant<Quad, Biased, Gradients, Level, LevelZero> level;
   std::optional<SrcOperand> min_lod_clamp;
-  std::optional<DstOperand> feedback;
-  bool level_zero;
-};
-
-struct InstSampleBias {
-  DstOperand dst;
-  SrcOperand src_address;
-  SrcOperandResource src_resource;
-  SrcOperandSampler src_sampler;
-  SrcOperand src_bias;
-  int32_t offsets[3];
-  std::optional<SrcOperand> min_lod_clamp;
-  std::optional<DstOperand> feedback;
-};
-
-struct InstSampleDerivative {
-  DstOperand dst;
-  SrcOperand src_address;
-  SrcOperandResource src_resource;
-  SrcOperandSampler src_sampler;
-  SrcOperand src_x_derivative;
-  SrcOperand src_y_derivative;
-  int32_t offsets[3];
-  std::optional<SrcOperand> min_lod_clamp;
-  std::optional<DstOperand> feedback;
-};
-
-struct InstSampleLOD {
-  DstOperand dst;
-  SrcOperand src_address;
-  SrcOperandResource src_resource;
-  SrcOperandSampler src_sampler;
-  SrcOperand src_lod;
-  int32_t offsets[3];
-  std::optional<DstOperand> feedback;
 };
 
 struct InstGather {
   DstOperand dst;
+  std::optional<DstOperand> feedback;
   SrcOperand src_address;
+  SrcOperand offset;
   SrcOperandResource src_resource;
   SrcOperandSampler src_sampler;
-  SrcOperand offset;
-  std::optional<DstOperand> feedback;
-};
-
-struct InstGatherCompare {
-  DstOperand dst;
-  SrcOperand src_address;
-  SrcOperandResource src_resource;
-  SrcOperandSampler src_sampler;
-  SrcOperand src_reference; // single component
-  SrcOperand offset;
-  std::optional<DstOperand> feedback;
+  std::optional<SrcOperand> src_reference; // single component
 };
 
 struct InstBufferInfo {
@@ -720,14 +681,10 @@ struct InstAtomicBinOp {
   DstOperand dst_original; // store single component, original value
 };
 
-struct InstAtomicImmIncrement {
-  DstOperand dst; // store single component, original value
+struct InstAtomicImmCounter {
+  DstOperand dst; // store single component, original value, or new value when it consumes
   AtomicDstOperandUAV uav;
-};
-
-struct InstAtomicImmDecrement {
-  DstOperand dst; // store single component, new value
-  AtomicDstOperandUAV uav;
+  bool consumes;
 };
 
 struct InstAtomicImmCmpExchange {
@@ -778,8 +735,7 @@ using InstructionList = PackedVariantList<
   InstFloatUnaryOp, InstIntegerUnaryOp,                                  //
   InstFloatMAD, InstIntegerMAD, InstMaskedSumOfAbsDiff,                  //
   InstExtractBits, InstBitFiledInsert,                                   //
-  InstSample, InstSampleCompare, InstGather, InstGatherCompare,          //
-  InstSampleBias, InstSampleDerivative, InstSampleLOD,                   //
+  InstSample, InstGather,                                                //
   InstSamplePos, InstSampleInfo, InstBufferInfo, InstResourceInfo,       //
   InstLoad, InstLoadUAVTyped, InstStoreUAVTyped,                         //
   InstLoadRaw, InstLoadStructured, InstStoreRaw, InstStoreStructured,    //
@@ -792,7 +748,7 @@ using InstructionList = PackedVariantList<
   /* Atomics */
   InstSync, InstAtomicBinOp,                       //
   InstAtomicImmCmpExchange, //
-  InstAtomicImmIncrement, InstAtomicImmDecrement>;
+  InstAtomicImmCounter>;
 
 using Instruction = InstructionList::variant;
 

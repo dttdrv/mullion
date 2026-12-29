@@ -24,8 +24,8 @@
          if (pass->type == EncoderType::ResolveTimestamps)
            ReadBack(inflight, static_cast<const ResolveTimestampsData *>(pass));
          else if (!EncodePass(
--                     buffers[k], pass, attachment, sparse_mappings, inflight, nullptr, syncs[i], render, following
-+                     buffers[k], pass, attachment, sparse_mappings, inflight, nullptr, syncs[i], render, following, true
+-                     inflight.cmdbuf, pass, attachment, sparse_mappings, inflight, nullptr, syncs[i], render, following
++                     inflight.cmdbuf, pass, attachment, sparse_mappings, inflight, nullptr, syncs[i], render, following, true
                   ))
            lost = true;
        }

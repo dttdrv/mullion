@@ -139,34 +139,7 @@ Join(Diamond &First, const Diamond &Second) {
 
 PreservedAnalyses
 MergeSampleBranchesPass::run(Function &F, FunctionAnalysisManager &AM) {
-  auto Kind = F.getContext().getMDKindID(SampleBranchMetadata);
-  SmallVector<BasicBlock *, 16> Heads;
-  for (auto &BB : F)
-    if (auto Branch = dyn_cast_or_null<CondBrInst>(BB.getTerminatorOrNull()); Branch && Branch->getMetadata(Kind))
-      Heads.push_back(&BB);
-  bool Changed = false;
-  if (Merge) {
-    for (auto Head : Heads)
-      Unfold(Head);
-    SmallPtrSet<BasicBlock *, 16> Gone;
-    for (auto Head : Heads) {
-      if (Gone.count(Head))
-        continue;
-      auto First = Match(Head, Kind);
-      while (First) {
-        auto Second = Match(First->Join, Kind);
-        auto Between = First->Join;
-        if (!Second || !Join(*First, *Second))
-          break;
-        Gone.insert(Between);
-        Changed = true;
-      }
-    }
-  }
-  for (auto &BB : F)
-    if (auto Branch = dyn_cast_or_null<CondBrInst>(BB.getTerminatorOrNull()); Branch && Branch->getMetadata(Kind))
-      Branch->setMetadata(Kind, nullptr), Changed = true;
-  return Changed ? PreservedAnalyses::none() : PreservedAnalyses::all();
+  return RunBranchMerge(F, SampleBranchMetadata, Merge, Match, Join, Unfold);
 }
 
 } // namespace llvm::air

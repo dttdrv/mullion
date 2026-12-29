@@ -190,7 +190,7 @@ AsyncPresenter::acquireSlot(const Presenter::PresentState &state) {
   frame.props = props;
   frame.colorspace = state.colorspace;
   slot->present_id = state.present_id;
-  return Slot{*slot, frame.texture};
+  return Slot{this, *slot, frame.texture};
 }
 
 void
@@ -234,8 +234,7 @@ AsyncPresenter::drain(std::unique_lock<mutex> &layer, unsigned count) {
   ring_cv_.wait(lock, [this] { return !in_flight_present_; });
   lock.unlock();
 
-  // a producer may have published before its command buffer was committed. neither queue's textures can be
-  // written again on a timeout. Metal command buffers retain their resources through completion
+  // on timeout either queue may still use the textures
   auto complete = [](WMT::SharedEvent event, uint64_t value) {
     if (!value || event.signaledValue() >= value)
       return true;
@@ -306,18 +305,27 @@ AsyncPresenter::run() {
 }
 
 AsyncPresenter::PresentStatus
-AsyncPresenter::present(const AsyncPresentRing::Slot &slot, bool &logged_error) {
+AsyncPresenter::present(AsyncPresentRing::Slot &slot, bool &logged_error) {
   if (!presenter_->hasLayer())
     return PresentStatus::Drop;
   auto pool = WMT::MakeAutoreleasePool();
-  auto &frame = frames_[slot.index];
   Presenter::PresentState state{};
-  state.present_id = slot.present_id;
-  state.layer_props = frame.props;
-  state.colorspace = frame.colorspace;
+  state.layer_props = frames_[slot.index].props;
+  state.colorspace = frames_[slot.index].colorspace;
   auto drawable = presenter_->acquireDrawable(state);
   if (!drawable)
     return PresentStatus::Retry;
+  {
+    std::lock_guard lock(ring_mu_);
+    // the ring's frames share their size and format. the drawable was made with the rest of the layer's state
+    auto fits = [&](const auto &newer) {
+      const auto &[texture, props, colorspace] = frames_[newer.index];
+      return props.opaque == state.layer_props.opaque && props.contents_scale == state.layer_props.contents_scale &&
+             props.display_sync_enabled == state.layer_props.display_sync_enabled && colorspace == state.colorspace;
+    };
+    if (!ring_.renewClaim(slot, ready_event_.signaledValue(), done_event_.signaledValue(), fits))
+      return PresentStatus::Drop;
+  }
   auto target = drawable.texture();
   auto cmdbuf = queue_.commandBuffer();
   if (!cmdbuf || !target) {
@@ -326,28 +334,24 @@ AsyncPresenter::present(const AsyncPresentRing::Slot &slot, bool &logged_error) 
     return PresentStatus::Retry;
   }
   cmdbuf.encodeWaitForEvent(ready_event_, slot.ready_serial);
-  WMTRenderPassInfo info;
-  WMT::InitializeRenderPassInfo(info);
-  info.colors[0].load_action = WMTLoadActionDontCare;
-  info.colors[0].store_action = WMTStoreActionStore;
-  info.colors[0].texture = target;
-  auto encoder = cmdbuf.renderCommandEncoder(info);
-  if (!encoder) {
+  RenderPassCommands<CommandModel::Implicit> batch({}, {});
+  MullionPresentMetadata metadata{1.0f, 0, 0, MullionPresentation{}};
+  if (!EncodePresentPass(
+          cmdbuf, target, frames_[slot.index].texture, nullptr, metadata, copy_pipeline_, state.layer_props,
+          batch, [](auto) {}, [](auto) {}
+      )) {
     if (!std::exchange(logged_error, true))
       ERR("async present could not create a render encoder");
     return PresentStatus::Retry;
   }
-  MullionPresentMetadata metadata{1.0f, 0, 0, MullionPresentation{}};
-  encoder.setRenderPipelineState(copy_pipeline_);
-  encoder.setFragmentTexture(frame.texture, 0);
-  encoder.setFragmentBytes(&metadata, sizeof(metadata), 0);
-  encoder.setViewport({0, 0, state.layer_props.drawable_width, state.layer_props.drawable_height, 0, 1});
-  encoder.drawPrimitives(WMTPrimitiveTypeTriangle, 0, 3);
-  encoder.endEncoding();
-  presenter_->countPresent(drawable, state.present_id);
-  cmdbuf.presentDrawable(drawable);
+  presenter_->schedule(cmdbuf, drawable, slot.present_id, 0);
   cmdbuf.encodeSignalEvent(done_event_, slot.done_serial);
   cmdbuf.commit();
+  if (!committed(cmdbuf.status())) {
+    if (!std::exchange(logged_error, true))
+      ERR("async present could not commit the drawable copy");
+    return PresentStatus::Retry;
+  }
   return PresentStatus::Committed;
 }
 

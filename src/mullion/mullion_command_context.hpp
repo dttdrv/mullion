@@ -29,14 +29,40 @@
 
 namespace mullion {
 
+struct ComputeKernel {
+  const char *name;
+  WMT::Reference<WMT::ComputePipelineState> pipeline{};
+};
+
 template <typename Context> struct PassRecorder {
   Context &ctx;
+  static constexpr CommandModel command_model = Context::command_model;
 
   WMT::Reference<WMT::ComputePipelineState> getComputePipeline(std::string name);
   void startComputePass();
   void endPass();
   void startBlitPass();
   void startRenderPass();
+
+  [[nodiscard]] bool
+  startComputePass(ComputeKernel &kernel, WMTSize group) {
+    if (!kernel.pipeline) {
+      kernel.pipeline = getComputePipeline(kernel.name);
+      if (!kernel.pipeline) {
+        ERR("Failed to create compute pipeline ", kernel.name);
+        if constexpr (Context::command_model == CommandModel::Implicit) {
+          if (auto &failed = ctx.queue().device_failed)
+            failed();
+        } else {
+          ctx.exhausted_ = true;
+        }
+        return false;
+      }
+    }
+    startComputePass();
+    setComputePSO(kernel.pipeline, group);
+    return true;
+  }
 
   void
   setComputeBuffer(
@@ -58,17 +84,21 @@ template <typename Context> struct PassRecorder {
   }
 
   void
-  dispatch(WMTSize size) {
-    auto &dispatch = RecordCommand<wmtcmd_compute_dispatch>(ctx, WMTComputeCommandDispatchThreads);
+  dispatch(WMTSize size, WMTComputeCommandType type = WMTComputeCommandDispatchThreads) {
+    auto &dispatch = RecordCommand<wmtcmd_compute_dispatch>(ctx, type);
     dispatch.size = size;
   }
 
   void
-  setComputeTexture(uint32_t index, const Rc<Texture> &texture, uint64_t viewId, int flags) {
-    auto &view = textureView<PipelineStage::Compute>(texture, viewId, flags);
+  setComputeTexture(uint32_t index, WMT::Texture texture) {
     auto &settex = RecordCommand<wmtcmd_compute_settexture>(ctx, WMTComputeCommandSetTexture);
-    settex.texture = view.texture;
+    settex.texture = texture;
     settex.index = index;
+  }
+
+  void
+  setComputeTexture(uint32_t index, const Rc<Texture> &texture, uint64_t viewId, int flags) {
+    setComputeTexture(index, textureView<PipelineStage::Compute>(texture, viewId, flags).texture);
   }
 
   // binds the window of the view that holds texel `first`, which becomes that texel's index in it
@@ -81,23 +111,21 @@ template <typename Context> struct PassRecorder {
         return buffer->view_(viewId, buffer->current(), first);
     }();
     first = texel;
-    auto &settexbuf = RecordCommand<wmtcmd_compute_settexture>(ctx, WMTComputeCommandSetTexture);
-    settexbuf.texture = view.texture;
-    settexbuf.index = index;
+    setComputeTexture(index, view.texture);
   }
 
   void
   setComputeBuffer(uint32_t index, const Rc<Buffer> &buffer, uint64_t offset, uint32_t length, int flags) {
-    auto allocation = [&] {
+    auto [allocation, base] = [&] {
       if constexpr (Context::command_model == CommandModel::Implicit)
-        return ctx.access(buffer, offset, length, flags).first;
+        return ctx.access(buffer, offset, length, flags);
       else
-        return buffer->current();
+        return std::pair{buffer->current(), uint64_t(0)};
     }();
     auto &setbuf = RecordCommand<wmtcmd_compute_setbuffer>(ctx, WMTComputeCommandSetBuffer);
     setbuf.buffer = allocation->buffer();
     setbuf.index = index;
-    setbuf.offset = 0; // the shader applies the offset. the byte range only tracks hazards.
+    setbuf.offset = base + offset;
   }
 
   void *
@@ -108,6 +136,12 @@ template <typename Context> struct PassRecorder {
     setmeta.length = length;
     setmeta.index = index;
     return temp;
+  }
+
+  template <typename Bytes>
+  void
+  setComputeConstants(uint32_t index, const Bytes &bytes) {
+    memcpy(setComputeBytes(index, uint32_t(sizeof(bytes))), &bytes, sizeof(bytes));
   }
 
   // attachments have one array length and sample count. color slots are contiguous.

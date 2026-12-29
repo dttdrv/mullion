@@ -1,7 +1,7 @@
 --- a/src/mullion/mullion_format.cpp
 +++ b/src/mullion/mullion_format.cpp
-@@ -1838,5 +1838,5 @@
-     uint32_t &Support1, uint32_t &Support2
+@@ -1041,5 +1041,5 @@
+     WMT::Device device, uint32_t Format, const FormatCapabilities &format_caps, uint32_t &Support1, uint32_t &Support2
  ) {
 -  Support1 = Support2 = 0;
 +  Support1 = Support2 = ~0u;

@@ -24,22 +24,12 @@
 //   D3DTSS_TEXCOORDINDEX names into the two channels the stage shaders read.
 // the window is asked for frames through GDI (dxgi.presentThroughGDI) so that the frame after Present can be read out
 // of it, as the presentation test does; the pixels of a Metal view are not read here.
-#include <windows.h>
-#include <d3d9.h>
+#include "d3d9_frame.hpp"
 #include <d3d11.h>
 #include <dxgi1_2.h>
-#include <wrl/client.h>
 #include <cmath>
-#include <cstdio>
-#include <cstring>
 
 using Microsoft::WRL::ComPtr;
-
-#define CHECK(x)                                                                                                       \
-  if (FAILED(x)) {                                                                                                     \
-    printf("failed: %s (line %d)\n", #x, __LINE__);                                                                    \
-    return 1;                                                                                                          \
-  }
 
 // a vertex with the stage's texture coordinates: D3DFVF_XYZRHW | D3DFVF_DIFFUSE | D3DFVF_TEX1
 struct TexturedVertex {
@@ -158,19 +148,7 @@ main() {
   CHECK(device->CreateOffscreenPlainSurface(kClient, kClient, D3DFMT_A8R8G8B8, D3DPOOL_SYSTEMMEM, &readback_argb,
                                             nullptr));
 
-  // the pixel at `x, y` of `source`, copied into `readback`, alpha and all
-  auto pixel_of = [&](IDirect3DSurface9 *source, IDirect3DSurface9 *into, UINT x, UINT y) -> D3DCOLOR {
-    D3DLOCKED_RECT locked{};
-    if (FAILED(device->GetRenderTargetData(source, into)) || FAILED(into->LockRect(&locked, nullptr, D3DLOCK_READONLY)))
-      return 0;
-    const DWORD *row = (const DWORD *)((const char *)locked.pBits + (size_t)y * locked.Pitch);
-    const D3DCOLOR got = row[x];
-    into->UnlockRect();
-    return got;
-  };
-  auto back_pixel = [&](UINT x, UINT y) -> D3DCOLOR {
-    return pixel_of(back_buffer.Get(), readback.Get(), x, y) & 0x00FFFFFF;
-  };
+  auto back_pixel = d3d9_test::pixel_reader(device, back_buffer, readback, expect);
   // a check of a colour of a frame, whose 24 bits are what there is to read, and of a whole pixel of a target whose
   // format carries an alpha channel; a wrong one says what it read and what it wanted
   auto expect_colour = [&](D3DCOLOR got, D3DCOLOR want, const char *what) {
@@ -514,18 +492,19 @@ main() {
   // the alpha op, on its own: D3D9's default takes the texture's alpha, and SELECTARG2 of the vertex colour takes the
   // vertex's. the target is read back with its alpha channel, which the swap chain's format has none of.
   ComPtr<IDirect3DSurface9> argb_target;
+  auto argb_pixel = d3d9_test::pixel_reader(device, argb_target, readback_argb, expect, 0xFFFFFFFF);
   CHECK(device->CreateRenderTarget(kClient, kClient, D3DFMT_A8R8G8B8, D3DMULTISAMPLE_NONE, 0, FALSE, &argb_target,
                                    nullptr));
   CHECK(device->SetRenderTarget(0, argb_target.Get()));
   quad_frame(D3DCOLOR_ARGB(0xFF, 255, 255, 255), 0.0f, 0.0f, 1.0f, 1.0f);
   // the texture's blue texel, whose alpha is the one no vertex colour has
   const UINT blue_x = quad_pos(2, 1.0f), blue_y = quad_pos(6, 1.0f);
-  expect_argb(pixel_of(argb_target.Get(), readback_argb.Get(), blue_x, blue_y), D3DCOLOR_ARGB(0x80, 0, 0, 255),
+  expect_argb(argb_pixel(blue_x, blue_y), D3DCOLOR_ARGB(0x80, 0, 0, 255),
               "the default alpha op did not take the texture's alpha");
   CHECK(device->SetTextureStageState(0, D3DTSS_ALPHAOP, D3DTOP_SELECTARG2));
   CHECK(device->SetTextureStageState(0, D3DTSS_ALPHAARG2, D3DTA_DIFFUSE));
   quad_frame(D3DCOLOR_ARGB(0x40, 255, 255, 255), 0.0f, 0.0f, 1.0f, 1.0f);
-  expect_argb(pixel_of(argb_target.Get(), readback_argb.Get(), blue_x, blue_y), D3DCOLOR_ARGB(0x40, 0, 0, 255),
+  expect_argb(argb_pixel(blue_x, blue_y), D3DCOLOR_ARGB(0x40, 0, 0, 255),
               "SELECTARG2 of the vertex colour did not take the vertex's alpha");
   CHECK(device->SetTextureStageState(0, D3DTSS_ALPHAOP, D3DTOP_SELECTARG1));
   CHECK(device->SetTextureStageState(0, D3DTSS_ALPHAARG2, D3DTA_CURRENT));

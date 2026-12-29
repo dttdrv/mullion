@@ -1,21 +1,21 @@
 # execute a compute ICB including the reset commands past the count
 --- a/src/d3d12/d3d12_command_signature.cpp
 +++ b/src/d3d12/d3d12_command_signature.cpp
-@@ -417,7 +417,7 @@
+@@ -418,7 +418,7 @@
      source << "uint count = command_data.max_count_buffer ? "
                "command_data.max_count_buffer[0] : command_data.max_count;\n";
-     if (is_compute && !rays)
+     if (!rays)
 -      source << "if (i == 0) command_data.execution_range = uint2(0, min(count, uint(command_data.max_count)));\n";
 +      source << "if (i == 0) command_data.execution_range = uint2(0, uint(command_data.max_count));\n";
      source << "if (i >= command_data.max_count) return;\n";
      if (is_compute && !rays)
        source << "if (command_data.statistics) command_data.statistics[i] = 0;\n";
-@@ -426,8 +426,6 @@
+@@ -427,8 +427,6 @@
                  "command_data.statistics[i] = {};\n"
                  "if (!i) *command_data.pixel_statistics = {};\n"
                  "}\n";
--    if (is_compute && !rays)
--      source << "if (i >= count && !command_data.dispatches) return;\n";
+-    if (!rays)
+-      source << "if (i >= count && !command_data." << (is_compute ? "dispatches" : "draws") << ") return;\n";
      source << "{\n";
      source << "device d3d12_arguments& arg = reinterpret_cast<device d3d12_arguments *>("
                "command_data.argument_buffer + i * "

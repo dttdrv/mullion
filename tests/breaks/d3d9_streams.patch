@@ -1,0 +1,19 @@
+--- a/src/d3d9/d3d9_device_draw.cpp
++++ b/src/d3d9/d3d9_device_draw.cpp
+@@ -87,5 +87,7 @@
+ HRESULT
+ MTLD3D9Device::bind_streams(BufferRead vertices) {
++  if (!dirty_streams_)
++    return S_OK;
+   const auto &declared = draw_declaration()->streams();
+   for (UINT mask = declared.mask; mask; mask &= mask - 1) {
+     const UINT at = std::countr_zero(mask);
+@@ -101,8 +103,6 @@
+     if (HRESULT hr = stream.buffer->consume(bytes); FAILED(hr))
+       return hr;
+   }
+-  if (!dirty_streams_)
+-    return S_OK;
+   const UINT first = std::countr_zero(dirty_streams_);
+   const UINT count = std::bit_width(dirty_streams_) - first;
+   ID3D11Buffer *buffers[kMaxStreams];

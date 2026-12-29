@@ -828,10 +828,11 @@ MTLD3D9Device::prepare_shader_draw() {
                                    vertex_constants_.floats.written() > kFloatConstants};
   // only declared per-instance streams affect the layout. changing the draw count must reuse it.
   const auto &layout = declaration->layout();
-  for (const auto &element : layout) {
-    const UINT setting = stream_freq_[element.InputSlot];
+  for (UINT mask = declaration->streams().mask; mask; mask &= mask - 1) {
+    const UINT slot = std::countr_zero(mask);
+    const UINT setting = stream_freq_[slot];
     if (setting & D3DSTREAMSOURCE_INSTANCEDATA)
-      vertex_variant.instanced_streams[element.InputSlot] = setting;
+      vertex_variant.instanced_streams[slot] = setting;
   }
   const VertexProgram *vertex_program;
   if (HRESULT hr =

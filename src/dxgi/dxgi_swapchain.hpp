@@ -12,6 +12,7 @@
 #include "mullion_hud_state.hpp"
 #include "mullion_pacing.hpp"
 #include "mullion_presenter.hpp"
+#include "mullion_scaler.hpp"
 #include "mullion_window.hpp"
 #include "util_env.hpp"
 #include "util_hotpatch.h"
@@ -858,6 +859,28 @@ public:
   }
 
 protected:
+  // macOS may resize the window after ResizeBuffers. frames in flight keep their own scaler and texture.
+  bool
+  ChangedLayerSize(uint32_t &width, uint32_t &height) {
+    return metalfx_scaler_ && presenter->upscaleOutputSize(desc_.Width, desc_.Height, width, height) &&
+           (width != metalfx_scaler_->output_width || height != metalfx_scaler_->output_height);
+  }
+
+  void
+  ApplyLayerProps() {
+    settings_.Update(desc_, fullscreen_desc_.Windowed, hWnd, *presenter);
+    WMTSize shown{desc_.Width, desc_.Height, 1};
+    double width = settings_.target_width * double(scale_factor), height = settings_.target_height * double(scale_factor);
+    if (metalfx_scaler_) {
+      shown = {metalfx_scaler_->output_width, metalfx_scaler_->output_height, 1};
+      // a window with DXGI_SCALING_NONE has its own size. multiply before dividing to keep whole pixels exact.
+      width = settings_.target_width * double(shown.width) / desc_.Width;
+      height = settings_.target_height * double(shown.height) / desc_.Height;
+    }
+    if (presenter->changeLayerProperties(desc_.Format, LayerColorSpace(), width, height, desc_.SampleDesc.Count, shown))
+      LayerChanged();
+  }
+
   Com<Device> device_;
   Com<IDXGIFactory1> factory_;
   Com<IDXGIAdapter> adapter_;
@@ -879,6 +902,7 @@ protected:
   uint32_t frame_latency;
   DXGI_COLOR_SPACE_TYPE colorspace_ = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
   // MetalFX spatial upscaling of the shown buffer, scale_factor times its size
+  Rc<SpatialScaler> metalfx_scaler_;
   bool metalfx_ = false;
   float scale_factor = 1.0;
   HUDState hud;

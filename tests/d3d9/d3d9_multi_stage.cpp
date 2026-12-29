@@ -10,7 +10,7 @@
 //   adds to the colour after the last stage (Wine's fixed-function pixel pipeline, glsl_shader.c).
 // A two-stage-only implementation draws stage 0 and stage 1 and the passes' current, which makes every check here
 // wrong in a way the readback sees.
-#include <windows.h>
+#include "d3d9_check.hpp"
 #include <d3d9.h>
 #include <d3d11.h>
 #include <wrl/client.h>
@@ -19,12 +19,6 @@
 #include <cstring>
 
 using Microsoft::WRL::ComPtr;
-
-#define CHECK(x)                                                                                                       \
-  if (HRESULT macro_hr_ = (x); FAILED(macro_hr_)) {                                                                    \
-    fprintf(stderr, "failed: %s (line %d) hr=0x%08X\n", #x, __LINE__, (unsigned)macro_hr_);                              \
-    return 1;                                                                                                          \
-  }
 
 // a vertex already in screen space, with (for the specular case) the second colour D3DFVF_SPECULAR carries
 struct PreVertex {
@@ -132,7 +126,7 @@ main() {
   CHECK(device->SetRenderState(D3DRS_SPECULARENABLE, FALSE));
   CHECK(device->SetFVF(kPreFVF));
 
-  const auto disable_stages = [&](UINT first) {
+  const auto disable_stages = [&](UINT first) -> HRESULT {
     for (UINT stage = first; stage < 8; stage++) {
       CHECK(device->SetTextureStageState(stage, D3DTSS_COLOROP, D3DTOP_DISABLE));
       CHECK(device->SetTextureStageState(stage, D3DTSS_ALPHAOP, D3DTOP_DISABLE));
@@ -140,16 +134,15 @@ main() {
       CHECK(device->SetTextureStageState(stage, D3DTSS_COLORARG2, D3DTA_CURRENT));
       CHECK(device->SetTextureStageState(stage, D3DTSS_RESULTARG, D3DTA_CURRENT));
     }
-    return 0;
+    return S_OK;
   };
-  const auto base_states = [&]() {
-    if (disable_stages(2))
-      return 1;
+  const auto base_states = [&]() -> HRESULT {
+    CHECK(disable_stages(2));
     // stage 1: the previous stage's result, unchanged (SELECT_ARG1, and what the argument names is D3DTA_CURRENT)
     CHECK(device->SetTextureStageState(1, D3DTSS_COLOROP, D3DTOP_SELECTARG1));
     CHECK(device->SetTextureStageState(1, D3DTSS_ALPHAOP, D3DTOP_DISABLE));
     CHECK(device->SetTextureStageState(1, D3DTSS_COLORARG1, D3DTA_CURRENT));
-    return 0;
+    return S_OK;
   };
 
   // a one-texel texture per colour the cases read
@@ -172,8 +165,7 @@ main() {
   // stage 0: texture (red) * current (white vertex) = red; stage 1: passes it; stage 2: red + tfactor (green)
   {
     CHECK(device->Clear(0, nullptr, D3DCLEAR_TARGET, clear, 0.0f, 0));
-    if (base_states())
-      return 1;
+    CHECK(base_states());
     CHECK(device->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_MODULATE));
     CHECK(device->SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_TEXTURE));
     CHECK(device->SetTextureStageState(0, D3DTSS_COLORARG2, D3DTA_CURRENT));
@@ -196,8 +188,7 @@ main() {
   // stage 0: texture (half grey) * current (white) = grey; stages 1-4 pass it; stage 5: grey * white * 4 = white
   {
     CHECK(device->Clear(0, nullptr, D3DCLEAR_TARGET, clear, 0.0f, 0));
-    if (base_states())
-      return 1;
+    CHECK(base_states());
     CHECK(device->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_MODULATE));
     CHECK(device->SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_TEXTURE));
     CHECK(device->SetTextureStageState(0, D3DTSS_COLORARG2, D3DTA_CURRENT));
@@ -226,8 +217,7 @@ main() {
   // the vertex is white, so one minus diffuse is black
   {
     CHECK(device->Clear(0, nullptr, D3DCLEAR_TARGET, clear, 0.0f, 0));
-    if (base_states())
-      return 1;
+    CHECK(base_states());
     CHECK(device->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_SELECTARG1));
     CHECK(device->SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_COMPLEMENT | D3DTA_DIFFUSE));
     CHECK(device->SetTextureStageState(0, D3DTSS_ALPHAOP, D3DTOP_DISABLE));
@@ -245,8 +235,7 @@ main() {
   // in the current, which its stage 1 add of current+current clamps to plain red again
   {
     CHECK(device->Clear(0, nullptr, D3DCLEAR_TARGET, clear, 0.0f, 0));
-    if (base_states())
-      return 1;
+    CHECK(base_states());
     CHECK(device->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_SELECTARG1));
     CHECK(device->SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_TEXTURE));
     CHECK(device->SetTextureStageState(0, D3DTSS_RESULTARG, D3DTA_TEMP));
@@ -275,12 +264,10 @@ main() {
     };
     CHECK(device->Clear(0, nullptr, D3DCLEAR_TARGET, clear, 0.0f, 0));
     CHECK(device->SetFVF(kPreSpecFVF));
-    if (disable_stages(0))
-      return 1;
+    CHECK(disable_stages(0));
     // the specular goes straight to the frame with no texture stages on: stage 0 disabled, which is the pass-through
     // the extended paths draw
-    if (base_states())
-      return 1;
+    CHECK(base_states());
     CHECK(device->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_DISABLE));
     CHECK(device->SetRenderState(D3DRS_SPECULARENABLE, TRUE));
     CHECK(device->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 1, vertices, sizeof(PreSpecVertex)));

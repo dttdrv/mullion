@@ -51,17 +51,6 @@ NewState(WMT::Device device, WMTSamplerInfo &info) {
   return device.newSamplerState(info);
 }
 
-void
-Sampler::incRef() {
-  refcount_.fetch_add(1u, std::memory_order_acquire);
-};
-
-void
-Sampler::decRef() {
-  if (refcount_.fetch_sub(1u, std::memory_order_release) == 1u)
-    delete this;
-};
-
 // whether the device's samplers reduce as their reductionMode says: Metal ignores the mode unless the min, mag and mip
 // filters are all linear (MTLSamplerDescriptor.reductionMode), and an M4 (Apple9, macOS 27.2) ignores it always. the
 // bridge measures each device once, when its first sampler that reduces is made

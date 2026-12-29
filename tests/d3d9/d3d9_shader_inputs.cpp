@@ -10,18 +10,12 @@
 // - ps_3_0's vPos is the pixel's position with D3D9's whole-number centres (pixel 10 reads 10.0).
 // These are what Portal 2's own shaders use: its vertex shaders compare with slt/sge and skin through a0.x to a0.w,
 // and most of its ps_3_0 programs read vPos.
-#include <windows.h>
+#include "d3d9_check.hpp"
 #include <d3d9.h>
 #include <wrl/client.h>
 #include <cstdio>
 
 using Microsoft::WRL::ComPtr;
-
-#define CHECK(x)                                                                                                       \
-  if (FAILED(x)) {                                                                                                     \
-    printf("failed: %s (line %d)\n", #x, __LINE__);                                                                    \
-    return 1;                                                                                                          \
-  }
 
 namespace {
 
@@ -185,6 +179,21 @@ main() {
   ComPtr<IDirect3DVertexDeclaration9> with_colour, without_colour;
   CHECK(device->CreateVertexDeclaration(kPositionTexcoordColour, &with_colour));
   CHECK(device->CreateVertexDeclaration(kPositionOnly, &without_colour));
+  {
+    DWORD format = 0;
+    CHECK(device->SetVertexDeclaration(without_colour.Get()));
+    CHECK(device->GetFVF(&format));
+    expect(format == D3DFVF_XYZ, "a position alone did not report D3DFVF_XYZ");
+    ComPtr<IDirect3DStateBlock9> snapshot;
+    CHECK(device->CreateStateBlock(D3DSBT_VERTEXSTATE, &snapshot));
+    CHECK(device->SetVertexDeclaration(with_colour.Get()));
+    CHECK(device->GetFVF(&format));
+    expect(format == 0, "a declaration with more than a position reported an FVF");
+    CHECK(snapshot->Apply());
+    ComPtr<IDirect3DVertexDeclaration9> restored;
+    CHECK(device->GetVertexDeclaration(&restored));
+    expect(restored.Get() == without_colour.Get(), "a vertex state block replaced an explicit declaration");
+  }
   ComPtr<IDirect3DVertexShader9> colour_at_v1, colour_plus_c0;
   ComPtr<IDirect3DPixelShader9> pass20, pass2x;
   CHECK(device->CreateVertexShader(kColourAtV1, &colour_at_v1));
@@ -281,6 +290,29 @@ main() {
 
   device->SetVertexShader(nullptr);
   device->SetPixelShader(nullptr);
+
+  // the last software constant lies in the second D3D11 buffer. distinguish it from both c3 and c4095.
+  CHECK(d3d9->CreateDevice(0, D3DDEVTYPE_HAL, window, D3DCREATE_SOFTWARE_VERTEXPROCESSING, &present, &device));
+  CHECK(device->SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE));
+  CHECK(device->GetBackBuffer(0, 0, D3DBACKBUFFER_TYPE_MONO, &back_buffer));
+  CHECK(device->CreateOffscreenPlainSurface(kClient, kClient, D3DFMT_X8R8G8B8, D3DPOOL_SYSTEMMEM, &readback, nullptr));
+  CHECK(device->CreateVertexDeclaration(kPositionOnly, &without_colour));
+  ComPtr<IDirect3DVertexShader9> relative;
+  CHECK(device->CreateVertexShader(kRelativeY, &relative));
+  CHECK(device->CreatePixelShader(kPassColour20, &pass20));
+  D3DCAPS9 caps{};
+  CHECK(device->GetDeviceCaps(&caps));
+  expect(caps.MaxVertexShaderConst == 8192, "a software device did not report 8192 float registers");
+  const float address[] = {0, 8188, 0, 0};
+  const float low[] = {1, 0, 0, 1};
+  const float high[] = {0, 1, 0, 1};
+  CHECK(device->SetVertexShaderConstantF(2, address, 1));
+  CHECK(device->SetVertexShaderConstantF(3, low, 1));
+  CHECK(device->SetVertexShaderConstantF(4095, low, 1));
+  CHECK(device->SetVertexShaderConstantF(8191, high, 1));
+  expect(device->SetVertexShaderConstantF(8192, low, 1) == D3DERR_INVALIDCALL, "the software device accepted c8192");
+  CHECK(draw(without_colour.Get(), relative.Get(), pass20.Get()));
+  expect(centre() == 0x00FF00, "a relative read of c8191 returned the wrong colour");
   printf("%s: %u wrong of %u checks\n", wrong ? "failed" : "passed", wrong, checks);
   return wrong ? 1 : 0;
 }

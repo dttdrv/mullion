@@ -1,0 +1,11 @@
+# clear untouched fields in a destination with more elements than the shader writes
+--- a/src/d3d9/d3d9_device_draw.cpp
++++ b/src/d3d9/d3d9_device_draw.cpp
+@@ -976,6 +976,7 @@
+   write(const float *data, char *out, UINT vertices, UINT stride, const D3DVIEWPORT9 &viewport,
+         bool clipping) const {
+     for (UINT at = 0; at < vertices; ++at, out += stride) {
++      memset(out, 0, stride);
+       for (UINT i = 0; i < count; ++i, data += 4) {
+         const auto &column = *columns[i];
+         auto *dest = out + column.Offset;

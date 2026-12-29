@@ -403,19 +403,27 @@ def peaks():
         return {}
 
 
+class NotStarted(SystemExit):
+    """a caller that expects a process exit status must stop before interpreting the log"""
+
+
 def admitted(peak):
     """whether a test that took `peak` may start beside the tests running: the free memory holds it and what those may
     still grow by to their own peaks, with the machine at the normal pressure level after. a test never measured starts
-    alone, and nothing starts beside it or before it; one alone starts whatever it took"""
+    alone, and nothing starts beside it or before it"""
     reserved = ADMITTED.reserved
     if peak is None:
         return not reserved
     if ADMITTED.lone or None in reserved.values():
         return False
-    return not reserved or available() >= peak + sum(max(0, taken - footprint(group)) for group, taken in reserved.items())
+    if not reserved:
+        if peak and peak > (free := available()):
+            raise NotStarted(f"not started, measured peak {peak} bytes, {free} bytes available")
+        return True
+    return available() >= peak + sum(max(0, taken - footprint(group)) for group, taken in reserved.items())
 
 
-def finish(command, env, seconds, log, cwd=None):
+def finish(command, env, seconds, log, cwd=None, *, peak_key=None):
     """return exit status (None on timeout) and seconds from launch, excluding admission and diagnostics. a GPU test on
     a machine short of memory can take the machine down with it, and so can tests that grow together after they
     started: a test starts only where the free memory holds the most it took when it last ran here (PEAKS) beside
@@ -423,7 +431,7 @@ def finish(command, env, seconds, log, cwd=None):
     above normal (the kernel's, 1 when normal), and the test waits for that up to PATIENCE seconds, not while it has
     the machine's lock; once the machine is short of memory all the same, the running test that holds the most ends,
     and fails with that said"""
-    key = measured(command, env)
+    key = peak_key if peak_key is not None else measured(command, env)
     peak = peaks().get(key)
     with ADMITTED:
         ADMITTED.lone += peak is None
@@ -585,7 +593,11 @@ def faults(lines):
 def run(command, env, seconds, log, cwd=None, host=False):
     """the command's verdict, and what it said last. a test of the host's own is meson's, which judges it by its exit
     status: where it says no result, that is its verdict"""
-    status, elapsed = finish(command, env, seconds, log, cwd)
+    try:
+        status, elapsed = finish(command, env, seconds, log, cwd)
+    except NotStarted as error:
+        log.write_text(f"failed: {error}\n")
+        return "failed", f"failed: {error}", 0
     lines = [line for line in log.read_text(errors="replace").splitlines() if line.strip()]
     if status is None:
         return "failed", f"still running after {elapsed:.0f} s: {lines[-1] if lines else 'nothing'}", elapsed
@@ -595,13 +607,22 @@ def run(command, env, seconds, log, cwd=None, host=False):
     if host and not said and status in RESULTS.values():
         word = next(word for word, code in RESULTS.items() if code == status)
         said = lines[-1] if lines else word
-    # a result read while the GPU's work had failed is no result: the readback may hold what an earlier pass left
-    if word == "passed" and faults(lines):
-        return "failed", f"said '{said}' after: {faults(lines)[0]}", elapsed
-    if RESULTS.get(word) == status:
+    if RESULTS.get(word) == status or (word == "failed" and status == 1):
+        # a readback after a device fault may hold what an earlier pass left, even when it looks wrong
+        if word != "skipped" and (errors := faults(lines)):
+            # a binding error can repeat per dispatch while all pixels and the process return success
+            if word == "passed" and errors[0].startswith("Invalid Metal usage: ") and len(set(errors)) == 1:
+                return "failed", f"exit status 0 after: Metal validation: {errors[0]}", elapsed
+            return "failed", f"said '{said}' after: {errors[0]}", elapsed
         return word, said, elapsed
-    last = lines[-1] if lines else "nothing"
-    return "failed", said if word == "failed" else f"exit status {status} after: {last}", elapsed
+    last = said or (lines[-1] if lines else "nothing")
+    # an assertion in a Metal call ends at the Wine thunk. keep the diagnostic that preceded the thunk's own assertion.
+    if status == 3 and not said and len(lines) >= 4 and last.startswith('Assertion failed: !status && "unix call failed"'):
+        header, detail, end = lines[-4:-1]
+        title = re.fullmatch(r"\w+:\d+: failed assertion `(.+)", header)
+        if title and end == "'" and faults(lines) == [header]:
+            last = f"Metal validation: {title[1]}: {detail}"
+    return "failed", f"exit status {status} after: {last}", elapsed
 
 
 def arguments(parser):
@@ -826,8 +847,9 @@ def machines(binary, env, programs):
     for kind, key, fallback in (("x86_64", "amd64", "xtajit64.dll"), ("i386", "x86", "xtajit.dll")):
         if kind not in programs or kind == "i386" and kind not in own:
             continue
-        query = subprocess.run([binary, "reg", "query", rf"HKLM\Software\Microsoft\Wow64\{key}", "/ve", "/reg:64"],
-                               env=env, stdin=subprocess.DEVNULL, capture_output=True, timeout=30)
+        with alone():
+            query = subprocess.run([binary, "reg", "query", rf"HKLM\Software\Microsoft\Wow64\{key}", "/ve", "/reg:64"],
+                                   env=env, stdin=subprocess.DEVNULL, capture_output=True, timeout=30)
         if query.returncode not in (0, 1):
             killed(query, binary)
         value = re.search(rb"\bREG_SZ\s+([^\r\n]+)", query.stdout)
@@ -848,6 +870,17 @@ def cloned(args):
     return args.wine
 
 
+def release_turn():
+    # the next stage can wait for this Wine while its new owner waits for our GPU turn.
+    lock = os.environ.get("MULLION_TEST_LOCK")
+    with HOLDERS:
+        if hasattr(alone, "marker"):
+            alone.marker.unlink(missing_ok=True)
+            del alone.marker
+        if lock and HOLDERS.kept and owned(lock):
+            let_go(lock)
+
+
 @contextlib.contextmanager
 def session(args):
     """keep a Wine's installed libraries unchanged until its tests finish, even between GPU turns"""
@@ -856,19 +889,21 @@ def session(args):
         lock = os.open(cloned(args), os.O_RDONLY | os.O_DIRECTORY)
         lifetime.callback(os.close, lock)
         fcntl.flock(lock, fcntl.LOCK_EX)
+        lifetime.callback(release_turn)
         builds, binary, base = environment(args)
         if not getattr(args, "benchmark", False):
             if binary and (wine_root(binary) / "lib/wine/aarch64-windows").is_dir():
                 # after a GPU queue wait Wine can restart wineboot under zombies, which faults after fork on macOS.
                 # keep one plain client until the runner closes its stdin, even if the runner itself dies.
-                client = lifetime.enter_context(subprocess.Popen(
-                    [binary, "cmd.exe", "/d"], env=base, stdin=subprocess.PIPE, stdout=subprocess.PIPE
-                ))
-                if not select.select([client.stdout], [], [], QUIET)[0]:
-                    client.terminate()
-                    raise subprocess.TimeoutExpired(client.args, QUIET)
-                if not client.stdout.read(1):
-                    raise Unusable(f"{binary}: cmd ended before its prompt")
+                with alone():
+                    client = lifetime.enter_context(subprocess.Popen(
+                        [binary, "cmd.exe", "/d"], env=base, stdin=subprocess.PIPE, stdout=subprocess.PIPE
+                    ))
+                    if not select.select([client.stdout], [], [], QUIET)[0]:
+                        client.terminate()
+                        raise subprocess.TimeoutExpired(client.args, QUIET)
+                    if not client.stdout.read(1):
+                        raise Unusable(f"{binary}: cmd ended before its prompt")
             base.update(ZOMBIES)
         yield builds, binary, base
 
@@ -923,12 +958,13 @@ def environment(args):
                     raise Unusable(f"{path}: use the arm64 build's libraries with an arm64 Wine")
                 if not kind or not (lib / f"{kind}-windows").is_dir():
                     raise Unusable(f"{path}: {wine} cannot install {kind} libraries")
-        if not (prefix / "drive_c").exists():
-            killed(subprocess.run([binary, "wineboot", "-u"], env=base, stdin=subprocess.DEVNULL), binary)
-        # a display mode a test asks for is Wine's to give (win32u, sysparams.c), never the machine's display's: in
-        # every prefix, as one made before the runner set this changes the real display
-        killed(subprocess.run([binary, "reg", "add", r"HKCU\Software\Wine\X11 Driver", "/v", "EmulateModeset", "/d", "Y",
-                               "/f"], env=base, stdin=subprocess.DEVNULL), binary)
+        with alone():
+            if not (prefix / "drive_c").exists():
+                killed(subprocess.run([binary, "wineboot", "-u"], env=base, stdin=subprocess.DEVNULL), binary)
+            # a display mode a test asks for is Wine's to give (win32u, sysparams.c), never the machine's display's: in
+            # every prefix, as one made before the runner set this changes the real display
+            killed(subprocess.run([binary, "reg", "add", r"HKCU\Software\Wine\X11 Driver", "/v", "EmulateModeset", "/d", "Y",
+                                   "/f"], env=base, stdin=subprocess.DEVNULL), binary)
     except Unusable as reason:
         print(f"{reason}\n", flush=True)
         return builds, None, base
@@ -970,6 +1006,12 @@ def signature(said, log):
     said = re.sub(r"^still running after \d+ s:.*", "still running", said)
     wrong = sorted({line for line in log.read_text(errors="replace").splitlines() if line.startswith("wrong: ")})
     return said + (f" [{hashlib.sha256(chr(10).join(wrong).encode()).hexdigest()[:8]}]" if wrong else "")
+
+
+def wrong_result(said):
+    """a test that reached a wrong result, as opposed to a compiler, setup or process failure"""
+    return bool(re.match(r"failed: (?:wrong\b|(?:[1-9]\d* checks, )?[1-9]\d* "
+                         r"(?:wrong\b|mismatch(?:es|ing)\b|of [1-9]\d* (?:reads|checks|pipelines)\b.* wrong\b))", said))
 
 
 def known(path=None):
@@ -1015,6 +1057,8 @@ def chosen(args):
     # meson runs a test in its build directory unless it names another
     for t in declared:
         t["workdir"] = t.get("workdir") or str(build)
+        if t["cmd"][0].endswith(".exe"):
+            t["cmd"][0] = str(build / t["cmd"][0])
     # a whole name also names the test's runs per front end, which meson declares as name_dxil and name_dxbc with the
     # front end as their first argument (needs)
     def named(t, name):

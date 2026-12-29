@@ -216,11 +216,8 @@ private:
   heartbeat::Kept kept_;
 };
 
-class Buffer {
+class Buffer : public RcObject<Buffer> {
 public:
-  void incRef();
-  void decRef();
-
   BufferViewKey createView(BufferViewDescriptor const &);
 
   constexpr BufferAllocation *
@@ -271,7 +268,6 @@ private:
 
   Rc<BufferAllocation> current_;
   uint32_t version_ = 0;
-  std::atomic<uint32_t> refcount_ = {0u};
 
   small_vector<BufferViewDescriptor, 1> viewDescriptors_;
   mullion::shared_mutex mutex_;

@@ -1,0 +1,14 @@
+# capture the FVF reported by GetFVF in place of the binding the caller set
+--- a/src/d3d9/d3d9_state_block.cpp
++++ b/src/d3d9/d3d9_state_block.cpp
+@@ -294,9 +294,7 @@
+   case StateKey::Material:
+     return device->GetMaterial(&value.emplace<D3DMATERIAL9>());
+   case StateKey::FVF:
+-    // replaying an inferred format would replace the application's declaration.
+-    value.emplace<DWORD>(device->fvf_);
+-    return S_OK;
++    return device->GetFVF(&value.emplace<DWORD>());
+   case StateKey::Declaration:
+     return device->GetVertexDeclaration(&value.emplace<ComPtr<IDirect3DVertexDeclaration9>>());
+   case StateKey::Stream: {

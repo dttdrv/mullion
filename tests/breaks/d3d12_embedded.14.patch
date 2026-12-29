@@ -1,10 +1,14 @@
 # mesh or amplification stages dereference uncovered bindings
+diff --git a/src/airconv/dxil_converter.cpp b/src/airconv/dxil_converter.cpp
+index 5f5d339..8975368 100644
 --- a/src/airconv/dxil_converter.cpp
 +++ b/src/airconv/dxil_converter.cpp
-@@ -3688,6 +3688,4 @@
-                                )
-                              : setup_binding_table2(shader_info, func_signature, module);
+@@ -5391,8 +5391,6 @@ convert_dxil_mesh_stage(
+     });
+ 
+   auto binding_map = setup_binding(shader_info, func_signature, module, pShaderInternal->shader_type, rootsig);
 -  if (!binding_map)
 -    return llvm::make_error<UnsupportedFeature>("invalid root signature or missing resource binding");
    setup_tgsm(shader_info, resource_map, types, module);
-
+ 
+   // a mesh shader without an amplification shader runs DispatchMesh's grid itself, which Metal has smaller than D3D12:

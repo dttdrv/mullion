@@ -1,0 +1,13 @@
+--- a/src/d3d9/d3d9_buffer.cpp
++++ b/src/d3d9/d3d9_buffer.cpp
+@@ -134,8 +134,8 @@
+ Buffer9Storage::upload(Shadow &shadow) {
+   if (!shadow.context)
+     return D3DERR_DEVICELOST;
+-  const UINT offset = use_ == Use::Initial ? 0 : shadow.offset;
+-  const UINT count = use_ == Use::Initial ? size_ : shadow.count;
++  const UINT offset = 0;
++  const UINT count = size_;
+   const char *bytes = shadow.bytes.data();
+   if (auto ext = std::get_if<ComPtr<IMTLD3D11ContextExt2>>(&shadow.managed)) {
+     auto access = count == size_ ? StreamAccess::Discard : StreamAccess::Preserve;

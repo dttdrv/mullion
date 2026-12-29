@@ -149,7 +149,7 @@ CreateCoreDevice(IDXGIAdapter *pAdapter, UINT Flags, const D3D_FEATURE_LEVEL *pF
     Logger::info(str::format("Using feature level ", devFeatureLevel));
 
     auto device = CreateD3D11Device(
-        CreateMullionDevice({.device = dxgi_adapter->GetMTLDevice()}),
+        std::make_unique<Device>(dxgi_adapter->GetMTLDevice()),
         dxgi_adapter.ptr(), devFeatureLevel, Flags);
 
     return device->QueryInterface(IID_PPV_ARGS(ppDevice));

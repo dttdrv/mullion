@@ -18,14 +18,14 @@
 
 #pragma once
 
+#include "rc/util_rc.hpp"
 #include <atomic>
 #include <cstdint>
 
 namespace mullion {
 
-class Allocation {
+class Allocation : public RcObject<Allocation> {
 public:
-  void incRef();
   void decRef();
 
   bool
@@ -40,7 +40,6 @@ public:
 private:
   virtual void free() = 0;
 
-  std::atomic<uint32_t> refcount_ = {0u};
   uint64_t last_retained_seq_id = 0;
 };
 

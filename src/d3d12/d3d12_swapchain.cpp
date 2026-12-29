@@ -48,8 +48,6 @@ class MTLD3D12SwapChain final : public SwapChain<MTLD3D12Device> {
   // the back buffer the next Present shows
   UINT current_buffer_ = 0;
   D3D12_RESOURCE_DESC backbuffer_desc_;
-  // the MetalFX scaler and the texture it upscales into
-  Rc<SpatialScaler> metalfx_scaler_;
   WMT::Reference<WMT::Texture> upscaled_;
 
   D3D12SwapChainBufferRefs buffer_refs_{this};
@@ -304,16 +302,10 @@ public:
     ));
   }
 
-  // the layer's size on screen changes after the buffers do: a window going fullscreen is resized by macOS after
-  // ResizeBuffers, which saw the window's earlier size (Elden Ring's scaler was made for 2400x1350 on a 1920x1080
-  // display, and kept). the scaler follows the layer, so the frame is upscaled to what it is shown at
   void
   FollowLayerSize() {
-    if (!metalfx_scaler_ || backbuffers_.empty())
-      return;
-    uint32_t width = upscaled_.width(), height = upscaled_.height();
-    if (!presenter->upscaleOutputSize(uint32_t(backbuffer_desc_.Width), backbuffer_desc_.Height, width, height) ||
-        (width == upscaled_.width() && height == upscaled_.height()))
+    uint32_t width, height;
+    if (!ChangedLayerSize(width, height))
       return;
     Rc<SpatialScaler> scaler;
     WMT::Reference<WMT::Texture> upscaled;
@@ -325,16 +317,6 @@ public:
     upscaled_ = std::move(upscaled);
     ApplyLayerProps();
   }
-
-  void
-  ApplyLayerProps() {
-    settings_.Update(desc_, fullscreen_desc_.Windowed, hWnd, *presenter);
-    // the target scaled as MetalFX scales the buffer: a window the picture keeps its size in has its own size
-    double width = settings_.target_width * (upscaled_ ? double(upscaled_.width()) / desc_.Width : scale_factor),
-           height = settings_.target_height * (upscaled_ ? double(upscaled_.height()) / desc_.Height : scale_factor);
-    if (presenter->changeLayerProperties(desc_.Format, LayerColorSpace(), width, height, desc_.SampleDesc.Count))
-      LayerChanged();
-  };
 
   HRESULT
   PresentFrame(UINT SyncInterval, UINT PresentFlags, const DXGI_PRESENT_PARAMETERS *pPresentParameters) final {

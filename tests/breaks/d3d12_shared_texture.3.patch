@@ -1,8 +1,8 @@
 # another process that asks for a share's Metal port is answered with none
 # family native
---- a/src/winemetal/unix/winemetal_unix.c
-+++ b/src/winemetal/unix/winemetal_unix.c
-@@ -4218,7 +4218,7 @@ shared_name_answer(struct shared_name *entry) {
+--- a/src/winemetal/unix/ipc_sync.c
++++ b/src/winemetal/unix/ipc_sync.c
+@@ -435,7 +435,7 @@
      reply.header.msgh_remote_port = request.header.msgh_remote_port;
      reply.header.msgh_id = shared_name_reply_id;
      reply.body.msgh_descriptor_count = 1;

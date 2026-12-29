@@ -1,12 +1,17 @@
 # a DXBC store past the end writes the first unit of the buffer
+diff --git a/src/airconv/nt/dxbc_converter_base.cpp b/src/airconv/nt/dxbc_converter_base.cpp
+index 28828fa..99710dc 100644
 --- a/src/airconv/nt/dxbc_converter_base.cpp
 +++ b/src/airconv/nt/dxbc_converter_base.cpp
-@@ -4046,7 +4046,7 @@
-   }
-   auto ByteLength = DecodeRawBufferByteLength(Buffer.Metadata);
-   auto Dwords = ir.CreateZExtOrTrunc(ir.CreateLShr(ByteLength, 2), Index->getType());
--  return ir.CreateSelect(ir.CreateICmpULT(Index, Dwords), Addr, llvm::Constant::getNullValue(Addr->getType()));
-+  return ir.CreateSelect(ir.CreateICmpULT(Index, Dwords), Addr, Buffer.Pointer);
- }
- 
- std::unique_ptr<llvm::IRBuilder<>::FastMathFlagGuard>
+@@ -3326,7 +3326,10 @@ Converter::StoreWords(
+       if (Buf.GlobalCoherent)
+         air.CreateDeviceCoherentStore(ExtractElement(Value, DstComp), Ptr);
+       else
+-        ir.CreateStore(ExtractElement(Value, DstComp), Ptr);
++        ir.CreateStore(
++            ExtractElement(Value, DstComp),
++            ir.CreateSelect(ir.CreateICmpEQ(Ptr, llvm::Constant::getNullValue(Ptr->getType())), Buf.Pointer, Ptr)
++        );
+     }
+   };
+   if (!StoresVector(Buf) || (Buf.Bounds() && !Whole))
