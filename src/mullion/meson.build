@@ -8,6 +8,7 @@ mullion_src = [
   'mullion_device.cpp',
   'mullion_buffer.cpp',
   'mullion_texture.cpp',
+  'mullion_texture_pool.cpp',
   'mullion_context.cpp',
   'mullion_dynamic.cpp',
   'mullion_staging.cpp',

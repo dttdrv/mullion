@@ -26,7 +26,6 @@
 #include "mullion_resource_initializer.hpp"
 #include "util_env.hpp"
 #include "mullion_shared_texture.hpp"
-#include "util_env.hpp"
 #include "com/com_pointer.hpp"
 
 namespace mullion {
@@ -47,8 +46,7 @@ SmallResourceEstimate(const D3D12_RESOURCE_DESC &Desc, const MTL_DXGI_FORMAT_DES
 // Metal views a color texture as any color format of its size (makeTextureView), the rest as their own family: a
 // compressed texture's casts across families are its twins' (MTLD3D12Texture::MakeTwins), and any other format Metal
 // has no view of is refused. `Layouts`: some format of the list needs Metal's format view, which costs the texture its
-// lossless compression. an sRGB twin never does, and Apple10's GPUs read and write a compressed texture right as any
-// format of its type family without it, but not as another family's (RGBA8 as R32 or RG16)
+// lossless compression. linear and sRGB views of the same layout need no extra usage.
 static HRESULT
 CheckCastableFormats(
     WMT::Device Device, DXGI_FORMAT Format, std::span<const DXGI_FORMAT> Castable, bool &Layouts
@@ -65,6 +63,9 @@ CheckCastableFormats(
                           MTL_DXGI_FORMAT_EMULATED_LINEAR_DEPTH_STENCIL)) &&
            desc.PlanarCount <= 1 && !DepthStencilPlanarFlags(pixel(desc));
   };
+  const bool own_blocks = own.Flag & MTL_DXGI_FORMAT_BC;
+  const bool own_color = color(own);
+  const auto family = DXGIFormatType(Format);
   for (auto format : Castable) {
     if (format == Format)
       continue;
@@ -72,13 +73,15 @@ CheckCastableFormats(
         other.PlanarCount > 1 || other.BytesPerTexel != own.BytesPerTexel ||
         ((other.Flag & MTL_DXGI_FORMAT_BC) && !(own.Flag & MTL_DXGI_FORMAT_BC)))
       return FAIL(E_INVALIDARG);
-    bool colors = color(own) && color(other);
-    if (DXGIFormatType(format) != DXGIFormatType(Format) && !colors && !(own.Flag & MTL_DXGI_FORMAT_BC)) {
+    const bool same_family = DXGIFormatType(format) == family;
+    if (own_blocks && !same_family)
+      continue; // a separate texture holds these views (MakeTwins)
+    const bool direct = own_blocks || (own_color && color(other));
+    if (!same_family && !direct) {
       WARN("CheckCastableFormats: Metal has no view of format ", Format, " as ", format);
       return FAIL(E_INVALIDARG);
     }
-    Layouts |= colors && Forget_sRGB(pixel(other)) != Forget_sRGB(pixel(own)) &&
-               (DXGIFormatType(format) != DXGIFormatType(Format) || !Device.supportsFamily(WMTGPUFamilyApple10));
+    Layouts |= direct && Forget_sRGB(pixel(other)) != Forget_sRGB(pixel(own));
   }
   return S_OK;
 }
@@ -277,10 +280,14 @@ PopulateWMTTextureInfo(
                               ? WMTTextureUsagePixelFormatView : WMTTextureUsageUnknown;
   // a shader can write either view of a declared format list, or the first view can follow a recorded upload.
   // both must address the same storage. each NV12 plane also takes UNORM and UINT views.
-  if ((Format.Flag & MTL_DXGI_FORMAT_EMULATED_RGB32) || CastableLayouts || video_planar ||
-      (!Device->GetMTLDevice().supportsFamily(WMTGPUFamilyApple10) && (Format.Flag & MTL_DXGI_FORMAT_TYPELESS) &&
-       !DepthStencilPlanarFlags(WMTPixelFormat(ORIGINAL_FORMAT(InfoOut.pixel_format))) &&
-       CastsAcrossLayouts(Device->GetMTLDevice(), Desc.Format, false)))
+  // the format list supplies the cast targets when present (VulkanOn12, Format List Casting).
+  if (Castable.empty() && !DepthStencilPlanarFlags(WMTPixelFormat(ORIGINAL_FORMAT(InfoOut.pixel_format)))) {
+    const auto casts = CastsAcrossLayouts(Desc.Format);
+    CastableLayouts = (Format.Flag & MTL_DXGI_FORMAT_TYPELESS)
+                          ? casts != FormatCasts::None
+                          : casts == FormatCasts::FullyTyped && Device->fully_typed_casts;
+  }
+  if ((Format.Flag & MTL_DXGI_FORMAT_EMULATED_RGB32) || CastableLayouts || video_planar)
     Usage |= WMTTextureUsagePixelFormatView;
   if (Desc.Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL))
     Usage |= WMTTextureUsageRenderTarget;
@@ -492,11 +499,6 @@ class MTLD3D12Texture : public MTLD3D12Pageable<MTLD3D12Resource> {
   // ("A placed resource object holds a reference on the heap it is created on", ID3D12Device::CreateHeap)
   Com<MTLD3D12Heap, false> heap_;
   bool initialized_ = false;
-  // what a pooled allocation is: its description and size, and the allocation itself, which goes back to the pool
-  // only while the texture still has it
-  WMTTextureInfo pool_info_{};
-  uint64_t pool_size_ = 0;
-  TextureAllocation *pool_allocation_ = nullptr;
   uint64_t target_clear_ = 0;
 
   // a committed texture on a shared heap, or one opened from a share: the share's object
@@ -682,8 +684,7 @@ public:
                           ((HeapFlags & D3D12_HEAP_FLAG_CREATE_NOT_ZEROED) || target) &&
                           !(desc_.Flags & D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS);
       pooled = pooled && device_->GetMTLDevice().heapTextureSizeAndAlign(texture_info).size >= memory::kPoolMinBytes;
-      uint64_t reused_size = 0;
-      Rc<TextureAllocation> reused = pooled ? device_->TakePooledTexture(texture_info, reused_size) : nullptr;
+      Rc<TextureAllocation> reused = pooled ? device_->texture_pool->take(texture_info) : nullptr;
       // a pooled allocation is in the residency set still
       const bool resident = bool(reused);
       if (reused) {
@@ -694,15 +695,8 @@ public:
                         : pHeap ? storage->allocate(flags, pHeap->heap, offset) : storage->allocate(flags));
       if (!storage->current()->texture())
         return FAIL(E_OUTOFMEMORY);
-      if (pooled) {
-        // compression can make the allocation smaller than the heap estimate
-        pool_info_ = texture_info;
-        pool_size_ = resident ? reused_size : storage->current()->texture().allocatedSize();
-        if (pool_size_ < memory::kPoolMinBytes)
-          pool_size_ = 0;
-        pool_allocation_ = storage->current();
-      } else
-        pool_size_ = 0;
+      if (pooled && !resident)
+        TexturePool::describe(*storage->current(), texture_info);
       if (!resident)
         device_->RegisterResidency(storage->current()->texture());
       storage->centered = desc_.SampleDesc.Quality == DXGI_CENTER_MULTISAMPLE_QUALITY_PATTERN;
@@ -1004,16 +998,15 @@ public:
   ~MTLD3D12Texture() {
     if (!texture)
       return;
-    const bool pool = initialized_ && pool_size_ && texture->current() == pool_allocation_;
     auto clear = target_clear_ ? device_->ReleaseTargetClear(target_clear_) : 0;
-    auto retire = [device = device_, texture = std::move(texture), views = std::move(block_views_), pool,
-                   info = pool_info_, size = pool_size_, clear]() mutable {
+    auto retire = [device = device_, texture = std::move(texture), views = std::move(block_views_), clear,
+                   pooled = initialized_]() mutable {
       if (clear)
         device->RetireTargetClear(clear);
       views.reset();
       if (texture->planes)
         device->UnregisterResidency(texture->planes->current()->texture());
-      if (pool && device->PoolTexture(info, Rc<TextureAllocation>(texture->current()), size))
+      if (auto allocation = texture->current(); pooled && allocation->recycle_size && device->texture_pool->recycle(allocation))
         return;
       for (auto storage = texture.ptr(); storage; storage = storage->chroma.ptr())
         if (storage->current())
@@ -1170,6 +1163,36 @@ public:
     view.firstArraySlice = slice;
     view.arraySize = slices;
     return true;
+  }
+
+  // the part of the texture a render target or depth view that is not of a volume attaches. both number their
+  // dimensions in the same order from `First`, and a description of 1D begins as the one of 2D does
+  template <auto First, typename Desc>
+  bool
+  CoverAttachment(TextureViewDescriptor &view, const Desc &desc, MTL_RENDER_TARGET_DESC &target) const {
+    static_assert(D3D12_RTV_DIMENSION_TEXTURE2DMSARRAY - D3D12_RTV_DIMENSION_TEXTURE1D == 5 &&
+                  D3D12_DSV_DIMENSION_TEXTURE2DMSARRAY - D3D12_DSV_DIMENSION_TEXTURE1D == 5);
+    bool covered = false;
+    switch (UINT(desc.ViewDimension) - First) {
+    case 0: // TEXTURE1D
+    case 2: // TEXTURE2D
+      view.type = WMTTextureType2D; // FIXME: lowering to 2d array
+      return Cover(view, desc.Texture2D.MipSlice, 1);
+    case 4: // TEXTURE2DMS
+      view.type = WMTTextureType2DMultisample; // FIXME: lowering to 2d array
+      return Cover(view, 0, 1);
+    case 1: // TEXTURE1DARRAY
+    case 3: // TEXTURE2DARRAY
+      view.type = WMTTextureType2DArray;
+      covered = Cover(view, desc.Texture2DArray.MipSlice, 1, desc.Texture2DArray.FirstArraySlice, desc.Texture2DArray.ArraySize);
+      break;
+    case 5: // TEXTURE2DMSARRAY
+      view.type = WMTTextureType2DMultisampleArray;
+      covered = Cover(view, 0, 1, desc.Texture2DMSArray.FirstArraySlice, desc.Texture2DMSArray.ArraySize);
+      break;
+    }
+    target.RenderTargetArrayLength = view.arraySize;
+    return covered;
   }
 
   // the planes, which `texture` becomes, of the slices `view` covers
@@ -1446,54 +1469,20 @@ public:
     RenderTargetDesc.RenderTargetArrayLength = 0;
     RenderTargetDesc.Flags = 0;
 
-    bool covered = false;
-    switch (ViewDesc.ViewDimension) {
-    case D3D12_RTV_DIMENSION_TEXTURE1D:
-      view_descriptor.type = WMTTextureType2D; // FIXME: lowering to 2d array
-      covered = Cover(view_descriptor, ViewDesc.Texture1D.MipSlice, 1);
-      break;
-    case D3D12_RTV_DIMENSION_TEXTURE1DARRAY:
-      view_descriptor.type = WMTTextureType2DArray;
-      covered = Cover(view_descriptor, ViewDesc.Texture1DArray.MipSlice, 1,
-                      ViewDesc.Texture1DArray.FirstArraySlice, ViewDesc.Texture1DArray.ArraySize);
-      RenderTargetDesc.RenderTargetArrayLength = view_descriptor.arraySize;
-      break;
-    case D3D12_RTV_DIMENSION_TEXTURE2D:
-      view_descriptor.type = WMTTextureType2D; // FIXME: lowering to 2d array
-      covered = Cover(view_descriptor, ViewDesc.Texture2D.MipSlice, 1);
-      break;
-    case D3D12_RTV_DIMENSION_TEXTURE2DARRAY:
-      view_descriptor.type = WMTTextureType2DArray;
-      covered = Cover(view_descriptor, ViewDesc.Texture2DArray.MipSlice, 1,
-                      ViewDesc.Texture2DArray.FirstArraySlice, ViewDesc.Texture2DArray.ArraySize);
-      RenderTargetDesc.RenderTargetArrayLength = view_descriptor.arraySize;
-      break;
-    case D3D12_RTV_DIMENSION_TEXTURE2DMS:
-      view_descriptor.type = WMTTextureType2DMultisample; // FIXME: lowering to 2d array
-      covered = Cover(view_descriptor, 0, 1);
-      break;
-    case D3D12_RTV_DIMENSION_TEXTURE2DMSARRAY:
-      view_descriptor.type = WMTTextureType2DMultisampleArray;
-      covered = Cover(view_descriptor, 0, 1, ViewDesc.Texture2DMSArray.FirstArraySlice, ViewDesc.Texture2DMSArray.ArraySize);
-      RenderTargetDesc.RenderTargetArrayLength = view_descriptor.arraySize;
-      break;
-    case D3D12_RTV_DIMENSION_TEXTURE3D: {
+    if (ViewDesc.ViewDimension == D3D12_RTV_DIMENSION_TEXTURE3D) {
       view_descriptor.type = WMTTextureType3D;
       if (!Cover(view_descriptor, ViewDesc.Texture3D.MipSlice, 1))
-        break;
+        return FAIL(E_INVALIDARG);
       // -1 is the W slices from FirstWSlice to the end of the mip (D3D12_TEX3D_RTV)
       const UINT depth = std::max(desc_.DepthOrArraySize >> ViewDesc.Texture3D.MipSlice, 1);
       RenderTargetDesc.DepthPlane = ViewDesc.Texture3D.FirstWSlice;
       RenderTargetDesc.RenderTargetArrayLength =
           ViewDesc.Texture3D.WSize == ~0u ? depth - ViewDesc.Texture3D.FirstWSlice : ViewDesc.Texture3D.WSize;
-      covered = WithinSlices(ViewDesc.Texture3D.FirstWSlice, RenderTargetDesc.RenderTargetArrayLength, depth);
-      break;
-    }
-    default:
-      break;
-    }
-    if (!covered)
+      if (!WithinSlices(ViewDesc.Texture3D.FirstWSlice, RenderTargetDesc.RenderTargetArrayLength, depth))
+        return FAIL(E_INVALIDARG);
+    } else if (!CoverAttachment<D3D12_RTV_DIMENSION_TEXTURE1D>(view_descriptor, ViewDesc, RenderTargetDesc)) {
       return FAIL(E_INVALIDARG);
+    }
     if (FAILED(hr = MakeView(texture, View, view_descriptor, blocks)))
       return hr;
 
@@ -1529,41 +1518,7 @@ public:
     RenderTargetDesc.DepthFormat = ViewDesc.Format;
     RenderTargetDesc.Format = view_descriptor.format;
 
-    bool covered = false;
-    switch (ViewDesc.ViewDimension) {
-    case D3D12_DSV_DIMENSION_TEXTURE1D:
-      view_descriptor.type = WMTTextureType2D; // FIXME: lowering to 2d array
-      covered = Cover(view_descriptor, ViewDesc.Texture1D.MipSlice, 1);
-      break;
-    case D3D12_DSV_DIMENSION_TEXTURE1DARRAY:
-      view_descriptor.type = WMTTextureType2DArray;
-      covered = Cover(view_descriptor, ViewDesc.Texture1DArray.MipSlice, 1,
-                      ViewDesc.Texture1DArray.FirstArraySlice, ViewDesc.Texture1DArray.ArraySize);
-      RenderTargetDesc.RenderTargetArrayLength = view_descriptor.arraySize;
-      break;
-    case D3D12_DSV_DIMENSION_TEXTURE2D:
-      view_descriptor.type = WMTTextureType2D; // FIXME: lowering to 2d array
-      covered = Cover(view_descriptor, ViewDesc.Texture2D.MipSlice, 1);
-      break;
-    case D3D12_DSV_DIMENSION_TEXTURE2DARRAY:
-      view_descriptor.type = WMTTextureType2DArray;
-      covered = Cover(view_descriptor, ViewDesc.Texture2DArray.MipSlice, 1,
-                      ViewDesc.Texture2DArray.FirstArraySlice, ViewDesc.Texture2DArray.ArraySize);
-      RenderTargetDesc.RenderTargetArrayLength = view_descriptor.arraySize;
-      break;
-    case D3D12_DSV_DIMENSION_TEXTURE2DMS:
-      view_descriptor.type = WMTTextureType2DMultisample; // FIXME: lowering to 2d array
-      covered = Cover(view_descriptor, 0, 1);
-      break;
-    case D3D12_DSV_DIMENSION_TEXTURE2DMSARRAY:
-      view_descriptor.type = WMTTextureType2DMultisampleArray;
-      covered = Cover(view_descriptor, 0, 1, ViewDesc.Texture2DMSArray.FirstArraySlice, ViewDesc.Texture2DMSArray.ArraySize);
-      RenderTargetDesc.RenderTargetArrayLength = view_descriptor.arraySize;
-      break;
-    default:
-      break;
-    }
-    if (!covered)
+    if (!CoverAttachment<D3D12_DSV_DIMENSION_TEXTURE1D>(view_descriptor, ViewDesc, RenderTargetDesc))
       return FAIL(E_INVALIDARG);
 
     RenderTargetDesc.Texture = texture.ptr();
@@ -1693,14 +1648,6 @@ CreateCommittedTexture(
   return texture->QueryInterface(riid, ppResource);
 }
 
-static bool
-SameTexture(const WMTTextureInfo &a, const WMTTextureInfo &b) {
-  return a.pixel_format == b.pixel_format && a.width == b.width && a.height == b.height && a.depth == b.depth &&
-         a.array_length == b.array_length && a.type == b.type && a.mipmap_level_count == b.mipmap_level_count &&
-         a.sample_count == b.sample_count && a.usage == b.usage && a.options == b.options &&
-         a.placement_sparse_page_size == b.placement_sparse_page_size;
-}
-
 uint64_t
 MTLD3D12Device::QueueTargetClear(Texture *texture) {
   std::lock_guard lock(target_lock_);
@@ -1798,93 +1745,6 @@ MTLD3D12Device::ClearTargets(uint64_t through) {
     pending_targets_.erase(pending_targets_.begin(), next);
   }
   return {target_event_, targets_submitted_};
-}
-
-Rc<TextureAllocation>
-MTLD3D12Device::TakePooledTexture(const WMTTextureInfo &info, uint64_t &size) {
-  if (!texture_pool_oldest_.load(std::memory_order_relaxed))
-    return nullptr;
-  std::lock_guard<mullion::mutex> lock(texture_pool_lock_);
-  // the latest given back, as the one an application releasing and making a set of targets again wants
-  for (auto entry = texture_pool_.rbegin(); entry != texture_pool_.rend(); entry++)
-    if (SameTexture(entry->info, info)) {
-      Rc<TextureAllocation> allocation = std::move(entry->allocation);
-      size = entry->size;
-      texture_pool_bytes_ -= entry->size;
-      PooledMemory(-int64_t(entry->size));
-      texture_pool_.erase(std::next(entry).base());
-      texture_pool_oldest_.store(texture_pool_.empty() ? 0 : texture_pool_.front().at, std::memory_order_relaxed);
-      return allocation;
-    }
-  return nullptr;
-}
-
-bool
-MTLD3D12Device::PoolTexture(const WMTTextureInfo &info, Rc<TextureAllocation> &&allocation, uint64_t size) {
-  if (memory::Governing())
-    return false;
-  std::vector<Rc<TextureAllocation>> freed;
-  {
-    std::lock_guard<mullion::mutex> lock(texture_pool_lock_);
-    if (!texture_pool_limit_)
-      texture_pool_limit_ = memory::TexturePoolLimit(GetMTLDevice());
-    if (size > texture_pool_limit_)
-      return false;
-    try {
-      if (texture_pool_bytes_ + size > texture_pool_limit_)
-        freed.reserve(texture_pool_.size());
-      texture_pool_.emplace_back(info, std::move(allocation), size, std::max<uint64_t>(GetTickCount64(), 1));
-    } catch (const std::bad_alloc &) {
-      return false;
-    }
-    const auto previous = texture_pool_bytes_;
-    texture_pool_bytes_ += size;
-    while (texture_pool_bytes_ > texture_pool_limit_) {
-      texture_pool_bytes_ -= texture_pool_.front().size;
-      freed.push_back(std::move(texture_pool_.front().allocation));
-      texture_pool_.pop_front();
-    }
-    PooledMemory(int64_t(texture_pool_bytes_) - int64_t(previous));
-    texture_pool_oldest_.store(texture_pool_.front().at, std::memory_order_relaxed);
-  }
-  for (auto &allocation : freed)
-    UnregisterResidency(allocation->texture());
-  return true;
-}
-
-void
-MTLD3D12Device::AgeTexturePool(uint64_t age) {
-  std::vector<Rc<TextureAllocation>> freed;
-  decltype(texture_pool_) drained;
-  {
-    std::lock_guard<mullion::mutex> lock(texture_pool_lock_);
-    if (texture_pool_.empty())
-      return;
-    const auto previous = texture_pool_bytes_;
-    if (age) {
-      const auto now = GetTickCount64();
-      try {
-        while (!texture_pool_.empty() && now - texture_pool_.front().at > age) {
-          freed.push_back(std::move(texture_pool_.front().allocation));
-          texture_pool_bytes_ -= texture_pool_.front().size;
-          texture_pool_.pop_front();
-        }
-      } catch (const std::bad_alloc &) {
-        age = 0;
-      }
-    }
-    // a retry or a failed partial eviction must not allocate to release the remaining textures
-    if (!age) {
-      drained.swap(texture_pool_);
-      texture_pool_bytes_ = 0;
-    }
-    PooledMemory(-int64_t(previous - texture_pool_bytes_));
-    texture_pool_oldest_.store(texture_pool_.empty() ? 0 : texture_pool_.front().at, std::memory_order_relaxed);
-  }
-  for (auto &allocation : freed)
-    UnregisterResidency(allocation->texture());
-  for (auto &entry : drained)
-    UnregisterResidency(entry.allocation->texture());
 }
 
 HRESULT

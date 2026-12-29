@@ -187,15 +187,16 @@ int main(int argc, char **argv) {
   Module M("default", Context);
   mullion::initializeModule(M);
 
-  sm50_shader_t sm50;
-  sm50_error_t err;
-  if (SM50Initialize(
-        MemRef.getBufferStart(), MemRef.getBufferSize(), &sm50, nullptr, &err
-      )) {
-    errs() << SM50GetErrorMessageString(err) << '\n';
-    SM50FreeError(err);
-    return 1;
-  }
+  auto initialize = [](MemoryBufferRef bytes) {
+    sm50_shader_t shader;
+    sm50_error_t err;
+    if (SM50Initialize(bytes.getBufferStart(), bytes.getBufferSize(), &shader, nullptr, &err)) {
+      errs() << SM50GetErrorMessageString(err) << '\n';
+      exit(1);
+    }
+    return shader;
+  };
+  auto sm50 = initialize(MemRef);
 
   SM50_SHADER_COMMON_DATA data;
   data.metal_version = MetalVersion;
@@ -227,152 +228,34 @@ int main(int argc, char **argv) {
     data.next = &rootsig;
   }
 
-  if (!HullBeforeDomain.getValue().empty()) {
-    ErrorOr<std::unique_ptr<MemoryBuffer>> FileOrErr =
-      MemoryBuffer::getFile(HullBeforeDomain, /*IsText=*/false);
-    if (std::error_code EC = FileOrErr.getError()) {
-      SMDiagnostic(
-        HullBeforeDomain, SourceMgr::DK_Error,
-        "Could not open input file: " + EC.message()
-      )
-        .print(argv[0], errs());
-      return 1;
+  // the stage a pipeline puts beside the converted one
+  auto beside = [&](const cl::opt<std::string> &path) {
+    auto file = MemoryBuffer::getFile(path, /*IsText=*/false);
+    if (std::error_code EC = file.getError()) {
+      SMDiagnostic(path, SourceMgr::DK_Error, "Could not open input file: " + EC.message()).print(argv[0], errs());
+      exit(1);
     }
-    auto MemRef = FileOrErr->get()->getMemBufferRef();
-    sm50_shader_t sm50_hull;
-    if (SM50Initialize(
-          MemRef.getBufferStart(), MemRef.getBufferSize(), &sm50_hull, nullptr,
-          &err
-        )) {
-      errs() << SM50GetErrorMessageString(err) << '\n';
-      SM50FreeError(err);
-      return 1;
-    }
-    if (auto err = mullion::dxbc::convert_dxbc_tesselator_domain_shader(
-          (mullion::dxbc::SM50ShaderInternal *)sm50, "shader_main",
-          (mullion::dxbc::SM50ShaderInternal *)sm50_hull, Context, M, (SM50_SHADER_COMPILATION_ARGUMENT_DATA *)&data
-        )) {
-      errs() << toString(std::move(err)) << '\n';
-      return 1;
-    }
-  } else if (!VertexBeforeHull.getValue().empty()) {
-    ErrorOr<std::unique_ptr<MemoryBuffer>> FileOrErr =
-      MemoryBuffer::getFile(VertexBeforeHull, /*IsText=*/false);
-    if (std::error_code EC = FileOrErr.getError()) {
-      SMDiagnostic(
-        VertexBeforeHull, SourceMgr::DK_Error,
-        "Could not open input file: " + EC.message()
-      )
-        .print(argv[0], errs());
-      return 1;
-    }
-    auto MemRef = FileOrErr->get()->getMemBufferRef();
-    sm50_shader_t sm50_vertex;
-    if (SM50Initialize(
-          MemRef.getBufferStart(), MemRef.getBufferSize(), &sm50_vertex, nullptr,
-          &err
-        )) {
-      errs() << SM50GetErrorMessageString(err) << '\n';
-      SM50FreeError(err);
-      return 1;
-    }
-    if (auto err = mullion::dxbc::convert_dxbc_vertex_hull_shader(
-          (mullion::dxbc::SM50ShaderInternal *)sm50_vertex, (mullion::dxbc::SM50ShaderInternal *)sm50,
-          "shader_main", Context, M, (SM50_SHADER_COMPILATION_ARGUMENT_DATA *)&data
-        )) {
-      errs() << toString(std::move(err)) << '\n';
-      return 1;
-    }
-  } else if (!HullAfterVertex.getValue().empty()) {
-    ErrorOr<std::unique_ptr<MemoryBuffer>> FileOrErr =
-      MemoryBuffer::getFile(HullAfterVertex, /*IsText=*/false);
-    if (std::error_code EC = FileOrErr.getError()) {
-      SMDiagnostic(
-        HullAfterVertex, SourceMgr::DK_Error,
-        "Could not open input file: " + EC.message()
-      )
-        .print(argv[0], errs());
-      return 1;
-    }
-    auto MemRef = FileOrErr->get()->getMemBufferRef();
-    sm50_shader_t sm50_hull;
-    if (SM50Initialize(
-          MemRef.getBufferStart(), MemRef.getBufferSize(), &sm50_hull, nullptr,
-          &err
-        )) {
-      errs() << SM50GetErrorMessageString(err) << '\n';
-      SM50FreeError(err);
-      return 1;
-    }
-    if (auto err = mullion::dxbc::convert_dxbc_vertex_hull_shader(
-          (mullion::dxbc::SM50ShaderInternal *)sm50, (mullion::dxbc::SM50ShaderInternal *)sm50_hull,
-          "shader_main", Context, M, (SM50_SHADER_COMPILATION_ARGUMENT_DATA *)&data
-        )) {
-      errs() << toString(std::move(err)) << '\n';
-      return 1;
-    }
-  } else if (!VertexBeforeGeometry.getValue().empty()) {
-    ErrorOr<std::unique_ptr<MemoryBuffer>> FileOrErr =
-      MemoryBuffer::getFile(VertexBeforeGeometry, /*IsText=*/false);
-    if (std::error_code EC = FileOrErr.getError()) {
-      SMDiagnostic(
-        VertexBeforeGeometry, SourceMgr::DK_Error,
-        "Could not open input file: " + EC.message()
-      )
-        .print(argv[0], errs());
-      return 1;
-    }
-    auto MemRef = FileOrErr->get()->getMemBufferRef();
-    sm50_shader_t sm50_vertex;
-    if (SM50Initialize(
-          MemRef.getBufferStart(), MemRef.getBufferSize(), &sm50_vertex, nullptr,
-          &err
-        )) {
-      errs() << SM50GetErrorMessageString(err) << '\n';
-      SM50FreeError(err);
-      return 1;
-    }
-    if (auto err = mullion::dxbc::convert_dxbc_geometry_shader(
-          (mullion::dxbc::SM50ShaderInternal *)sm50, "shader_main",
-          (mullion::dxbc::SM50ShaderInternal *)sm50_vertex, Context, M, (SM50_SHADER_COMPILATION_ARGUMENT_DATA *)&data
-        )) {
-      errs() << toString(std::move(err)) << '\n';
-      return 1;
-    }
-  } else if (!GeometryAfterVertex.getValue().empty()) {
-    ErrorOr<std::unique_ptr<MemoryBuffer>> FileOrErr =
-      MemoryBuffer::getFile(GeometryAfterVertex, /*IsText=*/false);
-    if (std::error_code EC = FileOrErr.getError()) {
-      SMDiagnostic(
-        GeometryAfterVertex, SourceMgr::DK_Error,
-        "Could not open input file: " + EC.message()
-      )
-        .print(argv[0], errs());
-      return 1;
-    }
-    auto MemRef = FileOrErr->get()->getMemBufferRef();
-    sm50_shader_t sm50_geometry;
-    if (SM50Initialize(
-          MemRef.getBufferStart(), MemRef.getBufferSize(), &sm50_geometry, nullptr,
-          &err
-        )) {
-      errs() << SM50GetErrorMessageString(err) << '\n';
-      SM50FreeError(err);
-      return 1;
-    }
-    if (auto err = mullion::dxbc::convert_dxbc_vertex_for_geometry_shader(
-          (mullion::dxbc::SM50ShaderInternal *)sm50, "shader_main",
-          (mullion::dxbc::SM50ShaderInternal *)sm50_geometry, Context, M, (SM50_SHADER_COMPILATION_ARGUMENT_DATA *)&data
-        )) {
-      errs() << toString(std::move(err)) << '\n';
-      return 1;
-    }
-  } else {
-    if (auto err =
-          mullion::dxbc::convertDXBC(sm50, "shader_main", Context, M, (SM50_SHADER_COMPILATION_ARGUMENT_DATA *)&data)) {
-      errs() << toString(std::move(err)) << '\n';
-      return 1;
-    }
+    return reinterpret_cast<mullion::dxbc::SM50ShaderInternal *>(initialize((*file)->getMemBufferRef()));
+  };
+  auto shader = reinterpret_cast<mullion::dxbc::SM50ShaderInternal *>(sm50);
+  auto args = reinterpret_cast<SM50_SHADER_COMPILATION_ARGUMENT_DATA *>(&data);
+  auto convert = [&]() -> Error {
+    using namespace mullion::dxbc;
+    if (!HullBeforeDomain.empty())
+      return convert_dxbc_tesselator_domain_shader(shader, "shader_main", beside(HullBeforeDomain), Context, M, args);
+    if (!VertexBeforeHull.empty())
+      return convert_dxbc_vertex_hull_shader(beside(VertexBeforeHull), shader, "shader_main", Context, M, args);
+    if (!HullAfterVertex.empty())
+      return convert_dxbc_vertex_hull_shader(shader, beside(HullAfterVertex), "shader_main", Context, M, args);
+    if (!VertexBeforeGeometry.empty())
+      return convert_dxbc_geometry_shader(shader, "shader_main", beside(VertexBeforeGeometry), Context, M, args);
+    if (!GeometryAfterVertex.empty())
+      return convert_dxbc_vertex_for_geometry_shader(shader, "shader_main", beside(GeometryAfterVertex), Context, M, args);
+    return convertDXBC(sm50, "shader_main", Context, M, args);
+  };
+  if (auto err = convert()) {
+    errs() << toString(std::move(err)) << '\n';
+    return 1;
   }
 
   SM50Destroy(sm50);

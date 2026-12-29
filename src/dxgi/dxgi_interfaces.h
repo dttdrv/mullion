@@ -9,7 +9,7 @@
 DEFINE_COM_INTERFACE("acdf3ef1-b33a-4cb6-97bd-1c1974827e6d", IMTLDXGIAdapter)
     : public IDXGIAdapter4 {
   virtual WMT::Device STDMETHODCALLTYPE GetMTLDevice() = 0;
-  // memory a device keeps for its own reuse (D3D12's pool of released textures, MTLD3D12Device::PoolTexture), by
+  // memory a device keeps for its own reuse (its released textures, TexturePool), by
   // `delta` bytes: allocated still, but free as the application sees it, so not in QueryVideoMemoryInfo's usage
   virtual void STDMETHODCALLTYPE PooledMemory(int64_t delta) {}
 };

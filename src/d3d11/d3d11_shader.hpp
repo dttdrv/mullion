@@ -19,7 +19,7 @@ struct MTL_COMPILED_SHADER {
   WMT::Function Function;
 };
 
-// a shader blend is its bytes, which have no padding
+static_assert(std::has_unique_object_representations_v<SM50_SHADER_BLEND>);
 inline bool
 operator==(const SM50_SHADER_BLEND &a, const SM50_SHADER_BLEND &b) {
   return !memcmp(&a, &b, sizeof(a));
@@ -145,8 +145,8 @@ struct ShaderVariantPixel {
   bool diamond_lines = false;
   bool depth_bias = false;
   bool late_tests = false;
-  std::array<uint32_t, std::size(SM50_SHADER_PSO_PIXEL_SHADER_DATA{}.pixel_formats)> pixel_formats{};
-  std::array<SM50_SHADER_BLEND, std::size(SM50_SHADER_PSO_PIXEL_SHADER_DATA{}.blend)> blend{};
+  std::array<uint32_t, std::size(SM50_PIXEL_SHADER_STATE{}.pixel_formats)> pixel_formats{};
+  SM50_SHADER_BLEND blend{};
   uint32_t omitted_sampler_emulations = 0;
   bool operator==(const this_type &rhs) const = default;
 };
@@ -320,7 +320,7 @@ public:
     variant.blend = blend->SetupMetalPipelineDescriptor(&targets, formats.size(), reflection().PSValidRenderTargets);
     // the pixel shader makes the coverage where Metal does not (IMTLD3D11BlendState::SetupMetalPipelineDescriptor)
     variant.alpha_to_coverage &= !reflection().PixelShader.HasCoverageOutput && !formats.empty() &&
-                                 (IsIntegerFormat(WMTPixelFormat(ORIGINAL_FORMAT(formats[0]))) || variant.blend[0].blend);
+                                 IsIntegerFormat(WMTPixelFormat(ORIGINAL_FORMAT(formats[0])));
     return get_shader(variant);
   }
   virtual const Sha1Digest& sha1() = 0;

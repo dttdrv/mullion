@@ -19,6 +19,7 @@
 #pragma once
 
 #include "Metal.hpp"
+#include "rc/util_rc.hpp"
 #include "thread.hpp"
 #include "util_d3dkmt.h"
 #include <atomic>
@@ -26,11 +27,8 @@
 
 namespace mullion {
 
-class Fence {
+class Fence : public RcObject<Fence> {
 public:
-  void incRef();
-  void decRef();
-
   WMT::SharedEvent
   sharedEvent() const {
     return event_;
@@ -74,7 +72,6 @@ private:
   WMT::Device device_;
   WMT::Reference<WMT::SharedEvent> event_;
   uint64_t last_signaled_ = 0;
-  std::atomic<uint32_t> refcount_ = {0u};
 };
 
 class EventListener {

@@ -363,11 +363,6 @@ template void ArgumentEncodingContext::encodeShaderResources<PipelineStage::Pixe
     const MTL_SHADER_REFLECTION *reflection, const MTL_SM50_SHADER_ARGUMENT *arguments, uint64_t argument_buffer_offset
 );
 
-inline uint64_t
-TextureMetadata(uint32_t array_length, float min_lod) {
-  return ((uint64_t)array_length << 32) | (uint64_t)std::bit_cast<uint32_t>(min_lod);
-}
-
 template <PipelineStage stage, PipelineKind kind, typename View>
 void
 ArgumentEncodingContext::encodeResourceView(const MTL_SM50_SHADER_ARGUMENT &arg, const View &binding, uint64_t *entry) {
@@ -567,29 +562,12 @@ ArgumentEncodingContext::copyBufferRenderTarget(const Rc<Texture> &texture, bool
   auto [buffer, offset] = access(texture->render_buffer, texture->render_buffer_offset, bytes,
                                 load ? ResourceAccess::Read : ResourceAccess::Write);
   auto image = access(texture, 0, 0, load ? ResourceAccess::Write : ResourceAccess::Read);
-  if (load) {
-    auto &cmd = RecordCommand<wmtcmd_blit_copy_from_buffer_to_texture>(*this, WMTBlitCommandCopyFromBufferToTexture);
-    cmd.options = WMTBlitOptionNone;
-    cmd.src = buffer->buffer();
-    cmd.src_offset = offset + texture->render_buffer_offset;
-    cmd.bytes_per_row = bytes;
-    cmd.bytes_per_image = bytes;
-    cmd.size = {texture->width(), 1, 1};
-    cmd.dst = image;
-    cmd.slice = cmd.level = 0;
-    cmd.origin = {};
-  } else {
-    auto &cmd = RecordCommand<wmtcmd_blit_copy_from_texture_to_buffer>(*this, WMTBlitCommandCopyFromTextureToBuffer);
-    cmd.options = WMTBlitOptionNone;
-    cmd.src = image;
-    cmd.slice = cmd.level = 0;
-    cmd.origin = {};
-    cmd.size = {texture->width(), 1, 1};
-    cmd.dst = buffer->buffer();
-    cmd.offset = offset + texture->render_buffer_offset;
-    cmd.bytes_per_row = bytes;
-    cmd.bytes_per_image = bytes;
-  }
+  BufferTexels row{buffer->buffer(), offset + texture->render_buffer_offset, bytes, bytes};
+  WMTSize size{texture->width(), 1, 1};
+  if (load)
+    RecordCopy(*this, row, TexturePlace{image}, size);
+  else
+    RecordCopy(*this, TexturePlace{image}, row, size);
   endPass();
 }
 

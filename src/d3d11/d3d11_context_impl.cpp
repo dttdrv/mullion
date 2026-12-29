@@ -30,9 +30,10 @@
 #include "d3d11_annotation.hpp"
 #include "mullion_draw.hpp"
 #include "mullion_geometry.hpp"
+#include "mullion_state.hpp"
+#include "mullion_viewport.hpp"
 #include "d3d11_context.hpp"
 #include "d3d11_device_child.hpp"
-#include "d3d11_enumerable.hpp"
 #include "d3d11_interfaces.hpp"
 #include "util_hotpatch.h"
 #include "d3d11_private.h"
@@ -55,16 +56,6 @@
 
 namespace mullion {
 
-inline bool
-is_adjacency_topology(D3D11_PRIMITIVE_TOPOLOGY topo) {
-  return topo >= D3D_PRIMITIVE_TOPOLOGY_LINELIST_ADJ && topo <= D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP_ADJ;
-}
-
-inline bool
-is_patch_list(D3D11_PRIMITIVE_TOPOLOGY topo) {
-  return topo >= D3D_PRIMITIVE_TOPOLOGY_1_CONTROL_POINT_PATCHLIST && topo <= D3D_PRIMITIVE_TOPOLOGY_32_CONTROL_POINT_PATCHLIST;
-}
-
 // metal's primitive types are d3d's first five topologies, in order
 constexpr D3D_PRIMITIVE_TOPOLOGY
 to_d3d_topology(WMTPrimitiveType primitive) {
@@ -73,56 +64,8 @@ to_d3d_topology(WMTPrimitiveType primitive) {
 static_assert(to_d3d_topology(WMTPrimitiveTypeLineStrip) == D3D_PRIMITIVE_TOPOLOGY_LINESTRIP);
 static_assert(to_d3d_topology(WMTPrimitiveTypeTriangleStrip) == D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
 
-// adjacency and patch lists draw points: a geometry or tessellation stage expands them
-inline bool
-to_metal_primitive_type(D3D11_PRIMITIVE_TOPOLOGY topo, WMTPrimitiveType& primitive, uint32_t& control_point_num) {
-  control_point_num = is_patch_list(topo) ? topo - D3D_PRIMITIVE_TOPOLOGY_1_CONTROL_POINT_PATCHLIST + 1 : 0;
-  switch (topo) {
-  case D3D_PRIMITIVE_TOPOLOGY_POINTLIST:
-  case D3D_PRIMITIVE_TOPOLOGY_LINELIST:
-  case D3D_PRIMITIVE_TOPOLOGY_LINESTRIP:
-  case D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST:
-  case D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP:
-    primitive = WMTPrimitiveType(topo - D3D_PRIMITIVE_TOPOLOGY_POINTLIST);
-    return true;
-  default:
-    primitive = WMTPrimitiveTypePoint;
-    return control_point_num || is_adjacency_topology(topo);
-  }
-}
-
 inline std::pair<uint32_t, uint32_t> get_primitive_vertex_count(WMTPrimitiveType topology) {
   return get_primitive_vertex_count(to_d3d_topology(topology));
-}
-
-// the primitives `vertices` vertices of `topo` make
-inline uint64_t
-topology_primitives(D3D11_PRIMITIVE_TOPOLOGY topo, uint64_t vertices) {
-  auto at_least = [&](uint64_t first) { return vertices >= first ? vertices - first + 1 : 0; };
-  switch (topo) {
-  case D3D_PRIMITIVE_TOPOLOGY_POINTLIST:
-    return vertices;
-  case D3D_PRIMITIVE_TOPOLOGY_LINELIST:
-    return vertices / 2;
-  case D3D_PRIMITIVE_TOPOLOGY_LINESTRIP:
-    return at_least(2);
-  case D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST:
-    return vertices / 3;
-  case D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP:
-    return at_least(3);
-  case D3D_PRIMITIVE_TOPOLOGY_LINELIST_ADJ:
-    return vertices / 4;
-  case D3D_PRIMITIVE_TOPOLOGY_LINESTRIP_ADJ:
-    return at_least(4);
-  case D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST_ADJ:
-    return vertices / 6;
-  case D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP_ADJ:
-    return vertices >= 6 ? (vertices - 4) / 2 : 0;
-  default:
-    if (topo < D3D_PRIMITIVE_TOPOLOGY_1_CONTROL_POINT_PATCHLIST)
-      return 0;
-    return vertices / (topo - D3D_PRIMITIVE_TOPOLOGY_1_CONTROL_POINT_PATCHLIST + 1);
-  }
 }
 
 inline WMTPrimitiveTopologyClass
@@ -157,7 +100,7 @@ to_input_primitive(D3D11_PRIMITIVE_TOPOLOGY topo) {
   default:
     if (is_patch_list(topo))
       return D3D_PRIMITIVE(D3D_PRIMITIVE_1_CONTROL_POINT_PATCH + (topo - D3D_PRIMITIVE_TOPOLOGY_1_CONTROL_POINT_PATCHLIST));
-    // a topology class is its primitive (MTLCompiledGeometryPipelineImpl)
+    // a topology class is its primitive (MTLCompiledGraphicsPipeline::ChooseGeometry)
     return (D3D_PRIMITIVE)to_metal_primitive_topology(topo);
   }
 }
@@ -279,6 +222,15 @@ public:
   MTL_DXGI_FORMAT_DESC DstFormat;
 
   bool Invalid = true;
+
+  TexturePlace
+  source(obj_handle_t texture) const {
+    return {texture, Src.MipLevel, Src.ArraySlice, SrcOrigin};
+  }
+  TexturePlace
+  destination(obj_handle_t texture) const {
+    return {texture, Dst.MipLevel, Dst.ArraySlice, DstOrigin};
+  }
 
   TextureCopyCommand(
       BlitObject &Dst_, UINT DstSubresource, UINT DstX, UINT DstY, UINT DstZ, BlitObject &Src_, UINT SrcSubresource,
@@ -1077,12 +1029,10 @@ public:
       EmitOP([=, counter = uav->counter(), uav_buffer = uav->buffer()](ArgumentEncodingContext &enc) {
         auto [dst_buffer, dst_offset] = enc.access(dst, DstAlignedByteOffset, 4, ResourceAccess::Write);
         auto [counter_buffer, counter_offset] = enc.access(counter, uav_buffer);
-        auto &cmd = RecordCommand<wmtcmd_blit_copy_from_buffer_to_buffer>(enc, WMTBlitCommandCopyFromBufferToBuffer);
-        cmd.copy_length = 4;
-        cmd.src = counter_buffer->buffer();
-        cmd.src_offset = counter_offset;
-        cmd.dst = dst_buffer->buffer();
-        cmd.dst_offset = DstAlignedByteOffset + dst_offset;
+        RecordCopy(
+            enc, BufferPlace{counter_buffer->buffer(), counter_offset},
+            BufferPlace{dst_buffer->buffer(), DstAlignedByteOffset + dst_offset}, 4
+        );
       });
     }
   }
@@ -1165,12 +1115,9 @@ public:
         auto upload_op = [staging_buffer, offset, dst = std::move(dst), copy_offset,
                           copy_len](ArgumentEncodingContext &enc) {
           auto [dst_buffer, dst_offset] = enc.access(dst, copy_offset, copy_len, ResourceAccess::Write);
-          auto &cmd = RecordCommand<wmtcmd_blit_copy_from_buffer_to_buffer>(enc, WMTBlitCommandCopyFromBufferToBuffer);
-          cmd.copy_length = copy_len;
-          cmd.src = staging_buffer;
-          cmd.src_offset = offset;
-          cmd.dst = dst_buffer->buffer();
-          cmd.dst_offset = copy_offset + dst_offset;
+          RecordCopy(
+              enc, BufferPlace{staging_buffer, offset}, BufferPlace{dst_buffer->buffer(), copy_offset + dst_offset}, copy_len
+          );
         };
         EmitCopy(hoisted, std::move(upload_op));
       } else {
@@ -4231,12 +4178,7 @@ public:
       return [=](ArgumentEncodingContext &enc) {
         auto [read, read_offset] = enc.access(source, SrcX, Size, ResourceAccess::Read);
         auto [target, target_offset] = write(enc);
-        auto &cmd = RecordCommand<wmtcmd_blit_copy_from_buffer_to_buffer>(enc, WMTBlitCommandCopyFromBufferToBuffer);
-        cmd.copy_length = Size;
-        cmd.src = read->buffer();
-        cmd.src_offset = SrcX + read_offset;
-        cmd.dst = target;
-        cmd.dst_offset = target_offset;
+        RecordCopy(enc, BufferPlace{read->buffer(), SrcX + read_offset}, BufferPlace{target, target_offset}, Size);
       };
     };
     // a copy that is not between staging buffers goes before the open render pass where it can (HoistedCopy), and
@@ -4358,13 +4300,7 @@ public:
             // Metal MTLBlitCommandEncoder::copy requires four-byte buffer offsets on macOS
             constexpr size_t blit_alignment = 4;
             auto [buffer, offset] = enc.allocateTempBuffer(src_->length, blit_alignment);
-            auto &snapshot =
-                RecordCommand<wmtcmd_blit_copy_from_buffer_to_buffer>(enc, WMTBlitCommandCopyFromBufferToBuffer);
-            snapshot.src = source;
-            snapshot.src_offset = src_sub_offset;
-            snapshot.dst = buffer;
-            snapshot.dst_offset = offset;
-            snapshot.copy_length = src_->length;
+            RecordCopy(enc, BufferPlace{source, src_sub_offset}, BufferPlace{buffer, offset}, src_->length);
             source = buffer;
             src_sub_offset = offset;
           }
@@ -4374,13 +4310,10 @@ public:
                                 offset_z * src_->bytesPerImage + row * src_->bytesPerRow;
               auto dst_offset = unit_offset(dst_, cmd.DstFormat, dst_unit, cmd.DstOrigin, cmd.Plane, cmd.Dst.Height) +
                                 offset_z * dst_->bytesPerImage + row * dst_->bytesPerRow;
-              auto &cmdcp =
-                  RecordCommand<wmtcmd_blit_copy_from_buffer_to_buffer>(enc, WMTBlitCommandCopyFromBufferToBuffer);
-              cmdcp.copy_length = units_wide * cmd.DstFormat.BytesPerTexel;
-              cmdcp.src = source;
-              cmdcp.src_offset = src_sub_offset + src_offset;
-              cmdcp.dst = dst->buffer();
-              cmdcp.dst_offset = dst_sub_offset + dst_offset;
+              RecordCopy(
+                  enc, BufferPlace{source, src_sub_offset + src_offset},
+                  BufferPlace{dst->buffer(), dst_sub_offset + dst_offset}, units_wide * cmd.DstFormat.BytesPerTexel
+              );
             }
           }
         });
@@ -4422,18 +4355,7 @@ public:
             image_pitch = row_pitch * cmd.SrcSize.height;
             std::tie(buffer, buffer_offset) = enc.allocateTempBuffer(image_pitch * cmd.SrcSize.depth, 256);
           }
-          auto &cmd_cpbuf =
-              RecordCommand<wmtcmd_blit_copy_from_texture_to_buffer>(enc, WMTBlitCommandCopyFromTextureToBuffer);
-          cmd_cpbuf.options = WMTBlitOptionNone;
-          cmd_cpbuf.src = src;
-          cmd_cpbuf.slice = cmd.Src.ArraySlice;
-          cmd_cpbuf.level = cmd.Src.MipLevel;
-          cmd_cpbuf.origin = cmd.SrcOrigin;
-          cmd_cpbuf.size = cmd.SrcSize;
-          cmd_cpbuf.dst = buffer;
-          cmd_cpbuf.offset = buffer_offset;
-          cmd_cpbuf.bytes_per_row = row_pitch;
-          cmd_cpbuf.bytes_per_image = image_pitch;
+          RecordCopy(enc, cmd.source(src), BufferTexels{buffer, buffer_offset, row_pitch, image_pitch}, cmd.SrcSize);
           if (rgb32) {
             enc.rgb32_copy_cmd.run(false, buffer, buffer_offset, dst->buffer(), offset + dst_offset,
                                    {row_pitch, image_pitch, dst_->bytesPerRow, dst_->bytesPerImage}, cmd.SrcSize);
@@ -4486,18 +4408,7 @@ public:
             enc.access(src_->buffer(), 0, src_->length, ResourceAccess::Read);
             dst = enc.access(dst_, cmd.Dst.MipLevel, cmd.Dst.ArraySlice, ResourceAccess::Write);
           }
-          auto &cmd_cptex =
-              RecordCommand<wmtcmd_blit_copy_from_buffer_to_texture>(enc, WMTBlitCommandCopyFromBufferToTexture);
-          cmd_cptex.options = WMTBlitOptionNone;
-          cmd_cptex.src = buffer;
-          cmd_cptex.src_offset = buffer_offset;
-          cmd_cptex.bytes_per_row = row_pitch;
-          cmd_cptex.bytes_per_image = image_pitch;
-          cmd_cptex.size = cmd.DstSize;
-          cmd_cptex.dst = dst;
-          cmd_cptex.slice = cmd.Dst.ArraySlice;
-          cmd_cptex.level = cmd.Dst.MipLevel;
-          cmd_cptex.origin = cmd.DstOrigin;
+          RecordCopy(enc, BufferTexels{buffer, buffer_offset, row_pitch, image_pitch}, cmd.destination(dst), cmd.DstSize);
         };
         EmitCopy(hoisted, std::move(copy_op));
       } else if (auto src = GetTexture(cmd.pSrc, cmd.Plane)) {
@@ -4529,20 +4440,10 @@ public:
             CopyThroughBuffer(enc, cmd, src, dst, bytes_per_row, bytes_per_image);
             return;
           }
-          auto &cmd_cptex =
-              RecordCommand<wmtcmd_blit_copy_from_texture_to_texture>(enc, WMTBlitCommandCopyFromTextureToTexture);
           // Metal copies within one format: an sRGB twin copies from a view of the source in the destination's
-          cmd_cptex.src = dst_format == src_format
-                              ? src
-                              : src_->view(src_->checkViewUseFormat(src_->fullView, dst_format), src_->current()).texture;
-          cmd_cptex.src_slice = cmd.Src.ArraySlice;
-          cmd_cptex.src_level = cmd.Src.MipLevel;
-          cmd_cptex.src_origin = cmd.SrcOrigin;
-          cmd_cptex.src_size = cmd.SrcSize;
-          cmd_cptex.dst = dst;
-          cmd_cptex.dst_slice = cmd.Dst.ArraySlice;
-          cmd_cptex.dst_level = cmd.Dst.MipLevel;
-          cmd_cptex.dst_origin = cmd.DstOrigin;
+          if (dst_format != src_format)
+            src = src_->view(src_->checkViewUseFormat(src_->fullView, dst_format), src_->current()).texture;
+          RecordCopy(enc, cmd.source(src), cmd.destination(dst), cmd.SrcSize);
         };
         EmitCopy(hoisted, std::move(copy_op));
       } else {
@@ -4561,28 +4462,9 @@ public:
       uint64_t bytes_per_row, uint64_t bytes_per_image
   ) {
     auto [buffer, offset] = enc.allocateTempBuffer(bytes_per_image * cmd.SrcSize.depth, 256);
-    auto &out = RecordCommand<wmtcmd_blit_copy_from_texture_to_buffer>(enc, WMTBlitCommandCopyFromTextureToBuffer);
-    out.options = WMTBlitOptionNone;
-    out.src = src;
-    out.slice = cmd.Src.ArraySlice;
-    out.level = cmd.Src.MipLevel;
-    out.origin = cmd.SrcOrigin;
-    out.size = cmd.SrcSize;
-    out.dst = buffer;
-    out.offset = offset;
-    out.bytes_per_row = bytes_per_row;
-    out.bytes_per_image = bytes_per_image;
-    auto &in = RecordCommand<wmtcmd_blit_copy_from_buffer_to_texture>(enc, WMTBlitCommandCopyFromBufferToTexture);
-    in.options = WMTBlitOptionNone;
-    in.src = buffer;
-    in.src_offset = offset;
-    in.bytes_per_row = bytes_per_row;
-    in.bytes_per_image = bytes_per_image;
-    in.size = cmd.DstSize;
-    in.dst = dst;
-    in.slice = cmd.Dst.ArraySlice;
-    in.level = cmd.Dst.MipLevel;
-    in.origin = cmd.DstOrigin;
+    BufferTexels texels{buffer, offset, bytes_per_row, bytes_per_image};
+    RecordCopy(enc, cmd.source(src), texels, cmd.SrcSize);
+    RecordCopy(enc, texels, cmd.destination(dst), cmd.DstSize);
   }
 
   // copies rows of `src` into the update's region of `dst`; an emulated RGB32 format's through a conversion to the
@@ -4605,17 +4487,10 @@ public:
       texture = enc.access(dst, cmd.Dst.MipLevel, cmd.Dst.ArraySlice, ResourceAccess::Write);
       src = upload, src_offset = upload_offset, row_pitch = texel_row, image_pitch = texel_image;
     }
-    auto &copy = RecordCommand<wmtcmd_blit_copy_from_buffer_to_texture>(enc, WMTBlitCommandCopyFromBufferToTexture);
-    copy.options = WMTBlitOptionNone;
-    copy.src = src;
-    copy.src_offset = src_offset;
-    copy.bytes_per_row = row_pitch;
-    copy.bytes_per_image = image_pitch;
-    copy.size = cmd.DstSize;
-    copy.dst = texture;
-    copy.slice = cmd.Dst.ArraySlice;
-    copy.level = cmd.Dst.MipLevel;
-    copy.origin = cmd.DstOrigin;
+    RecordCopy(
+        enc, BufferTexels{src, src_offset, row_pitch, image_pitch},
+        TexturePlace{texture, cmd.Dst.MipLevel, cmd.Dst.ArraySlice, cmd.DstOrigin}, cmd.DstSize
+    );
   }
 
   static void
@@ -4949,16 +4824,12 @@ public:
           uint32_t unit = cmd.DstFormat.Flag & MTL_DXGI_FORMAT_BC ? 4 : 1;
           for (unsigned slice = 0; slice < cmd.DstSize.depth; slice++)
             for (unsigned row = 0; row < cmd.EffectiveRows; row++) {
-              auto &copy =
-                  RecordCommand<wmtcmd_blit_copy_from_buffer_to_buffer>(enc, WMTBlitCommandCopyFromBufferToBuffer);
-              copy.copy_length = cmd.EffectiveBytesPerRow;
-              copy.src = staging_buffer;
-              copy.src_offset = offset + slice * bytes_per_depth_slice + row * cmd.EffectiveBytesPerRow;
-              copy.dst = buffer->buffer();
-              copy.dst_offset = buffer_offset + cmd.Plane * cmd.Dst.Height * dst->bytesPerRow +
-                                (cmd.DstOrigin.z + slice) * dst->bytesPerImage +
-                                (cmd.DstOrigin.y / unit + row) * dst->bytesPerRow +
-                                cmd.DstOrigin.x / unit * cmd.DstFormat.BytesPerTexel;
+              BufferPlace from{staging_buffer, offset + slice * bytes_per_depth_slice + row * cmd.EffectiveBytesPerRow};
+              BufferPlace to{buffer->buffer(), buffer_offset + cmd.Plane * cmd.Dst.Height * dst->bytesPerRow +
+                                                   (cmd.DstOrigin.z + slice) * dst->bytesPerImage +
+                                                   (cmd.DstOrigin.y / unit + row) * dst->bytesPerRow +
+                                                   cmd.DstOrigin.x / unit * cmd.DstFormat.BytesPerTexel};
+              RecordCopy(enc, from, to, cmd.EffectiveBytesPerRow);
             }
         });
         return;
@@ -5457,12 +5328,9 @@ public:
       auto length = statistics->length();
       auto [src, src_offset] = enc.access(statistics, 0, length, ResourceAccess::Read);
       auto [dst, dst_offset] = enc.access(snapshots, which * length, length, ResourceAccess::Write);
-      auto &cmd = RecordCommand<wmtcmd_blit_copy_from_buffer_to_buffer>(enc, WMTBlitCommandCopyFromBufferToBuffer);
-      cmd.copy_length = length;
-      cmd.src = src->buffer();
-      cmd.src_offset = src_offset;
-      cmd.dst = dst->buffer();
-      cmd.dst_offset = which * length + dst_offset;
+      RecordCopy(
+          enc, BufferPlace{src->buffer(), src_offset}, BufferPlace{dst->buffer(), which * length + dst_offset}, length
+      );
     });
   }
 
@@ -5612,14 +5480,6 @@ public:
   // moves the viewports' depth range (ToMetalDepthBias)
   bool unbiased_ = false;
   MetalDepthBias depth_bias_;
-  // the pipeline's pixel shader blends a target itself, reading the blend factor after the depth ranges (ShaderBlend)
-  bool shader_blend_ = false;
-  void
-  SetShaderBlend(bool blends) {
-    if ((shader_blend_ = blends))
-      dirty_state.set(DirtyState::BlendFactorAndStencilRef);
-  }
-
   // after a geometry draw: whether the draw goes on as an ordinary one, which is so for stream output without a
   // geometry shader whose stream also rasterizes, unless the mesh stage already has. the ordinary pipeline is then
   // bound for that draw only
@@ -5742,13 +5602,6 @@ public:
          .diamond_lines = Desc.DiamondLines,
          .biased_triangles = Desc.DepthBias}
     );
-    // which targets the pipeline's pixel shader blends itself (ShaderBlend)
-    WMTRenderPipelineBlendInfo blend{};
-    for (unsigned i = 0; i < Desc.NumColorAttachments; i++)
-      blend.colors[i].pixel_format = Desc.ColorAttachmentFormats[i];
-    auto blends = Desc.BlendState->SetupMetalPipelineDescriptor(&blend, Desc.NumColorAttachments,
-                                                                PS ? PS->reflection().PSValidRenderTargets : 0);
-    SetShaderBlend(std::any_of(blends.begin(), blends.end(), [](auto &b) { return b.blend; }));
     if (unlikely(Desc.GSPassthrough == ~0u && (Desc.GeometryShader != nullptr || Desc.SOLayout || Desc.PassThrough))) {
       Desc.GSStripTopology = is_strip_topology(state_.InputAssembler.Topology);
     } else {
@@ -5849,7 +5702,6 @@ public:
     OrdinaryDraw draw;
     PassTargets targets;
     MTLCompiledGraphicsPipeline *pipeline;
-    bool shader_blend;
   };
   // the draws of one hash, the newest first: a direct mapped table lets two that alternate evict each other
   using RecentDraws = std::array<std::optional<OrdinaryPipeline>, 4>;
@@ -5882,134 +5734,30 @@ public:
     size_t hash = std::hash<MTL_GRAPHICS_PIPELINE_DESC>{}(desc);
     auto &recent = recent_pipelines_[hash % recent_pipelines_.size()];
     if (recent.pipeline && recent.hash == hash &&
-        std::equal_to<MTL_GRAPHICS_PIPELINE_DESC>{}(*recent.pipeline->description, desc))
+        std::equal_to<MTL_GRAPHICS_PIPELINE_DESC>{}(recent.pipeline->description, desc))
       return recent.pipeline;
-    MTLCompiledGraphicsPipeline *pipeline;
-    device->CreateGraphicsPipeline(&desc, &pipeline);
-    recent = {hash, pipeline};
-    return pipeline;
+    recent = {hash, device->GraphicsPipeline(desc)};
+    return recent.pipeline;
   }
 
+  // a geometry or tessellation pipeline, whose object stage is built for the draw's kind of index
   template <bool IndexedDraw>
   DrawCallStatus
-  FinalizeTessellationRenderPipeline() {
-    if (cmdbuf_state == CommandBufferState::TessellationRenderPipelineReady &&
-        mesh_index_format == IndexFormat<IndexedDraw>())
-      return DrawCallStatus::Tessellation;
-    mesh_index_format = IndexFormat<IndexedDraw>();
-    auto HS = GetManagedShader<PipelineStage::Hull>();
-    if (!HS) {
+  FinalizeMeshRenderPipeline(CommandBufferState ready, DrawCallStatus status) {
+    auto index_format = IndexFormat<IndexedDraw>();
+    if (cmdbuf_state == ready && mesh_index_format == index_format)
+      return status;
+    mesh_index_format = index_format;
+    if (!SwitchToRenderEncoder())
       return DrawCallStatus::Invalid;
-    }
-    if (!state_.ShaderStages[PipelineStage::Domain].Shader) {
-      return DrawCallStatus::Invalid;
-    }
 
-    if (!SwitchToRenderEncoder()) {
-      return DrawCallStatus::Invalid;
-    }
-
-    MTLCompiledTessellationMeshPipeline *pipeline;
-
-    MTL_GRAPHICS_PIPELINE_DESC pipelineDesc;
-    InitializeGraphicsPipelineDesc<IndexedDraw>(pipelineDesc);
-
-    if (FAILED(device->CreateTessellationMeshPipeline(&pipelineDesc, &pipeline))) {
-      return DrawCallStatus::Invalid;
-    }
-
-    EmitST([pso = std::move(pipeline)](ArgumentEncodingContext &enc) {
-      auto render_encoder = enc.currentRenderEncoder();
-      render_encoder->use_tessellation = 1;
-      MTL_COMPILED_TESSELLATION_MESH_PIPELINE GraphicsPipeline{};
-      pso->GetPipeline(&GraphicsPipeline, ShadersCount(enc, *pso->description)); // may block
-      if (GraphicsPipeline.PipelineState)
-        enc.encodeTessellationTemplates();
-      enc.tess_num_output_control_point_element = GraphicsPipeline.NumControlPointOutputElement;
-      enc.tess_threads_per_patch = GraphicsPipeline.ThreadsPerPatch;
-      enc.tess_parts = GraphicsPipeline.Parts;
-      render_encoder->so_count_pso = GraphicsPipeline.StreamOutputCount;
-      render_encoder->so_workloads = GraphicsPipeline.SOWorkloads;
-      render_encoder->so_workload_invocations = GraphicsPipeline.SOInvocations;
-      // a pipeline that could not be built is no pipeline: the draws with it are left out
-      auto &cmd = RecordCommand<wmtcmd_render_setpso>(enc, WMTRenderCommandSetPSO);
-      cmd.pso = GraphicsPipeline.PipelineState;
-      render_encoder->last_pso = GraphicsPipeline.PipelineState;
-    });
-
-    cmdbuf_state = CommandBufferState::TessellationRenderPipelineReady;
-
-    if (previous_render_pipeline_state != CommandBufferState::TessellationRenderPipelineReady) {
-      state_.OutputMerger.UAVs.set_dirty();
-      state_.InputAssembler.VertexBuffers.set_dirty();
-      state_.ShaderStages[PipelineStage::Vertex].ConstantBuffers.set_dirty();
-      state_.ShaderStages[PipelineStage::Vertex].SRVs.set_dirty();
-      state_.ShaderStages[PipelineStage::Vertex].Samplers.set_dirty();
-      state_.ShaderStages[PipelineStage::Hull].ConstantBuffers.set_dirty();
-      state_.ShaderStages[PipelineStage::Hull].SRVs.set_dirty();
-      state_.ShaderStages[PipelineStage::Hull].Samplers.set_dirty();
-      state_.ShaderStages[PipelineStage::Domain].ConstantBuffers.set_dirty();
-      state_.ShaderStages[PipelineStage::Domain].SRVs.set_dirty();
-      state_.ShaderStages[PipelineStage::Domain].Samplers.set_dirty();
-      state_.ShaderStages[PipelineStage::Geometry].ConstantBuffers.set_dirty();
-      state_.ShaderStages[PipelineStage::Geometry].SRVs.set_dirty();
-      state_.ShaderStages[PipelineStage::Geometry].Samplers.set_dirty();
-      previous_render_pipeline_state = CommandBufferState::TessellationRenderPipelineReady;
-    }
-
-    return DrawCallStatus::Tessellation;
-  }
-
-  template <bool IndexedDraw>
-  DrawCallStatus
-  FinalizeGeometryRenderPipeline() {
-    if (cmdbuf_state == CommandBufferState::GeometryRenderPipelineReady &&
-        mesh_index_format == IndexFormat<IndexedDraw>())
-      return DrawCallStatus::Geometry;
-    mesh_index_format = IndexFormat<IndexedDraw>();
-    if (!SwitchToRenderEncoder()) {
-      return DrawCallStatus::Invalid;
-    }
-
-    MTLCompiledGeometryPipeline *pipeline;
-
-    MTL_GRAPHICS_PIPELINE_DESC pipelineDesc;
-    InitializeGraphicsPipelineDesc<IndexedDraw>(pipelineDesc);
-    device->CreateGeometryPipeline(&pipelineDesc, &pipeline);
-    const bool separate = pipelineDesc.SOLayout && !pipelineDesc.GeometryShader && !pipelineDesc.PassThrough &&
-                          pipelineDesc.RasterizationEnabled && pipelineDesc.SOLayout->RasterizedStream() == 0;
+    MTL_GRAPHICS_PIPELINE_DESC desc;
+    InitializeGraphicsPipelineDesc<IndexedDraw>(desc);
+    const bool separate = desc.SOLayout && !desc.HullShader && !desc.GeometryShader && !desc.PassThrough &&
+                          desc.RasterizationEnabled && desc.SOLayout->RasterizedStream() == 0;
     stream_pass_ = separate ? StreamPass::Write : StreamPass::Single;
-    EmitST([pso = std::move(pipeline), separate](ArgumentEncodingContext &enc) {
-      auto render_encoder = enc.currentRenderEncoder();
-      render_encoder->use_geometry = 1;
-      if (enc.pipelineStatisticsActive())
-        render_encoder->statistics_separate_rasterization = separate;
-      MTL_COMPILED_GRAPHICS_PIPELINE GraphicsPipeline{};
-      pso->GetPipeline(&GraphicsPipeline, ShadersCount(enc, *pso->description)); // may block
-      render_encoder->so_count_pso = GraphicsPipeline.StreamOutputCount;
-      render_encoder->so_geometry_instances = GraphicsPipeline.GeometryInstances;
-      render_encoder->geometry_mesh_instances = GraphicsPipeline.MeshInstances;
-      render_encoder->geometry_mesh_invocations = GraphicsPipeline.MeshInvocations ? GraphicsPipeline.MeshInvocations : 1;
-      auto &cmd = RecordCommand<wmtcmd_render_setpso>(enc, WMTRenderCommandSetPSO);
-      cmd.pso = GraphicsPipeline.PipelineState;
-      render_encoder->last_pso = GraphicsPipeline.PipelineState;
-    });
-
-    cmdbuf_state = CommandBufferState::GeometryRenderPipelineReady;
-
-    if (previous_render_pipeline_state != CommandBufferState::GeometryRenderPipelineReady) {
-      state_.OutputMerger.UAVs.set_dirty();
-      state_.InputAssembler.VertexBuffers.set_dirty();
-      state_.ShaderStages[PipelineStage::Vertex].ConstantBuffers.set_dirty();
-      state_.ShaderStages[PipelineStage::Vertex].SRVs.set_dirty();
-      state_.ShaderStages[PipelineStage::Vertex].Samplers.set_dirty();
-      state_.ShaderStages[PipelineStage::Geometry].ConstantBuffers.set_dirty();
-      state_.ShaderStages[PipelineStage::Geometry].SRVs.set_dirty();
-      state_.ShaderStages[PipelineStage::Geometry].Samplers.set_dirty();
-      previous_render_pipeline_state = CommandBufferState::GeometryRenderPipelineReady;
-    }
-
-    return DrawCallStatus::Geometry;
+    SetRenderPipeline(device->GraphicsPipeline(desc), ready, separate);
+    return status;
   }
 
   // whether a pipeline statistics query needs the pipeline's shaders to count. the pixels that pass the depth and
@@ -6034,27 +5782,53 @@ public:
     return !encoder->visible_pixels;
   }
 
+  // `separate`: a second draw rasterizes what this one streams out
   void
-  SetOrdinaryPipeline(MTLCompiledGraphicsPipeline *pipeline) {
-    EmitST([pipeline](ArgumentEncodingContext &enc) {
+  SetRenderPipeline(MTLCompiledGraphicsPipeline *pipeline, CommandBufferState ready, bool separate = false) {
+    EmitST([pipeline, separate](ArgumentEncodingContext &enc) {
+      auto encoder = enc.currentRenderEncoder();
       if (enc.pipelineStatisticsActive())
-        enc.currentRenderEncoder()->statistics_separate_rasterization = false;
-      MTL_COMPILED_GRAPHICS_PIPELINE GraphicsPipeline{};
-      pipeline->GetPipeline(&GraphicsPipeline, ShadersCount(enc, *pipeline->description)); // may block
+        encoder->statistics_separate_rasterization = separate;
+      auto &compiled = pipeline->Get(ShadersCount(enc, pipeline->description)); // may block
+      if (auto geometry = std::get_if<CompiledGraphicsPipeline::Geometry>(&compiled.primitives)) {
+        encoder->use_geometry = 1;
+        encoder->so_count_pso = compiled.counting;
+        encoder->so_geometry_instances = geometry->instances;
+        encoder->geometry_mesh_instances = geometry->mesh_instances;
+        encoder->geometry_mesh_invocations = geometry->mesh_invocations;
+      } else if (auto tessellation = std::get_if<CompiledGraphicsPipeline::Tessellation>(&compiled.primitives)) {
+        encoder->use_tessellation = 1;
+        if (compiled.state)
+          enc.encodeTessellationTemplates();
+        enc.tess_num_output_control_point_element = tessellation->control_point_outputs;
+        enc.tess_threads_per_patch = tessellation->threads_per_patch;
+        enc.tess_parts = tessellation->parts;
+        encoder->so_count_pso = compiled.counting;
+        encoder->so_workloads = tessellation->so_workloads;
+        encoder->so_workload_invocations = tessellation->so_invocations;
+      }
+      // a pipeline that could not be built is no pipeline: the draws with it are left out
       auto &cmd = RecordCommand<wmtcmd_render_setpso>(enc, WMTRenderCommandSetPSO);
-      cmd.pso = GraphicsPipeline.PipelineState;
-      enc.currentRenderEncoder()->last_pso = GraphicsPipeline.PipelineState;
+      cmd.pso = compiled.state;
+      encoder->last_pso = compiled.state;
     });
 
-    cmdbuf_state = CommandBufferState::RenderPipelineReady;
-
-    if (previous_render_pipeline_state != CommandBufferState::RenderPipelineReady) {
-      state_.OutputMerger.UAVs.set_dirty();
-      state_.InputAssembler.VertexBuffers.set_dirty();
-      state_.ShaderStages[PipelineStage::Vertex].ConstantBuffers.set_dirty();
-      state_.ShaderStages[PipelineStage::Vertex].SRVs.set_dirty();
-      state_.ShaderStages[PipelineStage::Vertex].Samplers.set_dirty();
-      previous_render_pipeline_state = CommandBufferState::RenderPipelineReady;
+    cmdbuf_state = ready;
+    if (std::exchange(previous_render_pipeline_state, ready) == ready)
+      return;
+    auto set_dirty = [&](PipelineStage stage) {
+      state_.ShaderStages[stage].ConstantBuffers.set_dirty();
+      state_.ShaderStages[stage].SRVs.set_dirty();
+      state_.ShaderStages[stage].Samplers.set_dirty();
+    };
+    state_.OutputMerger.UAVs.set_dirty();
+    state_.InputAssembler.VertexBuffers.set_dirty();
+    set_dirty(PipelineStage::Vertex);
+    if (ready != CommandBufferState::RenderPipelineReady)
+      set_dirty(PipelineStage::Geometry);
+    if (ready == CommandBufferState::TessellationRenderPipelineReady) {
+      set_dirty(PipelineStage::Hull);
+      set_dirty(PipelineStage::Domain);
     }
   }
 
@@ -6069,11 +5843,20 @@ public:
     // Learn): a draw without one runs nothing, as when an application binds the shader it failed to create
     if (!state_.ShaderStages[PipelineStage::Vertex].Shader)
       return DrawCallStatus::Invalid;
+    auto geometry = [&] {
+      return FinalizeMeshRenderPipeline<IndexedDraw>(
+          CommandBufferState::GeometryRenderPipelineReady, DrawCallStatus::Geometry
+      );
+    };
     if (state_.ShaderStages[PipelineStage::Hull].Shader) {
-      return FinalizeTessellationRenderPipeline<IndexedDraw>();
+      if (!state_.ShaderStages[PipelineStage::Domain].Shader)
+        return DrawCallStatus::Invalid;
+      return FinalizeMeshRenderPipeline<IndexedDraw>(
+          CommandBufferState::TessellationRenderPipelineReady, DrawCallStatus::Tessellation
+      );
     }
     if (IndexedDraw && !state_.InputAssembler.IndexBuffer)
-      return FinalizeGeometryRenderPipeline<IndexedDraw>();
+      return geometry();
     if (cmdbuf_state == CommandBufferState::RenderPipelineReady)
       return DrawCallStatus::Ordinary;
     struct Miss {
@@ -6092,17 +5875,15 @@ public:
         if (!known || known->draw != draw || known->targets != pass_targets_)
           continue;
         SetMeshRaster({});
-        SetShaderBlend(known->shader_blend);
-        SetOrdinaryPipeline(known->pipeline);
+        SetRenderPipeline(known->pipeline, CommandBufferState::RenderPipelineReady);
         return DrawCallStatus::Ordinary;
       }
       miss.emplace(draw, recent);
     }
     auto GS = GetManagedShader<PipelineStage::Geometry>();
     if ((StreamOutputLayout() && stream_pass_ != StreamPass::Rasterize) ||
-        (GS && GS->reflection().GeometryShader.GSPassThrough == ~0u) || PassesPrimitivesThrough()) {
-      return FinalizeGeometryRenderPipeline<IndexedDraw>();
-    }
+        (GS && GS->reflection().GeometryShader.GSPassThrough == ~0u) || PassesPrimitivesThrough())
+      return geometry();
 
     if (!SwitchToRenderEncoder()) {
       return DrawCallStatus::Invalid;
@@ -6115,9 +5896,9 @@ public:
     if (miss) {
       auto &recent = miss->recent;
       std::shift_right(recent.begin(), recent.end(), 1);
-      recent.front() = OrdinaryPipeline{miss->draw, pass_targets_, pipeline, shader_blend_};
+      recent.front() = OrdinaryPipeline{miss->draw, pass_targets_, pipeline};
     }
-    SetOrdinaryPipeline(pipeline);
+    SetRenderPipeline(pipeline, CommandBufferState::RenderPipelineReady);
     return DrawCallStatus::Ordinary;
   }
 
@@ -6240,66 +6021,35 @@ public:
       });
     }
     IMTLD3D11RasterizerState *current_rs = RasterizerState();
-    bool allow_scissor = current_rs->IsScissorEnabled();
-    // a primitive names one of the viewports and scissors there may be (D3D11.3 15.8.1). a viewport that is not set
-    // is of no size (15.6): nothing is drawn through it, which an empty scissor says to Metal, whatever viewport it
-    // has there. with no viewport set at all, Metal has its one, which covers the pass with the range 0 to 1, and
-    // takes one scissor
-    const UINT set_viewports = state_.Rasterizer.NumViewports;
-    const UINT viewport_count = set_viewports ? D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE : 1;
-    auto viewport = [&](unsigned i) {
-      return set_viewports ? state_.Rasterizer.viewports[i < set_viewports ? i : 0]
-                           : D3D11_VIEWPORT{0, 0, float(render_pass_width_), float(render_pass_height_), 0, 1};
+    const Viewports<D3D11_VIEWPORT> viewports{
+        {state_.Rasterizer.viewports, state_.Rasterizer.NumViewports}, render_pass_width_, render_pass_height_
     };
     bool viewports_dirty = dirty_state.any(DirtyState::Viewport);
-    ViewportTransform vp_transform{};
-    if (viewports_dirty && set_viewports) {
+    ViewportTransform transform{};
+    if (viewports_dirty && viewports.count() > 1) {
       double offset = mesh_raster_.diamond_lines || mesh_raster_.biased_triangles ? 0 : depth_bias_.offset;
-      auto viewports = AllocateCommandData<WMTViewport>(viewport_count);
-      for (unsigned i = 0; i < viewport_count; i++) {
-        auto v = viewport(i);
-        viewports[i] = {v.TopLeftX, v.TopLeftY, v.Width, v.Height, double(v.MinDepth) + offset, double(v.MaxDepth) + offset};
-      }
-      vp_transform = EnlargeViewports(viewports.span(), D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION);
-      pass_viewports_ += viewport_count;
-      EmitST([viewports = std::move(viewports)](ArgumentEncodingContext& enc) {
+      auto metal = AllocateCommandData<WMTViewport>(viewports.count());
+      transform = viewports.ToMetal(metal.span(), offset, D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION);
+      pass_viewports_ += metal.size();
+      EmitST([metal = std::move(metal)](ArgumentEncodingContext& enc) {
         auto &cmd = RecordCommand<wmtcmd_render_setviewports>(enc, WMTRenderCommandSetViewports);
-        cmd.viewports.set(viewports.data());
-        cmd.viewport_count = viewports.size();
-        enc.currentRenderEncoder()->viewports += viewports.size();
+        cmd.viewports.set(metal.data());
+        cmd.viewport_count = metal.size();
+        enc.currentRenderEncoder()->viewports += metal.size();
       });
     }
-    static_assert(SM50_VIEWPORTS == D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE);
-    // a pixel shader that blends itself reads the blend factor after all the viewports' ranges (SM50_SHADER_BLEND)
-    if (viewports_dirty || (shader_blend_ && dirty_state.any(DirtyState::BlendFactorAndStencilRef))) {
-      auto &factor = state_.OutputMerger.BlendFactor;
-      auto ranges = AllocateCommandData<float>(shader_blend_ ? 2 * SM50_VIEWPORTS + std::size(factor) : 2 * viewport_count);
-      for (unsigned i = 0; i < viewport_count; i++) {
-        auto v = viewport(i);
-        ranges[2 * i] = v.MinDepth;
-        ranges[2 * i + 1] = v.MaxDepth;
-      }
-      if (shader_blend_)
-        std::copy_n(factor, std::size(factor), ranges.data() + 2 * SM50_VIEWPORTS);
+    if (viewports_dirty) {
+      auto ranges = AllocateCommandData<float>(SM50_SAMPLE_PATTERN);
+      viewports.WriteDepthRanges(ranges.data());
       EmitST([ranges = std::move(ranges)](ArgumentEncodingContext &enc) {
         auto &cmd = RecordCommand<wmtcmd_render_setbytes>(enc, WMTRenderCommandSetFragmentBytes);
         cmd.bytes.set(ranges.data());
         cmd.length = ranges.size() * sizeof(float);
         cmd.index = SM50_BINDING_INDEX_DEPTH_RANGES;
       });
-    }
-    if (viewports_dirty) {
-      auto [scale_x, scale_y, bias_x, bias_y] = vp_transform;
-      auto raster_scale = AllocateCommandData<float>(SM50_RASTER_SCALE_TRANSFORM + 3);
-      raster_scale[0] = scale_x;
-      for (unsigned i = 0; i < SM50_VIEWPORTS; i++) {
-        auto v = viewport(i);
-        raster_scale[1 + 2 * i] = v.Width;
-        raster_scale[2 + 2 * i] = v.Height;
-      }
-      raster_scale[SM50_RASTER_SCALE_TRANSFORM] = scale_y;
-      raster_scale[SM50_RASTER_SCALE_TRANSFORM + 1] = bias_x;
-      raster_scale[SM50_RASTER_SCALE_TRANSFORM + 2] = bias_y;
+
+      auto raster_scale = AllocateCommandData<float>(SM50_RASTER_SCALE_MESH_ORIGIN);
+      viewports.WriteRasterScale(raster_scale.data(), transform);
       EmitST([raster_scale = std::move(raster_scale)](ArgumentEncodingContext &enc) {
         for (auto stage : {WMTRenderCommandSetVertexBytes, WMTRenderCommandSetMeshBytes}) {
           auto &bytes = RecordCommand<wmtcmd_render_setbytes>(enc, stage);
@@ -6310,32 +6060,18 @@ public:
       });
     }
     if (dirty_state.any(DirtyState::Scissors)) {
-      // Metal wants scissors within the pass
-      auto render_target_width = render_pass_width_, render_target_height = render_pass_height_;
-      auto scissors = AllocateCommandData<WMTScissorRect>(viewport_count);
-      for (unsigned i = 0; i < viewport_count; i++) {
-        if (i >= state_.Rasterizer.NumViewports || (allow_scissor && i >= state_.Rasterizer.NumScissorRects)) {
-          scissors[i] = {0, 0, 0, 0};
-        } else {
-          // a viewport scissors to the pixels its floored extents hold (D3D11.3 15.6.1), and before feature level
-          // 11_0 to the pixels whose centers it holds: Windows draws the last column of a viewport at x -0.4 there and
-          // not from 11_0 (Wine's test_negative_viewports)
-          auto &viewport = state_.Rasterizer.viewports[i];
-          auto edge = [floored = floored_viewports_](float x) { return LONG(floored ? std::floor(x) : std::ceil(x - 0.5f)); };
-          D3D11_RECT d3d_rect = allow_scissor ? state_.Rasterizer.scissor_rects[i]
-                                              : D3D11_RECT{0, 0, LONG(render_target_width), LONG(render_target_height)};
-          LONG left = std::clamp(std::max(d3d_rect.left, edge(viewport.TopLeftX)), (LONG)0, (LONG)render_target_width);
-          LONG top = std::clamp(std::max(d3d_rect.top, edge(viewport.TopLeftY)), (LONG)0, (LONG)render_target_height);
-          LONG right = std::clamp(
-              std::min(d3d_rect.right, edge(viewport.TopLeftX + viewport.Width)), left, (LONG)render_target_width
-          );
-          LONG bottom = std::clamp(
-              std::min(d3d_rect.bottom, edge(viewport.TopLeftY + viewport.Height)), top, (LONG)render_target_height
-          );
-          scissors[i] = {uint32_t(left), uint32_t(top), uint32_t(right - left), uint32_t(bottom - top)};
-        }
-      }
-      pass_scissors_ += viewport_count;
+      auto scissors = AllocateCommandData<WMTScissorRect>(viewports.count());
+      // without the scissor test a viewport's own holds
+      std::array<D3D11_RECT, SM50_VIEWPORTS> whole;
+      if (!current_rs->IsScissorEnabled())
+        whole.fill({0, 0, LONG(render_pass_width_), LONG(render_pass_height_)});
+      viewports.ToMetalScissors(
+          scissors.span(),
+          current_rs->IsScissorEnabled() ? std::span<const D3D11_RECT>{state_.Rasterizer.scissor_rects, state_.Rasterizer.NumScissorRects}
+                                         : std::span<const D3D11_RECT>{whole},
+          !floored_viewports_
+      );
+      pass_scissors_ += scissors.size();
       EmitST([scissors = std::move(scissors)](ArgumentEncodingContext& enc) {
         auto &cmd = RecordCommand<wmtcmd_render_setscissorrects>(enc, WMTRenderCommandSetScissorRects);
         cmd.scissor_rects.set(scissors.data());
@@ -6349,25 +6085,13 @@ public:
     if ((mesh_raster_.forced || mesh_raster_.diamond_lines || mesh_raster_.biased_triangles) &&
         dirty_state.any(DirtyState::Viewport, DirtyState::RasterizerState)) {
       auto data = AllocateCommandData<SM50_CONSERVATIVE_VIEWPORTS>(1);
-      auto &viewports = *data.data();
-      viewports = {};
-      for (unsigned i = 0; i < SM50_VIEWPORTS; i++) {
-        auto v = viewport(i);
-        std::ranges::copy(std::array{v.TopLeftX, v.TopLeftY, v.Width, v.Height}, viewports.viewports[i]);
-        viewports.depths[i][0] = v.MinDepth;
-        viewports.depths[i][1] = v.MaxDepth;
-      }
       wmtcmd_render_setrasterizerstate rs{};
       current_rs->SetupRasterizerState(rs);
-      viewports.state[0] = rs.depth_clip_mode == WMTDepthClipModeClip;
-      viewports.state[1] = rs.winding == WMTWindingCounterClockwise;
-      viewports.state[2] = rs.cull_mode == WMTCullModeFront ? 1 : rs.cull_mode == WMTCullModeBack ? 2 : 0;
-      // Direct3D's own bias: Metal's (DepthBias) is fitted to a depth attachment's format
       D3D11_RASTERIZER_DESC desc;
       current_rs->GetDesc(&desc);
-      std::ranges::copy(
-          std::array{float(desc.DepthBias), desc.SlopeScaledDepthBias, desc.DepthBiasClamp, DepthBiasUnit(DepthFormat())},
-          viewports.bias
+      viewports.WriteConservative(
+          *data.data(), rs.depth_clip_mode == WMTDepthClipModeClip, rs.winding, rs.cull_mode,
+          std::array{float(desc.DepthBias), desc.SlopeScaledDepthBias, desc.DepthBiasClamp, DepthBiasUnit(DepthFormat())}
       );
       EmitST([data = std::move(data)](ArgumentEncodingContext &enc) {
         auto &bytes = RecordCommand<wmtcmd_render_setbytes>(enc, WMTRenderCommandSetMeshBytes);
@@ -6409,24 +6133,19 @@ public:
 
     SwitchToComputeEncoder();
 
-    MTLCompiledComputePipeline *pipeline;
-    MTL_COMPUTE_PIPELINE_DESC desc{CS};
-    device->CreateComputePipeline(&desc, &pipeline);
-
-    EmitST([pso = std::move(pipeline),
+    EmitST([pipeline = device->ComputePipeline(CS),
             tg_size = WMTSize{CS->reflection().ThreadgroupSize[0],
                               CS->reflection().ThreadgroupSize[1],
                               CS->reflection().ThreadgroupSize[2]}](
                ArgumentEncodingContext &enc) {
-      MTL_COMPILED_COMPUTE_PIPELINE ComputePipeline;
-      pso->GetPipeline(&ComputePipeline); // may block
+      auto state = pipeline->Get(); // may block
       auto encoder = static_cast<ComputeEncoderData *>(enc.currentEncoder());
-      encoder->last_pso = ComputePipeline.PipelineState;
+      encoder->last_pso = state;
       encoder->threadgroup_size = tg_size;
-      if (!ComputePipeline.PipelineState)
+      if (!state)
         return;
       auto &cmd = RecordCommand<wmtcmd_compute_setpso>(enc, WMTComputeCommandSetPSO);
-      cmd.pso = ComputePipeline.PipelineState;
+      cmd.pso = state;
       cmd.threadgroup_size = tg_size;
     });
 

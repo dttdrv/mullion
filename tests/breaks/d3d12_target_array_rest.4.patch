@@ -1,14 +1,12 @@
 # a 1D array depth stencil view of -1 slices takes the whole array length from its first slice
-diff --git a/src/d3d12/d3d12_texture.cpp b/src/d3d12/d3d12_texture.cpp
-index e0fb401..ea756c7 100644
 --- a/src/d3d12/d3d12_texture.cpp
 +++ b/src/d3d12/d3d12_texture.cpp
-@@ -1537,6 +1537,8 @@ public:
-       view_descriptor.type = WMTTextureType2DArray;
-       covered = Cover(view_descriptor, ViewDesc.Texture1DArray.MipSlice, 1,
-                       ViewDesc.Texture1DArray.FirstArraySlice, ViewDesc.Texture1DArray.ArraySize);
-+      if (ViewDesc.Texture1DArray.ArraySize == ~0u)
-+        view_descriptor.arraySize = desc_.DepthOrArraySize;
-       RenderTargetDesc.RenderTargetArrayLength = view_descriptor.arraySize;
+@@ -1184,6 +1184,8 @@ public:
+     case 3: // TEXTURE2DARRAY
+       view.type = WMTTextureType2DArray;
+       covered = Cover(view, desc.Texture2DArray.MipSlice, 1, desc.Texture2DArray.FirstArraySlice, desc.Texture2DArray.ArraySize);
++      if (UINT(First) == D3D12_DSV_DIMENSION_TEXTURE1D && UINT(desc.ViewDimension) - First == 1 && desc.Texture2DArray.ArraySize == ~0u)
++        view.arraySize = desc_.DepthOrArraySize;
        break;
-     case D3D12_DSV_DIMENSION_TEXTURE2D:
+     case 5: // TEXTURE2DMSARRAY
+       view.type = WMTTextureType2DMultisampleArray;

@@ -24,18 +24,9 @@
 #include <bit>
 #include <cstdint>
 
-#if UINTPTR_MAX == 0xffffffffffffffffULL
-#define MULLION_USE_EMBEDDED_HEAP_POINTER
-#endif
-
 namespace mullion {
 
 struct EMBEDDED_DESCRIPTOR_HANDLE {
-#ifndef MULLION_USE_EMBEDDED_HEAP_POINTER
-  SIZE_T Tag        : 5;
-  SIZE_T Descriptor : 20;
-  SIZE_T Heap       : 7;
-#else
   // a heap is aligned to a page and a user address has 47 bits, which leaves the heap's bits; consecutive
   // descriptors' handles differ in the bits above the low ones, and the descriptor's index has the rest
   static constexpr unsigned kIncrementBits = 5, kAddressBits = 47,
@@ -56,7 +47,6 @@ struct EMBEDDED_DESCRIPTOR_HANDLE {
     Heap = (SIZE_T)heap >> (kAddressBits - kHeapBits);
     Descriptor = index;
   }
-#endif
 
   EMBEDDED_DESCRIPTOR_HANDLE(D3D12_CPU_DESCRIPTOR_HANDLE Handle) {
     union {

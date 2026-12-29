@@ -1,11 +1,8 @@
 # ignores the application sample mask.
 --- a/src/d3d12/d3d12_pipeline_graphics.cpp
 +++ b/src/d3d12/d3d12_pipeline_graphics.cpp
-@@ -1863,6 +1863,6 @@
-       data_ps.dual_source_blending = dual_source_blending;
+@@ -1766,3 +1766,3 @@
        data_ps.disable_depth_output = info.depth_pixel_format == WMTPixelFormatInvalid;
 -      data_ps.sample_mask = sample_mask;
 +      data_ps.sample_mask = ~0u;
-       data_ps.type = SM50_SHADER_PSO_PIXEL_SHADER;
-       data_ps.next = &common;
-       data_ps.pipeline_statistics = false;
+       data_ps.alpha_to_coverage = pDesc->BlendState.AlphaToCoverageEnable && !ref_ps.PixelShader.HasCoverageOutput &&

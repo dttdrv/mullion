@@ -19,6 +19,8 @@
 #include "d3d12_device.hpp"
 #include "d3d12_pipeline.hpp"
 #include "mullion_format.hpp"
+#include "mullion_blend.hpp"
+#include "mullion_state.hpp"
 #include "mullion_stream_output.hpp"
 #include "mullion_shader_cache.hpp"
 #include "tessellation_limits.hpp"
@@ -41,125 +43,6 @@
 #include <variant>
 
 namespace mullion {
-
-constexpr WMTCompareFunction kCompareFunctionMap[] = {
-    WMTCompareFunctionNever, // padding 0
-    WMTCompareFunctionNever, // 1 - 1
-    WMTCompareFunctionLess,    WMTCompareFunctionEqual,    WMTCompareFunctionLessEqual,
-    WMTCompareFunctionGreater, WMTCompareFunctionNotEqual, WMTCompareFunctionGreaterEqual,
-    WMTCompareFunctionAlways // 8 - 1
-};
-
-constexpr WMTStencilOperation kStencilOperationMap[] = {
-    WMTStencilOperationZero, // invalid
-    WMTStencilOperationKeep,
-    WMTStencilOperationZero,
-    WMTStencilOperationReplace,
-    // D3D11_STENCIL_OP_INCR_SAT: Increment the stencil value by 1, and clamp
-    // the result.
-    WMTStencilOperationIncrementClamp,
-    WMTStencilOperationDecrementClamp,
-    WMTStencilOperationInvert,
-    // D3D11_STENCIL_OP_INCR:Increment the stencil value by 1, and wrap the
-    // result if necessary.
-
-    WMTStencilOperationIncrementWrap,
-    WMTStencilOperationDecrementWrap,
-
-};
-
-constexpr WMTBlendOperation kBlendOpMap[] = {
-    WMTBlendOperationAdd, // padding 0
-    WMTBlendOperationAdd, WMTBlendOperationSubtract, WMTBlendOperationReverseSubtract,
-    WMTBlendOperationMin, WMTBlendOperationMax,
-};
-
-constexpr WMTBlendFactor kBlendFactorMap[] = {
-    WMTBlendFactorZero, // padding 0
-    WMTBlendFactorZero,
-    WMTBlendFactorOne,
-    WMTBlendFactorSourceColor,
-    WMTBlendFactorOneMinusSourceColor,
-    WMTBlendFactorSourceAlpha,
-    WMTBlendFactorOneMinusSourceAlpha,
-    WMTBlendFactorDestinationAlpha,
-    WMTBlendFactorOneMinusDestinationAlpha,
-    WMTBlendFactorDestinationColor,
-    WMTBlendFactorOneMinusDestinationColor,
-    WMTBlendFactorSourceAlphaSaturated,
-    WMTBlendFactorZero,       // invalid,12
-    WMTBlendFactorZero,       // invalid,13
-    WMTBlendFactorBlendColor, // BLEND_FACTOR
-    WMTBlendFactorOneMinusBlendColor,
-    WMTBlendFactorSource1Color,
-    WMTBlendFactorOneMinusSource1Color,
-    WMTBlendFactorSource1Alpha,
-    WMTBlendFactorOneMinusSource1Alpha,
-    WMTBlendFactorBlendAlpha,
-    WMTBlendFactorOneMinusBlendAlpha,
-};
-
-constexpr WMTBlendFactor kBlendAlphaFactorMap[] = {
-    WMTBlendFactorZero, // padding 0
-    WMTBlendFactorZero,
-    WMTBlendFactorOne,
-    WMTBlendFactorSourceColor,
-    WMTBlendFactorOneMinusSourceColor,
-    WMTBlendFactorSourceAlpha,
-    WMTBlendFactorOneMinusSourceAlpha,
-    WMTBlendFactorDestinationAlpha,
-    WMTBlendFactorOneMinusDestinationAlpha,
-    WMTBlendFactorDestinationColor,
-    WMTBlendFactorOneMinusDestinationColor,
-    WMTBlendFactorSourceAlphaSaturated,
-    WMTBlendFactorZero,       // invalid,12
-    WMTBlendFactorZero,       // invalid,13
-    WMTBlendFactorBlendAlpha, // BLEND_FACTOR
-    WMTBlendFactorOneMinusBlendAlpha,
-    WMTBlendFactorSource1Color,
-    WMTBlendFactorOneMinusSource1Color,
-    WMTBlendFactorSource1Alpha,
-    WMTBlendFactorOneMinusSource1Alpha,
-    WMTBlendFactorBlendAlpha, // ALPHA_FACTOR
-    WMTBlendFactorOneMinusBlendAlpha,
-};
-static_assert(std::size(kBlendAlphaFactorMap) == std::size(kBlendFactorMap));
-
-constexpr WMTColorWriteMask kColorWriteMaskMap[] = {
-    // 0000
-    WMTColorWriteMaskNone,
-    // 0001
-    WMTColorWriteMaskRed,
-    // 0010
-    WMTColorWriteMaskGreen,
-    // 0011,
-    WMTColorWriteMaskRed | WMTColorWriteMaskGreen,
-    // 0100
-    WMTColorWriteMaskBlue,
-    // 0101
-    WMTColorWriteMaskBlue | WMTColorWriteMaskRed,
-    // 0110
-    WMTColorWriteMaskBlue | WMTColorWriteMaskGreen,
-    // 0111
-    WMTColorWriteMaskBlue | WMTColorWriteMaskRed | WMTColorWriteMaskGreen,
-
-    // 1000
-    WMTColorWriteMaskAlpha,
-    // 1001
-    WMTColorWriteMaskAlpha | WMTColorWriteMaskRed,
-    // 1010
-    WMTColorWriteMaskAlpha | WMTColorWriteMaskGreen,
-    // 1011,
-    WMTColorWriteMaskAlpha | WMTColorWriteMaskRed | WMTColorWriteMaskGreen,
-    // 1100
-    WMTColorWriteMaskAlpha | WMTColorWriteMaskBlue,
-    // 0101
-    WMTColorWriteMaskAlpha | WMTColorWriteMaskBlue | WMTColorWriteMaskRed,
-    // 1110
-    WMTColorWriteMaskAlpha | WMTColorWriteMaskBlue | WMTColorWriteMaskGreen,
-    // 1111
-    WMTColorWriteMaskAlpha | WMTColorWriteMaskBlue | WMTColorWriteMaskRed | WMTColorWriteMaskGreen,
-};
 
 // the scalar varyings a pixel shader takes from the stage before it, of the 124 Metal passes (its input signature: what
 // is neither generated nor the position)
@@ -316,7 +199,7 @@ GetPipelineKey(
 ) {
   Sha1HashState h;
   bool valid = true;
-  // fork only at the first debug part. CachedPSO and the pipeline library keep the exact bytecode.
+  // CachedPSO and the pipeline library keep debug parts and ignored blend weights. fork only at the first difference.
   std::optional<Sha1HashState> backend;
   auto hash = [&](const auto &...values) {
     (h.update(values), ...);
@@ -385,9 +268,18 @@ GetPipelineKey(
     bytes(so.pBufferStrides, so.NumStrides * sizeof(*so.pBufferStrides));
     auto &[coverage, independent, targets] = blend;
     hash(coverage, independent);
-    for (auto &target : std::span(targets, count)) {
+    auto blend_key = [](Sha1HashState &state, const D3D12_RENDER_TARGET_BLEND_DESC &target) {
       auto &[enabled, logic, src, dst, op, src_alpha, dst_alpha, op_alpha, logic_op, write_mask] = target;
-      hash(enabled, logic, src, dst, op, src_alpha, dst_alpha, op_alpha, logic_op, write_mask);
+      state.update(enabled).update(logic).update(src).update(dst).update(op).update(src_alpha).update(dst_alpha)
+          .update(op_alpha).update(logic_op).update(write_mask);
+    };
+    for (auto &target : std::span(targets, count)) {
+      auto canonical = target;
+      if (metal && NormalizeBlendWeights(canonical) && !backend)
+        backend = h;
+      blend_key(h, target);
+      if (backend)
+        blend_key(*backend, canonical);
     }
     auto &[fill, cull, front, bias, clamp, slope, clip, multisample, aa, forced, conservative] = raster;
     hash(fill, cull, front, bias, clamp, slope, clip, multisample, aa, forced, conservative);
@@ -475,9 +367,9 @@ CompileFunction(
       break;
     }
     case SM50_SHADER_PSO_PIXEL_SHADER: {
-      auto &[next, type, mask, dual, depth, formats, statistics, coverage, centered, single, paired, clips,
+      auto &[mask, dual, depth, formats, statistics, coverage, centered, single, paired, clips,
              culls, cull_depth, blend, bounds, late, conservative, coarse, rate, quads, diamonds, biased, hull,
-             forced, programmable, unorm24] = *(SM50_SHADER_PSO_PIXEL_SHADER_DATA *)arg;
+             forced, programmable, unorm24] = ((SM50_SHADER_PSO_PIXEL_SHADER_DATA *)arg)->state;
       hash(mask, dual, depth, formats, statistics, coverage, centered, single, paired, clips, culls, cull_depth,
            blend, bounds, late, conservative, coarse, rate, quads, diamonds, biased, hull, forced, programmable,
            unorm24);
@@ -632,13 +524,13 @@ protected:
   mullion::mutex render_targets_mutex_;
   // the pixel shader made again when first needed: counting pipeline statistics, with its depth and stencil tests
   // after it (an occlusion query and the depth bounds test of a GPU without one), of coarse pixels (variable rate
-  // shading), blending only the targets a pass binds, as Metal refuses a pipeline whose shader reads a target it has
+  // shading), applying logic ops only to bound targets, as Metal refuses a pipeline whose shader reads a target it has
   // no format for, with the depth it outputs for a pass that has depth (`depth`) and without it for one that has
   // none (`bare`)
   struct PixelInputs {
     std::shared_ptr<const std::string> code;
     Com<MTLD3D12RootSignature, false> root_signature;
-    SM50_SHADER_PSO_PIXEL_SHADER_DATA data;
+    SM50_PIXEL_SHADER_STATE state;
     SM50_SHADER_COMMON_DATA common;
     ShaderIdentity ps;
   };
@@ -648,8 +540,7 @@ protected:
   }
   std::unique_ptr<PixelInputs> pixel_inputs_;
   std::unordered_map<uint32_t, WMT::Reference<WMT::Function>> pixel_shaders_;
-  // the targets the pixel shader blends itself (ShaderBlend)
-  uint32_t blend_mask_ = 0;
+  uint8_t logic_targets_ = 0;
   // the formats of the description's render targets and depth stencil view, which a pass's views may differ from
   // (RenderTargets)
   WMTPixelFormat color_formats_[D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT] = {};
@@ -778,25 +669,23 @@ protected:
   }
 
   WMT::Function
-  PixelVariant(bool statistics, bool late, bool coarse, uint32_t blends, bool depth, bool bare) {
-    auto key = blends | statistics << 8 | late << 9 | coarse << 10 | depth << 11 | bare << 12;
+  PixelVariant(bool statistics, bool late, bool coarse, uint8_t logic_targets, bool depth, bool bare) {
+    auto key = logic_targets | statistics << 8 | late << 9 | coarse << 10 | depth << 11 | bare << 12;
     auto &function = pixel_shaders_[key];
     if (function)
       return function;
     auto &in = *pixel_inputs_;
-    auto data = in.data;
+    SM50_SHADER_PSO_PIXEL_SHADER_DATA args{&in.common, SM50_SHADER_PSO_PIXEL_SHADER, in.state};
+    auto &data = args.state;
     data.pipeline_statistics = statistics;
     data.late_tests |= late;
     data.coarse_shading = coarse;
     // Metal refuses a pipeline whose shader outputs depth without a depth format
     data.disable_depth_output = bare || (data.disable_depth_output && !depth);
-    for (unsigned i = 0; i < std::size(data.blend); i++)
-      if (!(blends >> i & 1))
-        data.blend[i] = {};
-    data.next = &in.common;
+    data.blend.logic_targets = logic_targets;
     auto name = PixelName(in.ps) + "_" + std::to_string(key);
     SM50Shader shader;
-    function = CompileStage(in.root_signature.ptr(), shader, {Bytecode(in.code), in.ps}, &data, name.c_str());
+    function = CompileStage(in.root_signature.ptr(), shader, {Bytecode(in.code), in.ps}, &args, name.c_str());
     return function;
   }
 
@@ -1126,11 +1015,6 @@ public:
     return variant;
   }
 
-  bool
-  BlendFactorIsDualSource(D3D12_BLEND Blend) {
-    return (Blend >= D3D12_BLEND_SRC1_COLOR) && (Blend <= D3D12_BLEND_INV_SRC1_ALPHA);
-  }
-
   static uint32_t
   SharedBindings(const MTLD3D12RootSignature &root) {
     return (1u << SM50_BINDING_INDEX_ROOT_ARGUMENTS) | (1u << SM50_BINDING_INDEX_VIEW_INSTANCE) |
@@ -1160,17 +1044,12 @@ public:
 
   HRESULT
   InitializePSO(
-      const D3D12_GRAPHICS_PIPELINE_STATE_DESC *pDesc, WMTRenderPipelineInfo &info, SM50_SHADER_BLEND (&blend)[8]
+      const D3D12_GRAPHICS_PIPELINE_STATE_DESC *pDesc, WMTRenderPipelineInfo &info, SM50_SHADER_BLEND &blend
   ) {
-    auto is_dual_source = [this](const D3D12_RENDER_TARGET_BLEND_DESC &rt) {
-      return rt.BlendEnable &&
-             (BlendFactorIsDualSource(rt.SrcBlendAlpha) || BlendFactorIsDualSource(rt.SrcBlend) ||
-              BlendFactorIsDualSource(rt.DestBlendAlpha) || BlendFactorIsDualSource(rt.DestBlend));
-    };
-    const bool rt0_dual_source = is_dual_source(pDesc->BlendState.RenderTarget[0]);
+    const bool rt0_dual_source = DualSourceBlend(pDesc->BlendState.RenderTarget[0]);
     if (pDesc->BlendState.IndependentBlendEnable) {
       for (unsigned i = 1; i < D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT; i++) {
-        if (is_dual_source(pDesc->BlendState.RenderTarget[i]))
+        if (DualSourceBlend(pDesc->BlendState.RenderTarget[i]))
           return FAIL(E_INVALIDARG);
         if (rt0_dual_source && pDesc->BlendState.RenderTarget[i].BlendEnable)
           return FAIL(E_INVALIDARG);
@@ -1211,7 +1090,7 @@ public:
       rtv_mask |= 1u << i;
 
       // an undeclared output leaves the target alone even with blending (D3D11.3 16.9.1)
-      rt.write_mask = written ? RenderTargetWriteMask(rt.pixel_format, kColorWriteMaskMap[renderTarget.RenderTargetWriteMask])
+      rt.write_mask = written ? RenderTargetWriteMask(rt.pixel_format, renderTarget.RenderTargetWriteMask)
                               : WMTColorWriteMaskNone;
 
       if (rt.pixel_format == WMTPixelFormatRGB9E5Float)
@@ -1224,16 +1103,9 @@ public:
         }
         if (i == 0 && rt0_dual_source)
           dual_source_blending = true;
-        rt.alpha_blend_operation = kBlendOpMap[renderTarget.BlendOpAlpha];
-        rt.rgb_blend_operation = kBlendOpMap[renderTarget.BlendOp];
-        rt.blending_enabled = renderTarget.BlendEnable;
-        rt.src_alpha_blend_factor = kBlendAlphaFactorMap[renderTarget.SrcBlendAlpha];
-        rt.src_rgb_blend_factor = kBlendFactorMap[renderTarget.SrcBlend];
-        rt.dst_alpha_blend_factor = kBlendAlphaFactorMap[renderTarget.DestBlendAlpha];
-        rt.dst_rgb_blend_factor = kBlendFactorMap[renderTarget.DestBlend];
       }
       if (written)
-        blend[i] = ShaderBlend(rt, renderTarget, renderTarget.LogicOpEnable);
+        SetRenderTargetBlend(rt, renderTarget, blend, i);
     }
 
     if (pDesc->DSVFormat != DXGI_FORMAT_UNKNOWN) {
@@ -1296,16 +1168,9 @@ public:
     info.immutable_vertex_buffers =
         common_immutable | (1u << SM50_BINDING_INDEX_VERTEX_BUFFER) | (1u << SM50_BINDING_INDEX_RASTER_SCALE);
 
-    // Metal takes no alpha-to-coverage with an integer target 0, and takes it from the color the fragment function
-    // returns, which a target 0 the pixel shader blends itself (ShaderBlend) has blended: the pixel shader makes the
-    // coverage then
     info.alpha_to_coverage_enabled = pDesc->BlendState.AlphaToCoverageEnable && !ref_ps.PixelShader.HasCoverageOutput &&
-                                     !IsIntegerFormat(WMTPixelFormat(ORIGINAL_FORMAT(info.colors[0].pixel_format))) &&
-                                     !blend[0].blend;
-    for (unsigned i = 0; i < std::size(blend); i++)
-      blend_mask_ |= uint32_t(blend[i].blend) << i;
-    shader_blend = blend_mask_;
-
+                                     !IsIntegerFormat(WMTPixelFormat(ORIGINAL_FORMAT(info.colors[0].pixel_format)));
+    logic_targets_ = blend.logic_targets;
     return S_OK;
   }
 
@@ -1746,7 +1611,7 @@ public:
     WMT::Reference<WMT::Function> ps_func;
     WMTRenderPipelineInfo info;
     WMT::InitializeRenderPipelineInfo(info);
-    SM50_SHADER_BLEND blend[8] = {};
+    SM50_SHADER_BLEND blend{};
     if (FAILED(hr = InitializePSO(pDesc, info, blend)))
       return hr;
 
@@ -1784,13 +1649,11 @@ public:
     }
 
     if (pDesc->PS.pShaderBytecode) {
-      SM50_SHADER_PSO_PIXEL_SHADER_DATA data_ps;
+      SM50_SHADER_PSO_PIXEL_SHADER_DATA args{&common, SM50_SHADER_PSO_PIXEL_SHADER, {}};
+      auto &data_ps = args.state;
       data_ps.dual_source_blending = dual_source_blending;
       data_ps.disable_depth_output = info.depth_pixel_format == WMTPixelFormatInvalid;
       data_ps.sample_mask = sample_mask;
-      data_ps.type = SM50_SHADER_PSO_PIXEL_SHADER;
-      data_ps.next = &common;
-      data_ps.pipeline_statistics = false;
       data_ps.alpha_to_coverage = pDesc->BlendState.AlphaToCoverageEnable && !ref_ps.PixelShader.HasCoverageOutput &&
                                   !info.alpha_to_coverage_enabled;
       // one sample rasterizes at the pixel center, and the targets' samples with it (D3D11.3 3.5.6.2)
@@ -1798,7 +1661,7 @@ public:
       data_ps.clip_distances = clips;
       data_ps.cull_distances = culls;
       data_ps.cull_depth = culls && !pDesc->RasterizerState.DepthClipEnable;
-      std::copy(std::begin(blend), std::end(blend), data_ps.blend);
+      data_ps.blend = blend;
       data_ps.centered_samples =
           data_ps.single_raster_sample || pDesc->SampleDesc.Quality == DXGI_CENTER_MULTISAMPLE_QUALITY_PATTERN;
       data_ps.paired_samples = paired_samples;
@@ -1817,8 +1680,9 @@ public:
       data_ps.programmable_samples = forced;
       data_ps.quad_lines = quad_lines && ref_ps.PixelShader.Barycentrics;
       data_ps.diamond_lines = diamond_lines;
+      data_ps.disable_depth_output |=
+          !PixelShaderMayWriteDepth(ref_ps.PixelShader, conservative, diamond_lines, data_ps.cull_depth);
       data_ps.depth_bias = biased_triangles;
-      data_ps.coarse_shading = false;
       // D24's depth, which Metal keeps as 32-bit float, is the shader's rounded to 24 bits (D3D11.3 17.11)
       data_ps.unorm24_depth = pDesc->DSVFormat == DXGI_FORMAT_D24_UNORM_S8_UINT && ref_ps.PixelShader.DepthOutput;
       data_ps.shading_rate_varying = last.ShadingRateOutput;
@@ -1828,10 +1692,9 @@ public:
                                              dual_source_blending);
       std::copy(outputs.begin(), outputs.end(), data_ps.pixel_formats);
 
-      if (!(ps_func = CompileStage(root, shader_ps, ids.ps, &data_ps, PixelName(ids.ps.metal).c_str())))
+      if (!(ps_func = CompileStage(root, shader_ps, ids.ps, &args, PixelName(ids.ps.metal).c_str())))
         return FAIL(E_INVALIDARG);
       if (!replay::expected) {
-        data_ps.next = nullptr;
         pixel_inputs_ = std::make_unique<PixelInputs>(
             device_->KeepShader(pDesc->PS), Com<MTLD3D12RootSignature, false>(root), data_ps, common, ids.ps.metal
         );
@@ -2295,9 +2158,9 @@ public:
           // nowhere, as with no depth buffer bound in Direct3D
           bool bare = !(DSVPlanar & 1) && info.depth_pixel_format != WMTPixelFormatInvalid &&
                       ref_ps.PixelShader.DepthOutput;
-          if (auto blends = blend_mask_ & Mask;
-              pixel_shader && (Statistics || late || Coarse || blends != blend_mask_ || depth || bare)) {
-            auto ps = PixelVariant(Statistics, late, Coarse, blends, depth, bare);
+          if (auto logic = logic_targets_ & Mask;
+              pixel_shader && (Statistics || late || Coarse || logic != logic_targets_ || depth || bare)) {
+            auto ps = PixelVariant(Statistics, late, Coarse, logic, depth, bare);
             if (!ps)
               return WMT::Reference<WMT::RenderPipelineState>{};
             info.fragment_function = ps;

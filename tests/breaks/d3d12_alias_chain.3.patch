@@ -7,5 +7,5 @@
          // each part's encoders run apart from the first part's, so each orders aliased memory itself
 -        if (order_aliases_ || carried[k])
 +        if (order_aliases_)
-           buffers[k].orderAliases();
+           buffer.orderAliases();
        }

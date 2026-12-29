@@ -1,12 +1,14 @@
 --- a/src/d3d11/d3d11_resource.hpp
 +++ b/src/d3d11/d3d11_resource.hpp
-@@ -231,2 +231,4 @@
-
+@@ -258,3 +258,5 @@
+ 
 +    if (riid == __uuidof(IUnknown))
 +      return E_NOINTERFACE;
-     auto hr = ResolveBase<0, Base...>(riid, ppvObject);
-@@ -513,2 +515,4 @@
-
+     if (((riid == __uuidof(Base) && (*ppvObject = ref_and_cast<Base>(this))) || ...))
+       return S_OK;
+@@ -555,3 +557,5 @@
+ 
 +    if (riid == __uuidof(IUnknown))
 +      return E_NOINTERFACE;
-     auto hr = ResolveBase<0, Base...>(riid, ppvObject);
+     if (((riid == __uuidof(Base) && (*ppvObject = ref_and_cast<Base>(this))) || ...))
+       return S_OK;

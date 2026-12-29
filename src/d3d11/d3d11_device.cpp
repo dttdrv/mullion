@@ -403,7 +403,9 @@ public:
       d3dmt_(static_cast<ID3D11Device *>(this), mutex) {
     if (!format_caps.Inspect(GetMTLDevice()))
       throw MTLD3DError("Invalid MTLDevice");
-    texture_pool = std::make_shared<D3D11TexturePool>(container->GetMTLDevice(), pAdapter);
+    texture_pool = std::make_shared<TexturePool>(
+        container->GetMTLDevice(), [pAdapter](int64_t delta) { pAdapter->PooledMemory(delta); }, [](TextureAllocation &) {}
+    );
     commandlist_pool_ = InitializeCommandListPool(this);
     pipeline_cache_ = InitializePipelineCache(this);
     rasterizer_states_.CreateStateObject(&kDefaultRasterizerDesc, &default_rasterizer_state_);
@@ -1324,33 +1326,15 @@ public:
     return container_->GetMTLDevice();
   }
 
-  HRESULT
-  CreateGraphicsPipeline(MTL_GRAPHICS_PIPELINE_DESC *pDesc,
-                         MTLCompiledGraphicsPipeline **ppPipeline) override {
-    pipeline_cache_->GetGraphicsPipeline(pDesc, ppPipeline);
-    return S_OK;
-  };
+  MTLCompiledGraphicsPipeline *
+  GraphicsPipeline(const MTL_GRAPHICS_PIPELINE_DESC &desc) override {
+    return pipeline_cache_->GraphicsPipeline(desc);
+  }
 
-  HRESULT
-  CreateComputePipeline(MTL_COMPUTE_PIPELINE_DESC *pDesc,
-                        MTLCompiledComputePipeline **ppPipeline) override {
-    pipeline_cache_->GetComputePipeline(pDesc, ppPipeline);
-    return S_OK;
-  };
-
-  virtual HRESULT
-  CreateGeometryPipeline(MTL_GRAPHICS_PIPELINE_DESC *pDesc,
-                         MTLCompiledGeometryPipeline **ppPipeline) override {
-    pipeline_cache_->GetGeometryPipeline(pDesc, ppPipeline);
-    return S_OK;
-  };
-
-  HRESULT
-  CreateTessellationMeshPipeline(MTL_GRAPHICS_PIPELINE_DESC *pDesc,
-                         MTLCompiledTessellationMeshPipeline **ppPipeline) override {
-    pipeline_cache_->GetTessellationPipeline(pDesc, ppPipeline);
-    return S_OK;
-  };
+  MTLCompiledComputePipeline *
+  ComputePipeline(ManagedShader shader) override {
+    return pipeline_cache_->ComputePipeline(shader);
+  }
 
   Device &GetMullionDevice() override { return device_; };
 
@@ -1777,7 +1761,7 @@ CreateD3D11On12Device(
   if (FAILED(source->GetAdapter(IID_PPV_ARGS(&adapter))))
     return E_INVALIDARG;
   auto device = Com<MTLD3D11DXGIDevice>::transfer(new MTLD3D11DXGIDevice(
-      CreateMullionDevice({.device = source->GetMTLDevice()}), adapter.ptr(), feature_level, flags));
+      std::make_unique<Device>(source->GetMTLDevice()), adapter.ptr(), feature_level, flags));
   device->AttachD3D11On12(source, d3d12, queue);
   return device->QueryInterface(IID_PPV_ARGS(ppDevice));
 }

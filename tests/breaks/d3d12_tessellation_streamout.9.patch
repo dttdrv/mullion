@@ -1,12 +1,14 @@
 # a draw zeroes the totals of its patch groups and blocks, not its workloads'
+diff --git a/src/d3d12/d3d12_command_list.cpp b/src/d3d12/d3d12_command_list.cpp
+index 004dcc3..2547ffb 100644
 --- a/src/d3d12/d3d12_command_list.cpp
 +++ b/src/d3d12/d3d12_command_list.cpp
-@@ -2191,7 +2191,7 @@
-       auto &cmd = RecordCommand<wmtcmd_render_draw>(*allocator_.ptr(), WMTRenderCommandDraw);
-       cmd.vertex_start = cmd.base_instance = 0;
-       cmd.primitive_type = WMTPrimitiveTypePoint;
--      cmd.vertex_count = SM50StreamOutputTessellationZeroed(object_groups, pso_graphics_->so_workloads) / sizeof(uint32_t);
-+      cmd.vertex_count = SM50StreamOutputZeroed(object_groups) / sizeof(uint32_t);
-       cmd.instance_count = 1;
-     });
+@@ -2060,7 +2060,7 @@ public:
+     uint64_t object_groups = uint64_t(groups) * Args.InstanceCount;
+     StreamOutDraw(
+         SM50StreamOutputTessellationScratch(object_groups, pso_graphics_->so_workloads, pso_graphics_->so_invocations),
+-        SM50StreamOutputTessellationZeroed(object_groups, pso_graphics_->so_workloads), groups, Args.InstanceCount, draw
++        SM50StreamOutputZeroed(object_groups), groups, Args.InstanceCount, draw
+     );
    }
+ 

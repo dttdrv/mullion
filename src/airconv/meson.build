@@ -7,7 +7,7 @@ airconv_src = files([
  'air_bitcode/AIRValueEnumerator.cpp',
  'air_bitcode/AIRBitcodeWriter.cpp',
  'air_signature.cpp',
- 'air_operations.cpp',
+ 'vertex_fetch.cpp',
  'dxbc_binding_sm50.cpp',
  'dxbc_binding_rootsig.cpp',
  'dxbc_converter.cpp',

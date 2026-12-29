@@ -102,15 +102,4 @@ CounterPool::updateCounter(const Rc<Counter> &counter, uint32_t new_value) {
   counter->current_ = allocate(new_value);
 }
 
-void
-Counter::incRef() {
-  refcount_.fetch_add(1u, std::memory_order_acquire);
-};
-
-void
-Counter::decRef() {
-  if (refcount_.fetch_sub(1u, std::memory_order_release) == 1u)
-    delete this;
-};
-
 } // namespace mullion

@@ -1949,32 +1949,7 @@ struct SM50_SHADER_IA_INPUT_LAYOUT_DATA32 {
 struct SM50_SHADER_PSO_PIXEL_SHADER_DATA32 {
   uint32_t next;
   enum SM50_SHADER_COMPILATION_ARGUMENT_TYPE type;
-  uint32_t sample_mask;
-  bool dual_source_blending;
-  bool disable_depth_output;
-  /** MTLPixelFormat */
-  uint32_t pixel_formats[8];
-  bool pipeline_statistics;
-  bool alpha_to_coverage;
-  bool centered_samples;
-  bool single_raster_sample;
-  uint8_t paired_samples;
-  uint32_t clip_distances;
-  uint32_t cull_distances;
-  bool cull_depth;
-  struct SM50_SHADER_BLEND blend[8];
-  bool depth_bounds;
-  bool late_tests;
-  bool conservative;
-  bool coarse_shading;
-  uint32_t shading_rate_varying;
-  bool quad_lines;
-  bool diamond_lines;
-  bool depth_bias;
-  bool conservative_hull;
-  uint32_t forced_samples;
-  bool programmable_samples;
-  bool unorm24_depth;
+  struct SM50_PIXEL_SHADER_STATE state;
 };
 
 struct SM50_SHADER_GS_PASS_THROUGH_DATA32 {
@@ -2237,31 +2212,7 @@ sm50_argument_chain32_convert(struct sm50_arguments32 *out, uint32_t address) {
     case SM50_SHADER_PSO_PIXEL_SHADER: {
       SM50_ARGUMENT32(SM50_SHADER_PSO_PIXEL_SHADER_DATA, &out->pixel);
       data->type = type;
-      data->disable_depth_output = src->disable_depth_output;
-      data->sample_mask = src->sample_mask;
-      data->dual_source_blending = src->dual_source_blending;
-      memcpy(data->pixel_formats, src->pixel_formats, sizeof(data->pixel_formats));
-      data->pipeline_statistics = src->pipeline_statistics;
-      data->alpha_to_coverage = src->alpha_to_coverage;
-      data->centered_samples = src->centered_samples;
-      data->single_raster_sample = src->single_raster_sample;
-      data->paired_samples = src->paired_samples;
-      data->clip_distances = src->clip_distances;
-      data->cull_distances = src->cull_distances;
-      data->cull_depth = src->cull_depth;
-      memcpy(data->blend, src->blend, sizeof(data->blend));
-      data->depth_bounds = src->depth_bounds;
-      data->late_tests = src->late_tests;
-      data->conservative = src->conservative;
-      data->coarse_shading = src->coarse_shading;
-      data->shading_rate_varying = src->shading_rate_varying;
-      data->quad_lines = src->quad_lines;
-      data->diamond_lines = src->diamond_lines;
-      data->depth_bias = src->depth_bias;
-      data->conservative_hull = src->conservative_hull;
-      data->forced_samples = src->forced_samples;
-      data->programmable_samples = src->programmable_samples;
-      data->unorm24_depth = src->unorm24_depth;
+      data->state = src->state;
       break;
     }
     case SM50_SHADER_GS_PASS_THROUGH: {

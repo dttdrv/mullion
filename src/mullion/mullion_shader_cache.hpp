@@ -34,6 +34,14 @@ public:
   }
 };
 
+// a shader without SV_Depth can still write the rasterizer's clamped depth (dxbc_converter.cpp)
+inline bool
+PixelShaderMayWriteDepth(
+    const MTL_PIXEL_SHADER_REFLECTION &shader, bool conservative, bool diamond_lines, bool cull_depth = false
+) {
+  return shader.DepthOutput || conservative || diamond_lines || cull_depth;
+}
+
 inline auto
 PixelShaderOutputFormats(
     const MTL_PIXEL_SHADER_REFLECTION &shader, std::span<const WMTPixelFormat> formats, bool dual
@@ -41,7 +49,7 @@ PixelShaderOutputFormats(
   // hints name the 32-bit output register types (D3D11.3 7.6, 16.6), so equal types share a variant
   static_assert(WMTPixelFormatR32Float <= UINT8_MAX && WMTPixelFormatR32Sint <= UINT8_MAX &&
                 WMTPixelFormatR32Uint <= UINT8_MAX);
-  std::array<uint32_t, std::size(SM50_SHADER_PSO_PIXEL_SHADER_DATA{}.pixel_formats)> outputs{};
+  std::array<uint32_t, std::size(SM50_PIXEL_SHADER_STATE{}.pixel_formats)> outputs{};
   for (uint32_t reg = 0; reg < outputs.size(); reg++) {
     auto slot = dual ? 0 : reg;
     if (!(shader.ValidRenderTargets & (1u << reg)) || (dual && reg > 1) || slot >= formats.size() ||
