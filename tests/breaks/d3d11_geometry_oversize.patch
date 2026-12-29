@@ -1,25 +1,21 @@
 # the CPU collects and clears the warning before its command buffer executes
 --- a/src/mullion/mullion_command_queue.cpp
 +++ b/src/mullion/mullion_command_queue.cpp
-@@ -244,5 +244,16 @@
-     if (auto set = heartbeat::Settle(false))
-       cmdbuf.useResidencySet(set);
-+  uint64_t omitted = 0;
-+  for (auto word : chunk.readback.omitted)
-+    omitted = std::max(omitted, *word);
-+  if (omitted) {
-+    auto &bound = argument_encoding_ctx.indirect_geometry_bound;
-+    bound.store(std::max(bound.load(std::memory_order_relaxed), omitted), std::memory_order_relaxed);
-+    WARN("Omitted indirect mesh draw (GS) because of too many object threadgroups (", omitted,
-+         "); later indirect draws reserve parts for this many");
-+  }
-+  for (auto word : chunk.readback.omitted)
-+    *const_cast<uint64_t *>(word) = 0;
-   committing_event_.store(chunk.chunk_event_id, std::memory_order_relaxed);
-   cmdbuf.commit();
-   heartbeat::Submitted();
-@@ -337,13 +348,4 @@
-     }
+@@ -294,2 +294,13 @@
+     backend.SetDeviceResidency(resident ? heartbeat::Settle(false) : WMT::ResidencySet{});
++    uint64_t omitted = 0;
++    for (auto word : chunk.readback.omitted)
++      omitted = std::max(omitted, *word);
++    if (omitted) {
++      auto &bound = argument_encoding_ctx.indirect_geometry_bound;
++      bound.store(std::max(bound.load(std::memory_order_relaxed), omitted), std::memory_order_relaxed);
++      WARN("Omitted indirect mesh draw (GS) because of too many object threadgroups (", omitted,
++           "); later indirect draws reserve parts for this many");
++    }
++    for (auto word : chunk.readback.omitted)
++      *const_cast<uint64_t *>(word) = 0;
+     committing_event_.store(chunk.chunk_event_id, std::memory_order_relaxed);
+@@ -400,11 +411,2 @@
  
 -    uint64_t omitted = 0;
 -    for (auto word : chunk.readback.omitted)
@@ -31,4 +27,3 @@
 -           "); later indirect draws reserve parts for this many");
 -    }
      if (chunk.completed)
-       chunk.completed();

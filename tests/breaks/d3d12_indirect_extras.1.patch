@@ -1,0 +1,13 @@
+# truncate the direct draw at the index view, splitting the last primitive
+--- a/src/d3d12/d3d12_command_list.cpp
++++ b/src/d3d12/d3d12_command_list.cpp
+@@ -2622,7 +2622,8 @@
+       EncodeBuffer(WMTRenderCommandSetVertexBuffer, offset, SM50_BINDING_INDEX_INDEX_BUFFER);
+       EncodeBuffer(WMTRenderCommandSetVertexBuffer, offset + sizeof(index_view_), SM50_BINDING_INDEX_DRAW_ARGUMENTS);
+       bound_.vertex_base.reset();
+-      EmitDraw(primitive_type, {IndexCountPerInstance, InstanceCount, 0, StartInstanceLocation});
++      if (start < size)
++        EmitDraw(primitive_type, {(size - start) / stride, InstanceCount, 0, StartInstanceLocation});
+       return;
+     }
+     BindVertexBase(uint32_t(BaseVertexLocation));

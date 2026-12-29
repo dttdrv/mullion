@@ -480,6 +480,43 @@ struct SignatureContext {
 
 RegisterComponentType component_type_from_pixel_format(air::MTLPixelFormat format);
 
+inline uint32_t
+DefineDrawArguments(air::FunctionSignatureBuilder &signature, air::AirType &types, bool indexed) {
+  return signature.DefineInput(air::ArgumentBindingBuffer{
+      .location_index = SM50_BINDING_INDEX_DRAW_ARGUMENTS,
+      .array_size = 0,
+      .memory_access = air::MemoryAccess::read,
+      .address_space = air::AddressSpace::constant,
+      .type = indexed ? air::MSLWhateverStruct{"draw_indexed_arguments", types._mullion_draw_indexed_arguments}
+                      : air::MSLWhateverStruct{"draw_arguments", types._mullion_draw_arguments},
+      .arg_name = "draw_arguments",
+  });
+}
+
+inline uint32_t
+DefineIndexBuffer(air::FunctionSignatureBuilder &signature, SM50_INDEX_BUFFER_FORMAT format, llvm::StructType *view) {
+  air::MSLRepresentableType type = air::MSLUint{};
+  switch (format) {
+  case SM50_INDEX_BUFFER_FORMAT_NONE:
+    return ~0u;
+  case SM50_INDEX_BUFFER_FORMAT_UINT16:
+    type = air::MSLUshort{};
+    break;
+  case SM50_INDEX_BUFFER_FORMAT_UINT32:
+    break;
+  case SM50_INDEX_BUFFER_FORMAT_VIEW:
+    type = air::MSLWhateverStruct{"index_buffer_view", view};
+    break;
+  }
+  return signature.DefineInput(air::ArgumentBindingBuffer{
+      .location_index = SM50_BINDING_INDEX_INDEX_BUFFER,
+      .array_size = 0,
+      .memory_access = air::MemoryAccess::read,
+      .address_space = air::AddressSpace::device,
+      .type = std::move(type),
+  });
+}
+
 // the input a stage that writes rasterized positions scales them with (llvm::air::AIRBuilder::RasterScale), one
 // buffer whatever words of it the stage reads: a buffer argument's array size is the buffer slots it takes
 inline uint32_t

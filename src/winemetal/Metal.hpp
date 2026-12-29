@@ -459,39 +459,6 @@ public:
   }
 
   void
-  setFragmentBuffer(Buffer buffer, uint64_t offset, uint8_t index) {
-    struct wmtcmd_render_setbuffer cmd;
-    cmd.type = WMTRenderCommandSetFragmentBuffer;
-    cmd.next.set(nullptr);
-    cmd.buffer = buffer;
-    cmd.offset = offset;
-    cmd.index = index;
-    encodeCommands(reinterpret_cast<const wmtcmd_render_nop *>(&cmd));
-  }
-
-  void
-  setMeshBuffer(Buffer buffer, uint64_t offset, uint8_t index) {
-    struct wmtcmd_render_setbuffer cmd;
-    cmd.type = WMTRenderCommandSetMeshBuffer;
-    cmd.next.set(nullptr);
-    cmd.buffer = buffer;
-    cmd.offset = offset;
-    cmd.index = index;
-    encodeCommands(reinterpret_cast<const wmtcmd_render_nop *>(&cmd));
-  }
-
-  void
-  setObjectBuffer(Buffer buffer, uint64_t offset, uint8_t index) {
-    struct wmtcmd_render_setbuffer cmd;
-    cmd.type = WMTRenderCommandSetObjectBuffer;
-    cmd.next.set(nullptr);
-    cmd.buffer = buffer;
-    cmd.offset = offset;
-    cmd.index = index;
-    encodeCommands(reinterpret_cast<const wmtcmd_render_nop *>(&cmd));
-  }
-
-  void
   memoryBarrier(WMTBarrierScope scope, WMTRenderStages stages_after, WMTRenderStages stages_before) {
     struct wmtcmd_render_memory_barrier cmd;
     cmd.type = WMTRenderCommandMemoryBarrier;
@@ -832,11 +799,6 @@ public:
   void
   commit() {
     return MTLCommandBuffer_commit(handle);
-  }
-
-  void
-  useResidencySet(ResidencySet set) {
-    MTLCommandBuffer_useResidencySet(handle, set.handle);
   }
 
   void
@@ -1188,9 +1150,13 @@ public:
   }
 };
 
-// maps tiles of placement sparse resources to tiles of placement heaps (Metal 4)
 class MTL4CommandQueue : public Object {
 public:
+  Reference<Metal4CommandBuffer>
+  newCommandBuffer(Fence fence, SharedEvent event, uint64_t value, WMTMetal4BindingLayout bindings) {
+    return Reference<Metal4CommandBuffer>(MTL4CommandBuffer_new(handle, fence.handle, event.handle, value, bindings));
+  }
+
   template <typename Operations>
   void
   updateMappings(Object resource, bool texture, Object heap, const Operations &operations) {
@@ -1203,11 +1169,6 @@ public:
     MTL4CommandQueue_copyMappings(
         handle, source.handle, destination.handle, texture, operations.data(), operations.size()
     );
-  }
-
-  void
-  addResidencySet(ResidencySet residency_set) {
-    MTLCommandQueue_addResidencySet(handle, residency_set.handle);
   }
 
   void
@@ -1232,11 +1193,6 @@ public:
   CommandBuffer
   commandBuffer() {
     return CommandBuffer{MTLCommandQueue_commandBuffer(handle)};
-  }
-
-  void
-  addResidencySet(ResidencySet residency_set) {
-    MTLCommandQueue_addResidencySet(handle, residency_set.handle);
   }
 };
 

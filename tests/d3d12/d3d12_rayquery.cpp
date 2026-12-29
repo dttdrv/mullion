@@ -451,6 +451,44 @@ main(int argc, char **argv) {
   scene.build(list.Get(), scene.box_inputs, scene.box_memory.Get());
   CHECK(trace(scene.triangle_memory.Get(), scene.box_memory.Get()));
   compare("built");
+  // DXR updates keep NumDescs fixed. Replacing the masks must leave the out-of-place source intact.
+  {
+    auto update = scene.scene_inputs;
+    update.Flags = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE;
+    D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO prebuild{};
+    device->GetRaytracingAccelerationStructurePrebuildInfo(&update, &prebuild);
+    if (!::expect(prebuild.ResultDataMaxSizeInBytes && hits, "no nonempty scene for the update"))
+      return verdict();
+    auto source_scene = scene.memory(device.Get(), prebuild.ResultDataMaxSizeInBytes);
+    auto updated_scene = scene.memory(device.Get(), prebuild.ResultDataMaxSizeInBytes);
+    auto original_scratch = scene.scratch;
+    auto bytes = std::max(prebuild.ScratchDataSizeInBytes, prebuild.UpdateScratchDataSizeInBytes);
+    if (bytes > scene.scratch_size)
+      scene.scratch = buffer(
+          device.Get(), D3D12_HEAP_TYPE_DEFAULT, bytes, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+          D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS
+      );
+    if (!::expect(source_scene && updated_scene && scene.scratch, "cannot allocate the scene update"))
+      return verdict();
+
+    scene.build(list.Get(), update, source_scene.Get());
+    CHECK(trace_at(source_scene->GetGPUVirtualAddress(), false));
+    compare("before the scene update");
+    for (UINT i = 0; i < update.NumDescs; ++i)
+      scene.inputs->instances[i].InstanceMask = 0;
+    update.Flags |= D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE;
+    scene.build(list.Get(), update, updated_scene.Get(), source_scene.Get());
+    CHECK(trace_at(updated_scene->GetGPUVirtualAddress(), false));
+    compare("masked scene after an out-of-place update", true);
+    CHECK(trace_at(source_scene->GetGPUVirtualAddress(), false));
+    compare("source after an out-of-place update");
+    for (UINT i = 0; i < update.NumDescs; ++i)
+      scene.inputs->instances[i].InstanceMask = scene.instances[i].mask;
+    scene.build(list.Get(), update, updated_scene.Get(), updated_scene.Get());
+    CHECK(trace_at(updated_scene->GetGPUVirtualAddress(), true));
+    compare("unmasked scene after an in-place update");
+    scene.scratch = original_scratch;
+  }
   CHECK(trace(scene.triangle_memory.Get(), scene.box_memory.Get(), true));
   compare("from a pixel shader");
   for (bool pixel : {false, true})

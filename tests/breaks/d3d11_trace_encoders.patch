@@ -2,13 +2,13 @@
 diff --git a/src/mullion/mullion_context.cpp b/src/mullion/mullion_context.cpp
 --- a/src/mullion/mullion_context.cpp
 +++ b/src/mullion/mullion_context.cpp
-@@ -1133,7 +1133,8 @@
-       auto gpu_buffer_ = data->allocated_argbuf;
-       auto encoder = samples.sample_buffer ? cmdbuf.renderCommandEncoder(render_pass_info, samples)
-                                           : cmdbuf.renderCommandEncoder(render_pass_info);
+@@ -1329,7 +1329,8 @@
+                            !data->ts_arg_marshal_tasks.empty();
+       auto commands = batch.Before(marshal ? nullptr : &data->cmd_head);
+       batch.Finish(*data, fence_pool_);
 -      auto index = metal_encoder_count++;
 +      auto index = encoder_count - encoder_index;
 +      metal_encoder_count++;
-       if (diag::errors || diag::trace_encoders) {
-         unsigned draws = 0, geometry = 0, tessellation = 0;
-         for (auto cmd = reinterpret_cast<const wmtcmd_base *>(&data->cmd_head); cmd;
+       if constexpr (metal4)
+         if (!marshal && !diag::errors && !diag::trace_encoders) {
+           MTL4CommandBuffer_encodeRenderPass(cmdbuf, &render_pass_info, samples.sample_buffer ? &samples : nullptr,

@@ -198,7 +198,7 @@ struct AccelerationStructure {
   WMT::Reference<WMT::Buffer> instances;
   AccelerationStructureHeader header{};
   uint64_t size = 0;
-  uint32_t instance_count = 0;
+  uint32_t instance_capacity = 0;
   CompactedSize compacted_size;
   // what the queue has run of it so far: whether a build or a copy has filled it, and of what inputs. lists are
   // recorded in any order, so only the queue knows
@@ -259,14 +259,11 @@ AccelerationStructureVertexFormat(DXGI_FORMAT Format) {
   }
 }
 
-// Metal's description of a build's inputs. `geometries` holds a bottom-level structure's NumDescs geometries, at
-// least one; a top-level structure's instances come from `instances`, converted, and their count from a uint32 in
-// `count`. a prebuild query has no buffers to give: its addresses may be placeholders, and sizes do not depend on them
+// a prebuild query can give placeholder addresses. only a build binds the geometry and converted instance buffers
 inline WMTAccelerationStructureInfo
 AccelerationStructureInfo(
     MTLD3D12Device *device, const D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS &inputs,
-    WMTAccelerationStructureGeometry *geometries, BufferAliases *buffers, obj_handle_t instances = 0, obj_handle_t count = 0,
-    uint64_t count_offset = 0
+    WMTAccelerationStructureGeometry *geometries, BufferAliases *buffers
 ) {
   WMTAccelerationStructureInfo info{};
   // fast traces are what Metal builds for unless told otherwise
@@ -278,10 +275,10 @@ AccelerationStructureInfo(
     info.usage |= WMTAccelerationStructureUsagePreferFastBuild;
   if (inputs.Type == D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL) {
     info.instances = true;
-    info.max_instance_count = inputs.NumDescs;
-    info.instance_buffer = instances;
-    info.instance_count_buffer = count;
-    info.instance_count_offset = count_offset;
+    info.instance_count = inputs.NumDescs;
+    // Metal requires a buffer even when there are no instance records
+    if (!inputs.NumDescs)
+      info.instance_buffer = device->GetNullBufferHandle();
     return info;
   }
   auto at = [&](D3D12_GPU_VIRTUAL_ADDRESS address, obj_handle_t &buffer, uint64_t &offset) {

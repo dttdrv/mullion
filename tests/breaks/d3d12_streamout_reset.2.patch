@@ -1,20 +1,19 @@
 # Reset unbinds the stream output targets, but ClearState keeps them.
-diff --git a/src/d3d12/d3d12_command_list.cpp b/src/d3d12/d3d12_command_list.cpp
 --- a/src/d3d12/d3d12_command_list.cpp
 +++ b/src/d3d12/d3d12_command_list.cpp
-@@ -762,7 +762,6 @@ public:
-     memset(rootarg_compute_staging_, 0, sizeof(rootarg_compute_staging_));
+@@ -1059,7 +1059,6 @@
  
+     uploaded_vertex_slots_ = 0;
      memset(vertex_buffers_.data(), 0, sizeof(vertex_buffers_));
 -    std::fill(std::begin(so_views_), std::end(so_views_), D3D12_STREAM_OUTPUT_BUFFER_VIEW{});
  
-     index_buffer_address = 0;
      index_buffer = {};
-@@ -783,6 +782,7 @@ public:
+     index_type = {};
+@@ -1079,6 +1078,7 @@
        allocator_ = allocator;
  
      ResetState(pInitialPipelineState);
 +    std::fill(std::begin(so_views_), std::end(so_views_), D3D12_STREAM_OUTPUT_BUFFER_VIEW{});
+     in_render_pass_ = false;
      bundle_.clear();
      clears_.clear();
-     markers_.clear();
