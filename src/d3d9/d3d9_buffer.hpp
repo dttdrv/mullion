@@ -91,60 +91,75 @@ private:
   HRESULT upload(Shadow &shadow);
 };
 
-class MTLD3D9VertexBuffer final : private Object9, public IDirect3DVertexBuffer9, public IMTLD3D9Buffer {
+template <typename Interface, D3DRESOURCETYPE Type>
+class Buffer9Base : private Object9, public Interface, public IMTLD3D9Buffer {
 public:
-  MTLD3D9VertexBuffer(
+  Buffer9Base(
       IDirect3DDevice9 *device, ComPtr<ID3D11Buffer> buffer,
-      const ComPtr<ID3D11DeviceContext> &context, UINT size, DWORD usage, D3DPOOL pool, DWORD fvf
-  );
+      const ComPtr<ID3D11DeviceContext> &context, UINT size, DWORD usage, D3DPOOL pool, D3DPOOL memory_pool,
+      D3DFORMAT format
+  ) :
+      device_(device),
+      device_ref_(device, true),
+      pool_(pool),
+      storage_(std::move(buffer), context, size, usage, memory_pool, format) {}
 
-  HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void **object) override;
-  ULONG STDMETHODCALLTYPE AddRef() override {
-    return Object9::AddRef();
+  HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void **object) override {
+    if (!object)
+      return E_POINTER;
+    *object = nullptr;
+    if (riid == IID_IUnknown || riid == __uuidof(IDirect3DResource9) || riid == __uuidof(Interface)) {
+      *object = static_cast<Interface *>(this);
+    } else if (riid == IID_IMTLD3D9Buffer) {
+      *object = static_cast<IMTLD3D9Buffer *>(this);
+    } else {
+      return E_NOINTERFACE;
+    }
+    AddRef();
+    return S_OK;
   }
-  ULONG STDMETHODCALLTYPE Release() override {
-    return Object9::Release();
-  }
+  ULONG STDMETHODCALLTYPE AddRef() override { return Object9::AddRef(); }
+  ULONG STDMETHODCALLTYPE Release() override { return Object9::Release(); }
   void add_private_ref() override { Object9::AddRefPrivate(); }
   void release_private_ref() override { Object9::ReleasePrivate(); }
 
-  ID3D11Buffer *buffer() override {
-    return storage_.buffer();
-  }
-  const char *contents() override {
-    return storage_.data();
-  }
-  UINT size() override {
-    return storage_.size();
-  }
-  DWORD usage() override {
-    return storage_.usage();
-  }
-  D3DFORMAT format() override {
-    return storage_.format();
-  }
-  HRESULT consume(BufferRead read) override {
-    return storage_.consume(read);
-  }
+  ID3D11Buffer *buffer() override { return storage_.buffer(); }
+  const char *contents() override { return storage_.data(); }
+  UINT size() override { return storage_.size(); }
+  DWORD usage() override { return storage_.usage(); }
+  D3DFORMAT format() override { return storage_.format(); }
+  HRESULT consume(BufferRead read) override { return storage_.consume(read); }
 
-  HRESULT STDMETHODCALLTYPE GetDevice(IDirect3DDevice9 **device) override;
-  HRESULT STDMETHODCALLTYPE SetPrivateData(REFGUID guid, const void *data, DWORD size, DWORD flags) override;
-  HRESULT STDMETHODCALLTYPE GetPrivateData(REFGUID guid, void *data, DWORD *size) override;
-  HRESULT STDMETHODCALLTYPE FreePrivateData(REFGUID guid) override;
-  DWORD STDMETHODCALLTYPE SetPriority(DWORD priority) override;
-  DWORD STDMETHODCALLTYPE GetPriority() override;
-  void STDMETHODCALLTYPE PreLoad() override;
-  D3DRESOURCETYPE STDMETHODCALLTYPE GetType() override;
+  HRESULT STDMETHODCALLTYPE GetDevice(IDirect3DDevice9 **device) override {
+    if (!device)
+      return D3DERR_INVALIDCALL;
+    *device = device_;
+    device_->AddRef();
+    return S_OK;
+  }
+  HRESULT STDMETHODCALLTYPE SetPrivateData(REFGUID guid, const void *data, DWORD size, DWORD flags) override {
+    return private_data_.set(guid, data, size, flags);
+  }
+  HRESULT STDMETHODCALLTYPE GetPrivateData(REFGUID guid, void *data, DWORD *size) override {
+    return private_data_.get(guid, data, size);
+  }
+  HRESULT STDMETHODCALLTYPE FreePrivateData(REFGUID guid) override { return private_data_.free(guid); }
+  DWORD STDMETHODCALLTYPE SetPriority(DWORD priority) override {
+    const DWORD previous = priority_;
+    if (pool_ == D3DPOOL_MANAGED)
+      priority_ = priority;
+    return previous;
+  }
+  DWORD STDMETHODCALLTYPE GetPriority() override { return priority_; }
+  void STDMETHODCALLTYPE PreLoad() override {}
+  D3DRESOURCETYPE STDMETHODCALLTYPE GetType() override { return Type; }
 
   HRESULT STDMETHODCALLTYPE Lock(UINT offset, UINT bytes, void **data, DWORD flags) override {
     return storage_.lock(offset, bytes, data, flags);
   }
-  HRESULT STDMETHODCALLTYPE Unlock() override {
-    return storage_.unlock();
-  }
-  HRESULT STDMETHODCALLTYPE GetDesc(D3DVERTEXBUFFER_DESC *desc) override;
+  HRESULT STDMETHODCALLTYPE Unlock() override { return storage_.unlock(); }
 
-private:
+protected:
   // Bound buffers stay bound after public Release (Wine visual.c GetStreamSource after Release(vb_s1)).
   // Drop the counted device reference so Release(device) can reach 0 (Wine device.c test_pinned_buffers);
   // the stream's private ref keeps the buffer object itself.
@@ -153,76 +168,31 @@ private:
   IDirect3DDevice9 *device_ = nullptr;
   DeviceChildRef device_ref_;
   PrivateData9 private_data_;
-  DWORD fvf_ = 0;
   D3DPOOL pool_ = D3DPOOL_DEFAULT;
   DWORD priority_ = 0;
   Buffer9Storage storage_;
   DeviceResourceRef resources_{pool_ != D3DPOOL_DEFAULT ? device_ : nullptr, &storage_};
 };
 
-class MTLD3D9IndexBuffer final : private Object9, public IDirect3DIndexBuffer9, public IMTLD3D9Buffer {
+class MTLD3D9VertexBuffer final : public Buffer9Base<IDirect3DVertexBuffer9, D3DRTYPE_VERTEXBUFFER> {
+public:
+  MTLD3D9VertexBuffer(
+      IDirect3DDevice9 *device, ComPtr<ID3D11Buffer> buffer,
+      const ComPtr<ID3D11DeviceContext> &context, UINT size, DWORD usage, D3DPOOL pool, DWORD fvf
+  );
+  HRESULT STDMETHODCALLTYPE GetDesc(D3DVERTEXBUFFER_DESC *desc) override;
+
+private:
+  DWORD fvf_ = 0;
+};
+
+class MTLD3D9IndexBuffer final : public Buffer9Base<IDirect3DIndexBuffer9, D3DRTYPE_INDEXBUFFER> {
 public:
   MTLD3D9IndexBuffer(
       IDirect3DDevice9 *device, ComPtr<ID3D11Buffer> buffer,
       const ComPtr<ID3D11DeviceContext> &context, UINT size, DWORD usage, D3DPOOL pool, D3DFORMAT format
   );
-
-  HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void **object) override;
-  ULONG STDMETHODCALLTYPE AddRef() override {
-    return Object9::AddRef();
-  }
-  ULONG STDMETHODCALLTYPE Release() override {
-    return Object9::Release();
-  }
-  void add_private_ref() override { Object9::AddRefPrivate(); }
-  void release_private_ref() override { Object9::ReleasePrivate(); }
-
-  ID3D11Buffer *buffer() override {
-    return storage_.buffer();
-  }
-  const char *contents() override {
-    return storage_.data();
-  }
-  UINT size() override {
-    return storage_.size();
-  }
-  DWORD usage() override {
-    return storage_.usage();
-  }
-  D3DFORMAT format() override {
-    return storage_.format();
-  }
-  HRESULT consume(BufferRead read) override {
-    return storage_.consume(read);
-  }
-
-  HRESULT STDMETHODCALLTYPE GetDevice(IDirect3DDevice9 **device) override;
-  HRESULT STDMETHODCALLTYPE SetPrivateData(REFGUID guid, const void *data, DWORD size, DWORD flags) override;
-  HRESULT STDMETHODCALLTYPE GetPrivateData(REFGUID guid, void *data, DWORD *size) override;
-  HRESULT STDMETHODCALLTYPE FreePrivateData(REFGUID guid) override;
-  DWORD STDMETHODCALLTYPE SetPriority(DWORD priority) override;
-  DWORD STDMETHODCALLTYPE GetPriority() override;
-  void STDMETHODCALLTYPE PreLoad() override;
-  D3DRESOURCETYPE STDMETHODCALLTYPE GetType() override;
-
-  HRESULT STDMETHODCALLTYPE Lock(UINT offset, UINT bytes, void **data, DWORD flags) override {
-    return storage_.lock(offset, bytes, data, flags);
-  }
-  HRESULT STDMETHODCALLTYPE Unlock() override {
-    return storage_.unlock();
-  }
   HRESULT STDMETHODCALLTYPE GetDesc(D3DINDEXBUFFER_DESC *desc) override;
-
-private:
-  void on_last_reference() override { device_ref_.detach(); }
-
-  IDirect3DDevice9 *device_ = nullptr;
-  DeviceChildRef device_ref_;
-  PrivateData9 private_data_;
-  D3DPOOL pool_ = D3DPOOL_DEFAULT;
-  DWORD priority_ = 0;
-  Buffer9Storage storage_;
-  DeviceResourceRef resources_{pool_ != D3DPOOL_DEFAULT ? device_ : nullptr, &storage_};
 };
 
 // vertices or indices written for one draw, each after the last in one buffer. the draws before it still read theirs,

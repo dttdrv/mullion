@@ -266,17 +266,6 @@ private:
   mutable std::mutex mutex_;
 };
 
-// the device's own interface for the children it makes: a child holds a private reference on the device through it, and
-// QueryInterface for this id adds that reference (the returned pointer releases it through release_device_ref)
-extern const IID IID_IMTLD3D9DeviceLifetime;
-
-struct IMTLD3D9DeviceLifetime {
-  virtual void release_device_ref() = 0;
-
-protected:
-  ~IMTLD3D9DeviceLifetime() = default;
-};
-
 class Texture9Storage;
 class Volume9Storage;
 class Buffer9Storage;
@@ -344,7 +333,7 @@ public:
 };
 
 // a child resource's private reference on its device: attached in the child's constructor, released when the child is
-// destroyed. QueryInterface for IID_IMTLD3D9DeviceLifetime has already added the reference; this releases it.
+// destroyed. QueryInterface for IID_IMTLD3D9DeviceResources has already added the reference; this releases it.
 class DeviceChildRef {
 public:
   DeviceChildRef() = default;
@@ -369,8 +358,8 @@ public:
       counted_device_ = device;
       return;
     }
-    IMTLD3D9DeviceLifetime *lifetime = nullptr;
-    if (SUCCEEDED(device->QueryInterface(IID_IMTLD3D9DeviceLifetime, reinterpret_cast<void **>(&lifetime))))
+    IMTLD3D9DeviceResources *lifetime = nullptr;
+    if (SUCCEEDED(device->QueryInterface(IID_IMTLD3D9DeviceResources, reinterpret_cast<void **>(&lifetime))))
       lifetime_ = lifetime;
   }
 
@@ -386,7 +375,7 @@ public:
   }
 
 private:
-  IMTLD3D9DeviceLifetime *lifetime_ = nullptr;
+  IMTLD3D9DeviceResources *lifetime_ = nullptr;
   IDirect3DDevice9 *counted_device_ = nullptr;
 };
 
@@ -552,7 +541,7 @@ inline UINT to_dxgi_view_format(D3DFORMAT format, bool srgb) {
 }
 
 // the format a render target is written through: its storage, in which a blend reads the X channel as the alpha of 1 a
-// target without alpha has (mullion_command.hpp ShaderBlend; Wine visual.c test_blend)
+// target without alpha has (mullion_blend.hpp SetRenderTargetBlend; Wine visual.c test_blend)
 inline DXGI_FORMAT to_dxgi_target_format(D3DFORMAT format, DXGI_FORMAT storage) {
   switch (format) {
   case D3DFMT_X8R8G8B8:
