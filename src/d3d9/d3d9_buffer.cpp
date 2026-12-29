@@ -197,72 +197,8 @@ MTLD3D9VertexBuffer::MTLD3D9VertexBuffer(
     IDirect3DDevice9 *device, ComPtr<ID3D11Buffer> buffer,
     const ComPtr<ID3D11DeviceContext> &context, UINT size, DWORD usage, D3DPOOL pool, DWORD fvf
 ) :
-    device_(device),
-    device_ref_(device, true),
-    fvf_(fvf),
-    pool_(pool),
-    storage_(std::move(buffer), context, size, usage, memory_of(device, pool), D3DFMT_VERTEXDATA) {}
-
-HRESULT STDMETHODCALLTYPE
-MTLD3D9VertexBuffer::QueryInterface(REFIID riid, void **object) {
-  if (!object)
-    return E_POINTER;
-  *object = nullptr;
-  if (riid == IID_IUnknown || riid == __uuidof(IDirect3DResource9) || riid == __uuidof(IDirect3DVertexBuffer9)) {
-    *object = static_cast<IDirect3DVertexBuffer9 *>(this);
-  } else if (riid == IID_IMTLD3D9Buffer) {
-    *object = static_cast<IMTLD3D9Buffer *>(this);
-  } else {
-    return E_NOINTERFACE;
-  }
-  AddRef();
-  return S_OK;
-}
-
-HRESULT STDMETHODCALLTYPE
-MTLD3D9VertexBuffer::GetDevice(IDirect3DDevice9 **device) {
-  if (!device)
-    return D3DERR_INVALIDCALL;
-  *device = device_;
-  device_->AddRef();
-  return S_OK;
-}
-
-HRESULT STDMETHODCALLTYPE
-MTLD3D9VertexBuffer::SetPrivateData(REFGUID guid, const void *data, DWORD size, DWORD flags) {
-  return private_data_.set(guid, data, size, flags);
-}
-
-HRESULT STDMETHODCALLTYPE
-MTLD3D9VertexBuffer::GetPrivateData(REFGUID guid, void *data, DWORD *size) {
-  return private_data_.get(guid, data, size);
-}
-
-HRESULT STDMETHODCALLTYPE
-MTLD3D9VertexBuffer::FreePrivateData(REFGUID guid) {
-  return private_data_.free(guid);
-}
-
-DWORD STDMETHODCALLTYPE
-MTLD3D9VertexBuffer::SetPriority(DWORD priority) {
-  const DWORD previous = priority_;
-  if (pool_ == D3DPOOL_MANAGED)
-    priority_ = priority;
-  return previous;
-}
-
-DWORD STDMETHODCALLTYPE
-MTLD3D9VertexBuffer::GetPriority() {
-  return priority_;
-}
-
-void STDMETHODCALLTYPE
-MTLD3D9VertexBuffer::PreLoad() {}
-
-D3DRESOURCETYPE STDMETHODCALLTYPE
-MTLD3D9VertexBuffer::GetType() {
-  return D3DRTYPE_VERTEXBUFFER;
-}
+    Buffer9Base(device, std::move(buffer), context, size, usage, pool, memory_of(device, pool), D3DFMT_VERTEXDATA),
+    fvf_(fvf) {}
 
 HRESULT STDMETHODCALLTYPE
 MTLD3D9VertexBuffer::GetDesc(D3DVERTEXBUFFER_DESC *desc) {
@@ -281,71 +217,7 @@ MTLD3D9IndexBuffer::MTLD3D9IndexBuffer(
     IDirect3DDevice9 *device, ComPtr<ID3D11Buffer> buffer,
     const ComPtr<ID3D11DeviceContext> &context, UINT size, DWORD usage, D3DPOOL pool, D3DFORMAT format
 ) :
-    device_(device),
-    device_ref_(device, true),
-    pool_(pool),
-    storage_(std::move(buffer), context, size, usage, memory_of(device, pool), format) {}
-
-HRESULT STDMETHODCALLTYPE
-MTLD3D9IndexBuffer::QueryInterface(REFIID riid, void **object) {
-  if (!object)
-    return E_POINTER;
-  *object = nullptr;
-  if (riid == IID_IUnknown || riid == __uuidof(IDirect3DResource9) || riid == __uuidof(IDirect3DIndexBuffer9)) {
-    *object = static_cast<IDirect3DIndexBuffer9 *>(this);
-  } else if (riid == IID_IMTLD3D9Buffer) {
-    *object = static_cast<IMTLD3D9Buffer *>(this);
-  } else {
-    return E_NOINTERFACE;
-  }
-  AddRef();
-  return S_OK;
-}
-
-HRESULT STDMETHODCALLTYPE
-MTLD3D9IndexBuffer::GetDevice(IDirect3DDevice9 **device) {
-  if (!device)
-    return D3DERR_INVALIDCALL;
-  *device = device_;
-  device_->AddRef();
-  return S_OK;
-}
-
-HRESULT STDMETHODCALLTYPE
-MTLD3D9IndexBuffer::SetPrivateData(REFGUID guid, const void *data, DWORD size, DWORD flags) {
-  return private_data_.set(guid, data, size, flags);
-}
-
-HRESULT STDMETHODCALLTYPE
-MTLD3D9IndexBuffer::GetPrivateData(REFGUID guid, void *data, DWORD *size) {
-  return private_data_.get(guid, data, size);
-}
-
-HRESULT STDMETHODCALLTYPE
-MTLD3D9IndexBuffer::FreePrivateData(REFGUID guid) {
-  return private_data_.free(guid);
-}
-
-DWORD STDMETHODCALLTYPE
-MTLD3D9IndexBuffer::SetPriority(DWORD priority) {
-  const DWORD previous = priority_;
-  if (pool_ == D3DPOOL_MANAGED)
-    priority_ = priority;
-  return previous;
-}
-
-DWORD STDMETHODCALLTYPE
-MTLD3D9IndexBuffer::GetPriority() {
-  return priority_;
-}
-
-void STDMETHODCALLTYPE
-MTLD3D9IndexBuffer::PreLoad() {}
-
-D3DRESOURCETYPE STDMETHODCALLTYPE
-MTLD3D9IndexBuffer::GetType() {
-  return D3DRTYPE_INDEXBUFFER;
-}
+    Buffer9Base(device, std::move(buffer), context, size, usage, pool, memory_of(device, pool), format) {}
 
 HRESULT STDMETHODCALLTYPE
 MTLD3D9IndexBuffer::GetDesc(D3DINDEXBUFFER_DESC *desc) {

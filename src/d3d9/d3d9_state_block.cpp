@@ -134,9 +134,9 @@ MTLD3D9StateBlock::capture_all() {
 
   if (pixel) {
     keys_.push_back(StateKey{StateKey::PixelShader, 0, 0});
-    keys_.push_back(StateKey{StateKey::PixelConstantF, 0, 256});
-    keys_.push_back(StateKey{StateKey::PixelConstantI, 0, 16});
-    keys_.push_back(StateKey{StateKey::PixelConstantB, 0, 16});
+    keys_.push_back(StateKey{StateKey::PixelConstantF, 0, device_->pixel_constants_.floats.registers()});
+    keys_.push_back(StateKey{StateKey::PixelConstantI, 0, device_->pixel_constants_.ints.registers()});
+    keys_.push_back(StateKey{StateKey::PixelConstantB, 0, device_->pixel_constants_.bools.registers()});
   }
   if (vertex) {
     // D3D9's vertex state is the one the lights and the material belong to: the lights, which of them are enabled,
@@ -249,6 +249,10 @@ MTLD3D9StateBlock::Apply() {
 HRESULT
 MTLD3D9StateBlock::read(const StateKey &key, StateValue &value) {
   auto *device = device_;
+  const auto constants = [&](auto get, auto &data, UINT width) {
+    data.resize(size_t(key.index2) * width);
+    return (device->*get)(key.index, data.data(), key.index2);
+  };
   switch (key.kind) {
   case StateKey::Render:
     return device->GetRenderState((D3DRENDERSTATETYPE)key.index, &value.emplace<DWORD>());
@@ -263,28 +267,17 @@ MTLD3D9StateBlock::read(const StateKey &key, StateValue &value) {
   case StateKey::PixelShader:
     return device->GetPixelShader(&value.emplace<ComPtr<IDirect3DPixelShader9>>());
   case StateKey::VertexConstantF:
+    return constants(&MTLD3D9Device::GetVertexShaderConstantF, value.emplace<std::vector<float>>(), 4);
   case StateKey::VertexConstantI:
+    return constants(&MTLD3D9Device::GetVertexShaderConstantI, value.emplace<std::vector<int>>(), 4);
   case StateKey::VertexConstantB:
+    return constants(&MTLD3D9Device::GetVertexShaderConstantB, value.emplace<std::vector<WINBOOL>>(), 1);
   case StateKey::PixelConstantF:
+    return constants(&MTLD3D9Device::GetPixelShaderConstantF, value.emplace<std::vector<float>>(), 4);
   case StateKey::PixelConstantI:
-  case StateKey::PixelConstantB: {
-    const bool vertex = key.kind == StateKey::VertexConstantF || key.kind == StateKey::VertexConstantI ||
-                        key.kind == StateKey::VertexConstantB;
-    const UINT count = key.index2;
-    if (key.kind == StateKey::VertexConstantF || key.kind == StateKey::PixelConstantF) {
-      auto *data = value.emplace<std::vector<float>>(size_t(count) * 4).data();
-      return vertex ? device->GetVertexShaderConstantF(key.index, data, count)
-                    : device->GetPixelShaderConstantF(key.index, data, count);
-    }
-    if (key.kind == StateKey::VertexConstantI || key.kind == StateKey::PixelConstantI) {
-      auto *data = value.emplace<std::vector<int>>(size_t(count) * 4).data();
-      return vertex ? device->GetVertexShaderConstantI(key.index, data, count)
-                    : device->GetPixelShaderConstantI(key.index, data, count);
-    }
-    auto *data = value.emplace<std::vector<WINBOOL>>(count).data();
-    return vertex ? device->GetVertexShaderConstantB(key.index, data, count)
-                  : device->GetPixelShaderConstantB(key.index, data, count);
-  }
+    return constants(&MTLD3D9Device::GetPixelShaderConstantI, value.emplace<std::vector<int>>(), 4);
+  case StateKey::PixelConstantB:
+    return constants(&MTLD3D9Device::GetPixelShaderConstantB, value.emplace<std::vector<WINBOOL>>(), 1);
   case StateKey::Transform:
     return device->GetTransform((D3DTRANSFORMSTATETYPE)key.index, &value.emplace<D3DMATRIX>());
   case StateKey::Light:

@@ -193,37 +193,6 @@ const char *usage_name_of(UINT usage) {
   }
 }
 
-// the components an element of `type` carries, and 0 for a type this build has no input layout format for
-UINT mask_of_type(UINT type) {
-  switch (type) {
-  case D3DDECLTYPE_FLOAT1:
-    return 0x1;
-  case D3DDECLTYPE_FLOAT2:
-  case D3DDECLTYPE_SHORT2:
-  case D3DDECLTYPE_SHORT2N:
-  case D3DDECLTYPE_USHORT2N:
-  case D3DDECLTYPE_FLOAT16_2:
-    return 0x3;
-  case D3DDECLTYPE_FLOAT3:
-  // UDEC3 and DEC3N are three components, (x, y, z, 1) (Microsoft Learn, D3DDECLTYPE); their 2-bit fourth field is not
-  // read
-  case D3DDECLTYPE_UDEC3:
-  case D3DDECLTYPE_DEC3N:
-    return 0x7;
-  case D3DDECLTYPE_FLOAT4:
-  case D3DDECLTYPE_D3DCOLOR:
-  case D3DDECLTYPE_UBYTE4:
-  case D3DDECLTYPE_UBYTE4N:
-  case D3DDECLTYPE_SHORT4:
-  case D3DDECLTYPE_SHORT4N:
-  case D3DDECLTYPE_USHORT4N:
-  case D3DDECLTYPE_FLOAT16_4:
-    return 0xF;
-  default:
-    return 0;
-  }
-}
-
 // the class that translates one program
 class Translator {
 public:
@@ -326,23 +295,7 @@ public:
 private:
   // ---- the first pass: what the program declares, defines and uses -----------------------------------------------
   bool scan() {
-    const DWORD *tokens = code_.tokens.data();
-    const UINT count = (UINT)code_.tokens.size();
-    for (UINT at = 1; at < count;) {
-      const DWORD head = tokens[at];
-      const UINT opcode = head & 0xFFFF;
-      if (opcode == D3DSIO_END)
-        break;
-      if (opcode == D3DSIO_COMMENT) {
-        at += 1 + ((head >> 16) & 0x7FFF);
-        continue;
-      }
-      const UINT length = instruction_length(tokens, at, count, code_.major);
-      if (length > count - at - 1) {
-        reason_ = "an instruction of the program runs past its end";
-        return false;
-      }
-      const DWORD *params = tokens + at + 1;
+    const bool read = each_instruction(code_, [&](UINT opcode, DWORD, const DWORD *params, UINT length) {
       if (opcode == D3DSIO_DCL) {
         if (length < 2) {
           reason_ = "a dcl without a register";
@@ -361,8 +314,10 @@ private:
               constant.regtype == D3DSPR_CONST && constant.regnum < kPs1Constants)
             ps1_constants_read_ |= 1u << constant.regnum;
       }
-      at += 1 + length;
-    }
+      return true;
+    });
+    if (!read)
+      return false;
     // a ps_1.x texture register that `tex` or `texcoord` writes is a temporary from then on, claimed after every other
     // temporary the program names so the two do not share a register
     if (ps1_) {
@@ -979,27 +934,12 @@ private:
   // scan only records colour outputs, so the program is walked for the instruction here (its tokens are already
   // validated by scan(), and a texdepth is not one of the instructions that changes the parse)
   bool program_writes_depth() const {
-    const DWORD *tokens = code_.tokens.data();
-    const UINT count = (UINT)code_.tokens.size();
-    for (UINT at = 1; at < count;) {
-      const DWORD head = tokens[at];
-      const UINT opcode = head & 0xFFFF;
-      if (opcode == D3DSIO_END)
-        break;
-      if (opcode == D3DSIO_COMMENT) {
-        at += 1 + ((head >> 16) & 0x7FFF);
-        continue;
-      }
-      if (opcode == D3DSIO_TEXDEPTH)
-        return true;
+    return !each_instruction(code_, [&](UINT opcode, DWORD, const DWORD *params, UINT length) {
       // a ps_2_0 or later writes oDepth directly
-      const UINT length = instruction_length(tokens, at, count, code_.major);
-      if (code_.major >= 2 && length >= 1 && opcode != D3DSIO_DCL && opcode != D3DSIO_DEF &&
-          opcode != D3DSIO_DEFI && opcode != D3DSIO_DEFB && register_type(tokens[at + 1]) == D3DSPR_DEPTHOUT)
-        return true;
-      at += 1 + length;
-    }
-    return false;
+      const bool writes = code_.major >= 2 && length >= 1 && opcode != D3DSIO_DCL && opcode != D3DSIO_DEF &&
+                          opcode != D3DSIO_DEFI && opcode != D3DSIO_DEFB && register_type(params[0]) == D3DSPR_DEPTHOUT;
+      return opcode != D3DSIO_TEXDEPTH && !writes;
+    });
   }
 
   bool declare() {
@@ -1414,27 +1354,13 @@ private:
           {dxbc::dest_temp(clamped), dxbc::src_temp(clamped), dxbc::src_immediate_value(-1.0f)}
       );
     }
-    const DWORD *tokens = code_.tokens.data();
-    const UINT count = (UINT)code_.tokens.size();
-    for (UINT at = 1; at < count;) {
-      const DWORD head = tokens[at];
-      const UINT opcode = head & 0xFFFF;
-      if (opcode == D3DSIO_END)
-        return finish();
-      if (opcode == D3DSIO_COMMENT) {
-        at += 1 + ((head >> 16) & 0x7FFF);
-        continue;
-      }
-      const UINT length = instruction_length(tokens, at, count, code_.major);
+    return each_instruction(code_, [&](UINT, DWORD head, const DWORD *params, UINT length) {
       mod_cursor_ = far_cursor_ = 0;
-      if (!emit_instruction(head, tokens + at + 1, length))
-        return false;
-      if (scale_after_ && !apply_dest_scale())
+      if (!emit_instruction(head, params, length) || (scale_after_ && !apply_dest_scale()))
         return false;
       scale_after_ = false;
-      at += 1 + length;
-    }
-    return finish();
+      return true;
+    }) && finish();
   }
 
   // the end of a pixel program that carries D3D9's alpha test: its first target's alpha, in the 0-to-255 units
@@ -1648,6 +1574,22 @@ private:
     return true;
   }
 
+  // the comparison an ifc, breakc or setp token names, of two operands. shader model 5 compares for less, greater or
+  // equal, equal and not equal, so the other two take the operands in turn
+  bool compare(DWORD head, const std::vector<DWORD> &dest, const std::vector<DWORD> &left, const std::vector<DWORD> &right) {
+    static constexpr D3D10_SB_OPCODE_TYPE kOpcodes[] = {D3D10_SB_OPCODE_LT, D3D10_SB_OPCODE_EQ, D3D10_SB_OPCODE_GE,
+                                                        D3D10_SB_OPCODE_LT, D3D10_SB_OPCODE_NE, D3D10_SB_OPCODE_GE};
+    static_assert(D3DSPC_GT == 1 && D3DSPC_LE == 6);
+    const UINT cmp = (head >> 16) & 7;
+    if (cmp < D3DSPC_GT || cmp > D3DSPC_LE) {
+      reason_ = "a comparison this translator does not read";
+      return false;
+    }
+    const bool swapped = cmp == D3DSPC_GT || cmp == D3DSPC_LE;
+    writer_->instruction(kOpcodes[cmp - D3DSPC_GT], false, {dest, swapped ? right : left, swapped ? left : right});
+    return true;
+  }
+
   bool emit_instruction(DWORD head, const DWORD *params, UINT length) {
     const UINT opcode = head & 0xFFFF;
     if (opcode == D3DSIO_NOP || opcode == D3DSIO_PHASE || opcode == D3DSIO_DCL || opcode == D3DSIO_DEF ||
@@ -1791,35 +1733,8 @@ private:
       std::vector<DWORD> left, right;
       if (!source_operand(first, left) || !source_operand(second, right))
         return false;
-      const UINT cmp = (head >> 16) & 7;
-      D3D10_SB_OPCODE_TYPE sm5 = D3D10_SB_OPCODE_EQ;
-      bool swapped = false;
-      switch (cmp) {
-      case D3DSPC_GT:
-        sm5 = D3D10_SB_OPCODE_LT;
-        swapped = true;
-        break;
-      case D3DSPC_EQ:
-        sm5 = D3D10_SB_OPCODE_EQ;
-        break;
-      case D3DSPC_GE:
-        sm5 = D3D10_SB_OPCODE_GE;
-        break;
-      case D3DSPC_LT:
-        sm5 = D3D10_SB_OPCODE_LT;
-        break;
-      case D3DSPC_NE:
-        sm5 = D3D10_SB_OPCODE_NE;
-        break;
-      case D3DSPC_LE:
-        sm5 = D3D10_SB_OPCODE_GE;
-        swapped = true;
-        break;
-      default:
-        reason_ = "a comparison this translator does not read";
+      if (!compare(head, dxbc::dest_temp(scratch_, 0x1), left, right))
         return false;
-      }
-      writer_->instruction(sm5, false, {dxbc::dest_temp(scratch_, 0x1), swapped ? right : left, swapped ? left : right});
       if (opcode == D3DSIO_BREAKC)
         writer_->breakc_nz(dxbc::src_temp(scratch_, 0x0000));
       else
@@ -2179,39 +2094,9 @@ private:
         return false;
       if (predicate_temp_ == UINT_MAX)
         predicate_temp_ = scratch_++;
-      const UINT cmp = (head >> 16) & 7;
-      D3D10_SB_OPCODE_TYPE sm5 = D3D10_SB_OPCODE_EQ;
-      bool swapped = false;
-      switch (cmp) {
-      case D3DSPC_GT:
-        sm5 = D3D10_SB_OPCODE_LT;
-        swapped = true;
-        break;
-      case D3DSPC_EQ:
-        sm5 = D3D10_SB_OPCODE_EQ;
-        break;
-      case D3DSPC_GE:
-        sm5 = D3D10_SB_OPCODE_GE;
-        break;
-      case D3DSPC_LT:
-        sm5 = D3D10_SB_OPCODE_LT;
-        break;
-      case D3DSPC_NE:
-        sm5 = D3D10_SB_OPCODE_NE;
-        break;
-      case D3DSPC_LE:
-        sm5 = D3D10_SB_OPCODE_GE;
-        swapped = true;
-        break;
-      default:
-        reason_ = "a setp comparison this translator does not read";
-        return false;
-      }
       const DWORD mask = target.mask ? target.mask : 0xF;
-      writer_->instruction(
-          sm5, false,
-          {dxbc::dest_temp(predicate_temp_, mask), swapped ? second : first, swapped ? first : second}
-      );
+      if (!compare(head, dxbc::dest_temp(predicate_temp_, mask), first, second))
+        return false;
       for (UINT comp = 1; comp < 4; comp++) {
         if (!(mask & (1u << comp)))
           continue;
@@ -3354,11 +3239,6 @@ private:
 const char *
 usage_name(UINT usage) {
   return usage_name_of(usage);
-}
-
-UINT
-declaration_type_mask(UINT type) {
-  return mask_of_type(type);
 }
 
 // whether `opcode` is an instruction this translator reads. CreateVertexShader and CreatePixelShader refuse a program

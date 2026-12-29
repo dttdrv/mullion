@@ -118,6 +118,24 @@ struct ShaderCode {
 // which CreateVertexShader and CreatePixelShader refuse as D3D9 does
 bool read_shader_code(const DWORD *code, ShaderCode &out);
 
+// visits (opcode, head, params, length) for the program's instructions up to its end, comments left out, while visit
+// says to go on. false when it stopped one. read_shader_code found the end, so every instruction is whole
+template <typename Visit>
+bool
+each_instruction(const ShaderCode &code, Visit &&visit) {
+  const DWORD *tokens = code.tokens.data();
+  const UINT count = (UINT)code.tokens.size();
+  for (UINT at = 1;;) {
+    const UINT opcode = tokens[at] & D3DSI_OPCODE_MASK;
+    if (opcode == D3DSIO_END)
+      return true;
+    const UINT length = instruction_length(tokens, at, count, code.major);
+    if (opcode != D3DSIO_COMMENT && !visit(opcode, tokens[at], tokens + at + 1, length))
+      return false;
+    at += 1 + length;
+  }
+}
+
 // D3D9's alpha test as a pixel shader carries it: whether D3DRS_ALPHATESTENABLE is on, and the comparison
 // D3DRS_ALPHAFUNC names. Direct3D 11 has no alpha test of its own, so a program translated with one enabled ends every
 // pixel with the comparison and a discard; the reference (D3DRS_ALPHAREF) is a per-draw value, so the program reads it
@@ -356,12 +374,29 @@ extern const IID IID_IMTLD3D9PixelShader;
 
 struct TranslatedProgram;
 
-class MTLD3D9VertexShader final : private Object9, public IDirect3DVertexShader9, public IMTLD3D9VertexShader {
+template <typename Interface, typename InternalInterface, const IID &InternalIID>
+class Shader9Base : private Object9, public Interface, public InternalInterface {
 public:
-  MTLD3D9VertexShader(IDirect3DDevice9 *device, ShaderCode code, bool counted_device = true);
+  Shader9Base(IDirect3DDevice9 *device, ShaderCode code, bool counted_device) :
+      device_(device),
+      device_ref_(counted_device ? device : nullptr, true),
+      code_(std::move(code)),
+      counted_device_(counted_device) {}
 
-  // IUnknown
-  HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void **object) override;
+  HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void **object) override {
+    if (!object)
+      return E_POINTER;
+    *object = nullptr;
+    if (riid == IID_IUnknown || riid == __uuidof(Interface)) {
+      *object = static_cast<Interface *>(this);
+    } else if (riid == InternalIID) {
+      *object = static_cast<InternalInterface *>(this);
+    } else {
+      return E_NOINTERFACE;
+    }
+    this->AddRef();
+    return S_OK;
+  }
   // Wine d3d9 shader: public 0→1 takes the device reference again; 1→0 gives it back while the object may still be
   // bound (wined3d / our private Set*Shader hold)
   ULONG STDMETHODCALLTYPE AddRef() override {
@@ -376,9 +411,42 @@ public:
   void incRef() override { Object9::AddRefPrivate(); }
   void decRef() override { Object9::ReleasePrivate(); }
 
-  // IDirect3DVertexShader9
-  HRESULT STDMETHODCALLTYPE GetDevice(IDirect3DDevice9 **device) override;
-  HRESULT STDMETHODCALLTYPE GetFunction(void *data, UINT *size) override;
+  HRESULT STDMETHODCALLTYPE GetDevice(IDirect3DDevice9 **device) override {
+    if (!device)
+      return D3DERR_INVALIDCALL;
+    *device = device_;
+    if (*device)
+      (*device)->AddRef();
+    return S_OK;
+  }
+  HRESULT STDMETHODCALLTYPE GetFunction(void *data, UINT *size) override {
+    if (!size)
+      return D3DERR_INVALIDCALL;
+    const UINT bytes = (UINT)code_.tokens.size() * 4;
+    if (!data) {
+      *size = bytes;
+      return S_OK;
+    }
+    if (*size < bytes)
+      return D3DERR_INVALIDCALL;
+    memcpy(data, code_.tokens.data(), bytes);
+    *size = bytes;
+    return S_OK;
+  }
+
+protected:
+  // a game's shader holds the device that made it, so one kept after the application released its device still has one
+  // to answer GetDevice with
+  IDirect3DDevice9 *device_ = nullptr;
+  DeviceChildRef device_ref_;
+  ShaderCode code_;
+  // false for a shader the device made for itself. the device holds it, so a reference back would keep both forever
+  bool counted_device_ = true;
+};
+
+class MTLD3D9VertexShader final : public Shader9Base<IDirect3DVertexShader9, IMTLD3D9VertexShader, IID_IMTLD3D9VertexShader> {
+public:
+  MTLD3D9VertexShader(IDirect3DDevice9 *device, ShaderCode code, bool counted_device = true);
 
   // IMTLD3D9VertexShader: the D3D11 vertex shader and input layout this program draws with through a declaration,
   // translated the first time a draw uses the pair and kept for every draw after it
@@ -396,50 +464,19 @@ public:
   // shader's def constants when it is bound, so a relative address reads them from the constant buffer it reads)
   void
   apply_def_constants(ShaderConstants &constants) override {
-    // D3DSIO_DEF, D3DSIO_DEFI, D3DSIO_DEFB, D3DSIO_END, D3DSIO_COMMENT (d3d9types.h)
-    constexpr UINT kDef = 81, kDefi = 48, kDefb = 47, kEnd = 0xFFFF, kComment = 0xFFFE;
-    const DWORD *tokens = code_.tokens.data();
-    const UINT count = (UINT)code_.tokens.size();
-    for (UINT at = 1; at < count;) {
-      const DWORD token = tokens[at];
-      const UINT opcode = token & 0xFFFF;
-      if (opcode == kEnd)
-        break;
-      if (opcode == kComment) {
-        at += 1 + ((token >> 16) & 0x7FFF);
-        continue;
-      }
-      const UINT length = instruction_length(tokens, at, count, code_.major);
-      if (at + 1 + length > count)
-        break;
-      if (length >= 5) {
-        const UINT reg = constant_register(tokens[at + 1]);
-        if (opcode == kDef) { // c# with the four floats the program carries
-          float value[4];
-          memcpy(value, &tokens[at + 2], sizeof(value));
-          constants.floats.write(reg, value, 1);
-        } else if (opcode == kDefi) {
-          int32_t value[4];
-          memcpy(value, &tokens[at + 2], sizeof(value));
-          constants.ints.write(reg, value, 1);
-        } else if (opcode == kDefb) {
-          const WINBOOL value = tokens[at + 2] ? TRUE : FALSE;
-          constants.bools.write(reg, &value, 1);
-        }
-      }
-      at += 1 + (opcode == kComment ? 0 : length);
-    }
+    // no instruction reads a boolean constant by a relative address, so a defb is the translated program's alone
+    each_instruction(code_, [&](UINT opcode, DWORD, const DWORD *params, UINT length) {
+      if (length < 5)
+        return true;
+      if (opcode == D3DSIO_DEF)
+        constants.floats.write(constant_register(params[0]), reinterpret_cast<const float *>(params + 1), 1);
+      else if (opcode == D3DSIO_DEFI)
+        constants.ints.write(constant_register(params[0]), reinterpret_cast<const int32_t *>(params + 1), 1);
+      return true;
+    });
   }
 
 private:
-  // a game's shader holds the device that made it, so one kept after the application released its device still has one
-  // to answer GetDevice with
-  IDirect3DDevice9 *device_ = nullptr;
-  DeviceChildRef device_ref_;
-  ShaderCode code_;
-  // false for a shader the device made for itself. the device holds it, so a reference back would keep both forever
-  bool counted_device_ = true;
-
   // a refused variant is kept without a shader. a game draws it every frame, and translating it each time made the
   // frames slow as well as wrong
   std::unordered_map<VertexKey, VertexProgram, VertexHash, std::equal_to<>> variants_;
@@ -462,44 +499,18 @@ public:
   FogSource vertex_fog_ = FogSource::None;
 };
 
-class MTLD3D9PixelShader final : private Object9, public IDirect3DPixelShader9, public IMTLD3D9PixelShader {
+class MTLD3D9PixelShader final : public Shader9Base<IDirect3DPixelShader9, IMTLD3D9PixelShader, IID_IMTLD3D9PixelShader> {
 public:
-  MTLD3D9PixelShader(IDirect3DDevice9 *device, ShaderCode code, bool counted_device = true)
-      : device_(device), device_ref_(counted_device ? device : nullptr, true),
-        code_(std::move(code)), counted_device_(counted_device) {}
+  MTLD3D9PixelShader(IDirect3DDevice9 *device, ShaderCode code, bool counted_device = true) :
+      Shader9Base(device, std::move(code), counted_device) {}
 
-  // IUnknown
-  HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void **object) override;
-  ULONG STDMETHODCALLTYPE AddRef() override {
-    const ULONG previous = public_references();
-    const ULONG now = Object9::AddRef();
-    if (previous == 0 && now == 1)
-      device_ref_.attach(counted_device_ ? device_ : nullptr, true);
-    return now;
-  }
-  ULONG STDMETHODCALLTYPE Release() override { return Object9::Release(); }
-  void on_last_reference() override { device_ref_.detach(); }
-  void incRef() override { Object9::AddRefPrivate(); }
-  void decRef() override { Object9::ReleasePrivate(); }
-
-  // IDirect3DPixelShader9
-  HRESULT STDMETHODCALLTYPE GetDevice(IDirect3DDevice9 **device) override;
-  HRESULT STDMETHODCALLTYPE GetFunction(void *data, UINT *size) override;
-
-  UINT major() override {
-    return code_.major;
-  }
+  UINT major() override { return code_.major; }
 
   // IMTLD3D9PixelShader: the D3D11 pixel shader this program draws through, translated the first time a draw uses it
   // with that variant, and kept for every draw after it
   HRESULT compiled(ID3D11Device *device, PixelVariant variant, const PixelProgram *&result) override;
 
 private:
-  IDirect3DDevice9 *device_ = nullptr;
-  DeviceChildRef device_ref_;
-  ShaderCode code_;
-  // false for a shader the device made for itself. the device holds it, so a reference back would keep both forever
-  bool counted_device_ = true;
   // a refused variant is kept without a shader, as a vertex shader's is
   std::unordered_map<PixelVariant, PixelProgram, PixelVariant::Hash> variants_;
   const decltype(variants_)::value_type *recent_ = nullptr;
