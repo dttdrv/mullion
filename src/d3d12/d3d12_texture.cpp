@@ -26,6 +26,7 @@
 #include "mullion_resource_initializer.hpp"
 #include "util_env.hpp"
 #include "mullion_shared_texture.hpp"
+#include "mullion_texture_info.hpp"
 #include "com/com_pointer.hpp"
 
 namespace mullion {
@@ -178,28 +179,9 @@ PopulateWMTTextureInfo(
                      D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)))
     return FAIL(E_INVALIDARG);
 
-  if (Desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) {
-    switch (Format.PixelFormat) {
-    case WMTPixelFormatR32Uint:
-    case WMTPixelFormatR32Sint:
-    case WMTPixelFormatR32Float:
-      InfoOut.pixel_format = WMTPixelFormatDepth32Float;
-      break;
-    case WMTPixelFormatR16Uint:
-    case WMTPixelFormatR16Sint:
-    case WMTPixelFormatR16Float:
-    case WMTPixelFormatR16Unorm:
-    case WMTPixelFormatR16Snorm:
-      InfoOut.pixel_format = WMTPixelFormatDepth16Unorm;
-      break;
-    default:
-      break;
-    }
-  }
-
-  // a stencil view's format is not one Metal makes textures in: the texture is the depth stencil one it is a view of
-  if (ORIGINAL_FORMAT(InfoOut.pixel_format) == WMTPixelFormatX32_Stencil8)
-    InfoOut.pixel_format = WMTPixelFormatDepth32Float_Stencil8;
+  if (Desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)
+    InfoOut.pixel_format = DepthFormat(InfoOut.pixel_format);
+  InfoOut.pixel_format = StoredFormat(InfoOut.pixel_format);
 
   // a format makes the textures its row names (Microsoft Learn, "Format support for Direct3D Feature Level 12.0
   // hardware": Texture1D, Texture2D, Texture3D)
@@ -214,23 +196,10 @@ PopulateWMTTextureInfo(
   switch (Desc.Dimension) {
   default:
     return FAIL(E_INVALIDARG);
-  case D3D12_RESOURCE_DIMENSION_TEXTURE1D: {
-    InfoOut.width = Desc.Width;
-    InfoOut.height = 1;
-    InfoOut.depth = 1;
-    InfoOut.array_length = Desc.DepthOrArraySize;
-    if (Desc.DepthOrArraySize > 1)
-      InfoOut.type = WMTTextureType2DArray;
-    else
-      InfoOut.type = WMTTextureType2D;
-    InfoOut.sample_count = 1;
+  case D3D12_RESOURCE_DIMENSION_TEXTURE1D:
+    DescribePlanes(InfoOut, Device->GetMTLDevice(), Desc.Width, 1, Desc.DepthOrArraySize, 1);
     break;
-  }
-  case D3D12_RESOURCE_DIMENSION_TEXTURE2D: {
-    InfoOut.width = Desc.Width;
-    InfoOut.height = Desc.Height;
-    InfoOut.depth = 1;
-    InfoOut.array_length = Desc.DepthOrArraySize;
+  case D3D12_RESOURCE_DIMENSION_TEXTURE2D:
     if (Desc.SampleDesc.Count != 1 || Desc.SampleDesc.Quality) {
       D3D12_FEATURE_DATA_MULTISAMPLE_QUALITY_LEVELS quality{Desc.Format, Desc.SampleDesc.Count};
       if (FAILED(Device->CheckFeatureSupport(D3D12_FEATURE_MULTISAMPLE_QUALITY_LEVELS, &quality, sizeof(quality))) ||
@@ -240,30 +209,13 @@ PopulateWMTTextureInfo(
            Desc.SampleDesc.Quality != DXGI_CENTER_MULTISAMPLE_QUALITY_PATTERN))
         return FAIL(E_INVALIDARG);
     }
-    if (Desc.SampleDesc.Count > 1) {
-      if (Desc.DepthOrArraySize > 1)
-        InfoOut.type = WMTTextureType2DMultisampleArray;
-      else
-        InfoOut.type = WMTTextureType2DMultisample;
-      InfoOut.sample_count = RasterSampleCount(Device->GetMTLDevice(), Desc.SampleDesc.Count);
-    } else {
-      if (Desc.DepthOrArraySize > 1)
-        InfoOut.type = WMTTextureType2DArray;
-      else
-        InfoOut.type = WMTTextureType2D;
-      InfoOut.sample_count = 1;
-    }
+    DescribePlanes(
+        InfoOut, Device->GetMTLDevice(), Desc.Width, Desc.Height, Desc.DepthOrArraySize, Desc.SampleDesc.Count
+    );
     break;
-  }
-  case D3D12_RESOURCE_DIMENSION_TEXTURE3D: {
-    InfoOut.width = Desc.Width;
-    InfoOut.height = Desc.Height;
-    InfoOut.depth = Desc.DepthOrArraySize;
-    InfoOut.array_length = 1;
-    InfoOut.type = WMTTextureType3D;
-    InfoOut.sample_count = 1;
+  case D3D12_RESOURCE_DIMENSION_TEXTURE3D:
+    DescribeVolume(InfoOut, Desc.Width, Desc.Height, Desc.DepthOrArraySize);
     break;
-  }
   }
 
   InfoOut.width /= Format.SubsampleWidth;
@@ -299,20 +251,7 @@ PopulateWMTTextureInfo(
     if (MTLGetTexelBitsFormat(pixel) != pixel)
       Usage |= WMTTextureUsagePixelFormatView;
   } else if (Desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) {
-    Usage |= WMTTextureUsageShaderRead | WMTTextureUsageShaderWrite;
-    // an R32 view of the texture is a view in another layout (CastsToR32UnorderedAccess)
-    if (CastsToR32UnorderedAccess(Desc.Format))
-      Usage |= WMTTextureUsagePixelFormatView;
-    // and so does a uint clear of a format whose values cannot hold all its bit patterns (GetUIntClearWrite). no
-    // unordered access view is sRGB, so an sRGB texture's are its linear twin's: judged as the twin, the two keep the
-    // same compression, which a game aliasing them in a heap needs: Metal shows a texture's writes through another
-    // placed over it only where the two agree in it (d3d12_alias_srgb)
-    auto pixel = Forget_sRGB(WMTPixelFormat(ORIGINAL_FORMAT(InfoOut.pixel_format)));
-    if (GetUIntClearWrite(pixel) == UIntClearWrite::IntegerView && MTLGetUnsignedIntegerFormat(pixel) != pixel)
-      Usage |= WMTTextureUsagePixelFormatView;
-    // Metal runs a shader's atomic functions only on a texture made for them
-    if (any_bit_set(Device->format_caps[InfoOut.pixel_format] & FormatCapability::Atomic))
-      Usage |= WMTTextureUsageShaderAtomic;
+    Usage |= UnorderedAccessUsage(Device->format_caps, Desc.Format, InfoOut.pixel_format);
   }
   // a resolve reads its source's samples in a shader, whatever the resource allows the application's; and so does the
   // depth bounds test of a GPU without one its depth (d3d12_command_list.cpp, DepthBoundsSamples)
@@ -370,12 +309,8 @@ PopulateWMTTextureInfo(
       info_one_slice.mipmap_level_count = 1;
       info_one_slice.array_length = 1;
       auto size_and_align = Device->GetMTLDevice().heapTextureSizeAndAlign(info_one_slice);
-      MTL_DXGI_FORMAT_DESC chroma;
-      MTLQueryDXGIFormat(Device->GetMTLDevice(), Desc.Format, chroma, 1);
-      info_one_slice.width /= chroma.SubsampleWidth;
-      info_one_slice.height /= chroma.SubsampleHeight;
-      info_one_slice.pixel_format = chroma.PixelFormat;
-      auto chroma_size = Device->GetMTLDevice().heapTextureSizeAndAlign(info_one_slice);
+      auto chroma = ChromaInfo(Device->GetMTLDevice(), Desc.Format, info_one_slice);
+      auto chroma_size = Device->GetMTLDevice().heapTextureSizeAndAlign(chroma);
       if (align(size_and_align.size, chroma_size.align) + chroma_size.size > D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT)
         return E_INVALIDARG;
     }
@@ -408,25 +343,6 @@ WithinSlices(UINT first, UINT count, UINT length) {
   return first < length && count <= length - first;
 }
 
-// A shared texture's object, as Direct3D 11 makes one (mullion_shared_texture.hpp): the carrier, a file mapping named
-// after the share's id, holds the share's identity, and every handle of the share is a handle to it. The texture holds
-// it, and the name the share was published under, for as long as it lives.
-struct D3D12TextureShare {
-  SharedTextureData data{};
-  HANDLE named_mapping = nullptr;
-  SharedTextureCarrier *carrier = nullptr;
-  HANDLE published_name = nullptr;
-
-  ~D3D12TextureShare() {
-    if (carrier)
-      UnmapViewOfFile(carrier);
-    if (named_mapping)
-      CloseHandle(named_mapping);
-    if (published_name)
-      CloseHandle(published_name);
-  }
-};
-
 // the Direct3D 11 description of a Direct3D 12 texture, which is what a share records, so that Direct3D 11 opens a
 // texture Direct3D 12 shared ("You can share a resource between Direct3D 11 and Direct3D 12", ID3D12Device::
 // CreateSharedHandle)
@@ -440,14 +356,7 @@ SharedDesc11(const D3D12_RESOURCE_DESC &desc) {
   out.Format = desc.Format;
   out.SampleDesc = desc.SampleDesc;
   out.Usage = D3D11_USAGE_DEFAULT;
-  if (!(desc.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE))
-    out.BindFlags |= D3D11_BIND_SHADER_RESOURCE;
-  if (desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET)
-    out.BindFlags |= D3D11_BIND_RENDER_TARGET;
-  if (desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)
-    out.BindFlags |= D3D11_BIND_DEPTH_STENCIL;
-  if (desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
-    out.BindFlags |= D3D11_BIND_UNORDERED_ACCESS;
+  out.BindFlags = BindFlagsOf(desc.Flags);
   out.MiscFlags = D3D11_RESOURCE_MISC_SHARED | D3D11_RESOURCE_MISC_SHARED_NTHANDLE;
   return out;
 }
@@ -464,14 +373,7 @@ SharedDesc12(const D3D11_TEXTURE2D_DESC1 &desc) {
   out.Format = desc.Format;
   out.SampleDesc = desc.SampleDesc;
   out.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
-  if (desc.BindFlags & D3D11_BIND_RENDER_TARGET)
-    out.Flags |= D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
-  if (desc.BindFlags & D3D11_BIND_DEPTH_STENCIL)
-    out.Flags |= D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
-  if (desc.BindFlags & D3D11_BIND_UNORDERED_ACCESS)
-    out.Flags |= D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
-  if (!(desc.BindFlags & D3D11_BIND_SHADER_RESOURCE))
-    out.Flags |= D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE;
+  out.Flags = ResourceFlagsOf(desc.BindFlags);
   return out;
 }
 
@@ -501,49 +403,8 @@ class MTLD3D12Texture : public MTLD3D12Pageable<MTLD3D12Resource> {
   bool initialized_ = false;
   uint64_t target_clear_ = 0;
 
-  // a committed texture on a shared heap, or one opened from a share: the share's object
-  std::unique_ptr<D3D12TextureShare> share_;
-
-  // Makes the texture a share: its Metal allocation's port registered under a unique name, and the share's object
-  // holding that name and the texture's description, which every handle of the share is a handle to.
-  HRESULT
-  CreateShare() {
-    auto allocation = texture->current();
-    if (!allocation || !allocation->machPort) {
-      ERR("D3D12Texture: a shared texture has no Metal port");
-      return E_FAIL;
-    }
-    auto share = std::make_unique<D3D12TextureShare>();
-    memcpy(share->data.tag, shared_texture_tag, sizeof(shared_texture_tag));
-    share->data.share_id = MakeShareId();
-    MakeUniqueSharedName(share->data.mach_port_name);
-    share->data.dimension = D3D11_RESOURCE_DIMENSION_TEXTURE2D;
-    share->data.desc.desc2d = SharedDesc11(desc_);
-    // "Access ... Currently the only value this parameter accepts is GENERIC_ALL" (ID3D12Device::CreateSharedHandle):
-    // a share Direct3D 12 made is open for reading and writing to a Direct3D 11 that opens it by name
-    share->data.granted_access = DXGI_SHARED_RESOURCE_READ | DXGI_SHARED_RESOURCE_WRITE;
-    if (!WMTBootstrapRegister(share->data.mach_port_name, allocation->texture().handle, allocation->machPort)) {
-      ERR("D3D12Texture: failed to register a shared texture's Metal port");
-      return E_FAIL;
-    }
-    ShareMappingName(share->data.share_id, share->data.mapping_name);
-    share->named_mapping = CreateFileMappingA(
-        INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, sizeof(SharedTextureCarrier), share->data.mapping_name
-    );
-    if (!share->named_mapping || GetLastError() == ERROR_ALREADY_EXISTS) {
-      ERR("D3D12Texture: failed to make the share's object: ", GetLastError());
-      return E_FAIL;
-    }
-    share->carrier = static_cast<SharedTextureCarrier *>(
-        MapViewOfFile(share->named_mapping, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(SharedTextureCarrier))
-    );
-    if (!share->carrier)
-      return E_FAIL;
-    memset(share->carrier, 0, sizeof(SharedTextureCarrier));
-    share->carrier->data = share->data;
-    share_ = std::move(share);
-    return S_OK;
-  }
+  // a committed texture on a shared heap, or one opened from a share
+  Rc<TextureShare> share_;
 
 public:
   MTLD3D12Texture(MTLD3D12Device *pDevice) : MTLD3D12Pageable<MTLD3D12Resource>(pDevice) {}
@@ -699,8 +560,7 @@ public:
         TexturePool::describe(*storage->current(), texture_info);
       if (!resident)
         device_->RegisterResidency(storage->current()->texture());
-      storage->centered = desc_.SampleDesc.Quality == DXGI_CENTER_MULTISAMPLE_QUALITY_PATTERN;
-      storage->paired = texture_info.sample_count < desc_.SampleDesc.Count;
+      DescribeSamples(*storage, desc_.SampleDesc);
       if (pHeap || Reserved)
         storage->storage = Texture::Storage::Aliasable;
       else if (private_committed && desc_.Flags == D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET &&
@@ -728,7 +588,9 @@ public:
     }
     if ((format.Flag & MTL_DXGI_FORMAT_BC) && FAILED(hr = MakeTwins(pTexture, format)))
       return hr;
-    if (shared && FAILED(CreateShare()))
+    // "Access ... Currently the only value this parameter accepts is GENERIC_ALL" (ID3D12Device::CreateSharedHandle):
+    // a share Direct3D 12 made is open for reading and writing to a Direct3D 11 that opens it by name
+    if (shared && !(share_ = TextureShare::create(*texture, SharedDesc11(desc_), GENERIC_ALL)))
       return FAIL(E_FAIL);
     // a queue may capture the texture as soon as the clear is visible
     if (clear && !(target_clear_ = device_->QueueTargetClear(texture.ptr())))
@@ -891,8 +753,7 @@ public:
     return S_OK;
   }
 
-  // Opens a share another texture made, from Direct3D 12, Direct3D 11 or another process: its Metal texture from the
-  // registered port, and the share's object held through `carried` or its name.
+  // Opens a share another texture made, from Direct3D 12, Direct3D 11 or another process: with `carried`, a handle of it.
   HRESULT
   InitializeShared(const SharedTextureData &data, HANDLE carried) try {
     desc_ = SharedDesc12(data.desc.desc2d);
@@ -911,38 +772,14 @@ public:
       desc_.MipLevels = texture_info.mipmap_level_count;
     desc_.Alignment = desc_.SampleDesc.Count > 1 ? D3D12_DEFAULT_MSAA_RESOURCE_PLACEMENT_ALIGNMENT
                                                  : D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
-    mach_port_t mach_port = 0;
-    if (!WMTBootstrapLookUp(data.mach_port_name, &mach_port)) {
-      ERR("D3D12Texture: a shared texture's Metal port is gone");
-      return FAIL(E_INVALIDARG);
-    }
-    WMT::SharedNameHold hold(data.mach_port_name);
+    share_ = TextureShare::join(data, carried);
     Rc<Texture> storage = new Texture(texture_info, device_->GetMTLDevice());
-    auto allocation = storage->import(mach_port);
-    if (!allocation || !allocation->texture())
-      return FAIL(E_FAIL);
-    hold.keep(allocation->texture().handle);
-    storage->rename(std::move(allocation));
+    if (HRESULT hr = share_->import(*storage); FAILED(hr))
+      return FAIL(hr);
     device_->RegisterResidency(storage->current()->texture());
-    storage->centered = desc_.SampleDesc.Quality == DXGI_CENTER_MULTISAMPLE_QUALITY_PATTERN;
-    storage->paired = texture_info.sample_count < desc_.SampleDesc.Count;
+    DescribeSamples(*storage, desc_.SampleDesc);
     texture = std::move(storage);
 
-    auto share = std::make_unique<D3D12TextureShare>();
-    share->data = data;
-    // the share's object, by its name, or the caller's handle where no name resolves it
-    share->named_mapping = OpenFileMappingA(FILE_MAP_ALL_ACCESS, FALSE, data.mapping_name);
-    if (!share->named_mapping && carried)
-      DuplicateHandle(
-          GetCurrentProcess(), carried, GetCurrentProcess(), &share->named_mapping, 0, FALSE, DUPLICATE_SAME_ACCESS
-      );
-    if (share->named_mapping)
-      share->carrier = static_cast<SharedTextureCarrier *>(
-          MapViewOfFile(share->named_mapping, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(SharedTextureCarrier))
-      );
-    if (share->carrier && share->carrier->data.published_name[0])
-      share->published_name = OpenFileMappingW(FILE_MAP_READ, FALSE, share->carrier->data.published_name);
-    share_ = std::move(share);
     initialized_ = true;
     return S_OK;
   } catch (const std::bad_alloc &) {
@@ -951,7 +788,7 @@ public:
 
   HRESULT
   CreateSharedHandle(const SECURITY_ATTRIBUTES *attributes, DWORD access, const WCHAR *name, HANDLE *handle) override {
-    if (!share_ || !share_->named_mapping)
+    if (!share_)
       return E_NOTIMPL;
     // "Currently the only value this parameter accepts is GENERIC_ALL" (ID3D12Device::CreateSharedHandle, Access)
     if (access != GENERIC_ALL)
@@ -959,40 +796,7 @@ public:
     // "The name is limited to MAX_PATH characters" (ID3D12Device::CreateSharedHandle, Name)
     if (name && wcslen(name) > MAX_PATH)
       return E_INVALIDARG;
-    // a name is published as a mapping of the share's identity, as Direct3D 11 does (d3d11_texture_device.cpp), so
-    // that OpenSharedHandleByName and OpenSharedResourceByName find the share: "Creation fails if the name is already
-    // used" (IDXGIResource1::CreateSharedHandle)
-    if (name && !share_->published_name && share_->carrier) {
-      swprintf(share_->carrier->data.published_name, MAX_PATH + 1, L"%s", name);
-      swprintf(share_->data.published_name, MAX_PATH + 1, L"%s", name);
-      SECURITY_ATTRIBUTES internal = {sizeof(internal), nullptr, FALSE};
-      if (attributes)
-        internal = *attributes;
-      internal.bInheritHandle = FALSE;
-      HANDLE published =
-          CreateFileMappingW(INVALID_HANDLE_VALUE, &internal, PAGE_READWRITE, 0, sizeof(SharedTextureData), name);
-      if (!published)
-        return E_FAIL;
-      if (GetLastError() == ERROR_ALREADY_EXISTS) {
-        CloseHandle(published);
-        return DXGI_ERROR_NAME_ALREADY_EXISTS;
-      }
-      void *view = MapViewOfFile(published, FILE_MAP_WRITE, 0, 0, sizeof(SharedTextureData));
-      if (!view) {
-        CloseHandle(published);
-        return E_FAIL;
-      }
-      memcpy(view, &share_->data, sizeof(SharedTextureData));
-      UnmapViewOfFile(view);
-      share_->published_name = published;
-    }
-    // a handle to the share's own object, inherited or not as the caller asked
-    BOOL inherit = attributes ? attributes->bInheritHandle : FALSE;
-    if (!DuplicateHandle(
-            GetCurrentProcess(), share_->named_mapping, GetCurrentProcess(), handle, 0, inherit, DUPLICATE_SAME_ACCESS
-        ))
-      return E_FAIL;
-    return S_OK;
+    return share_->createHandle(attributes, access, name, handle);
   }
 
   ~MTLD3D12Texture() {
@@ -1752,14 +1556,9 @@ OpenSharedTexture(MTLD3D12Device *pDevice, HANDLE handle, REFIID riid, void **pp
   if (!env::metalVR())
     return S_FALSE;
   SharedTextureData data{};
-  void *view = handle ? MapViewOfFile(handle, FILE_MAP_READ, 0, 0, sizeof(SharedTextureData)) : nullptr;
-  if (!view)
+  if (!TextureShare::read(handle, data))
     return S_FALSE;
-  memcpy(&data, view, sizeof(data));
-  UnmapViewOfFile(view);
-  if (memcmp(data.tag, shared_texture_tag, sizeof(shared_texture_tag)))
-    return S_FALSE;
-  if (data.mach_port_name[sizeof(data.mach_port_name) - 1] || data.dimension != D3D11_RESOURCE_DIMENSION_TEXTURE2D)
+  if (data.dimension != D3D11_RESOURCE_DIMENSION_TEXTURE2D)
     return E_INVALIDARG;
   auto texture = Com(new MTLD3D12Texture(pDevice));
   HRESULT hr = texture->InitializeShared(data, handle);

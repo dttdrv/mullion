@@ -36,7 +36,6 @@
 #include "util_env.hpp"
 #include "d3d12_interfaces.hpp"
 #include "mullion_scaler.hpp"
-#include "config/config.hpp"
 
 namespace mullion {
 
@@ -611,7 +610,7 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
             EncodeBuffer(type, offset, SM50_BINDING_INDEX_PIPELINE_STATISTICS, buffer);
           },
           slot.buffer, slot.offset, slot.first_in_block,
-          pso_graphics_->threads_per_patch || Geometry(indices_) || pso_graphics_->mesh_shader);
+          pso_graphics_->tessellation.threads_per_patch || Geometry(indices_) || pso_graphics_->mesh_shader);
     } else {
       auto [result, result_offset] =
           allocator_->AllocateGPUHeap(sizeof(PipelineStatisticsResult), alignof(PipelineStatisticsResult));
@@ -1419,7 +1418,7 @@ public:
     // under tessellation the vertex and hull shaders run in the object stage, the domain shader in the mesh stage; with
     // a geometry shader the vertex shader runs in the object stage, the geometry shader in the mesh stage
     // a mesh shader pipeline has an object stage (its amplification shader, if any) and a mesh stage
-    bool mesh = pso_graphics_->threads_per_patch || Geometry(indices_) || pso_graphics_->mesh_shader;
+    bool mesh = pso_graphics_->tessellation.threads_per_patch || Geometry(indices_) || pso_graphics_->mesh_shader;
     bool vertex = !mesh;
     // the root arguments and static samplers reach the mesh stage where its function reads them
     // (mesh_reads_root_arguments): not the pass-through mesh stage of a pipeline without a geometry shader
@@ -1454,7 +1453,7 @@ public:
       geometry_buffer(view_offset, SM50_BINDING_INDEX_VIEW_INSTANCE);
     }
     // a tessellated draw's stages read the device's tessellation templates; EncodeBuffer binds them once a pass
-    if (pso_graphics_->threads_per_patch)
+    if (pso_graphics_->tessellation.threads_per_patch)
       for (auto stage : {WMTRenderCommandSetObjectBuffer, WMTRenderCommandSetMeshBuffer})
         EncodeBuffer(stage, 0, SM50_BINDING_INDEX_TESSELLATION_TEMPLATES, device_->GetTessellationTemplates());
 
@@ -1976,20 +1975,13 @@ public:
   template <typename Arguments>
   void
   EncodeTessellationDraw(const Arguments &Args, uint32_t Count, uint32_t ControlPoints, const D3D12_INDEX_BUFFER_VIEW &View) {
-    auto patches = ControlPoints ? Count / ControlPoints : 0, per_group = 32 / pso_graphics_->threads_per_patch;
+    auto &tessellation = pso_graphics_->tessellation;
+    auto patches = ControlPoints ? Count / ControlPoints : 0;
     if (!patches || !Args.InstanceCount)
       return;
-    uint32_t groups = uint32_t((uint64_t(patches) + per_group - 1) / per_group), step = Args.InstanceCount;
-    // each object threadgroup has a payload, and on Apple7 and Apple8 past 2 GB of them in a draw a group's payload is
-    // another's: 4096 patches in 80 instances, 7776 bytes each, drew 276169 = 2^31 / 7776 of them and no error
-    // (d3d12_tessellation_large_draw, M1 Pro). a draw past it runs by instances, in parts that each start their
-    // instances at `instance_origin`
-    // divided one factor at a time, so the product of groups, parts and bytes neither wraps nor is 0
-    if (device_->mesh_bytes_per_draw != -1ull)
-      step = uint32_t(std::clamp<uint64_t>(device_->mesh_bytes_per_draw / 2 / groups /
-                                               std::max(pso_graphics_->tessellation_parts, 1u) /
-                                               std::max(pso_graphics_->tessellation_object_bytes, 1u),
-                                           1, Args.InstanceCount));
+    auto groups = tessellation.groups(patches);
+    // a draw of more than one runs in parts that each start their instances at `instance_origin`
+    auto step = tessellation.instances_per_draw(groups, Args.InstanceCount, device_->mesh_bytes_per_draw);
     auto encode = [&](uint64_t Offset, uint32_t Instances) {
       EncodeBuffer(WMTRenderCommandSetObjectBuffer, Offset, SM50_BINDING_INDEX_INDEX_BUFFER);
       EncodeBuffer(
@@ -1997,15 +1989,9 @@ public:
           SM50_BINDING_INDEX_PATCH_SIZE
       );
       EncodeBuffer(WMTRenderCommandSetObjectBuffer, Offset + sizeof(TessellationInputs), SM50_BINDING_INDEX_DRAW_ARGUMENTS);
-      auto &cmd = RecordCommand<wmtcmd_render_mullion_tessellation_mesh_draw>(
-          *allocator_.ptr(), WMTRenderCommandMullionTessellationMeshDraw
+      AppendTessellationDraw<false>(
+          *allocator_.ptr(), tessellation, Offset + sizeof(TessellationInputs), groups, Instances
       );
-      cmd.draw_arguments_offset = Offset + sizeof(TessellationInputs);
-      cmd.instance_count = Instances;
-      cmd.threads_per_patch = pso_graphics_->threads_per_patch;
-      cmd.patch_per_group = per_group;
-      cmd.patch_per_mesh_instance = groups;
-      cmd.parts = pso_graphics_->tessellation_parts;
     };
     // the parts, kept only for stream output, which draws them twice
     std::vector<std::pair<uint64_t, uint32_t>> parts;
@@ -2031,8 +2017,8 @@ public:
     // factors the draw uses
     uint64_t object_groups = uint64_t(groups) * Args.InstanceCount;
     StreamOutDraw(
-        SM50StreamOutputTessellationScratch(object_groups, pso_graphics_->so_workloads, pso_graphics_->so_invocations),
-        SM50StreamOutputTessellationZeroed(object_groups, pso_graphics_->so_workloads), groups, Args.InstanceCount, draw
+        SM50StreamOutputTessellationScratch(object_groups, tessellation.so_workloads, tessellation.so_invocations),
+        SM50StreamOutputTessellationZeroed(object_groups, tessellation.so_workloads), groups, Args.InstanceCount, draw
     );
   }
 
@@ -2136,7 +2122,7 @@ public:
   Indices
   IndexedMode() {
     // mesh pipelines already read their views. a cut can restart a strip, which takes the geometry path.
-    if (!pso_graphics_ || pso_graphics_->threads_per_patch || Geometry(Indices::Native))
+    if (!pso_graphics_ || pso_graphics_->tessellation.threads_per_patch || Geometry(Indices::Native))
       return Indices::Native;
     if (Strip(topology_) && pso_graphics_->strip_cut != D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_DISABLED)
       return Indices::Cuts;
@@ -2189,7 +2175,7 @@ public:
         return WMT::RenderPipelineState{};
       }
     }
-    if (counting && pso_graphics_->threads_per_patch)
+    if (counting && pso_graphics_->tessellation.threads_per_patch)
       return RenderTargets(pso_graphics_->tessellation_counting);
     if (pso_graphics_->geometry_shader && counting)
       return RenderTargets(pso_graphics_->GeometryPipeline(false, true));
@@ -2390,7 +2376,7 @@ public:
     if (!active_statistics_.empty())
       CountDraw(VertexCountPerInstance, InstanceCount);
     D3D12_DRAW_ARGUMENTS args{VertexCountPerInstance, InstanceCount, StartVertexLocation, StartInstanceLocation};
-    if (pso_graphics_->threads_per_patch) {
+    if (pso_graphics_->tessellation.threads_per_patch) {
       EncodeTessellationDraw(args, VertexCountPerInstance, cp_count, {});
       return;
     }
@@ -2445,7 +2431,7 @@ public:
     D3D12_DRAW_INDEXED_ARGUMENTS args{
         IndexCountPerInstance, InstanceCount, StartVertexLocation, BaseVertexLocation, StartInstanceLocation
     };
-    if (pso_graphics_->threads_per_patch) {
+    if (pso_graphics_->tessellation.threads_per_patch) {
       EncodeTessellationDraw(args, IndexCountPerInstance, cp_count, IndexedView(index_view_));
       return;
     }
@@ -3501,7 +3487,7 @@ public:
     // and a pipeline whose mesh stage reads them, or reads the vertex buffers (mesh_only), to others again
     auto stages = [&](MTLD3D12GraphicsPipelineState *p) {
       bool adjacency = p->adjacency && Adjacency(topology_);
-      return (p->threads_per_patch || p->geometry_shader || p->mesh_shader || adjacency) |
+      return (p->tessellation.threads_per_patch || p->geometry_shader || p->mesh_shader || adjacency) |
              p->mesh_reads_root_arguments << 1 | p->mesh_only << 2;
     };
     if (!pso_graphics_ || stages(pso_graphics_) != stages(graphics_pso))
@@ -4876,7 +4862,7 @@ public:
     // a tessellated command binds every buffer itself, as does a geometry pipeline's and a mesh shader pipeline's
     auto indices = sig->CommandType == D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED ? IndexedMode() : Indices::Native;
     bool geometry = pso_graphics_ && Geometry(indices);
-    bool mesh_draws = pso_graphics_ && (pso_graphics_->threads_per_patch || geometry || dispatch_mesh);
+    bool mesh_draws = pso_graphics_ && (pso_graphics_->tessellation.threads_per_patch || geometry || dispatch_mesh);
     bool in_place = sig->CommandType == D3D12_INDIRECT_ARGUMENT_TYPE_DRAW && !mesh_draws && !sig->BindsBuffers() &&
                     !CountBufferAddress && !predication_region_ && active_statistics_.empty() && !diag::errors &&
                     MaxCommandCount <= kIndirectDrawsInPlace && !(ArgBufferOffset % sizeof(UINT));
@@ -5012,9 +4998,9 @@ public:
       std::fill_n(static_cast<SM50_STREAM_OUTPUT_TARGETS *>(Targets), MaxCommandCount, targets);
       cmd->so_targets = allocator_->gpu_heap_buffer_address_ + TargetsOffset;
       cmd->so_scratch_size = allocator_->so_scratch_size_;
-      cmd->so_invocations = cmd->threads_per_patch ? pso_graphics_->so_invocations
+      cmd->so_invocations = cmd->threads_per_patch ? pso_graphics_->tessellation.so_invocations
                                                    : cmd->geometry_threads * pso_graphics_->gs_instances;
-      cmd->so_workloads = pso_graphics_->so_workloads;
+      cmd->so_workloads = pso_graphics_->tessellation.so_workloads;
     }
     // a GPU without mesh commands in indirect command buffers: every command is a draw of its own, which binds what
     // the command's stages read and has the threadgroups the resolver left for it (none past the count)
@@ -6652,15 +6638,9 @@ public:
       delete this;
     }
     std::array<uint32_t, 15> key{};
-    struct Key {
-      TemporalScaler::Inputs inputs;
-      uint32_t pass_width, pass_height;
-      bool display_motion, resize_depth;
-      bool operator==(const Key &) const = default;
-    };
     // a size can leave and return while it is still warming. keep the worker or the ready scaler and its textures.
     struct Temporal {
-      Key key{};
+      TemporalScaler::Key key{};
       Rc<TemporalScaler::Preparation> warming;
       Rc<TemporalScaler> scaler;
       WMT::Reference<WMT::Texture> motion, depth;
@@ -6786,20 +6766,6 @@ public:
     return texture->view(texture->createView({.format = format, .type = WMTTextureType2D})).texture;
   }
 
-  // depth and exposure as MetalFX reads them: a 32- or 16-bit texture a game created typeless is held as unsigned
-  // integers, and MetalFX reads those bits as the float they hold (Starfield's depth and exposure are R32_TYPELESS)
-  static WMTPixelFormat
-  ScalarFloatFormat(WMTPixelFormat format) {
-    switch (format) {
-    case WMTPixelFormatR32Uint:
-      return WMTPixelFormatR32Float;
-    case WMTPixelFormatR16Uint:
-      return WMTPixelFormatR16Float;
-    default:
-      return format;
-    }
-  }
-
   // a reactive mask as MetalFX reads it: a value from 0 to 1, held in a typeless resource as unsigned integers
   static WMTPixelFormat
   ReactiveMaskFormat(WMTPixelFormat format) {
@@ -6816,16 +6782,6 @@ public:
     allocator_->InvalidateCurrentPass();
     OrderingPoint();
     return pass;
-  }
-
-  static bool
-  UpscaleImage(const Texture *texture) {
-    return texture && texture->textureType() == WMTTextureType2D && texture->sampleCount() == 1;
-  }
-
-  static bool
-  UpscaleSize(const Texture *texture, const Texture *reference) {
-    return UpscaleImage(texture) && texture->width() == reference->width() && texture->height() == reference->height();
   }
 
   static bool
@@ -6925,42 +6881,11 @@ public:
     UpscaleUnusual(!UpscaleValues(pDesc->PreExposure, pDesc->MotionVectorScaleX, pDesc->MotionVectorScaleY,
                                   pDesc->JitterOffsetX, pDesc->JitterOffsetY),
                    7, "a pre-exposure, motion scale or jitter that is not a finite number (pre-exposure above 0)");
-    auto motion_format = MotionVectorFormat(motion->pixelFormat());
-    // DLSS reads motion vectors through their format ("DLSS uses formatted reads so should handle most input buffer
-    // formats", DLSS Programming Guide 3.3): those in one MetalFX does not take, which a shader reads as floats, are
-    // read so by the pass below
-    bool formatted = motion_format == WMTPixelFormatInvalid && device_->downscale_motion &&
-                     !IsIntegerFormat(motion->pixelFormat()) && !DepthStencilPlanarFlags(motion->pixelFormat());
-    if (motion_format == WMTPixelFormatInvalid && !formatted) {
-      ERR("TemporalUpscale: motion vectors of format ", motion->pixelFormat(), " are not supported");
-      return E_INVALIDARG;
-    }
     auto cache = static_cast<UpscalerCache *>(*ppCache);
     if (!cache) {
       *ppCache = cache = new UpscalerCache;
       cache->support = device_->GetMTLDevice().temporalScalerSupport();
     }
-    // Some DLSS callers mark display-sized motion as low resolution; choose the MetalFX mode from the actual texture
-    // dimensions, and resize mismatched depth or motion inputs to the color texture's dimensions.
-    static const bool output_motion =
-        Config::getInstance().getOption<bool>("metalfx.outputResolutionMotionVectors", true);
-    bool at_output = (pDesc->MotionVectorInDisplayRes || UpscaleSize(motion, output)) &&
-                     (motion->width() != color->width() || motion->height() != color->height());
-    bool native_motion = at_output && output_motion && cache->support.output_resolution_motion_vectors &&
-                         motion_format != WMTPixelFormatInvalid && motion->width() == output->width() &&
-                         motion->height() == output->height();
-    bool display_motion = !native_motion && UpscaleImage(motion) &&
-                          (motion->width() != color->width() || motion->height() != color->height());
-    bool resize_depth = UpscaleImage(depth) && (depth->width() != color->width() || depth->height() != color->height());
-    if ((display_motion && !device_->downscale_motion) || (resize_depth && !device_->resize_upscale_depth))
-      return E_FAIL;
-    bool motion_pass = display_motion || formatted;
-    auto scaler_motion_format = motion_pass ? WMTPixelFormatRG32Float : motion_format;
-    // the pass writes the input resolution's motion vectors, or as many as it reads where they are at it already
-    uint32_t pass_width = !motion_pass ? 0 : display_motion ? color->width() : motion->width(),
-             pass_height = !motion_pass ? 0 : display_motion ? color->height() : motion->height();
-    auto depth_format = ScalarFloatFormat(depth->pixelFormat());
-    auto scaler_depth_format = resize_depth ? WMTPixelFormatR32Float : depth_format;
     // the content, which takes the rest of the color's texture from where it starts where no size is given
     uint32_t content_width = pDesc->InputContentWidth
                                  ? pDesc->InputContentWidth
@@ -6979,12 +6904,21 @@ public:
       reactive = nullptr;
     }
     auto reactive_format = reactive ? ReactiveMaskFormat(reactive->pixelFormat()) : WMTPixelFormatInvalid;
-    UpscalerCache::Key key{
-        {color->pixelFormat(), output->pixelFormat(), scaler_depth_format, scaler_motion_format,
-         color->width(), color->height(), output->width(), output->height(), bool(pDesc->AutoExposure),
-         bool(pDesc->MotionVectorJittered), reactive_format, native_motion},
-        pass_width, pass_height, display_motion, resize_depth
-    };
+    auto upscale = ChooseTemporalUpscale(
+        color, output, depth, motion,
+        {.auto_exposure = bool(pDesc->AutoExposure), .jittered = bool(pDesc->MotionVectorJittered),
+         .reactive = reactive_format, .output_motion = bool(pDesc->MotionVectorInDisplayRes)},
+        cache->support
+    );
+    if (!upscale)
+      return E_INVALIDARG;
+    auto &[key, depth_format, motion_format] = *upscale;
+    const bool motion_pass = key.pass_width, display_motion = key.display_motion, resize_depth = key.resize_depth,
+               native_motion = key.inputs.output_motion;
+    WMT::Reference<WMT::ComputePipelineState> convert_depth, convert_motion;
+    if ((resize_depth && !(convert_depth = device_->GetLib().ComputePipeline(kUpscaleDepthKernel))) ||
+        (motion_pass && !(convert_motion = device_->GetLib().ComputePipeline(kUpscaleMotionKernel))))
+      return E_FAIL;
     // the same content in textures of another size can use the current scaler, including one still warming
     auto &active = cache->active;
     const auto &held = active.key.inputs;
@@ -7079,14 +7013,7 @@ public:
         return result;
       }
       if (resize_depth) {
-        WMTTextureInfo depth_info{};
-        depth_info.type = WMTTextureType2D;
-        depth_info.pixel_format = WMTPixelFormatR32Float;
-        depth_info.width = color->width();
-        depth_info.height = color->height();
-        depth_info.depth = depth_info.array_length = depth_info.mipmap_level_count = depth_info.sample_count = 1;
-        depth_info.usage = WMTTextureUsageShaderRead | WMTTextureUsageShaderWrite;
-        depth_info.options = WMTResourceStorageModePrivate;
+        auto depth_info = UpscaleInputInfo(inputs.depth, color->width(), color->height());
         active.depth = device_->GetMTLDevice().newTexture(depth_info);
         if (!active.depth) {
           ERR("TemporalUpscale: no texture for depth at ", color->width(), "x", color->height());
@@ -7094,21 +7021,11 @@ public:
         }
       }
       if (motion_pass) {
-        WMTTextureInfo motion_info{};
-        motion_info.type = WMTTextureType2D;
-        motion_info.pixel_format = WMTPixelFormatRG32Float;
-        motion_info.width = pass_width;
-        motion_info.height = pass_height;
-        motion_info.depth = 1;
-        motion_info.array_length = 1;
-        motion_info.mipmap_level_count = 1;
-        motion_info.sample_count = 1;
-        motion_info.usage = WMTTextureUsageShaderRead | WMTTextureUsageShaderWrite;
-        motion_info.options = WMTResourceStorageModePrivate;
+        auto motion_info = UpscaleInputInfo(inputs.motion, key.pass_width, key.pass_height);
         active.motion = device_->GetMTLDevice().newTexture(motion_info);
         if (!active.motion) {
           active.depth = {};
-          ERR("TemporalUpscale: no texture for motion vectors at ", pass_width, "x", pass_height);
+          ERR("TemporalUpscale: no texture for motion vectors at ", key.pass_width, "x", key.pass_height);
           return E_FAIL;
         }
       }
@@ -7118,7 +7035,9 @@ public:
           inputs.output_height, device_->UsesMetal4() ? " (Metal 4)" : "",
           display_motion ? ", motion vectors brought from the output resolution" : "",
           native_motion ? ", motion vectors at the output resolution" : "",
-          formatted ? str::format(", motion vectors read from format ", motion->pixelFormat()) : "",
+          MotionVectorFormat(motion->pixelFormat()) == WMTPixelFormatInvalid
+              ? str::format(", motion vectors read from format ", motion->pixelFormat())
+              : "",
           reactive ? ", with a reactive mask" : ""
       ));
       // MULLION_LOG_LEVEL=debug: what the game gives the scaler, for an image that comes out wrong
@@ -7200,10 +7119,10 @@ public:
     }
     // bring mismatched depth and motion inputs to the input resolution before MetalFX runs
     if (resize_depth)
-      ConvertUpscaleInput(depth, UpscaleView(depth, depth_format), active.depth, device_->resize_upscale_depth);
+      ConvertUpscaleInput(depth, UpscaleView(depth, depth_format), active.depth, convert_depth);
     if (motion_pass) {
       const float scale[2] = {pDesc->MotionVectorScaleX, pDesc->MotionVectorScaleY};
-      ConvertUpscaleInput(motion, UpscaleView(motion, motion_format), active.motion, device_->downscale_motion, scale);
+      ConvertUpscaleInput(motion, UpscaleView(motion, motion_format), active.motion, convert_motion, scale);
     }
     if (copy) {
       OrderingPoint();

@@ -2,7 +2,8 @@
 # family native
 --- a/src/d3d12/d3d12_command_list.cpp
 +++ b/src/d3d12/d3d12_command_list.cpp
-@@ -2216,17 +2216,4 @@
+@@ -2163,19 +2163,7 @@
+     // a geometry strip uses neither of the deferred job's list pipelines
      if (pso_graphics_->geometry_shader && Strip(topology_))
        return RenderTargets(pso_graphics_->GeometryPipeline(true, counting));
 -    if (pso_graphics_->deferred) {
@@ -18,5 +19,7 @@
 -        return WMT::RenderPipelineState{};
 -      }
 -    }
-     if (counting && pso_graphics_->threads_per_patch)
++
+     if (counting && pso_graphics_->tessellation.threads_per_patch)
        return RenderTargets(pso_graphics_->tessellation_counting);
+     if (pso_graphics_->geometry_shader && counting)

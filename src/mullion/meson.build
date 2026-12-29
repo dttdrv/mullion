@@ -8,6 +8,7 @@ mullion_src = [
   'mullion_device.cpp',
   'mullion_buffer.cpp',
   'mullion_texture.cpp',
+  'mullion_texture_info.cpp',
   'mullion_texture_pool.cpp',
   'mullion_context.cpp',
   'mullion_dynamic.cpp',
@@ -27,6 +28,7 @@ mullion_src = [
   'mullion_heartbeat.cpp',
   'mullion_fence.cpp',
   'mullion_keyed_mutex.cpp',
+  'mullion_shared_texture.cpp',
   'mullion_workarounds.cpp',
   'mullion_tessellation_templates.cpp',
 ]

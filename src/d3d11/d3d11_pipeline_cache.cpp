@@ -63,12 +63,10 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
       std::call_once(initialize_, [this] {
         if (source_.parsed)
           return;
-        sm50_error_t err{};
+        SM50Error err;
         MTL_SHADER_REFLECTION reflection;
-        if (SM50Initialize(source_.bytes.data(), source_.bytes.size(), &source_.parsed, &reflection, &err)) {
+        if (SM50Initialize(source_.bytes.data(), source_.bytes.size(), &source_.parsed, &reflection, &err))
           ERR("Failed to initialize shader ", sha1_.string(), ": ", SM50GetErrorMessageString(err));
-          SM50FreeError(err);
-        }
 #ifndef MULLION_DEBUG
         std::string().swap(source_.bytes);
 #endif
@@ -105,18 +103,6 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
 #else
     virtual void dump() {}
 #endif
-
-    virtual WMT::Reference<WMT::DispatchData> find_cached_variant(Sha1Digest &variant_digest) final {
-      auto reader = cache->scache_.getReader();
-      if (reader)
-        return reader.get(std::make_pair(sha1_, variant_digest));
-      return {};
-    };
-    virtual void update_cached_variant(Sha1Digest &variant_digest, WMT::DispatchData data) final {
-      auto writer = cache->scache_.getWriter();
-      if (writer)
-        writer.set(std::make_pair(sha1_, variant_digest), data);
-    }
   };
 
   ShaderCache& scache_;
@@ -161,11 +147,10 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
     ShaderReflection info;
     ShaderSource source;
     if (!scache_.getReflection(sha1, info)) {
-      sm50_error_t err{};
+      SM50Error err;
       MTL_SHADER_REFLECTION reflection;
       if (SM50Initialize(pBytecode, BytecodeLength, &source.parsed, &reflection, &err)) {
         ERR("Failed to initialize shader: ", SM50GetErrorMessageString(err));
-        SM50FreeError(err);
         return nullptr;
       }
       info = ReadShaderReflection(source.parsed, reflection);

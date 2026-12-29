@@ -464,7 +464,7 @@ class MTLD3D12DeviceImpl : public MTLD3D12Object<ComObject<MTLD3D12Device, ID3DD
   bool archive_closing_ = false;
   mullion::thread archive_writer_;
   mullion::mutex depth_stencil_lock_;
-  std::map<std::array<uint32_t, 16>, WMT::Reference<WMT::DepthStencilState>> depth_stencil_states_;
+  std::map<std::array<uint32_t, 16>, DepthStencilStates> depth_stencil_states_;
   std::once_flag listening_;
   std::unique_ptr<EventListener> event_listener_;
 
@@ -573,10 +573,6 @@ public:
         deferred_.reset();
     }
     
-    WMTDepthStencilInfo info{};
-    info.depth_compare_function = WMTCompareFunctionAlways;
-    default_depth_stencil_state = GetMTLDevice().newDepthStencilState(info);
-
     occlusion_sum = GetMTLDevice().newComputePipelineState(command_library.getLibrary().newFunction("sum_occlusion"), err);
     binary_occlusion_resolve = GetMTLDevice().newComputePipelineState(
         command_library.getLibrary().newFunction("resolve_binary_occlusion"), err
@@ -593,12 +589,6 @@ public:
     predicate = GetMTLDevice().newComputePipelineState(command_library.getLibrary().newFunction("predicate"), err);
     acceleration_structure_instances = GetMTLDevice().newComputePipelineState(
         command_library.getLibrary().newFunction("acceleration_structure_instances"), err
-    );
-    resize_upscale_depth = GetMTLDevice().newComputePipelineState(
-        command_library.getLibrary().newFunction("cs_resize_upscale_depth"), err
-    );
-    downscale_motion = GetMTLDevice().newComputePipelineState(
-        command_library.getLibrary().newFunction("cs_downscale_dilated_mv"), err
     );
     // Metal feature set tables: "Acceleration structures containing row-major matrices", Apple9 and later
     row_major_transforms = GetMTLDevice().supportsFamily(WMTGPUFamilyApple9);
@@ -1003,8 +993,8 @@ public:
     }
   }
 
-  WMT::Reference<WMT::DepthStencilState>
-  DepthStencilState(const WMTDepthStencilInfo &info) override {
+  const DepthStencilStates &
+  DepthStencil(const WMTDepthStencilInfo &info) override {
     // whole bindings make header additions visible. a face without the test is one state whatever its operations
     auto &[compare, write, front, back] = info;
     std::array<uint32_t, 16> key{compare, write};
@@ -1015,10 +1005,7 @@ public:
                           key.begin() + i);
     }
     std::lock_guard lock(depth_stencil_lock_);
-    auto &state = depth_stencil_states_[key];
-    if (!state)
-      state = GetMTLDevice().newDepthStencilState(info);
-    return state;
+    return depth_stencil_states_.try_emplace(key, GetMTLDevice(), info).first->second;
   }
 
   WMT::Device

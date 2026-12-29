@@ -2,7 +2,7 @@
 
 #include "Metal.hpp"
 #include "../airconv/airconv_public.h"
-#include "d3dcommon.h"
+#include "d3d12.h"
 #include <algorithm>
 #include <cstdint>
 
@@ -123,6 +123,71 @@ FillMetalSamplerInfo(
   info.normalized_coords = true;
   info.support_argument_buffers = true;
   return desc.AddressU == 4 || desc.AddressV == 4 || desc.AddressW == 4;
+}
+
+// a depth stencil description of either API. D3D12's newest gives the back face masks of its own
+// (D3D12_DEPTH_STENCIL_DESC2)
+inline WMTDepthStencilInfo
+ToMetalDepthStencil(const auto &desc, uint8_t back_read_mask, uint8_t back_write_mask) {
+  WMTDepthStencilInfo info{};
+  info.depth_compare_function = desc.DepthEnable ? kCompareFunctionMap[desc.DepthFunc] : WMTCompareFunctionAlways;
+  info.depth_write_enabled = desc.DepthEnable && unsigned(desc.DepthWriteMask) == D3D12_DEPTH_WRITE_MASK_ALL;
+  if (!desc.StencilEnable)
+    return info;
+  auto face = [](const auto &ops, uint8_t read_mask, uint8_t write_mask) {
+    return WMTStencilInfo{
+        .enabled = true,
+        .depth_stencil_pass_op = kStencilOperationMap[ops.StencilPassOp],
+        .stencil_fail_op = kStencilOperationMap[ops.StencilFailOp],
+        .depth_fail_op = kStencilOperationMap[ops.StencilDepthFailOp],
+        .stencil_compare_function = kCompareFunctionMap[ops.StencilFunc],
+        .write_mask = write_mask,
+        .read_mask = read_mask,
+    };
+  };
+  info.front_stencil = face(desc.FrontFace, desc.StencilReadMask, desc.StencilWriteMask);
+  info.back_stencil = face(desc.BackFace, back_read_mask, back_write_mask);
+  return info;
+}
+
+// a depth stencil state for each view it may be bound with: a plane the view lacks is not tested, and one it binds
+// read-only keeps its values (D3D11_DSV_FLAG, D3D12_DSV_FLAGS; bit 0 is depth and bit 1 stencil in both arguments)
+class DepthStencilStates {
+  WMT::Reference<WMT::DepthStencilState> states_[4][4];
+
+public:
+  DepthStencilStates(WMT::Device device, const WMTDepthStencilInfo &info) {
+    for (uint32_t planes = 0; planes < 4; planes++)
+      for (uint32_t readonly = 0; readonly < 4; readonly++) {
+        auto effective = info;
+        if (!(planes & 1))
+          effective.depth_compare_function = WMTCompareFunctionAlways;
+        effective.depth_write_enabled &= (planes & ~readonly & 1) != 0;
+        effective.front_stencil.enabled &= (planes & 2) != 0;
+        effective.back_stencil.enabled &= (planes & 2) != 0;
+        if (readonly & 2)
+          effective.front_stencil.write_mask = effective.back_stencil.write_mask = 0;
+        states_[planes][readonly] = device.newDepthStencilState(effective);
+      }
+  }
+
+  WMT::DepthStencilState
+  Get(uint32_t planes, uint32_t readonly) const {
+    return states_[planes & 3][readonly & 3];
+  }
+};
+
+// what the rasterizer takes of either API's description as it is
+template <typename State>
+inline void
+SetRasterizer(State &state, const auto &desc) {
+  state.fill_mode = unsigned(desc.FillMode) == D3D12_FILL_MODE_SOLID ? WMTTriangleFillModeFill : WMTTriangleFillModeLines;
+  state.cull_mode = unsigned(desc.CullMode) == D3D12_CULL_MODE_BACK    ? WMTCullModeBack
+                    : unsigned(desc.CullMode) == D3D12_CULL_MODE_FRONT ? WMTCullModeFront
+                                                                       : WMTCullModeNone;
+  // Metal clips or clamps where D3D clips or not (https://github.com/gpuweb/gpuweb/issues/2100#issuecomment-924536243)
+  state.depth_clip_mode = desc.DepthClipEnable ? WMTDepthClipModeClip : WMTDepthClipModeClamp;
+  state.winding = desc.FrontCounterClockwise ? WMTWindingCounterClockwise : WMTWindingClockwise;
 }
 
 // adjacency and patch lists draw points: a geometry or tessellation stage expands them

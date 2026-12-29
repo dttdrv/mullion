@@ -681,6 +681,9 @@ struct SM50_SHADER_BLEND {
   uint8_t logic_op;
   uint8_t logic_targets;
   uint8_t bits[8][4];
+#ifdef __cplusplus
+  bool operator==(const SM50_SHADER_BLEND &) const = default;
+#endif
 };
 
 /* pointer-free so a WoW64 argument carries the same state */
@@ -754,6 +757,9 @@ struct SM50_PIXEL_SHADER_STATE {
   /* the depth attachment is D24, which Metal keeps in Depth32Float: a written depth is rounded to 24 bits after its
      clamp, as the output merger does before its test (D3D11.3 17.11) */
   bool unorm24_depth;
+#ifdef __cplusplus
+  bool operator==(const SM50_PIXEL_SHADER_STATE &) const = default;
+#endif
 };
 
 struct SM50_SHADER_PSO_PIXEL_SHADER_DATA {

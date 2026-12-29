@@ -540,22 +540,7 @@ class MTLD3D12StateObjectImpl : public MTLD3D12DeviceChild<MTLD3D12StateObject, 
       return function;
 
     auto name = RayFunction::Name(key);
-    WMT::Reference<WMT::Function> function;
-    auto load = [&](const WMT::Reference<WMT::DispatchData> &data, WMT::Reference<WMT::Error> &error) {
-      auto library = device_->GetMTLDevice().newLibrary(data, error);
-      return library ? library.newFunction(name.c_str()) : WMT::Reference<WMT::Function>{};
-    };
-    // an address in the code is this process's, so such a shader is not stored
-    auto &cache = ShaderCache::getInstance(WMTMetalVersion(device_->GetMetalVersion()));
-    auto reader = local_samplers ? WMT::CacheReader{} : cache.getReader();
-    auto writer = local_samplers ? WMT::CacheWriter{} : cache.getWriter();
-    WMT::Reference<WMT::Error> error;
-    if (reader)
-      if (auto stored = reader.get(key)) {
-        if (!(function = load(stored, error)) && writer)
-          writer.set(key, {});
-      }
-    if (!function) {
+    auto convert = [&]() -> WMT::Reference<WMT::DispatchData> {
       auto blob = [](MTLD3D12RootSignature *root, SM50_SHADER_COMPILATION_ARGUMENT_TYPE type, void *next) {
         SM50_SHADER_ROOT_SIGNATURE_DATA data{next, type};
         data.bytecode_length = root->GetBlob(&data.bytecode);
@@ -566,7 +551,7 @@ class MTLD3D12StateObjectImpl : public MTLD3D12DeviceChild<MTLD3D12StateObject, 
       auto unusable = [&](const RayLibrary &library) {
         ERR("CreateStateObject: the DXIL library ", library.digest.string(),
             " is not usable: ", SM50GetErrorMessageString(conversion_error));
-        return nullptr;
+        return WMT::Reference<WMT::DispatchData>{};
       };
       auto converted = shader.library->Shader(conversion_error);
       if (!converted)
@@ -598,17 +583,21 @@ class MTLD3D12StateObjectImpl : public MTLD3D12DeviceChild<MTLD3D12StateObject, 
         if (!unresolved)
           ERR("CreateStateObject: failed to compile ", shader.function, ": ",
               SM50GetErrorMessageString(conversion_error));
-        return nullptr;
+        return {};
       }
-      auto data = bitcode.take();
-      if (!(function = load(data, error))) {
-        ERR("CreateStateObject: no Metal function for ", shader.function, ": ",
-            error ? error.description().getUTF8String() : "the library has none of its name");
-        return nullptr;
-      }
-      if (writer)
-        writer.set(key, data);
+      return bitcode.take();
+    };
+    auto metal = device_->GetMTLDevice();
+    WMT::Reference<WMT::Function> function;
+    if (!local_samplers) {
+      auto &cache = ShaderCache::getInstance(WMTMetalVersion(device_->GetMetalVersion()));
+      function = cache.getFunction(metal, key, name.c_str(), convert).function;
+    } else if (auto library = convert()) {
+      // an address in the code is this process's, so such a shader is not stored
+      function = LoadFunction(metal, library, name.c_str());
     }
+    if (!function)
+      return nullptr;
     return shared.Keep(key, device_, key, global_root, local_root, std::move(function), shader.info.calls);
   }
 

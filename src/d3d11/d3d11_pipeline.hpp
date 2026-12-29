@@ -4,6 +4,7 @@
 #include "d3d11_device.hpp"
 #include "d3d11_input_layout.hpp"
 #include "d3d11_shader.hpp"
+#include "mullion_tessellation.hpp"
 #include "d3d11_state_object.hpp"
 #include "util_hash.hpp"
 #include <array>
@@ -23,6 +24,8 @@ struct MTL_GRAPHICS_PIPELINE_DESC {
   WMTPixelFormat DepthStencilFormat;
   // the pixel shader writes depth to D24_UNORM_S8_UINT, which Metal keeps as 32-bit float: it rounds it to 24 bits
   bool DepthUnorm24;
+  // its depth and stencil tests run after it (PixelShaderTestsLate)
+  bool LateTests;
   WMTPrimitiveTopologyClass TopologyClass;
   bool RasterizationEnabled;
   uint8_t SampleCount;
@@ -78,6 +81,7 @@ template <> struct hash<MTL_GRAPHICS_PIPELINE_DESC> {
     state.add(v.BlendState ? v.BlendState->PipelineHash(v.NumColorAttachments) : 0);
     state.add((size_t)v.DepthStencilFormat);
     state.add(v.DepthUnorm24);
+    state.add(v.LateTests);
     state.add((size_t)v.TopologyClass);
     state.add((size_t)v.IndexBufferFormat);
     state.add((size_t)v.GSStripTopology);
@@ -122,6 +126,7 @@ template <> struct equal_to<MTL_GRAPHICS_PIPELINE_DESC> {
            (x.GeometryShader == y.GeometryShader) &&
            (x.InputLayout == y.InputLayout) &&
            (x.DepthStencilFormat == y.DepthStencilFormat) && (x.DepthUnorm24 == y.DepthUnorm24) &&
+           (x.LateTests == y.LateTests) &&
            (x.TopologyClass == y.TopologyClass) &&
            (x.RasterizationEnabled == y.RasterizationEnabled) &&
            (x.GSStripTopology == y.GSStripTopology) &&
@@ -149,15 +154,6 @@ struct CompiledGraphicsPipeline {
     // the geometry shader invocations each mesh threadgroup runs, a thread each (SM50GeometryMeshInvocations)
     uint32_t mesh_invocations;
   };
-  struct Tessellation {
-    uint32_t control_point_outputs;
-    uint32_t threads_per_patch;
-    // the object threadgroups that share a patch group's mesh threadgroups (tessellation_parts)
-    uint32_t parts;
-    // with stream output, the workloads per object threadgroup and invocations per workload
-    // (SM50StreamOutputTessellationScratch)
-    uint32_t so_workloads, so_invocations;
-  };
   // null where Metal made none: the draws with it are left out
   WMT::Reference<WMT::RenderPipelineState> state;
   // with stream output, the pass that counts before `state` writes
@@ -181,10 +177,10 @@ private:
   // a stage's shader, and with stream output its counting pass's
   using Shaders = std::array<CompiledShader *, 2>;
 
-  void ChooseVertex();
   void ChooseGeometry();
   void ChooseTessellation();
   void ChoosePixel();
+  AlphaToCoverage Coverage() const;
   template <typename Info> void Rasterize(Info &info, WMT::Function pixel) const;
 
   MTLD3D11Device *device_;

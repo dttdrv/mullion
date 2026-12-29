@@ -507,7 +507,8 @@ public:
     if constexpr (requires { desc.SampleDesc; })
       if (desc.SampleDesc.Count > 1 && pInitialData)
         return E_INVALIDARG;
-    if (FAILED(ValidateTexture(&desc, pInitialData)))
+    DescribedTexture<typename tag::DESC1> described;
+    if (FAILED(ValidateTexture(&desc, pInitialData, described)))
       return E_INVALIDARG;
     if (!ppTexture)
       return S_FALSE;
@@ -515,16 +516,16 @@ public:
       switch (desc.Usage) {
       case D3D11_USAGE_DEFAULT:
       case D3D11_USAGE_IMMUTABLE:
-        return CreateDeviceTexture<tag>(this, &desc, pInitialData, ppTexture);
+        return CreateDeviceTexture<tag>(this, described, pInitialData, ppTexture);
       case D3D11_USAGE_DYNAMIC:
         return texture_pool->retryWithoutPool([&] {
           if constexpr (tag::dimension != D3D11_RESOURCE_DIMENSION_TEXTURE3D)
-            if (HRESULT hr = CreateDynamicLinearTexture(this, &desc, pInitialData, ppTexture); SUCCEEDED(hr))
+            if (HRESULT hr = CreateDynamicLinearTexture<tag>(this, described, pInitialData, ppTexture); SUCCEEDED(hr))
               return hr;
-          return CreateDynamicTexture<tag>(this, &desc, pInitialData, ppTexture);
+          return CreateDynamicTexture<tag>(this, described, pInitialData, ppTexture);
         });
       case D3D11_USAGE_STAGING:
-        return texture_pool->retryWithoutPool([&] { return CreateStagingTexture<tag>(this, &desc, pInitialData, ppTexture); });
+        return texture_pool->retryWithoutPool([&] { return CreateStagingTexture<tag>(this, described, pInitialData, ppTexture); });
       }
       return S_OK;
     } catch (const MTLD3DError &err) {
@@ -1429,7 +1430,7 @@ private:
 
   template <typename Desc>
   HRESULT
-  ValidateTexture(const Desc *pDesc, const D3D11_SUBRESOURCE_DATA *pInitialData) {
+  ValidateTexture(const Desc *pDesc, const D3D11_SUBRESOURCE_DATA *pInitialData, DescribedTexture<Desc> &described) {
     if (!ValidUsage(pDesc->Usage, pDesc->BindFlags, pDesc->CPUAccessFlags, pInitialData))
       return E_INVALIDARG;
     if ((pDesc->MiscFlags & D3D11_RESOURCE_MISC_GENERATE_MIPS) &&
@@ -1437,17 +1438,12 @@ private:
             (D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE))
       return E_INVALIDARG;
     if ((pDesc->MiscFlags & D3D11_RESOURCE_MISC_GDI_COMPATIBLE) &&
-        (!std::is_same_v<Desc, D3D11_TEXTURE2D_DESC1> || pDesc->Usage != D3D11_USAGE_DEFAULT ||
-         !(pDesc->BindFlags & D3D11_BIND_RENDER_TARGET) ||
-         (pDesc->Format != DXGI_FORMAT_B8G8R8A8_UNORM && pDesc->Format != DXGI_FORMAT_B8G8R8A8_TYPELESS &&
-          pDesc->Format != DXGI_FORMAT_B8G8R8A8_UNORM_SRGB)))
+        (!std::is_same_v<Desc, D3D11_TEXTURE2D_DESC1> || !(pDesc->BindFlags & D3D11_BIND_RENDER_TARGET)))
       return E_INVALIDARG;
-    Desc desc;
-    WMTTextureInfo info{};
-    if (FAILED(CreateMTLTextureDescriptor(this, pDesc, &desc, &info)))
+    if (FAILED(DescribeTexture(this, *pDesc, described)))
       return E_INVALIDARG;
     if (pInitialData) {
-      for (auto sub : EnumerateSubresources(desc)) {
+      for (auto sub : EnumerateSubresources(described.desc)) {
         if (!pInitialData[sub.SubresourceId].pSysMem)
           return E_INVALIDARG;
       }

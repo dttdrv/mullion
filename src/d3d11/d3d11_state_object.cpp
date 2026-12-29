@@ -162,9 +162,6 @@ public:
       }
       SetRenderTargetBlend(attachment_desc, renderTarget, blend, rt);
     }
-    // Metal takes no alpha-to-coverage with an integer target 0
-    info->alpha_to_coverage_enabled = desc_.AlphaToCoverageEnable &&
-                                      !IsIntegerFormat(WMTPixelFormat(ORIGINAL_FORMAT(info->colors[0].pixel_format)));
     return blend;
   }
 
@@ -215,29 +212,9 @@ public:
   }
 
   void SetupRasterizerState(wmtcmd_render_setrasterizerstate& cmd) {
+    SetRasterizer(cmd, desc_);
 
-    cmd.fill_mode = desc_.FillMode == D3D11_FILL_SOLID ? WMTTriangleFillModeFill : WMTTriangleFillModeLines;
-
-    switch (desc_.CullMode) {
-    case D3D11_CULL_BACK:
-      cmd.cull_mode = WMTCullModeBack;
-      break;
-    case D3D11_CULL_FRONT:
-      cmd.cull_mode = WMTCullModeFront;
-      break;
-    case D3D11_CULL_NONE:
-      cmd.cull_mode = WMTCullModeNone;
-      break;
-    }
-
-    // https://github.com/gpuweb/gpuweb/issues/2100#issuecomment-924536243
-    cmd.depth_clip_mode = desc_.DepthClipEnable ? WMTDepthClipModeClip : WMTDepthClipModeClamp;
-
-    cmd.winding = desc_.FrontCounterClockwise ? WMTWindingCounterClockwise: WMTWindingClockwise;
-
-    if (desc_.AntialiasedLineEnable) {
-      // nop , we don't support this
-    }
+    // desc_.AntialiasedLineEnable : not supported
 
     // desc_.ScissorEnable : handled outside
 
@@ -276,21 +253,8 @@ public:
   friend class MTLD3D11DeviceContext;
   MTLD3D11DepthStencilState(MTLD3D11Device *device, const WMTDepthStencilInfo &info,
                             const D3D11_DEPTH_STENCIL_DESC &desc)
-      : ManagedDeviceChild<IMTLD3D11DepthStencilState>(device), desc_(desc), d3d10_(this) {
-    // a plane the view lacks is not tested, and one it binds read-only keeps its values (D3D11_DSV_FLAG)
-    for (uint32_t planes = 0; planes < 4; planes++)
-      for (uint32_t readonly = 0; readonly < 4; readonly++) {
-        auto effective = info;
-        if (!(planes & 1))
-          effective.depth_compare_function = WMTCompareFunctionAlways;
-        effective.depth_write_enabled &= (planes & ~readonly & 1) != 0;
-        effective.front_stencil.enabled &= (planes & 2) != 0;
-        effective.back_stencil.enabled &= (planes & 2) != 0;
-        if (readonly & 2)
-          effective.front_stencil.write_mask = effective.back_stencil.write_mask = 0;
-        states_[planes][readonly] = device->GetMTLDevice().newDepthStencilState(effective);
-      }
-  }
+      : ManagedDeviceChild<IMTLD3D11DepthStencilState>(device), desc_(desc), d3d10_(this),
+        states_(device->GetMTLDevice(), info) {}
   ~MTLD3D11DepthStencilState() {};
 
   HRESULT STDMETHODCALLTYPE
@@ -306,7 +270,7 @@ public:
   }
 
   virtual WMT::DepthStencilState GetDepthStencilState(uint32_t planar_flags, uint32_t readonly_flags) {
-    return states_[planar_flags & 3][readonly_flags & 3];
+    return states_.Get(planar_flags, readonly_flags);
   }
 
   virtual bool IsEnabled() {
@@ -316,7 +280,7 @@ public:
 private:
   const D3D11_DEPTH_STENCIL_DESC desc_;
   MTLD3D10DepthStencilState d3d10_;
-  WMT::Reference<WMT::DepthStencilState> states_[4][4];
+  DepthStencilStates states_;
 };
 
 template <>
@@ -346,22 +310,7 @@ HRESULT StateObjectCache<D3D11_DEPTH_STENCIL_DESC, IMTLD3D11DepthStencilState>::
   desc.BackFace = desc.StencilEnable ? pDesc->BackFace : kDefaultDepthStencilDesc.BackFace;
 
   return Find(desc, ppDepthStencilState, [&] {
-    WMTDepthStencilInfo info{};
-    info.depth_compare_function = desc.DepthEnable ? kCompareFunctionMap[desc.DepthFunc] : WMTCompareFunctionAlways;
-    info.depth_write_enabled = desc.DepthEnable && desc.DepthWriteMask == D3D11_DEPTH_WRITE_MASK_ALL;
-    auto face = [&](const D3D11_DEPTH_STENCILOP_DESC &op) {
-      return WMTStencilInfo{
-          .enabled = true,
-          .depth_stencil_pass_op = kStencilOperationMap[op.StencilPassOp],
-          .stencil_fail_op = kStencilOperationMap[op.StencilFailOp],
-          .depth_fail_op = kStencilOperationMap[op.StencilDepthFailOp],
-          .stencil_compare_function = kCompareFunctionMap[op.StencilFunc],
-          .write_mask = desc.StencilWriteMask,
-          .read_mask = desc.StencilReadMask,
-      };
-    };
-    if (desc.StencilEnable)
-      info.front_stencil = face(desc.FrontFace), info.back_stencil = face(desc.BackFace);
+    auto info = ToMetalDepthStencil(desc, desc.StencilReadMask, desc.StencilWriteMask);
     return std::make_unique<MTLD3D11DepthStencilState>(device, info, desc);
   });
 }

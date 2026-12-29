@@ -689,6 +689,18 @@ MotionVectorFormat(WMTPixelFormat format) {
   }
 }
 
+WMTPixelFormat
+ScalarFloatFormat(WMTPixelFormat format) {
+  switch (format) {
+  case WMTPixelFormatR32Uint:
+    return WMTPixelFormatR32Float;
+  case WMTPixelFormatR16Uint:
+    return WMTPixelFormatR16Float;
+  default:
+    return format;
+  }
+}
+
 bool
 IsIntegerFormat(WMTPixelFormat format) {
   return pixelLayout(format).kind == PixelKind::Integer;

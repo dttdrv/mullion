@@ -1,9 +1,9 @@
 # the marshal leaves the workloads' totals as an earlier draw left them
 --- a/src/mullion/mullion_command.metal
 +++ b/src/mullion/mullion_command.metal
-@@ -714,7 +714,7 @@
-     // what the encoder's draws needed with it
-     if (task.so_targets && output.x) {
+@@ -524,7 +524,7 @@
+       task.so_targets->warps = output.x;
+     } else if (task.so_targets && output.x) {
        ulong groups = (ulong)output.x * output.y,
 -            zeroed = 32 + 16 * (groups + ((groups + 1023) >> 10) + groups * task.so_workloads);
 +            zeroed = 32 + 16 * (groups + ((groups + 1023) >> 10));

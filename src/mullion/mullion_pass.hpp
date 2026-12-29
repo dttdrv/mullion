@@ -20,6 +20,7 @@
 
 #include "mullion_command.hpp"
 #include "mullion_deptrack.hpp"
+#include "mullion_tessellation.hpp"
 #include <concepts>
 #include <vector>
 
@@ -94,49 +95,43 @@ struct EncoderData {
   bool late = false;
 };
 
-struct GSDispatchArgumentsMarshal {
-  WMT::Reference<WMT::Buffer> draw_arguments;
-  uint64_t draw_arguments_va;
-  uint64_t max_object_threadgroups;
-  WMT::Buffer dispatch_arguments_buffer;
-  uint64_t dispatch_arguments_va;
-  uint32_t vertex_count_per_warp;
-  // the Metal draws the draw is encoded as, and where each one's first object threadgroup and instance go, in the
-  // dispatch arguments' buffer
-  uint32_t parts;
-  uint64_t origins_va;
-  // an indirect draw's stream output: its targets, whose scratch the marshal gives it, and its invocations per object
-  // threadgroup (see MullionGSDispatchMarshal)
-  WMT::Buffer so_targets_buffer;
-  uint64_t so_targets_va;
-  uint32_t so_invocations;
-  // a tessellated draw's instead (control_points not 0): its patches' control points and patch groups, its grid's
-  // `parts`, and its stream output's workloads per object threadgroup, each of `so_invocations`
-  uint32_t control_points = 0, patch_per_group = 0, so_workloads = 0;
+// a task of a marshal: a vertex function that runs as the pass starts and makes indirect draws' arguments, and the
+// buffers it reads and writes by address
+template <typename Task> struct Marshal {
+  Task task;
+  WMT::Buffer read;
+  WMT::Buffer write;
+  WMT::Buffer read_write{};
 };
 
-// see MullionDrawAutoMarshal
-struct DrawAutoArgumentsMarshal {
-  WMT::Buffer filled_buffer;
-  uint64_t filled_va;
-  WMT::Buffer draw_arguments_buffer;
-  uint64_t draw_arguments_va;
-  WMT::Buffer warps_buffer;
-  uint64_t warps_va;
+// MullionMeshDispatchMarshal (mullion_command.metal)
+struct MeshDispatchTask {
+  uint64_t draw_arguments;
+  uint64_t dispatch_arguments_out;
+  uint64_t max_object_threadgroups;
+  uint32_t vertex_count_per_warp = 1;
+  uint32_t end_of_command = 0;
+  uint64_t so_targets = 0;
+  // the pass's, set as it is encoded
+  uint64_t so_scratch = 0;
+  uint64_t so_scratch_size = 0;
+  uint64_t so_overflow = 0;
+  uint32_t so_invocations = 0;
+  uint64_t omitted = 0;
+  uint64_t origins_out = 0;
+  uint32_t parts;
+  uint32_t control_points = 0;
+  uint32_t patch_per_group = 0;
+  uint32_t so_workloads = 0;
+};
+
+// MullionDrawAutoMarshal
+struct DrawAutoTask {
+  uint64_t filled;
+  uint64_t draw_arguments_out;
   uint32_t offset;
   uint32_t stride;
-  uint32_t vertex_count_per_warp;
-};
-
-struct TSDispatchArgumentsMarshal {
-  WMT::Reference<WMT::Buffer> draw_arguments;
-  uint64_t draw_arguments_va;
-  uint64_t max_object_threadgroups;
-  WMT::Buffer dispatch_arguments_buffer;
-  uint64_t dispatch_arguments_va;
-  uint32_t control_point_count;
-  uint32_t patch_per_group;
-  uint32_t parts;
+  uint32_t end_of_command = 0;
 };
 
 struct RenderEncoderColorAttachmentData {
@@ -212,9 +207,8 @@ struct RenderEncoderData : EncoderData {
   // a pixel in size: one that is 16384 by 16384 costs the GPU most of a millisecond. a draw that rasterizes begins
   // another
   bool rasterless = false;
-  std::vector<DrawAutoArgumentsMarshal> draw_auto_marshal_tasks;
-  std::vector<GSDispatchArgumentsMarshal> gs_arg_marshal_tasks;
-  std::vector<TSDispatchArgumentsMarshal> ts_arg_marshal_tasks;
+  std::vector<Marshal<DrawAutoTask>> draw_auto_marshals;
+  std::vector<Marshal<MeshDispatchTask>> mesh_dispatch_marshals;
   // a pass D3D12 makes appends to these as they are (PreDraw); D3D11 sets both itself
   wmtcmd_render_nop cmd_head{WMTRenderCommandNop};
   wmtcmd_base *cmd_tail = (wmtcmd_base *)&cmd_head;
@@ -267,12 +261,10 @@ struct RenderEncoderData : EncoderData {
   bool visible_pixels = false, counted_visible_pixels = false, statistics_bound = false;
   // and whether its primitives reach the clipper
   bool clips = true;
-  // the bound geometry pipeline's stream output counting pass and geometry instances, and the last draw's targets.
-  // a tessellation pipeline's counting pass, and its workloads per object threadgroup and invocations per workload
-  // (SM50StreamOutputTessellationScratch)
+  // the bound geometry or tessellation pipeline's stream output counting pass, and the last draw's targets
   WMT::RenderPipelineState so_count_pso = {};
   uint32_t so_geometry_instances = 1;
-  uint32_t so_workloads = 0, so_workload_invocations = 0;
+  Tessellation tessellation;
   // the bound geometry pipeline's mesh threadgroups per object threadgroup and primitive (MeshInstances)
   uint32_t geometry_mesh_instances = 0;
   // and the geometry shader invocations each of them runs (MeshInvocations)
