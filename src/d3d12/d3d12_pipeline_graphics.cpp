@@ -1204,7 +1204,7 @@ public:
       }
 
       // Windows accepts non-renderable formats as null slots (vkd3d-proton test_render_target_support_validation).
-      const auto capabilities = device_->GetMTLPixelFormatCapability(format_desc.PixelFormat);
+      const auto capabilities = device_->format_caps[format_desc.PixelFormat];
       if (!any_bit_set(capabilities & FormatCapability::Color))
         continue;
       rt.pixel_format = color_formats_[i] = format_desc.PixelFormat;

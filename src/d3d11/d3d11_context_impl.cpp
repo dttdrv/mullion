@@ -918,7 +918,7 @@ public:
     }
     // channels are averaged where they are stored
     auto format = WMTPixelFormat(ORIGINAL_FORMAT(format_desc.PixelFormat));
-    bool native = any_bit_set(device->GetMTLPixelFormatCapability(format_desc.PixelFormat) & FormatCapability::Resolve);
+    bool native = any_bit_set(device->format_caps[format_desc.PixelFormat] & FormatCapability::Resolve);
     TextureViewDescriptor src_desc;
     src_desc.format = format;
     // the draw reads a texture2d_ms, which an array's own type reads as zeros

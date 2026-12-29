@@ -1,12 +1,11 @@
 --- a/src/mullion/mullion_format.cpp
 +++ b/src/mullion/mullion_format.cpp
-@@ -31,8 +31,8 @@
- constexpr FormatCapability NONAPPLE_INT_FORMAT_CAP =
-     FormatCapability::Write | FormatCapability::Color | FormatCapability::MSAA | FormatCapability::Sparse;
-
- constexpr FormatCapability APPLE_INT_FORMAT_CAP_32 =
--    APPLE_INT_FORMAT_CAP | FormatCapability::Atomic;
-+    FormatCapability::Write | FormatCapability::Color | FormatCapability::Sparse | FormatCapability::Atomic;
-
- void
- FormatCapabilityInspector::Inspect(WMT::Device device) {
+@@ -95,6 +95,6 @@
+   set({all}, {WMTPixelFormatBGR10A2Unorm});
+   set({all, Filter}, {WMTPixelFormatRGB9E5Float});
+-  set({atomic32}, {WMTPixelFormatR32Uint});
+-  set({atomic32, None}, {WMTPixelFormatR32Sint});
++  set({atomic32 & ~MSAA, atomic32}, {WMTPixelFormatR32Uint});
++  set({atomic32 & ~MSAA, None}, {WMTPixelFormatR32Sint});
+   set({blended | buffer, all | buffer}, {WMTPixelFormatR32Float, WMTPixelFormatRGBA32Float});
+   set({blended | read_write, all | read_write}, {WMTPixelFormatRG32Float});

@@ -1,0 +1,13 @@
+# a 9On12 factory creates a native D11 device for its first format query.
+--- a/src/d3d9/d3d9_direct3d.cpp
++++ b/src/d3d9/d3d9_direct3d.cpp
+@@ -346,6 +346,9 @@
+     auto &info = adapters_[adapter];
+     std::lock_guard lock(probe_mutex_);
+     if (!info.metal) {
++      ComPtr<ID3D11Device> probe;
++      if (FAILED(info.source.native(&probe, nullptr)))
++        return {};
+       ComPtr<IMTLDXGIAdapter> dxgi;
+       if (!info.query_level() || FAILED(info.source.dxgi.As(&dxgi)))
+         return {};

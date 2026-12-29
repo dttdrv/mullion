@@ -227,7 +227,7 @@ CreateMTLTextureDescriptorInternal(
     pDescOut->pixel_format = WMTPixelFormatDepth32Float_Stencil8;
 
   auto capability =
-      MTLGetDXGIFormatCapability(metal_format, pDevice->GetMTLPixelFormatCapability(pDescOut->pixel_format));
+      MTLGetDXGIFormatCapability(metal_format, pDevice->format_caps[pDescOut->pixel_format]);
   if ((BindFlags & D3D11_BIND_RENDER_TARGET) && !any_bit_set(capability & FormatCapability::Color))
     return E_INVALIDARG;
   // an sRGB format is asked as the format it encodes: Windows makes an sRGB texture with the flag (Wine's
@@ -240,8 +240,8 @@ CreateMTLTextureDescriptorInternal(
       return E_INVALIDARG;
     if (!WritableBGRATexture(pDevice, srgb ? Forget_sRGB(metal_format.PixelFormat) : metal_format.PixelFormat) &&
         !TypedUnorderedAccess(
-            srgb ? MTLGetDXGIFormatCapability(metal_format, pDevice->GetMTLPixelFormatCapability(encoded)) : capability,
-            pDevice->GetMTLPixelFormatCapability(srgb ? encoded : metal_format.BufferPixelFormat)
+            srgb ? MTLGetDXGIFormatCapability(metal_format, pDevice->format_caps[encoded]) : capability,
+            pDevice->format_caps[srgb ? encoded : metal_format.BufferPixelFormat]
         ))
       return E_INVALIDARG;
   }

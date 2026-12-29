@@ -1,6 +1,12 @@
 #ifndef __WINEMETAL_CALLS_H
 #define __WINEMETAL_CALLS_H
 
+#define WMT_RENDER_PASS(D, call, encode)                                                                               \
+  D(call, render_pass,                                                                                                 \
+      (obj_handle_t buffer, const struct WMTRenderPassInfo *render, struct WMTSampleBufferAttachmentInfo *samples,     \
+       const struct wmtcmd_render_nop *commands, obj_handle_t update),                                                 \
+      (buffer, {render}, {samples}, {commands}, update), encode(params))
+
 // the bridge's calls, in their unix call code order: X(name) for the unix side's _name, T(name) for an airconv call
 // with its own 32-bit thunk (thunk_name and thunk32_name). a call whose block is a generic one is made whole from its
 // entry, its declaration, thunk and unpacker: G(name, type, block, (parameters), (inputs), unix) returns `unix` as
@@ -315,10 +321,7 @@
   D(MTLCommandBuffer_commitSignaling, obj_obj_uint64_noret,                                                            \
       (obj_handle_t cmdbuf, obj_handle_t event, uint64_t value), (cmdbuf, event, value),                               \
       commit_signaling(params))                                                                                       \
-  D(MTL4CommandBuffer_encodeRenderPass, metal4_render_pass,                                                            \
-      (obj_handle_t buffer, const struct WMTRenderPassInfo *render, struct WMTSampleBufferAttachmentInfo *samples,    \
-       const struct wmtcmd_render_nop *commands, obj_handle_t update),                                                \
-      (buffer, {render}, {samples}, {commands}, update), metal4_render_pass(params))                   \
+  WMT_RENDER_PASS(D, MTL4CommandBuffer_encodeRenderPass, metal4_render_pass)                                           \
   D(MTL4CommandQueue_agePools, obj_uint64_noret, (obj_handle_t queue, bool drain), (queue, drain),                    \
       metal4_age_pools((id)params->handle, params->arg))                                                    \
   G(WMTDiagNow, uint64_t, uint64_ret, (void), (), clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW))                          \
@@ -337,7 +340,8 @@
       metal4_commit_and_signal(params->handle))                                                                        \
   G(MTL4CommandBuffer_commitSegment, struct WMTMetal4Segment, obj_segment_ret, (obj_handle_t buffer), (buffer),       \
       metal4_commit_segment(params->handle))                                                                           \
-  X(MTLCommandBuffer_encodeComputePass)
+  X(MTLCommandBuffer_encodeComputePass)                                                                                \
+  WMT_RENDER_PASS(D, MTLCommandBuffer_encodeRenderPass, metal_render_pass)
 
 #define WMT_UNPAREN(...) __VA_ARGS__
 #define WMT_UNIX_CALL_CODE(name, ...) WMTUnix_##name,

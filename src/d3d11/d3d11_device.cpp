@@ -3,6 +3,7 @@
 #include "DXBCParser/DXBCUtils.h"
 #include "com/com_guid.hpp"
 #include "d3d11_fence.hpp"
+#include "d3d11_format.hpp"
 #include "d3d11_input_layout.hpp"
 #include "d3d11_interfaces.hpp"
 #include "d3d11_multithread.hpp"
@@ -400,6 +401,8 @@ public:
       depthstencil_states_(this),
       device_(device),
       d3dmt_(static_cast<ID3D11Device *>(this), mutex) {
+    if (!format_caps.Inspect(GetMTLDevice()))
+      throw MTLD3DError("Invalid MTLDevice");
     texture_pool = std::make_shared<D3D11TexturePool>(container->GetMTLDevice(), pAdapter);
     commandlist_pool_ = InitializeCommandListPool(this);
     pipeline_cache_ = InitializePipelineCache(this);
@@ -410,7 +413,6 @@ public:
     if (FeatureFlags & D3D11_CREATE_DEVICE_DEBUG)
       info_queue_ = std::make_unique<D3D11InfoQueue>(container);
     is_traced_ = !!::GetModuleHandle("dxgitrace.dll");
-    format_inspector_.Inspect(GetMTLDevice());
   }
 
   HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid,
@@ -862,84 +864,8 @@ public:
     return ImportSharedTexture(this, hResource, ReturnedInterface, ppResource);
   }
 
-  HRESULT STDMETHODCALLTYPE
-      CheckFormatSupport(DXGI_FORMAT Format, UINT *pFormatSupport) override {
-
-    if (pFormatSupport) {
-      *pFormatSupport = 0;
-    }
-
-    uint32_t support1, support2;
-    auto hr = MTLQueryDXGIFormatSupport(
-        GetMTLDevice(), Format, [this](WMTPixelFormat f) { return GetMTLPixelFormatCapability(f); }, support1, support2
-    );
-    // format queries describe the requested feature level (D3D11.3 19.1.4), not everything Metal can do. the caps
-    // below are Microsoft Learn's per-level format tables: no format at 9_1 or 9_3 allows a typed buffer or
-    // comparison sampling, no gather4 at 10_0 or below and no gather4_c at 10_1 or below, and below 10_0 only
-    // the listed formats allow vertex buffers, index buffers, blending and display scan-out. 9_2 has no published
-    // table and takes 9_1's lists (support is monotone across the published tables, so they promise no more).
-    if (feature_level_ < D3D_FEATURE_LEVEL_10_0) {
-      support1 &= ~(D3D11_FORMAT_SUPPORT_BUFFER | D3D11_FORMAT_SUPPORT_SHADER_SAMPLE_COMPARISON);
-      if (Format == DXGI_FORMAT_R16G16B16A16_FLOAT || Format == DXGI_FORMAT_R10G10B10A2_UNORM ||
-          Format == DXGI_FORMAT_R10G10B10_XR_BIAS_A2_UNORM)
-        support1 &= ~D3D11_FORMAT_SUPPORT_DISPLAY;
-      // 9_3's lists are 9_1's and a few more formats
-      bool level93 = feature_level_ >= D3D_FEATURE_LEVEL_9_3;
-      auto in = [&](std::initializer_list<DXGI_FORMAT> formats) {
-        return std::ranges::find(formats, Format) != formats.end();
-      };
-      if (Format != DXGI_FORMAT_R16_UINT && !(level93 && Format == DXGI_FORMAT_R32_UINT))
-        support1 &= ~D3D11_FORMAT_SUPPORT_IA_INDEX_BUFFER;
-      if (!in({DXGI_FORMAT_R16G16B16A16_SINT, DXGI_FORMAT_R16G16B16A16_SNORM, DXGI_FORMAT_R16G16_SINT,
-               DXGI_FORMAT_R16G16_SNORM, DXGI_FORMAT_R32G32B32A32_FLOAT, DXGI_FORMAT_R32G32B32_FLOAT,
-               DXGI_FORMAT_R32G32_FLOAT, DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R8G8B8A8_UINT,
-               DXGI_FORMAT_R8G8B8A8_UNORM}) &&
-          !(level93 && in({DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R16G16_FLOAT})))
-        support1 &= ~D3D11_FORMAT_SUPPORT_IA_VERTEX_BUFFER;
-      if (!in({DXGI_FORMAT_A8_UNORM, DXGI_FORMAT_B5G6R5_UNORM, DXGI_FORMAT_B8G8R8A8_UNORM,
-               DXGI_FORMAT_B8G8R8A8_UNORM_SRGB,
-               DXGI_FORMAT_B8G8R8X8_UNORM, DXGI_FORMAT_B8G8R8X8_UNORM_SRGB, DXGI_FORMAT_R32G32B32_FLOAT,
-               DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, DXGI_FORMAT_R8G8_UNORM,
-               DXGI_FORMAT_R8_UNORM}) &&
-          !(level93 && Format == DXGI_FORMAT_R16G16B16A16_FLOAT))
-        support1 &= ~D3D11_FORMAT_SUPPORT_BLENDABLE;
-    } else if (feature_level_ == D3D_FEATURE_LEVEL_10_0) {
-      if (Format == DXGI_FORMAT_R16G16B16A16_SNORM || Format == DXGI_FORMAT_R16G16_SNORM ||
-          Format == DXGI_FORMAT_R16_SNORM || Format == DXGI_FORMAT_R8G8B8A8_SNORM ||
-          Format == DXGI_FORMAT_R8G8_SNORM || Format == DXGI_FORMAT_R8_SNORM)
-        support1 &= ~D3D11_FORMAT_SUPPORT_BLENDABLE;
-    }
-    if (feature_level_ < D3D_FEATURE_LEVEL_10_1) {
-      support1 &= ~(D3D11_FORMAT_SUPPORT_SHADER_GATHER | D3D11_FORMAT_SUPPORT_SHADER_GATHER_COMPARISON);
-    } else if (feature_level_ == D3D_FEATURE_LEVEL_10_1) {
-      support1 &= ~D3D11_FORMAT_SUPPORT_SHADER_GATHER_COMPARISON;
-      switch (Format) {
-      case DXGI_FORMAT_AYUV:
-      case DXGI_FORMAT_NV11:
-      case DXGI_FORMAT_NV12:
-      case DXGI_FORMAT_P010:
-      case DXGI_FORMAT_P016:
-      case DXGI_FORMAT_R16_FLOAT:
-      case DXGI_FORMAT_R16_SNORM:
-      case DXGI_FORMAT_R16_UNORM:
-      case DXGI_FORMAT_R24_UNORM_X8_TYPELESS:
-      case DXGI_FORMAT_R32_FLOAT:
-      case DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS:
-      case DXGI_FORMAT_R8_SNORM:
-      case DXGI_FORMAT_R8_UNORM:
-      case DXGI_FORMAT_Y210:
-      case DXGI_FORMAT_Y216:
-      case DXGI_FORMAT_Y410:
-      case DXGI_FORMAT_Y416:
-      case DXGI_FORMAT_YUY2:
-        break;
-      default:
-        support1 &= ~D3D11_FORMAT_SUPPORT_SHADER_GATHER;
-      }
-    }
-    if (pFormatSupport && SUCCEEDED(hr))
-      *pFormatSupport = support1;
-    return hr;
+  HRESULT STDMETHODCALLTYPE CheckFormatSupport(DXGI_FORMAT Format, UINT *pFormatSupport) override {
+    return D3D11FormatQueries{GetMTLDevice(), feature_level_, format_caps}.CheckFormatSupport(Format, pFormatSupport);
   }
 
   HRESULT STDMETHODCALLTYPE CheckMultisampleQualityLevels(
@@ -991,7 +917,7 @@ public:
         return E_INVALIDARG;
       uint32_t support1;
       auto hr = MTLQueryDXGIFormatSupport(
-          GetMTLDevice(), info->InFormat, [this](WMTPixelFormat f) { return GetMTLPixelFormatCapability(f); }, support1,
+          GetMTLDevice(), info->InFormat, format_caps, support1,
           *reinterpret_cast<uint32_t *>(&info->OutFormatSupport2)
       );
       if (SUCCEEDED(hr) && info->InFormat == DXGI_FORMAT_NV12)
@@ -1176,25 +1102,8 @@ public:
 
   HRESULT STDMETHODCALLTYPE
   CheckMultisampleQualityLevels1(DXGI_FORMAT Format, UINT SampleCount, UINT Flags, UINT *pNumQualityLevels) override {
-    if (!pNumQualityLevels)
-      return E_INVALIDARG;
-    MTL_DXGI_FORMAT_DESC desc;
-    auto hr = MTLQueryDXGIFormat(GetMTLDevice(), Format, desc);
-    if (!desc.PlanarCount)
-      return E_INVALIDARG;
-    *pNumQualityLevels = 0;
-    if (!SampleCount || SampleCount > D3D11_MAX_MULTISAMPLE_SAMPLE_COUNT)
-      return E_FAIL;
-    // a positive answer says the format and count can be created (ID3D11Device::CheckMultisampleQualityLevels),
-    // which is what CheckFormatSupport says of the format and Metal of the count; Metal has one quality. no tiled
-    // resource is multisampled
-    UINT support = 0;
-    bool multisample = SUCCEEDED(CheckFormatSupport(Format, &support)) &&
-                       (support & D3D11_FORMAT_SUPPORT_MULTISAMPLE_RENDERTARGET);
-    if (SUCCEEDED(hr) && !Flags && (SampleCount == 1 || multisample) &&
-        HasSampleCount(GetMTLDevice(), desc, SampleCount, GetFeatureLevel() >= D3D_FEATURE_LEVEL_11_0))
-      *pNumQualityLevels = 1;
-    return S_OK;
+    return D3D11FormatQueries{GetMTLDevice(), feature_level_, format_caps}
+        .CheckMultisampleQualityLevels(Format, SampleCount, Flags, pNumQualityLevels);
   }
 
   HRESULT STDMETHODCALLTYPE
@@ -1453,18 +1362,6 @@ public:
     // TODO
   };
 
-  virtual FormatCapability
-  GetMTLPixelFormatCapability(WMTPixelFormat Format) final {
-    auto original = WMTPixelFormat(ORIGINAL_FORMAT(Format));
-    if (!format_inspector_.textureCapabilities.contains(original))
-      return FormatCapability(0);
-    auto capability = format_inspector_.textureCapabilities.at(original);
-    // blending takes the stored channels as they are: rotated ones would blend red with alpha's factors
-    if (RenderTargetChannels(Format) != RenderTargetChannels(original))
-      capability = capability & ~FormatCapability::Blend;
-    return capability;
-  };
-
   virtual IMTLD3D11DeviceContext *GetImmediateContextPrivate() final {
     return context_.get();
   };
@@ -1583,7 +1480,6 @@ private:
   std::map<DWORD, std::unique_ptr<void, decltype(&CloseHandle)>> removal_events_;
   UINT exception_mode_ = 0;
   MTLD3D11Inspection features_;
-  FormatCapabilityInspector format_inspector_;
 
   bool is_traced_;
 

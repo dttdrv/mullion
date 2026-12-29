@@ -696,7 +696,7 @@ CreateBuffer(MTLD3D11Device *pDevice, const D3D11_BUFFER_DESC *pDesc,
 inline bool
 WritableBGRATexture(MTLD3D11Device *device, WMTPixelFormat format) {
   return format == WMTPixelFormatBGRA8Unorm &&
-         any_bit_set(device->GetMTLPixelFormatCapability(format) & FormatCapability::Write);
+         any_bit_set(device->format_caps[format] & FormatCapability::Write);
 }
 
 template <typename RESOURCE_DESC, typename VIEW_DESC>

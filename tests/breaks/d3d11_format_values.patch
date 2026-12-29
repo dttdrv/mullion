@@ -1,12 +1,10 @@
 # B5G6R5 uses the B5G5R5A1 layout.
 --- a/src/mullion/mullion_format.cpp
 +++ b/src/mullion/mullion_format.cpp
-@@ -1036,7 +1036,7 @@
-     break;
-   }
-   case DXGI_FORMAT_B5G6R5_UNORM: {
--    description.PixelFormat = WMTPixelFormatB5G6R5Unorm;
-+    description.PixelFormat = WMTPixelFormatBGR5A1Unorm;
-     description.BytesPerTexel = 2;
-     break;
-   }
+@@ -471,5 +471,5 @@
+   formats[DXGI_FORMAT_A8_UNORM] = texel(WMTPixelFormatA8Unorm);
+   formats[DXGI_FORMAT_R9G9B9E5_SHAREDEXP] = texel(WMTPixelFormatRGB9E5Float);
+-  formats[DXGI_FORMAT_B5G6R5_UNORM] = texel(WMTPixelFormatB5G6R5Unorm);
++  formats[DXGI_FORMAT_B5G6R5_UNORM] = texel(WMTPixelFormatBGR5A1Unorm);
+   formats[DXGI_FORMAT_B5G5R5A1_UNORM] = texel(WMTPixelFormatBGR5A1Unorm);
+   formats[DXGI_FORMAT_B8G8R8A8_UNORM] =

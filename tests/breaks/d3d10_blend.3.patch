@@ -1,12 +1,10 @@
 # ignore per-target color write masks.
 --- a/src/d3d11/d3d11_state_object.cpp
 +++ b/src/d3d11/d3d11_state_object.cpp
-@@ -321,7 +321,7 @@
-       auto i = desc_.IndependentBlendEnable ? rt : 0;
-       auto &renderTarget = desc_.RenderTarget[i];
+@@ -274,5 +274,5 @@
        auto &attachment_desc = info->colors[rt];
--      attachment_desc.write_mask = kColorWriteMaskMap[renderTarget.RenderTargetWriteMask];
-+      attachment_desc.write_mask = kColorWriteMaskMap[D3D11_COLOR_WRITE_ENABLE_ALL];
+       attachment_desc.write_mask =
+-          RenderTargetWriteMask(attachment_desc.pixel_format, to_metal_write_mask(renderTarget.RenderTargetWriteMask));
++          RenderTargetWriteMask(attachment_desc.pixel_format, to_metal_write_mask(D3D11_COLOR_WRITE_ENABLE_ALL));
        if (renderTarget.BlendEnable && attachment_desc.pixel_format != WMTPixelFormatInvalid) {
-         if (!any_bit_set(m_parent->GetMTLPixelFormatCapability(attachment_desc.pixel_format) & FormatCapability::Blend)) {
-           WARN("Blending is enabled on RTV of non-blendable format ", attachment_desc.pixel_format);
+         if (!any_bit_set(m_parent->format_caps[attachment_desc.pixel_format] & FormatCapability::Blend)) {

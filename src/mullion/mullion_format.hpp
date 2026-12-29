@@ -1,11 +1,9 @@
 #pragma once
 #include <array>
 #include <cstring>
-#include <functional>
 
 #include "Metal.hpp"
 #include "dxgi.h"
-#include <map>
 
 namespace mullion {
 
@@ -27,10 +25,15 @@ enum class FormatCapability : int {
   TextureBufferReadWrite = 0x800
 };
 
-class FormatCapabilityInspector {
+inline constexpr auto kPixelFormatCount = WMTPixelFormatBGR10_XR_sRGB + 1;
+
+class FormatCapabilities {
 public:
-  std::map<WMTPixelFormat, FormatCapability> textureCapabilities{};
-  void Inspect(WMT::Device device);
+  [[nodiscard]] bool Inspect(WMT::Device device);
+  FormatCapability operator[](WMTPixelFormat format) const;
+
+private:
+  std::array<FormatCapability, kPixelFormatCount> capabilities_{};
 };
 
 WMTPixelFormat ConvertSwapChainFormat(DXGI_FORMAT format);
@@ -72,10 +75,7 @@ struct MTL_DXGI_FORMAT_DESC {
   WMTPixelFormat PixelFormat;
   WMTPixelFormat BufferPixelFormat;
   WMTAttributeFormat AttributeFormat;
-  union {
-    uint32_t BytesPerTexel;
-    uint32_t BlockSize;
-  };
+  uint32_t BytesPerTexel; // one 4x4 block for BC formats
   uint16_t PlanarCount;
   uint16_t Flag;
   uint32_t PlaneFormat = 0;
@@ -88,8 +88,7 @@ int32_t MTLQueryDXGIFormat(
 );
 
 int32_t MTLQueryDXGIFormatSupport(
-    WMT::Device device, uint32_t format, const std::function<FormatCapability(WMTPixelFormat)> &GetMTLPixelFormatCapability,
-    uint32_t &support1, uint32_t &support2
+    WMT::Device device, uint32_t format, const FormatCapabilities &format_caps, uint32_t &support1, uint32_t &support2
 );
 
 inline void

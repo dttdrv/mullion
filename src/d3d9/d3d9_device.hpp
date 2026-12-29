@@ -59,7 +59,7 @@ public:
       DestroyWindow(window_);
   }
 
-  HRESULT init(IDXGIFactory2 *factory, ComPtr<ID3D11Device> prepared);
+  HRESULT init(IDXGIFactory2 *factory);
   void adopt_focus_window() { owns_focus_ = true; }
 
   // IUnknown
@@ -1009,7 +1009,7 @@ private:
 // makes a device over `adapter` for `window`, with the implicit swap chain
 // CreateDevice's present parameters ask for
 HRESULT create_device(IDirect3D9 *direct3d, IDXGIFactory2 *factory, const Adapter9 &adapter, UINT adapter_ordinal,
-                      ComPtr<ID3D11Device> prepared, HWND window, DWORD behavior_flags,
+                      HWND window, DWORD behavior_flags,
                       D3DPRESENT_PARAMETERS &present,
                       IDirect3DDevice9 **device, bool extended = false);
 

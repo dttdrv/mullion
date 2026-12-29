@@ -747,10 +747,8 @@ MTLD3D9Device::apply_frame_latency() {
 
 HRESULT
 MTLD3D9Device::create_backend() {
-  if (!d3d11_device_) {
-    if (HRESULT hr = adapter_.create(&d3d11_device_); FAILED(hr))
-      return hr == E_OUTOFMEMORY ? hr : D3DERR_NOTAVAILABLE;
-  }
+  if (HRESULT hr = adapter_.create(&d3d11_device_); FAILED(hr))
+    return hr == E_OUTOFMEMORY ? hr : D3DERR_NOTAVAILABLE;
   apply_frame_latency();
   d3d11_device_->GetImmediateContext(&context_);
   context_.As(&context1_);
@@ -764,13 +762,12 @@ MTLD3D9Device::create_backend() {
 }
 
 HRESULT
-MTLD3D9Device::init(IDXGIFactory2 *factory, ComPtr<ID3D11Device> prepared) {
+MTLD3D9Device::init(IDXGIFactory2 *factory) {
   HWND hwnd = present_hwnd();
   if (to_dxgi_format(present_.BackBufferFormat) == DXGI_FORMAT_UNKNOWN || !hwnd || !IsWindow(hwnd))
     return D3DERR_INVALIDCALL;
 
   factory_ = factory;
-  d3d11_device_ = std::move(prepared);
   if (HRESULT hr = create_backend(); FAILED(hr))
     return hr;
 
@@ -1314,7 +1311,7 @@ MTLD3D9Device::CreateOffscreenPlainSurface(UINT width, UINT height, D3DFORMAT fo
 
 HRESULT
 create_device(IDirect3D9 *direct3d, IDXGIFactory2 *factory, const Adapter9 &adapter, UINT adapter_ordinal,
-              ComPtr<ID3D11Device> prepared, HWND window, DWORD behavior_flags,
+              HWND window, DWORD behavior_flags,
               D3DPRESENT_PARAMETERS &present,
               IDirect3DDevice9 **device, bool extended) {
   if (!valid_swap_chain(present, extended))
@@ -1366,7 +1363,7 @@ create_device(IDirect3D9 *direct3d, IDXGIFactory2 *factory, const Adapter9 &adap
                                   behavior_flags, resolved, extended));
   if (owns_focus)
     result->adopt_focus_window();
-  HRESULT hr = result->init(factory, std::move(prepared));
+  HRESULT hr = result->init(factory);
   if (FAILED(hr)) {
     ERR("D3D9: create_device's device did not start: 0x", std::hex, hr);
     return hr;

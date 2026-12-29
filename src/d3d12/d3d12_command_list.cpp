@@ -5643,7 +5643,7 @@ public:
     auto planes = DepthStencilPlanarFlags(dst->texture->pixelFormat());
     // Metal's own resolve is of a whole attachment into one as large, by averaging colors of the formats it resolves
     if (ResolveMode == D3D12_RESOLVE_MODE_AVERAGE && !planes &&
-        any_bit_set(device_->GetMTLPixelFormatCapability(format.PixelFormat) & FormatCapability::Resolve) && !DstX && !DstY &&
+        any_bit_set(device_->format_caps[format.PixelFormat] & FormatCapability::Resolve) && !DstX && !DstY &&
         !memcmp(&rect, &whole, sizeof(rect)) && dst->texture->width(dst_view) == (UINT)whole.right &&
         dst->texture->height(dst_view) == (UINT)whole.bottom) {
       allocator_->InvalidateCurrentPass();
