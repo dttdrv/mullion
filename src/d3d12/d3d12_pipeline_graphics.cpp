@@ -30,7 +30,7 @@
 #include "com/com_pointer.hpp"
 #include "sha1/sha1_util.hpp"
 #include "DXBCParser/BlobContainer.h"
-#include "DXBCParser/d3d12tokenizedprogramformat.hpp"
+#include "DXBCParser/ShaderBinary.h"
 #include "DXBCParser/DXBCUtils.h"
 #include "util_env.hpp"
 #include <bit>
@@ -181,6 +181,77 @@ MTLD3D12PipelineState::Name(std::initializer_list<const PipelineShader *> shader
   }
 }
 
+// SM 5.1 and DXIL reflection names sampler *ranges*, not registers. Recover the inclusive bounds of
+// every range, including all possible array indices. Unknown layouts keep the device-wide check.
+static uint64_t
+SamplerRegisters(D3D12_SHADER_BYTECODE code, unsigned ranges) {
+  using namespace microsoft;
+  CDXBCParser parser;
+  if (code.BytecodeLength > UINT_MAX || FAILED(parser.ReadDXBC(code.pShaderBytecode, UINT(code.BytecodeLength))))
+    return ~0ull;
+  uint64_t registers = 0;
+  unsigned seen = 0;
+  auto add = [&](uint32_t space, uint32_t first, uint32_t last) {
+    if (space || first > last || last >= 64)
+      return false;
+    registers |= (~0ull << first) & (~0ull >> (63 - last));
+    return ++seen <= ranges;
+  };
+  bool dxil = parser.FindNextMatchingBlob(DXBC_DXIL) != DXBC_BLOB_NOT_FOUND;
+  auto part = parser.FindNextMatchingBlob(dxil ? DXBCFourCC(MAKEFOURCC('P', 'S', 'V', '0')) : DXBC_GenericShaderEx);
+  if (!dxil && part == DXBC_BLOB_NOT_FOUND)
+    part = parser.FindNextMatchingBlob(DXBC_GenericShader);
+  if (part == DXBC_BLOB_NOT_FOUND)
+    return ~0ull;
+  if (dxil) {
+    auto bytes = static_cast<const uint8_t *>(parser.GetBlob(part));
+    const size_t words = parser.GetBlobSize(part) / 4;
+    auto word = [&](size_t i) {
+      uint32_t v;
+      memcpy(&v, bytes + 4 * i, 4);
+      return v;
+    };
+    // PSV0: sized RuntimeInfo, number of resources, byte stride and ResourceBindInfo records.
+    if (words < 2)
+      return ~0ull;
+    size_t at = 1 + word(0) / 4;
+    if (word(0) < 24 || word(0) % 4 || at + 2 > words || word(at + 1) % 4)
+      return ~0ull;
+    auto count = word(at), stride = word(at + 1) / 4;
+    at += 2;
+    if (stride < 4 || count > (words - at) / stride)
+      return ~0ull;
+    for (uint32_t i = 0; i < count; i++, at += stride)
+      if (word(at) == 1 && !add(word(at + 1), word(at + 2), word(at + 3)))
+        return ~0ull;
+  } else {
+    // dcl_sampler sN (SM 5.0 and earlier), or sID[lower:upper], spaceN (SM 5.1). the converter read this shader before
+    D3D10ShaderBinary::CShaderCodeParser tokens(static_cast<const CShaderToken *>(parser.GetBlob(part)));
+    while (!tokens.EndOfShader() && seen < ranges) {
+      D3D10ShaderBinary::CInstruction instruction;
+      tokens.ParseInstruction(&instruction);
+      if (instruction.OpCode() != D3D10_SB_OPCODE_DCL_SAMPLER)
+        continue;
+      const auto &operand = instruction.m_Operands[0];
+      const auto &index = operand.m_Index;
+      const bool bounded = operand.m_IndexDimension == D3D10_SB_OPERAND_INDEX_3D;
+      if (!add(instruction.m_SamplerDecl.Space, index[bounded].m_RegIndex, index[2 * bounded].m_RegIndex))
+        return ~0ull;
+    }
+  }
+  return seen == ranges ? registers : ~0ull;
+}
+
+void
+MTLD3D12PipelineState::MapSamplers(const MTLD3D12RootSignature &signature) {
+  auto [slot, first, count, offset] = signature.sampler_table;
+  if (!count || sampler_slots == ~0ull || specialized_on ||
+      (sampler_slots & ~((~0ull >> (64 - count)) << first)))
+    sampler_slots = 0;
+  else
+    sampler_slots = (sampler_slots >> first) << offset;
+}
+
 HRESULT
 MTLD3D12PipelineState::Make(
     MTLD3D12Device *device, const char *kind, std::initializer_list<D3D12_SHADER_BYTECODE> shaders,
@@ -214,20 +285,31 @@ MTLD3D12PipelineState::InitializeShader(
       !ShaderFeaturesSupported(Device, Bytecode.pShaderBytecode, Bytecode.BytecodeLength))
     return FAIL(E_INVALIDARG);
 
-  // the reflection of a shader seen before, in this process or an earlier one, leaves its bytecode unparsed
+  // Reuse reflection across runs without initializing the converter. Sampler ranges are recovered
+  // from the container below because cached binding slots can be range IDs.
   auto &cache = ShaderCache::getInstance(WMTMetalVersion(Device->GetMetalVersion()));
   auto &digest = shader.exact;
-  if (ShaderReflection stored; cache.getReflection(digest, stored)) {
+  ShaderReflection stored;
+  if (cache.getReflection(digest, stored)) {
     *pRefl = stored.reflection;
-    return S_OK;
+  } else {
+    SM50Error error;
+    if (SM50Initialize(Bytecode.pShaderBytecode, Bytecode.BytecodeLength, ppShader, pRefl, &error)) {
+      ERR("Failed to initialize shader ", digest.string(), ": ", SM50GetErrorMessageString(error));
+      DumpShaders({Bytecode});
+      return FAIL(E_INVALIDARG);
+    }
+    stored = ReadShaderReflection(*ppShader, *pRefl);
+    cache.setReflection(digest, stored);
   }
-  SM50Error error;
-  if (SM50Initialize(Bytecode.pShaderBytecode, Bytecode.BytecodeLength, ppShader, pRefl, &error)) {
-    ERR("Failed to initialize shader ", digest.string(), ": ", SM50GetErrorMessageString(error));
-    DumpShaders({Bytecode});
-    return FAIL(E_INVALIDARG);
+  // The slot masks can't represent every DXIL range. Use the full binding list, including on a cache hit.
+  unsigned samplers = 0;
+  for (const auto &arg : stored.arguments) {
+    if (arg.Type == SM50BindingType::Sampler)
+      ++samplers;
   }
-  cache.setReflection(digest, ReadShaderReflection(*ppShader, *pRefl));
+  if (samplers)
+    sampler_slots |= SamplerRegisters(Bytecode, samplers);
   return S_OK;
 }
 
@@ -1424,6 +1506,7 @@ public:
     else if (ref_ps.NumConstantBuffers && stream.desc_graphics.pRootSignature && root->PixelConstantsSlot != ~0u)
       specialize_signature = root;
     Lean(*this, ids.pipeline, device_, stream, *root);
+    MapSamplers(*root);
     common.flags = SM50_SHADER_FLAG(device_->GetShaderFlags() | left_out | (view_count ? SM50_SHADER_FLAG_VIEW_INSTANCING : 0));
     common.type = SM50_SHADER_COMMON;
     common.metal_version = device_->GetMetalVersion();
