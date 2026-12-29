@@ -27,7 +27,7 @@ test('dxgi_router', executable('dxgi_router', ['dxgi_router.cpp'],
                                dependencies : dxgi_test_deps + [cpp.find_library('d3d11')]),
      is_parallel : false, timeout : 300)
 # these present to a real window
-foreach name : ['buffers', 'color_space', 'composition', 'factory', 'formats', 'gamma', 'latency', 'object', 'output', 'present', 'present_regions', 'replace', 'resize_queues', 'swapchain_flags']
+foreach name : ['buffers', 'color_space', 'composition', 'factory', 'formats', 'gamma', 'latency', 'object', 'output', 'present', 'present_regions', 'replace', 'resize_queues', 'resize_views', 'swapchain_flags']
   test('dxgi_' + name, executable('dxgi_' + name, ['dxgi_' + name + '.cpp'], dependencies : dxgi_test_deps),
        suite : 'window', timeout : 300)
 endforeach

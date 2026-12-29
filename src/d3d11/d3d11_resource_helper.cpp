@@ -1,6 +1,7 @@
 #include "d3d11_device.hpp"
 #include "d3d11_private.h"
 #include "mullion_format.hpp"
+#include "mullion_whole_view.hpp"
 #include "d3d11_resource.hpp"
 #include "d3d11_1.h"
 #include "util_math.hpp"
@@ -49,8 +50,6 @@ HRESULT ExtractEntireResourceViewDescription<D3D11_BUFFER_DESC,
   return S_OK;
 }
 
-// each kind of view's dimensions, by their names in the other kinds
-template <typename VIEW_DESC> struct ViewDimensions;
 template <> struct ViewDimensions<D3D11_SHADER_RESOURCE_VIEW_DESC1> {
   static constexpr auto line = D3D11_SRV_DIMENSION_TEXTURE1D, lines = D3D11_SRV_DIMENSION_TEXTURE1DARRAY,
                         plane = D3D11_SRV_DIMENSION_TEXTURE2D, planes = D3D11_SRV_DIMENSION_TEXTURE2DARRAY,
@@ -75,72 +74,43 @@ template <> struct ViewDimensions<D3D11_UNORDERED_ACCESS_VIEW_DESC1> {
                         volume = D3D11_UAV_DIMENSION_TEXTURE3D;
 };
 
-// the view of the whole of a texture, made without a description, into a zeroed one: its first mip and slice are 0.
-// a cube texture's whole shader resource view is a cube, or cubes; a volume has no depth stencil view, and a
-// multisampled texture no unordered access view
-template <typename RESOURCE_DESC, typename VIEW_DESC>
+template <typename Resource, typename View>
 HRESULT
-ExtractEntireResourceViewDescription(const RESOURCE_DESC *pResourceDesc, VIEW_DESC *pViewDescOut) {
-  using D = ViewDimensions<VIEW_DESC>;
-  constexpr bool srv = std::is_same_v<VIEW_DESC, D3D11_SHADER_RESOURCE_VIEW_DESC1>;
-  auto &res = *pResourceDesc;
-  auto &out = *pViewDescOut;
-  auto mips = [&](auto &view) {
-    if constexpr (srv)
-      view.MipLevels = res.MipLevels;
-  };
-  out.Format = res.Format;
-  if constexpr (std::is_same_v<RESOURCE_DESC, D3D11_TEXTURE1D_DESC>) {
-    if (res.ArraySize == 1) {
-      out.ViewDimension = D::line;
-      mips(out.Texture1D);
-    } else {
-      out.ViewDimension = D::lines;
-      out.Texture1DArray.ArraySize = res.ArraySize;
-      mips(out.Texture1DArray);
-    }
-  } else if constexpr (std::is_same_v<RESOURCE_DESC, D3D11_TEXTURE3D_DESC1>) {
-    if constexpr (std::is_same_v<VIEW_DESC, D3D11_DEPTH_STENCIL_VIEW_DESC>) {
+ExtractEntireResourceViewDescription(const Resource *res, View *out) {
+  out->Format = res->Format;
+  WholeTextureView view{*out, res->MipLevels};
+  if constexpr (std::is_same_v<Resource, D3D11_TEXTURE1D_DESC>) {
+    view.line(res->ArraySize);
+  } else if constexpr (std::is_same_v<Resource, D3D11_TEXTURE3D_DESC1>) {
+    if constexpr (std::is_same_v<View, D3D11_DEPTH_STENCIL_VIEW_DESC>) {
       ERR("Invalid to create DSV from Texture3D");
       return E_FAIL;
     } else {
-      out.ViewDimension = D::volume;
-      if constexpr (srv)
-        out.Texture3D.MipLevels = res.MipLevels;
-      else
-        out.Texture3D.WSize = res.Depth;
+      view.volume(res->Depth);
     }
-  } else if (res.SampleDesc.Count > 1) {
-    if constexpr (std::is_same_v<VIEW_DESC, D3D11_UNORDERED_ACCESS_VIEW_DESC1>) {
+  } else if (res->SampleDesc.Count > 1) {
+    if constexpr (std::is_same_v<View, D3D11_UNORDERED_ACCESS_VIEW_DESC1>) {
       ERR("Invalid to create UAV from multisampled texture");
       return E_FAIL;
     } else {
-      out.ViewDimension = D::multisample;
-      if (res.ArraySize > 1) {
-        out.ViewDimension = D::multisamples;
-        out.Texture2DMSArray.ArraySize = res.ArraySize;
-      }
+      view.multisample(res->ArraySize);
     }
-  } else if (res.ArraySize == 1) {
-    out.ViewDimension = D::plane;
-    mips(out.Texture2D);
   } else {
-    if constexpr (srv) {
-      if (auto cubes = res.ArraySize / 6; res.MiscFlags & D3D11_RESOURCE_MISC_TEXTURECUBE) {
+    if constexpr (std::is_same_v<View, D3D11_SHADER_RESOURCE_VIEW_DESC1>) {
+      if (res->MiscFlags & D3D11_RESOURCE_MISC_TEXTURECUBE) {
+        UINT cubes = res->ArraySize / 6;
         if (cubes > 1) {
-          out.ViewDimension = D3D11_SRV_DIMENSION_TEXTURECUBEARRAY;
-          out.TextureCubeArray.NumCubes = cubes;
-          mips(out.TextureCubeArray);
+          out->ViewDimension = D3D11_SRV_DIMENSION_TEXTURECUBEARRAY;
+          out->TextureCubeArray.NumCubes = cubes;
+          view.mips(out->TextureCubeArray);
         } else {
-          out.ViewDimension = D3D11_SRV_DIMENSION_TEXTURECUBE;
-          mips(out.TextureCube);
+          out->ViewDimension = D3D11_SRV_DIMENSION_TEXTURECUBE;
+          view.mips(out->TextureCube);
         }
         return S_OK;
       }
     }
-    out.ViewDimension = D::planes;
-    out.Texture2DArray.ArraySize = res.ArraySize;
-    mips(out.Texture2DArray);
+    view.plane(res->ArraySize);
   }
   return S_OK;
 }

@@ -1,0 +1,13 @@
+# includes two texels of source padding between adjacent destination boxes
+# family native
+--- a/src/d3d12/d3d12_command_list.cpp
++++ b/src/d3d12/d3d12_command_list.cpp
+@@ -3175,7 +3175,7 @@
+         next.size.height != tile.size.height || tile.options != WMTBlitOptionNone)
+       return false;
+     // two boxes of one image can share a blit if they continue the same rows on both sides.
+-    if (previous && texel_size && next.src_offset == tile.src_offset + tile.size.width * texel_size &&
++    if (previous && texel_size && next.src_offset >= tile.src_offset + tile.size.width * texel_size &&
+         (tile.size.width + next.size.width) * texel_size <= tile.bytes_per_row) {
+       previous->size.width += next.size.width;
+       return true;

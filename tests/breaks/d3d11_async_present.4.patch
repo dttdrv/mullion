@@ -1,8 +1,8 @@
 # drain the async ring in ResizeBuffers before checking retained textures and dimensions
 --- a/src/d3d11/d3d11_swapchain.cpp
 +++ b/src/d3d11/d3d11_swapchain.cpp
-@@ -131,6 +131,8 @@
-     if (!backbuffers_.empty()) {
+@@ -144,6 +144,8 @@
+           return DXGI_ERROR_INVALID_CALL;
        // queued commands can release their textures; retained command lists cannot (IDXGISwapChain::ResizeBuffers)
        device_context_->WaitUntilGPUIdle();
 +      if (async_presenter_)

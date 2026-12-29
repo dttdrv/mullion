@@ -67,6 +67,18 @@ main(int argc, char **argv) {
   desc.NumRenderTargets = 2;
   desc.RTVFormats[0] = desc.RTVFormats[1] = DXGI_FORMAT_R32G32B32A32_UINT;
   desc.SampleDesc.Count = 1;
+  // vkd3d-proton checks every slot before matching a semantic, including the ones the shader omits (state.c)
+  for (bool read : {false, true}) {
+    step("create pipeline with slot %u on an %s element", last + 1, read ? "active" : "unused");
+    D3D12_INPUT_ELEMENT_DESC inputs[] = {elements[0], elements[1], elements[0]};
+    inputs[2].SemanticName = "UNUSED";
+    inputs[read ? 1 : 2].InputSlot = last + 1;
+    auto invalid = desc;
+    invalid.InputLayout = {inputs, UINT(std::size(inputs))};
+    ComPtr<ID3D12PipelineState> rejected;
+    auto hr = device->CreateGraphicsPipelineState(&invalid, IID_PPV_ARGS(&rejected));
+    expect(hr == E_INVALIDARG && !rejected, "invalid slot returned %#lx, pipeline %p", hr, rejected.Get());
+  }
   ComPtr<ID3D12PipelineState> pipeline;
   CHECK(device->CreateGraphicsPipelineState(&desc, IID_PPV_ARGS(&pipeline)));
 

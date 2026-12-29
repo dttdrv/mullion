@@ -1,16 +1,13 @@
 # accept different classifications in the same slot
-diff --git a/src/d3d11/d3d11_input_layout.cpp b/src/d3d11/d3d11_input_layout.cpp
---- a/src/d3d11/d3d11_input_layout.cpp
-+++ b/src/d3d11/d3d11_input_layout.cpp
-@@ -48,11 +48,6 @@
-       ERR("CreateInputLayout: not an ordinary or packed format: ", desc.Format);
-       return E_INVALIDARG;
+--- a/src/mullion/mullion_input_layout.hpp
++++ b/src/mullion/mullion_input_layout.hpp
+@@ -51,8 +51,7 @@
+                       : desc.AlignedByteOffset;
+     if constexpr (d3d11) {
+       auto prior = previous[slot];
+-      if (offset % alignment || (prior && (prior->InputSlotClass != desc.InputSlotClass ||
+-                                            prior->InstanceDataStepRate != desc.InstanceDataStepRate)))
++      if (offset % alignment || (prior && prior->InstanceDataStepRate != desc.InstanceDataStepRate))
+         return E_INVALIDARG;
+       previous[slot] = &desc;
      }
--    // a slot's elements step alike (the same test)
--    if (std::any_of(pInputElementDescs, &desc, [&](auto &other) {
--          return other.InputSlot == desc.InputSlot && other.InputSlotClass != desc.InputSlotClass;
--        }))
--      return E_INVALIDARG;
-     auto aligned_byte_offset = desc.AlignedByteOffset == D3D11_APPEND_ALIGNED_ELEMENT
-                                    ? align(append_offset[desc.InputSlot], std::min(4u, metal_format.BytesPerTexel))
-                                    : desc.AlignedByteOffset;

@@ -5,18 +5,13 @@
 // - DrawIndexedPrimitive draws the number of instances the D3DSTREAMSOURCE_INDEXEDDATA stream names, reading a stream
 //   marked D3DSTREAMSOURCE_INSTANCEDATA at that instance's own vertices. DrawPrimitive draws one instance whatever the
 //   frequencies say (Microsoft Learn, "Instancing"; Wine visual.c stream_test draws both and reads the pixels back).
+#include "d3d9_frame.hpp"
 #include <windows.h>
 #include <d3d9.h>
 #include <wrl/client.h>
 #include <cstdio>
 
 using Microsoft::WRL::ComPtr;
-
-#define CHECK(x)                                                                                                       \
-  if (FAILED(x)) {                                                                                                     \
-    printf("failed: %s (line %d)\n", #x, __LINE__);                                                                    \
-    return 1;                                                                                                          \
-  }
 
 namespace {
 
@@ -165,17 +160,7 @@ main() {
   ComPtr<IDirect3DSurface9> readback;
   CHECK(device->CreateOffscreenPlainSurface(kWidth, kHeight, D3DFMT_X8R8G8B8, D3DPOOL_SYSTEMMEM, &readback, nullptr));
   ComPtr<IDirect3DSurface9> back_buffer;
-  auto pixel = [&](UINT x, UINT y) -> DWORD {
-    if (!back_buffer)
-      return 0;
-    D3DLOCKED_RECT locked{};
-    if (FAILED(device->GetRenderTargetData(back_buffer.Get(), readback.Get())) ||
-        FAILED(readback->LockRect(&locked, nullptr, D3DLOCK_READONLY)))
-      return 0;
-    const DWORD got = ((const DWORD *)((const char *)locked.pBits + (size_t)y * locked.Pitch))[x] & 0x00FFFFFF;
-    readback->UnlockRect();
-    return got;
-  };
+  auto pixel = d3d9_test::pixel_reader(device, back_buffer, readback, expect);
   auto frame = [&](bool indexed, UINT instances_count) -> HRESULT {
     CHECK(device->Clear(0, nullptr, D3DCLEAR_TARGET | D3DCLEAR_ZBUFFER, D3DCOLOR_XRGB(0, 0, 255), 1.0f, 0));
     CHECK(device->BeginScene());

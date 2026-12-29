@@ -1,0 +1,11 @@
+# treats a resize like a flip and leaves shader inputs bound
+# family native
+--- a/src/d3d11/d3d11_swapchain.cpp
++++ b/src/d3d11/d3d11_swapchain.cpp
+@@ -139,5 +139,5 @@
+       // DXGI drops immediate bindings even when the application or a deferred context still holds the view.
+       for (const auto &buffer : backbuffers_)
+-        device_context_->UnbindBackBuffer(buffer.ptr(), BackBufferUse::Resize);
++        device_context_->UnbindBackBuffer(buffer.ptr(), BackBufferUse::Present);
+       for (const auto &buffer : backbuffers_)
+         if (buffer->GetPrivateRefCount() > 1)

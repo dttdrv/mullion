@@ -386,6 +386,11 @@ public:
       MTLDXGIObject<IMTLDXGIDevice> *container, IMTLDXGIAdapter *pAdapter, D3D_FEATURE_LEVEL FeatureLevel,
       UINT FeatureFlags, Device &device
   ) :
+      MTLD3D11Device(FeatureLevel < D3D_FEATURE_LEVEL_10_1
+                        ? VertexInputLimits{D3D10_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT,
+                                            D3D10_IA_VERTEX_INPUT_STRUCTURE_ELEMENT_COUNT}
+                        : VertexInputLimits{D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT,
+                                            D3D11_IA_VERTEX_INPUT_STRUCTURE_ELEMENT_COUNT}),
       container_(container),
       feature_level_(FeatureLevel),
       feature_flags_(FeatureFlags),
@@ -600,7 +605,7 @@ public:
       ID3D11InputLayout **ppInputLayout) override {
     InitReturnPtr(ppInputLayout);
 
-    if (!pInputElementDescs)
+    if (!pInputElementDescs || NumElements > vertex_inputs.elements)
       return E_INVALIDARG;
     if (!pShaderBytecodeWithInputSignature || BytecodeLength < sizeof(microsoft::DXBCHeader) ||
         microsoft::DXBCGetSizeAssumingValidPointer(pShaderBytecodeWithInputSignature) > BytecodeLength)

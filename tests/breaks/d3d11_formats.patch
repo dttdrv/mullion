@@ -1,12 +1,12 @@
 # ignores the vertex element offset in padded D3D11 layouts.
---- a/src/d3d11/d3d11_input_layout.cpp
-+++ b/src/d3d11/d3d11_input_layout.cpp
-@@ -73,7 +73,7 @@
- 
-     attribute.Slot = desc.InputSlot;
-     attribute.Index = inputSig.Register;
--    attribute.Offset = aligned_byte_offset;
-+    attribute.Offset = 0;
-     // the layout stride is provided in IASetVertexBuffer
-     attribute.StepFunction = desc.InputSlotClass;
-     attribute.InstanceStepRate =
+--- a/src/mullion/mullion_input_layout.hpp
++++ b/src/mullion/mullion_input_layout.hpp
+@@ -64,7 +64,7 @@
+     if (reg >= registers)
+       return E_INVALIDARG;
+     auto step = uint32_t(desc.InputSlotClass);
+-    elements.push_back({reg, slot, offset, format.AttributeFormat, step,
++    elements.push_back({reg, slot, 0, format.AttributeFormat, step,
+                         step == D3D11_INPUT_PER_INSTANCE_DATA ? desc.InstanceDataStepRate : 1u});
+     slot_mask |= 1u << slot;
+     register_mask |= 1u << reg;

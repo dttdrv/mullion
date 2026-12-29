@@ -6,7 +6,7 @@
 #ifndef __AIRCONV_H
 #define __AIRCONV_H
 
-#define AIRCONV_VERSION 232
+#define AIRCONV_VERSION 241
 
 #ifdef __cplusplus
 #include <string>
@@ -227,6 +227,8 @@ struct MTL_SHADER_REFLECTION {
   };
   uint16_t ConstantBufferSlotMask;
   uint16_t SamplerSlotMask;
+  /* any stream in this stage's output signature declares SV_Position */
+  uint32_t PositionOutput;
   uint64_t UAVSlotMask;
   uint64_t SRVSlotMaskHi;
   uint64_t SRVSlotMaskLo;
@@ -820,7 +822,7 @@ struct SM50_SHADER_IA_INPUT_LAYOUT_DATA {
   enum SM50_INDEX_BUFFER_FORMAT index_buffer_format;
   uint32_t slot_mask;
   uint32_t num_elements;
-  struct SM50_IA_INPUT_ELEMENT *elements;
+  const struct SM50_IA_INPUT_ELEMENT *elements;
 };
 
 struct SM50_SHADER_GS_PASS_THROUGH_DATA {
