@@ -451,6 +451,9 @@ class MTLD3D12DeviceImpl : public MTLD3D12Object<ComObject<MTLD3D12Device, ID3DD
   // made, ahead of the first pipeline, which would wait for them otherwise. a device released at once waits for it
   // (~MTLD3D12DeviceImpl)
   std::shared_ptr<DeferredPipeline> archive_opener_;
+  // the pipelines created before archive_opener_ knows the archive's files, for it to defer: none once it does
+  mullion::mutex deferred_lock_;
+  std::optional<std::vector<std::pair<std::shared_ptr<DeferredPipeline>, Sha1Digest>>> deferred_;
   bool archive_closing_ = false;
   mullion::thread archive_writer_;
   mullion::mutex depth_stencil_lock_;
@@ -537,10 +540,22 @@ public:
     report_emulated_features = Config::getInstance().getOption<bool>("d3d12.reportEmulatedFeatures", false);
     if (ArchiveKept()) {
       archive_opener_ = std::make_shared<DeferredPipeline>([this] {
-        ShaderCache::getInstance(WMTMetalVersion(metal_version_));
-        KeepsArchive();
+        try {
+          ShaderCache::getInstance(WMTMetalVersion(metal_version_));
+          KeepsArchive();
+        } catch (const std::bad_alloc &) {
+          // the next to ask for the archive opens it
+        }
+        std::unique_lock lock(deferred_lock_);
+        auto deferred = std::move(*deferred_);
+        deferred_.reset();
+        lock.unlock();
+        for (auto &[pipeline, key] : deferred)
+          Defer(std::move(pipeline), key);
       });
-      DeferredPipeline::Queue(archive_opener_);
+      deferred_.emplace();
+      if (!DeferredPipeline::Queue(archive_opener_))
+        deferred_.reset();
     }
     
     WMTDepthStencilInfo info{};
@@ -847,9 +862,24 @@ public:
     return h.final();
   }
 
+  void
+  Defer(std::shared_ptr<DeferredPipeline> pipeline, const Sha1Digest &key) override {
+    // a replay worker takes its own job after the last archive lookup
+    if (replay::expected)
+      return;
+    {
+      std::lock_guard lock(deferred_lock_);
+      if (deferred_) {
+        deferred_->emplace_back(std::move(pipeline), key);
+        return;
+      }
+    }
+    if (!InArchive(key))
+      DeferredPipeline::Queue(std::move(pipeline));
+  }
+
   bool
   InArchive(const Sha1Digest &key) override {
-    // a first pipeline need not wait for the background directory scan
     if (!archive_kept_)
       return false;
     auto files = ShaderCache::getInstance(WMTMetalVersion(metal_version_)).archivedIn(ArchiveKey(key));
