@@ -11,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
+from types import SimpleNamespace
 
 
 class Waited(Exception):
@@ -135,8 +136,52 @@ def main():
             failures.append('a run told to end while it waited for the lock went on waiting')
         if Path(lock + '.waiting', str(child.pid)).exists():
             failures.append('a run that ended while it waited for the lock left its mark')
+
+        # a queued runner must not start Wine before its first test gets a turn.
+        wine = Path(temporary, 'wine')
+        binary = wine / 'bin/wine'
+        binary.parent.mkdir(parents=True)
+        (wine / 'lib/wine/aarch64-windows').mkdir(parents=True)
+        commands = Path(lock + '.commands')
+        binary.write_text("""#!/bin/sh
+echo "$1 $2 $(cat "$MULLION_TEST_LOCK/pid" 2>/dev/null) $PPID" >> "$MULLION_TEST_LOCK.commands"
+touch "$MULLION_TEST_LOCK.waiting/$PPID"
+if [ "$1" = cmd.exe ]; then printf '>'; cat >/dev/null; fi
+""")
+        binary.chmod(0o700)
+        args = SimpleNamespace(wine=wine, build=[wine], prefix=wine / 'prefix', no_install=True, compilers=None,
+                               validate=False, validate_shaders=False)
+        sleeps[0] = 0
+        try:
+            with run.session(args):
+                failures.append('Wine setup did not wait for a live owner')
+        except Waited:
+            pass
+        if commands.exists():
+            failures.append(f'Wine commands started while another job held the lock: {commands.read_text()}')
+            commands.unlink()
         Path(lock, 'pid').unlink()
         os.rmdir(lock)
+
+        # end the turn after each setup step, so an earlier command cannot admit a later one.
+        run.SLICE = run.TURN = 0
+        with run.session(args) as (_, binary, base):
+            run.machines(binary, base, {'x86_64'})
+            if run.HOLDERS.count:
+                failures.append('Wine setup held a turn while waiting for the tests')
+            with run.alone():
+                pass
+        if Path(lock).exists():
+            failures.append('Wine installation unlocked before its GPU turn ended')
+        calls = commands.read_text().splitlines()
+        expected = ['wineboot -u', 'reg add', 'cmd.exe /d', 'reg query']
+        if calls != [f'{command} {os.getpid()} {os.getpid()}' for command in expected]:
+            failures.append(f'Wine setup command, lock owner and parent process: {calls}')
+        os.environ['MULLION_TEST_URGENT'] = '1'
+        with run.session(args):
+            pass
+        if Path(lock).exists() or list(urgent.glob('*')):
+            failures.append('urgent session held the GPU queue after unlocking Wine')
     for failure in failures:
         print(f'wrong: {failure}')
     print(f'{"failed" if failures else "passed"}: {len(failures)} wrong results')

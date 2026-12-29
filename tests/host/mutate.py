@@ -501,6 +501,11 @@ void i() { if (use([](int x) { return x + 1; })) { restore(); } }
                 run.chosen(args)
             args.tests, args.exact = ["test"], False
             self.assertEqual(len(run.chosen(args)), 2)
+            # a smoke archive keeps the executable relative to the build that supplies the test
+            (root / "meson-info/intro-tests.json").write_text(json.dumps([
+                {"name": "test", "cmd": [exe.name, "dxbc"], "suite": []}]))
+            args.build = [root / "libraries", root]
+            self.assertEqual([t["cmd"] for t in run.chosen(args)], [[str(exe.resolve()), "dxbc"]])
             (root / "meson-info/intro-benchmarks.json").write_text(json.dumps([
                 {"name": "test", "cmd": [str(exe), "bench"], "suite": []}]))
             args.benchmark = True
@@ -964,6 +969,8 @@ sys.exit(1)
 
 
 if __name__ == "__main__":
+    # the lock tests supply their own. no synthetic job needs the machine's GPU.
+    os.environ.pop("MULLION_TEST_LOCK", None)
     result = unittest.main(exit=False).result
     print("passed: mutation runner" if result.wasSuccessful() else "failed: mutation runner")
     sys.exit(not result.wasSuccessful())
