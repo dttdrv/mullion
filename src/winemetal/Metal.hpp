@@ -448,28 +448,6 @@ public:
   }
 
   void
-  memoryBarrier(WMTBarrierScope scope, WMTRenderStages stages_after, WMTRenderStages stages_before) {
-    struct wmtcmd_render_memory_barrier cmd;
-    cmd.type = WMTRenderCommandMemoryBarrier;
-    cmd.next.set(nullptr);
-    cmd.scope = scope;
-    cmd.stages_before = stages_before;
-    cmd.stages_after = stages_after;
-    encodeCommands(reinterpret_cast<const wmtcmd_render_nop *>(&cmd));
-  }
-
-  void
-  useResource(Resource resource, WMTResourceUsage usage, WMTRenderStages stages) {
-    struct wmtcmd_render_useresource cmd;
-    cmd.type = WMTRenderCommandUseResource;
-    cmd.next.set(nullptr);
-    cmd.resource = resource;
-    cmd.usage = usage;
-    cmd.stages = stages;
-    encodeCommands(reinterpret_cast<const wmtcmd_render_nop *>(&cmd));
-  };
-
-  void
   waitForFence(Fence fence, WMTRenderStages before) {
     struct wmtcmd_render_fence_op cmd;
     cmd.type = WMTRenderCommandWaitForFence;

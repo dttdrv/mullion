@@ -315,7 +315,8 @@ wake_cpu_waiters(void *address) {
 }
 
 void cache_index_archive(const struct unixcall_generic_index_archive *params);
-static void metal4_render_pass(const struct unixcall_generic_metal4_render_pass *params);
+static void metal_render_pass(const struct unixcall_generic_render_pass *params);
+static void metal4_render_pass(const struct unixcall_generic_render_pass *params);
 
 static void metal4_age_pools(id queue, bool drain);
 static void metal4_commit_and_signal(obj_handle_t handle);
@@ -1087,6 +1088,9 @@ _MTLRenderCommandEncoder_encodeCommands(void *obj) {
       assert(!next->type && "unhandled render command type");
       break;
     case WMTRenderCommandNop:
+      break;
+    case WMTRenderCommandSetLabel:
+      encoder.label = (NSString *)((const struct wmtcmd_render_setlabel *)next)->label;
       break;
     case WMTRenderCommandUseResource: {
       struct wmtcmd_render_useresource *body = (struct wmtcmd_render_useresource *)next;
@@ -7039,6 +7043,9 @@ API_AVAILABLE(macos(26.0)) metal4_render(MullionMetal4Encoder *state, const stru
       break;
     case WMTRenderCommandNop:
       break;
+    case WMTRenderCommandSetLabel:
+      encoder.label = (NSString *)((const struct wmtcmd_render_setlabel *)next)->label;
+      break;
     case WMTRenderCommandUseResource: {
       const struct wmtcmd_render_useresource *body = (const struct wmtcmd_render_useresource *)next;
       metal4_resident(state->owner, (id<MTLResource>)body->resource);
@@ -7860,7 +7867,19 @@ _MTL4CommandEncoder_encodeCommands(void *obj) {
 }
 
 static void
-metal4_render_pass(const struct unixcall_generic_metal4_render_pass *p) {
+metal_render_pass(const struct unixcall_generic_render_pass *p) {
+  struct unixcall_generic_obj_uint64_obj_ret render = {p->buffer, (uint64_t)p->render.ptr, 0};
+  renderCommandEncoder(&render, p->samples.ptr);
+  struct unixcall_generic_obj_cmd_noret commands = {.encoder = render.ret, .cmd_head = p->commands};
+  _MTLRenderCommandEncoder_encodeCommands(&commands);
+  id<MTLRenderCommandEncoder> encoder = (id<MTLRenderCommandEncoder>)render.ret;
+  if (p->update)
+    [encoder updateFence:(id<MTLFence>)p->update afterStages:MTLRenderStageFragment];
+  [encoder endEncoding];
+}
+
+static void
+metal4_render_pass(const struct unixcall_generic_render_pass *p) {
   struct unixcall_metal4_encoder encoder = {
       .buffer = p->buffer, .render = p->render, .samples = p->samples, .kind = WMTMetal4Render
   };

@@ -2517,19 +2517,9 @@ public:
       }
       auto commands = batch.Before(&data->cmd_head);
 
-      const bool labelled = current->type == EncoderType::Clear || record_totals_ || trace::Heavy(trace::Pass);
-      if constexpr (Metal4)
-        if (!keep && !labelled) {
-          MTL4CommandBuffer_encodeRenderPass(
-              cmdbuf, &render_pass_info, attachment.sample_buffer ? &attachment : nullptr, commands, sync.update
-          );
-          break;
-        }
-      auto encoder = attachment.sample_buffer ? cmdbuf.renderCommandEncoder(render_pass_info, attachment)
-                                              : cmdbuf.renderCommandEncoder(render_pass_info);
       if (current->type == EncoderType::Clear)
-        encoder.setLabel(WMT::String::string("ClearPass", WMTUTF8StringEncoding));
-      else if (labelled) {
+        batch.Label(WMT::String::string("ClearPass", WMTUTF8StringEncoding));
+      else if (record_totals_ || trace::Heavy(trace::Pass)) {
         auto label = "render " + device_->PassName(current, !profile_);
         if (trace::Heavy(trace::Pass))
           TRACE_IN(Pass, "queue ", this, ": ", label);
@@ -2538,12 +2528,16 @@ public:
           for (auto most = data->most; most; most = most->next)
             inflight.most.emplace_back(label, most);
         }
-        encoder.setLabel(WMT::String::string(label.c_str(), WMTUTF8StringEncoding));
+        batch.Label(WMT::String::string(label.c_str(), WMTUTF8StringEncoding));
+      }
+      if (!keep) {
+        batch.Encode(cmdbuf, render_pass_info, attachment, sync.update);
+        break;
       }
       open.update = sync.update;
-      if (keep)
-        open.encoder = encoder;
-      draw(encoder, commands);
+      open.encoder = attachment.sample_buffer ? cmdbuf.renderCommandEncoder(render_pass_info, attachment)
+                                              : cmdbuf.renderCommandEncoder(render_pass_info);
+      draw(open.encoder, commands);
       break;
     }
     case EncoderType::Blit: {
@@ -2627,9 +2621,10 @@ public:
       auto data = static_cast<ResolveEncoderData *>(current);
       if (diag::trace_encoders)
         inflight.physical[WMTMetal4Render]++;
-      EncodeAttachmentPass(
+      std::array<wmtcmd_render_fence_op, std::tuple_size_v<decltype(sync.waits)> + 1> ops;
+      EncodeAttachmentPass<CommandModel::Explicit>(
           cmdbuf, BuildRenderPassInfo(*data), attachment, WMT::String::string("ResolvePass", WMTUTF8StringEncoding),
-          waits, updates
+          ops, waits, updates
       );
       break;
     }

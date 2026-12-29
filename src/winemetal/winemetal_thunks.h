@@ -678,7 +678,7 @@ struct unixcall_metal4_queue_feedback {
 };
 
 STATIC_ASSERT(sizeof(struct unixcall_metal4_new) == 56);
-struct unixcall_generic_metal4_render_pass {
+struct unixcall_generic_render_pass {
   obj_handle_t buffer;
   struct WMTConstMemoryPointer render;
   struct WMTMemoryPointer samples;
@@ -695,7 +695,7 @@ struct unixcall_metal4_compute_pass {
 };
 
 STATIC_ASSERT(sizeof(struct unixcall_metal4_encoder) == 40);
-STATIC_ASSERT(sizeof(struct unixcall_generic_metal4_render_pass) == 40);
+STATIC_ASSERT(sizeof(struct unixcall_generic_render_pass) == 40);
 STATIC_ASSERT(sizeof(struct unixcall_metal4_compute_pass) == 40);
 STATIC_ASSERT(sizeof(struct unixcall_metal4_commands) == 24);
 STATIC_ASSERT(sizeof(struct unixcall_metal4_feedback) == 48);

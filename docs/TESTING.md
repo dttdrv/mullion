@@ -206,6 +206,14 @@ changes. [`d3d12_instances`](../tests/d3d12/d3d12_instances.cpp) checks direct, 
 against the expected inputs. [`d3d12_steady`](../tests/d3d12/d3d12_steady.cpp) checks frame zero against
 the scene and later frames against frame zero. A stable wrong picture fails too.
 
+For a change to pass submission, [`d3d11_profile`](../tests/d3d11/d3d11_profile.cpp) checks that two
+draws reach the bridge in one render pass and reads back the result. Run it with
+`MULLION_D3D11_METAL4=0` and again with `MULLION_D3D11_METAL4=1` on a Metal 4 device.
+[`d3d12_recorded`](../tests/d3d12/d3d12_recorded.cpp) replays each recording twice and checks
+pixels, dispatch results, queries and stream output. [`host_render_pass_descriptor`](../tests/host/render_pass_descriptor.cpp)
+reuses a color slot after a multisample resolve and then removes the attachment. Check both the slot
+and its resolve target.
+
 These are starting cases. For a change to how offsets and draws share a record, also exercise the last allocation
 in a block and a draw that crosses into the next block. Check the bound data and the pixels in both cases.
 An input test alone can miss this path. [`d3d11_ia_draws`](../tests/d3d11/d3d11_ia_draws.cpp) checks the
