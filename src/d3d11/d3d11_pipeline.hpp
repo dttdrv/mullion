@@ -4,6 +4,7 @@
 #include "d3d11_device.hpp"
 #include "d3d11_input_layout.hpp"
 #include "d3d11_shader.hpp"
+#include "mullion_raster.hpp"
 #include "mullion_tessellation.hpp"
 #include "d3d11_state_object.hpp"
 #include "util_hash.hpp"
@@ -45,11 +46,8 @@ struct MTL_GRAPHICS_PIPELINE_DESC {
   // stage passes the vertex shader's primitives on to the rasterizer; without that it only streams output
   uint32_t InputPrimitive;
   bool PassThrough;
-  // the lines it passes on are quadrilaterals, or its lines and wireframe triangles' edges follow the diamond rule
-  // (SM50_SHADER_PSO_GEOMETRY_SHADER_DATA), and its triangles take the depth bias in the mesh stage
-  bool QuadLines;
-  bool DiamondLines;
-  bool DepthBias;
+  // what the mesh stage does of the rasterizer's work
+  mullion::MeshRaster Mesh;
   // a target-independent rasterizer's forced sample count, whose primitives the mesh stage passes on conservatively
   // (SM50_SHADER_PSO_PIXEL_SHADER_DATA's forced_samples); 0 for none
   uint32_t ForcedSamples;
@@ -94,9 +92,9 @@ template <> struct hash<MTL_GRAPHICS_PIPELINE_DESC> {
     state.add((size_t)v.SOLayout);
     state.add((size_t)v.InputPrimitive);
     state.add((size_t)v.PassThrough);
-    state.add(v.QuadLines);
-    state.add(v.DiamondLines);
-    state.add(v.DepthBias);
+    state.add(v.Mesh.quad_lines);
+    state.add(v.Mesh.diamond_lines);
+    state.add(v.Mesh.biased_triangles);
     state.add(v.ForcedSamples);
     state.add(v.PipelineStatistics);
     state.add(v.PixelSamplerEmulations);
@@ -136,8 +134,8 @@ template <> struct equal_to<MTL_GRAPHICS_PIPELINE_DESC> {
            (x.SingleRasterSample == y.SingleRasterSample) && (x.PairedSamples == y.PairedSamples) &&
            (x.ClipDistances == y.ClipDistances) &&
            (x.GSPassthrough == y.GSPassthrough) && (x.SOLayout == y.SOLayout) &&
-           (x.InputPrimitive == y.InputPrimitive) && (x.PassThrough == y.PassThrough) && (x.QuadLines == y.QuadLines) &&
-           (x.DiamondLines == y.DiamondLines) && (x.DepthBias == y.DepthBias) && (x.ForcedSamples == y.ForcedSamples) &&
+           (x.InputPrimitive == y.InputPrimitive) && (x.PassThrough == y.PassThrough) && (x.Mesh == y.Mesh) &&
+           (x.ForcedSamples == y.ForcedSamples) &&
            (x.PipelineStatistics == y.PipelineStatistics) && (x.PixelSamplerEmulations == y.PixelSamplerEmulations);
   }
 };
