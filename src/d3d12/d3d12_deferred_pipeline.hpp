@@ -222,9 +222,9 @@ private:
           // Leave room for a recorded draw even if every speculative job is still in Metal.
           if (!draws.empty())
             return true;
-          if (!queue.empty())
-            return limit <= 2 || application_running + 1 < limit;
-          return !background.empty() && !background_running;
+          if (limit > 2 && application_running + background_running + 1 >= limit)
+            return false;
+          return !queue.empty() || (!background.empty() && !background_running);
         });
         bool low = draws.empty() && queue.empty();
         auto &from = !draws.empty() ? draws : low ? background : queue;
