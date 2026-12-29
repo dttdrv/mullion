@@ -195,6 +195,7 @@ MTLD3D12PipelineState::Make(
   };
   if (!now && DeferredPipeline::Enabled()) {
     deferred = std::make_shared<DeferredPipeline>(std::move(run));
+    deferred->Speculative(device->sampler_emulations, left_out);
     device->Defer(deferred, archive_key);
     return S_OK;
   }
@@ -1928,6 +1929,7 @@ public:
           if (!make(error))
             ERR("Failed to create tessellation PSO of shaders ", self->name, ": ", error.description().getUTF8String());
         });
+        deferred->Speculative(device_->sampler_emulations, left_out);
         device_->Defer(deferred, archive_key);
       } else if (!make(err)) {
         ERR("Failed to create tessellation PSO of shaders ", name, ": ", err.description().getUTF8String());
