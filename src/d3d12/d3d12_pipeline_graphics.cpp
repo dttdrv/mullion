@@ -23,6 +23,7 @@
 #include "mullion_state.hpp"
 #include "mullion_stream_output.hpp"
 #include "mullion_shader_cache.hpp"
+#include "mullion_raster.hpp"
 #include "mullion_tessellation.hpp"
 #include "mullion_input_layout.hpp"
 #include "com/com_object.hpp"
@@ -67,26 +68,47 @@ PixelShaderVaryings(const D3D12_SHADER_BYTECODE &PS) {
   return scalars;
 }
 
-// the mesh stage covers each candidate pixel once. the pixel shader then tests the forced samples (D3D11.3 3.5.6).
-static bool
-TargetIndependent(
-    WMT::Device device, const D3D12_GRAPHICS_PIPELINE_STATE_DESC *pDesc, const D3D12_SHADER_BYTECODE &MS,
-    bool reads_coverage
-) {
-  uint32_t samples = pDesc->RasterizerState.ForcedSampleCount;
-  bool triangle = pDesc->PrimitiveTopologyType == D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
-  if (samples <= 1 || pDesc->SampleDesc.Count > 1 ||
-      pDesc->RasterizerState.ConservativeRaster != D3D12_CONSERVATIVE_RASTERIZATION_MODE_OFF ||
-      pDesc->RasterizerState.FillMode != D3D12_FILL_MODE_SOLID || !pDesc->PS.pShaderBytecode || MS.pShaderBytecode ||
-      pDesc->GS.pShaderBytecode || pDesc->HS.pShaderBytecode ||
-      (!triangle && pDesc->PrimitiveTopologyType != D3D12_PRIMITIVE_TOPOLOGY_TYPE_POINT))
-    return false;
-  for (unsigned i = 0; i < pDesc->NumRenderTargets && i < std::size(pDesc->RTVFormats); i++)
-    if (pDesc->RTVFormats[i] != DXGI_FORMAT_UNKNOWN)
-      return true;
-  // past the guard band Metal clips a triangle into pieces. SV_Coverage needs their combined mask.
-  return pDesc->DSVFormat == DXGI_FORMAT_UNKNOWN &&
-         ((triangle && reads_coverage) || !device.supportsTextureSampleCount(samples));
+// the draws of a pipeline as the rasterizer's rules read them, but for a geometry shader's
+static RasterDraw
+RasterizedDraw(const D3D12_GRAPHICS_PIPELINE_STATE_DESC &desc, bool mesh_shader, const MTL_PIXEL_SHADER_REFLECTION &pixel) {
+  const auto &rasterizer = desc.RasterizerState;
+  RasterDraw draw{
+      .pixel = desc.PS.pShaderBytecode ? &pixel : nullptr,
+      .samples = desc.SampleDesc.Count,
+      .forced_samples = rasterizer.ForcedSampleCount,
+      .wireframe = rasterizer.FillMode == D3D12_FILL_MODE_WIREFRAME,
+      .multisample = bool(rasterizer.MultisampleEnable),
+      .biased = rasterizer.DepthBias || rasterizer.SlopeScaledDepthBias != 0,
+      .depth_view = desc.DSVFormat != DXGI_FORMAT_UNKNOWN
+  };
+  if (!mesh_shader && !desc.GS.pShaderBytecode && !desc.HS.pShaderBytecode)
+    switch (desc.PrimitiveTopologyType) {
+    case D3D12_PRIMITIVE_TOPOLOGY_TYPE_POINT:
+      draw.primitive = D3D_PRIMITIVE_POINT;
+      break;
+    case D3D12_PRIMITIVE_TOPOLOGY_TYPE_LINE:
+      draw.primitive = D3D_PRIMITIVE_LINE;
+      break;
+    case D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE:
+      draw.primitive = D3D_PRIMITIVE_TRIANGLE;
+      break;
+    default:
+      break;
+    }
+  return draw;
+}
+
+static uint32_t
+TargetIndependent(WMT::Device device, const D3D12_GRAPHICS_PIPELINE_STATE_DESC &desc, const RasterDraw &draw) {
+  if (desc.RasterizerState.ConservativeRaster != D3D12_CONSERVATIVE_RASTERIZATION_MODE_OFF)
+    return 0;
+  bool targets = std::any_of(
+      desc.RTVFormats, desc.RTVFormats + std::min<size_t>(desc.NumRenderTargets, std::size(desc.RTVFormats)),
+      [](DXGI_FORMAT format) { return format != DXGI_FORMAT_UNKNOWN; }
+  );
+  return targets || !draw.depth_view
+             ? TargetIndependentSamples(draw, targets, device.supportsTextureSampleCount(draw.forced_samples))
+             : 0;
 }
 
 // the scalar varyings a vertex shader gives the stage after it: four for each register of its output signature that is
@@ -1237,7 +1259,7 @@ public:
     if (rasterizer.ForcedSampleCount != 0 && rasterizer.ForcedSampleCount != 1 && rasterizer.ForcedSampleCount != 4 &&
         rasterizer.ForcedSampleCount != 8 && rasterizer.ForcedSampleCount != 16)
       return E_INVALIDARG;
-    if (rasterizer.ForcedSampleCount > 1 && !TargetIndependent(device_->GetMTLDevice(), pDesc, MS, false) &&
+    if (rasterizer.ForcedSampleCount > 1 && !TargetIndependent(device_->GetMTLDevice(), *pDesc, RasterizedDraw(*pDesc, MS.pShaderBytecode, {})) &&
         !RasterSampleCount(device_->GetMTLDevice(), rasterizer.ForcedSampleCount))
       return E_INVALIDARG;
     if (rasterizer.ConservativeRaster != D3D12_CONSERVATIVE_RASTERIZATION_MODE_OFF) {
@@ -1404,9 +1426,8 @@ public:
     bool requested = pDesc->RasterizerState.ConservativeRaster == D3D12_CONSERVATIVE_RASTERIZATION_MODE_ON;
     // a target-independent rasterizer (TargetIndependent) is the conservative hull of one raster sample, whose pixels
     // the pixel shader tests the forced samples of (SM50_SHADER_PSO_PIXEL_SHADER_DATA's forced_samples)
-    forced = TargetIndependent(
-        device_->GetMTLDevice(), pDesc, MS, pDesc->PS.pShaderBytecode && ref_ps.PixelShader.HasCoverageInput
-    );
+    auto draw = RasterizedDraw(*pDesc, mesh_shader, ref_ps.PixelShader);
+    forced = TargetIndependent(device_->GetMTLDevice(), *pDesc, draw);
     conservative =
         forced || (requested && (!plain || pDesc->PrimitiveTopologyType == D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE));
     // the last stage grows the triangles it emits. a domain shader must fit at least one grown triangle per piece.
@@ -1431,32 +1452,12 @@ public:
       }
     }
     uint32_t culls = plain && ref_vs.CullDistances ? PixelCulls(*pDesc) : 0;
-    // and passes lines on as quadrilaterals (D3D11.3 15.14.1, SM50_SHADER_PSO_GEOMETRY_SHADER_DATA) on a target of more
-    // than one sample: the rasterizer description's remarks give the line flags to multisampled targets, so a single
-    // sample's lines are aliased
-    bool multisampled_lines = pDesc->RasterizerState.MultisampleEnable &&
-                              (pDesc->SampleDesc.Count > 1 || pDesc->RasterizerState.ForcedSampleCount > 1);
-    bool quad_lines = plain && pDesc->PrimitiveTopologyType == D3D12_PRIMITIVE_TOPOLOGY_TYPE_LINE && multisampled_lines;
-    // and aliased lines and wireframe triangles' edges as quadrilaterals whose pixels the pixel shader tests by the
-    // diamond rule (D3D11.3 3.4.3, 15.13, SM50_SHADER_PSO_GEOMETRY_SHADER_DATA's diamond_lines)
-    // a geometry shader's emitted lines and wireframe triangles too, where they fit its mesh, not after a tessellator
-    auto *emitter = !tessellation && !stream_output && pDesc->GS.pShaderBytecode ? &ref_gs.GeometryShader : nullptr;
-    bool wireframe = pDesc->RasterizerState.FillMode == D3D12_FILL_MODE_WIREFRAME;
-    // whose pixel shader tests the rule and writes the depth: one that forces early tests keeps Metal's lines
-    diamond_lines = pDesc->PS.pShaderBytecode && !ref_ps.PixelShader.EarlyTests && !conservative &&
-                    (plain ? (pDesc->PrimitiveTopologyType == D3D12_PRIMITIVE_TOPOLOGY_TYPE_LINE && !quad_lines) ||
-                                 (pDesc->PrimitiveTopologyType == D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE && wireframe)
-                           : emitter && emitter->DiamondFits &&
-                                 ((emitter->OutputTopology == D3D10_SB_PRIMITIVE_TOPOLOGY_LINESTRIP && !multisampled_lines) ||
-                                  (emitter->OutputTopology == D3D10_SB_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP && wireframe)));
-    // and triangles drawn without a depth stencil view with their depth bias, which Metal adds only to a depth attachment,
-    // where the pixel shader reads z (SM50_SHADER_PSO_GEOMETRY_SHADER_DATA's depth_bias)
-    biased_triangles = pDesc->PS.pShaderBytecode && ref_ps.PixelShader.PositionDepth && !conservative &&
-                       pDesc->DSVFormat == DXGI_FORMAT_UNKNOWN && !wireframe &&
-                       (pDesc->RasterizerState.DepthBias || pDesc->RasterizerState.SlopeScaledDepthBias != 0) &&
-                       (plain ? pDesc->PrimitiveTopologyType == D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE
-                              : emitter && emitter->ConservativeFits &&
-                                    emitter->OutputTopology == D3D10_SB_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+    if (!tessellation && !stream_output && pDesc->GS.pShaderBytecode)
+      draw.geometry = &ref_gs.GeometryShader;
+    auto mesh_raster = ChooseMeshRaster(draw);
+    const bool quad_lines = mesh_raster.quad_lines;
+    diamond_lines = mesh_raster.diamond_lines && !conservative;
+    biased_triangles = mesh_raster.biased_triangles && !conservative;
     depth_bias_unit = DepthBiasUnit(pDesc->DSVFormat);
     bias_units = pDesc->RasterizerState.DepthBias, bias_clamp = pDesc->RasterizerState.DepthBiasClamp,
     bias_slope = pDesc->RasterizerState.SlopeScaledDepthBias;

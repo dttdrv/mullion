@@ -99,8 +99,8 @@ MTLCompiledGraphicsPipeline::ChoosePixel() {
     state.forced_samples = desc.ForcedSamples;
     state.conservative = desc.ForcedSamples != 0;
     state.conservative_hull = Conservative(desc).hull;
-    state.diamond_lines = desc.DiamondLines;
-    state.depth_bias = desc.DepthBias;
+    state.diamond_lines = desc.Mesh.diamond_lines;
+    state.depth_bias = desc.Mesh.biased_triangles;
   }
   state.disable_depth_output = !depth || !PixelShaderMayWriteDepth(shader, state.conservative, state.diamond_lines);
   WMTRenderPipelineBlendInfo targets{};
@@ -138,7 +138,7 @@ MTLCompiledGraphicsPipeline::ChooseGeometry() {
       .mesh_instances = geometry ? instances : desc.PassThrough,
       // a geometry shader's invocations share mesh threadgroups where its pipeline rasterizes them as they are
       .mesh_invocations = geometry ? SM50GeometryMeshInvocations(
-                                         geometry->MeshInvocations, desc.DiamondLines || desc.DepthBias, desc.SOLayout
+                                         geometry->MeshInvocations, desc.Mesh.diamond_lines || desc.Mesh.biased_triangles, desc.SOLayout
                                      )
                           : conservative.hull ? SM50_CONSERVATIVE_HULL_POINTS
                                               : 1
@@ -153,9 +153,9 @@ MTLCompiledGraphicsPipeline::ChooseGeometry() {
         counting,
         desc.InputPrimitive,
         desc.PassThrough && !counting,
-        desc.QuadLines && !counting,
-        desc.DiamondLines && !counting,
-        desc.DepthBias && !counting
+        desc.Mesh.quad_lines && !counting,
+        desc.Mesh.diamond_lines && !counting,
+        desc.Mesh.biased_triangles && !counting
     };
     first_[counting] = desc.VertexShader->get_shader(ShaderVariantGeometryVertex{
         desc.InputLayout, desc.GeometryShader, desc.IndexBufferFormat, desc.GSStripTopology, so});
