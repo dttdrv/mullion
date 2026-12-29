@@ -134,6 +134,8 @@ struct IndirectRenderCommandData {
   // the list's root arguments and its vertex buffer table, where the signature changes some of either: the resolver
   // copies them to each command it runs (rootsig_qwords, vertex_buffer) before the command's own, zero otherwise
   uint64_t rootsig_base, vertex_base;
+  // the commands Metal runs, which the resolver writes: Metal walks an empty one too, so none past the count is in it
+  WMTIndirectCommandBufferExecutionRange execution_range;
 };
 // where the resolver's own declarations of the two have these (mullion_compute_command_data and
 // mullion_render_command_data, d3d12_command_signature.cpp), which Metal lays out as its compiler does
@@ -141,7 +143,7 @@ static_assert(offsetof(IndirectComputeCommandData, rootsig_base) == 104 && sizeo
 static_assert(offsetof(FragmentInputs, rate) == 16 && offsetof(FragmentInputs, image) == 40 && sizeof(FragmentInputs) == 48);
 static_assert(
     offsetof(IndirectRenderCommandData, rootsig_base) == 280 &&
-    offsetof(IndirectRenderCommandData, vertex_base) == 288 && sizeof(IndirectRenderCommandData) == 296
+    offsetof(IndirectRenderCommandData, execution_range) == 296 && sizeof(IndirectRenderCommandData) == 304
 );
 
 // the most commands of an ExecuteIndirect that the list draws one by one where their arguments are: more of them go
@@ -583,7 +585,7 @@ public:
   // indirect draws inherit the render encoder's pipeline, resolved by Close
   IndirectRenderCommandData *EncodeIndirectRenderCommand(
       MTLD3D12CommandSignature *pCmdSig, MTLD3D12GraphicsPipelineState *pPSO, size_t MaxCount, bool mesh_draws,
-      bool statistics_cuts, FragmentBindings fragment
+      bool statistics_cuts, bool counted, FragmentBindings fragment
   );
 };
 
