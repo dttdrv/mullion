@@ -1494,19 +1494,18 @@ private:
         queue->readback_seq_ = queue->inflight_cmdbuf_seq_.load(std::memory_order_relaxed);
     }
 
-    WMT::Reference<MetalCommandBuffer>
+    // a caller that needs the buffer after publication holds it before End. otherwise the slot owns it alone.
+    void
     End() {
       // a failed allocation still owns a slot and its lists until the preceding buffers have retired
-      auto ended = inflight->cmdbuf;
       inflight->gate = queue->gate_;
-      if (ended)
-        CommitBuffer(ended);
+      if (inflight->cmdbuf)
+        CommitBuffer(inflight->cmdbuf);
       inflight = nullptr;
       queue->waited_ = false;
       queue->inflight_cmdbuf_seq_.fetch_add(1, std::memory_order_release);
       queue->inflight_cmdbuf_seq_.notify_one();
       pool = nullptr;
-      return ended;
     }
 
     // what follows sees memory the work so far reached through aliased addresses (a reserved buffer's tiles and a
@@ -1533,7 +1532,8 @@ private:
     // in memory is then there. false when the queue ended behind that Wait
     bool
     Settle() {
-      auto ended = End();
+      auto ended = inflight->cmdbuf;
+      End();
       if (!ended)
         return false;
       wait_while(queue->gate_->closed, true);
@@ -2682,7 +2682,7 @@ public:
     auto parts = unsigned(std::min<uint64_t>({EncodeThreads(), commands / std::max<uint64_t>(kChunkCommands, 1), passes.size()}));
     // where each part begins, and the end: not inside a render pass that goes on in the next list's first, and none of
     // less than a thread is given, as beside one pass with nearly all the run's commands
-    std::vector<size_t> bounds{0};
+    small_vector<size_t, kMaxEncodeThreads + 1> bounds{0};
     uint64_t sum = 0, begun = 0;
     bool going = false;
     for (size_t i = 0; i + 1 < passes.size() && bounds.size() < parts; i++) {
@@ -2708,9 +2708,10 @@ public:
     // timestamps samples into a buffer of its own, taken without waiting: the parts hold theirs until all are encoded,
     // so one that waited could wait for another's. where none is free the queue's thread encodes the run, waiting for
     // one as it does alone
-    std::vector<InflightCommandBuffer> own(parts);
+    std::vector<InflightCommandBuffer> own(parts - 1);
+    auto slot = [&](unsigned k) -> InflightCommandBuffer & { return k ? own[k - 1] : *scope.inflight; };
     for (unsigned k = 0; k < parts; k++) {
-      auto &samples = (k ? own[k] : *scope.inflight).samples;
+      auto &samples = slot(k).samples;
       if (!samples &&
           std::any_of(
               passes.begin() + bounds[k], passes.begin() + bounds[k + 1], [](auto &pass) { return pass.data->stamps; }
@@ -2735,11 +2736,9 @@ public:
       if (pass->type == EncoderType::Render)
         going = keeps(passes[i]);
     }
-    std::vector<WMT::Reference<MetalCommandBuffer>> buffers(parts);
-    buffers[0] = scope.inflight->cmdbuf;
     // whether each part begins after an aliasing barrier that no encoder has taken yet: one a part ends with is the
     // next part's, as OrderAliases carries it to the next command buffer. the last's is the queue's after them
-    std::vector<bool> carried(parts + 1);
+    std::array<bool, kMaxEncodeThreads + 1> carried;
     carried[0] = order_aliases_;
     const bool mapped = device_->SparseTilesMapped() || device_->ImportedAliases();
     for (unsigned k = 0; k < parts; k++) {
@@ -2753,31 +2752,28 @@ public:
     // a part's command buffer is the slot's after the one before, which commits it next
     const uint64_t first = Metal4 ? inflight_cmdbuf_seq_.load(std::memory_order_relaxed) : 0;
     for (unsigned k = 1; k < parts; k++) {
-      buffers[k] = submit_.Begin(first + k);
-      if (!buffers[k]) {
+      auto &buffer = slot(k).cmdbuf;
+      buffer = submit_.Begin(first + k);
+      if (!buffer) {
         device_->LoseDevice();
         return Parts::Lost;
       }
       if constexpr (Metal4) {
         // each part's encoders run apart from the first part's, so each orders aliased memory itself
         if (order_aliases_ || carried[k])
-          buffers[k].orderAliases();
+          buffer.orderAliases();
       }
     }
     // the parts the encoding threads have yet to finish, under the lock
     unsigned left = parts - 1;
     std::atomic<bool> lost = false;
-    // the application's events open on each part's command buffer: the first part's are the slot's, and each later
-    // part's become the slot's with its command buffer
-    std::vector<diag::DebugGroups> groups(parts);
     auto part = [&](unsigned k) {
-      auto &inflight = k ? own[k] : *scope.inflight;
+      auto &inflight = slot(k);
       OpenPass render;
-      auto &open = k ? groups[k] : scope.inflight->groups;
       for (auto i = bounds[k]; i < bounds[k + 1] && !lost; i++) {
         auto [pass, list] = passes[i];
         if (diag::events && !render.encoder.handle)
-          open.Enter(buffers[k], queue_events_ + (pass->event_path ? pass->event_path : ""));
+          inflight.groups.Enter(inflight.cmdbuf, queue_events_ + (pass->event_path ? pass->event_path : ""));
         auto following = list < joins.size() ? joins.subspan(list) : std::span<const ListJoin>{};
         WMTSampleBufferAttachmentInfo attachment{};
         if (pass->stamps)
@@ -2785,7 +2781,7 @@ public:
         if (pass->type == EncoderType::ResolveTimestamps)
           ReadBack(inflight, static_cast<const ResolveTimestampsData *>(pass));
         else if (!EncodePass(
-                     buffers[k], pass, attachment, sparse_mappings, inflight, nullptr, syncs[i], render, following
+                     inflight.cmdbuf, pass, attachment, sparse_mappings, inflight, nullptr, syncs[i], render, following
                  ))
           lost = true;
       }
@@ -2817,12 +2813,13 @@ public:
       if (sparse_mappings)
         scope.inflight->sparse_mappings = sparse_mappings;
       if (k + 1 < parts) {
+        auto &next = slot(k + 1);
         scope.End();
-        scope.Start(std::move(buffers[k + 1]));
-        scope.inflight->groups = std::move(groups[k + 1]);
-        scope.inflight->samples = std::move(own[k + 1].samples);
-        scope.inflight->sampled = std::move(own[k + 1].sampled);
-        scope.inflight->resolves = std::move(own[k + 1].resolves);
+        scope.Start(std::move(next.cmdbuf));
+        scope.inflight->groups = std::move(next.groups);
+        scope.inflight->samples = std::move(next.samples);
+        scope.inflight->sampled = std::move(next.sampled);
+        scope.inflight->resolves = std::move(next.resolves);
       }
     }
     return lost ? Parts::Lost : Parts::Encoded;
@@ -3328,7 +3325,8 @@ public:
     if (slot) {
       // the gate is open. End commits the write and keeps the lock through the queue signal on Metal 4.
       // Metal 4 can report WMTCommandBufferStatusError (5) before submission if commit options allocation fails.
-      auto ended = scope.End();
+      auto ended = scope.inflight->cmdbuf;
+      scope.End();
       const auto status = ended.status();
       if (status >= WMTCommandBufferStatusCommitted && status <= WMTCommandBufferStatusCompleted) {
         if constexpr (Metal4)

@@ -123,11 +123,6 @@ PlanesMetadata(Texture *texture) {
          uint64_t(texture->plane_count) << SM50_TEXTURE_MULTISAMPLE_METADATA_PLANE_COUNT;
 }
 
-inline uint64_t
-TextureMetadata(uint32_t array_length, float min_lod) {
-  return ((uint64_t)array_length << 32) | (uint64_t)std::bit_cast<uint32_t>(min_lod);
-}
-
 // the Metal texture type a shader reads a view of `dimension` as: 1D and 2D views as 2D arrays
 // (lowering_texture_to_array). an unordered access view's dimensions have the same values
 static WMTTextureType

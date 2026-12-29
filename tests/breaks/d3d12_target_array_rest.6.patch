@@ -1,14 +1,12 @@
 # a 3D render target view of -1 W slices takes the mip's whole depth from its first W slice
-diff --git a/src/d3d12/d3d12_texture.cpp b/src/d3d12/d3d12_texture.cpp
-index e0fb401..b21b727 100644
 --- a/src/d3d12/d3d12_texture.cpp
 +++ b/src/d3d12/d3d12_texture.cpp
-@@ -1483,7 +1483,7 @@ public:
+@@ -1476,7 +1476,7 @@ public:
        const UINT depth = std::max(desc_.DepthOrArraySize >> ViewDesc.Texture3D.MipSlice, 1);
        RenderTargetDesc.DepthPlane = ViewDesc.Texture3D.FirstWSlice;
        RenderTargetDesc.RenderTargetArrayLength =
 -          ViewDesc.Texture3D.WSize == ~0u ? depth - ViewDesc.Texture3D.FirstWSlice : ViewDesc.Texture3D.WSize;
 +          ViewDesc.Texture3D.WSize == ~0u ? depth : ViewDesc.Texture3D.WSize;
-       covered = WithinSlices(ViewDesc.Texture3D.FirstWSlice, RenderTargetDesc.RenderTargetArrayLength, depth);
-       break;
-     }
+       if (!WithinSlices(ViewDesc.Texture3D.FirstWSlice, RenderTargetDesc.RenderTargetArrayLength, depth))
+         return FAIL(E_INVALIDARG);
+     } else if (!CoverAttachment<D3D12_RTV_DIMENSION_TEXTURE1D>(view_descriptor, ViewDesc, RenderTargetDesc)) {

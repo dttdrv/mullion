@@ -40,7 +40,6 @@ WMTPixelFormat ConvertSwapChainFormat(DXGI_FORMAT format);
 bool IsFlipSwapChainFormat(DXGI_FORMAT format);
 
 WMTPixelFormat Forget_sRGB(WMTPixelFormat format);
-WMTPixelFormat Recall_sRGB(WMTPixelFormat format);
 
 uint32_t DXGIFormatType(uint32_t format);
 
@@ -48,8 +47,6 @@ inline bool
 Is_sRGBVariant(WMTPixelFormat format) {
   return Forget_sRGB(format) != format;
 }
-
-bool IsBlockCompressionFormat(WMTPixelFormat format);
 
 // mipmap generation of a8unorm is borked, so it goes through an r8unorm view
 inline WMTPixelFormat
@@ -107,6 +104,9 @@ void CopyRGB32(void *dst, const void *src, size_t count, bool expand);
 
 uint32_t MTLGetTexelSize(WMTPixelFormat format);
 
+// the texels on a side of what MTLGetTexelSize measures: a compressed format's block, or one
+uint32_t BlockExtent(WMTPixelFormat format);
+
 FormatCapability MTLGetDXGIFormatCapability(const MTL_DXGI_FORMAT_DESC &format, FormatCapability capability);
 
 // a typed unordered access view is of a buffer as well as a texture: `texture` is the format's capability, `buffer`
@@ -135,10 +135,9 @@ bool IsIntegerFormat(WMTPixelFormat format);
 // its inputs (3.3)
 WMTPixelFormat MotionVectorFormat(WMTPixelFormat format);
 
-// whether a texture of the format may be viewed in another of its type group that Metal reinterprets only through a
-// pixel format view, which it waives for sRGB twins. `fully_typed` takes D3D12's casts of fully typed resources, which
-// keep _FLOAT and other formats apart (DirectX-Specs, D3D12 Relaxed Format Casting Rules)
-bool CastsAcrossLayouts(WMT::Device device, uint32_t format, bool fully_typed);
+// typeless resources and D11 back buffers take the whole type group. sRGB twins share one Metal layout.
+enum class FormatCasts : uint8_t { None, FamilyOnly, FullyTyped };
+FormatCasts CastsAcrossLayouts(uint32_t format);
 
 // whether a texture of the format takes an R32_UINT, R32_SINT or R32_FLOAT unordered access view, though R32 is not
 // of its type group: "D3D allows Texture1D/2D/3D resources created with any of the following small set of 32-bit per
@@ -151,8 +150,6 @@ void SanitizeRTVClearColor(WMTPixelFormat format, WMTClearColor &color);
 // the stored channel red, green, blue and alpha each land in: a view's component swizzle is undone for render target
 // writes, clears and write masks, which bypass it (B4G4R4A4 stores its channels rotated)
 std::array<uint8_t, 4> RenderTargetChannels(WMTPixelFormat format);
-
-WMTColorWriteMask RenderTargetWriteMask(WMTPixelFormat format, WMTColorWriteMask mask);
 
 // a clear color in the channels a render target stores
 std::array<float, 4> RenderTargetColor(WMTPixelFormat format, const float color[4]);

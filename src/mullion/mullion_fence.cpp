@@ -17,6 +17,7 @@
  */
 
 #include "mullion_fence.hpp"
+#include "mullion_shared_texture.hpp"
 #include "log/log.hpp"
 #include "util_env.hpp"
 #include <array>
@@ -25,17 +26,6 @@
 #include <vector>
 
 namespace mullion {
-
-void
-Fence::incRef() {
-  refcount_.fetch_add(1u, std::memory_order_acquire);
-};
-
-void
-Fence::decRef() {
-  if (refcount_.fetch_sub(1u, std::memory_order_release) == 1u)
-    delete this;
-};
 
 Fence::Fence(WMT::Device device) : device_(device) {
   reset();
@@ -67,7 +57,6 @@ EventListener::setEventOnValue(WMT::SharedEvent shared, HANDLE event, uint64_t v
 
 #ifdef _WIN32
 
-void makeUniqueName(char (&out)[54]);
 
 // a shared fence travels as an ordinary handle on any Wine: a file mapping whose contents name its event's mach port,
 // which winemetal's bootstrap resolves in any process of the session, so duplicated and inherited handles reopen it.
@@ -86,7 +75,7 @@ shareEvent(WMT::SharedEvent event, char (&name)[54]) {
     ERR("shareEvent: Failed to create mach port for shared fence");
     return false;
   }
-  makeUniqueName(name);
+  MakeUniqueSharedName(name);
   if (!WMTBootstrapRegister(name, event.handle, mach_port)) {
     ERR("shareEvent: Failed to register mach port for shared fence");
     return false;

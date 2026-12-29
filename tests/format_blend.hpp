@@ -2,6 +2,7 @@
 #pragma once
 #include <d3d12.h>
 #include "format_values.hpp"
+#include "trace.hpp"
 
 namespace format_blend {
 using namespace format_values;
@@ -194,11 +195,10 @@ factor(
 
 inline bool
 matches(
-    const Format &f, const Equation &e, unsigned phase, const Source &input, const uint8_t *destination,
+    const Format &f, const Equation &e, const Color &constant, const Source &input, const uint8_t *destination,
     const uint8_t *result
 ) {
   Color source = clamped(f, input.value), second = clamped(f, input.second), old;
-  const auto constant = constants(phase);
   Pixel decoded = decode(f, destination), want;
   for (unsigned c = 0; c < old.size(); c++)
     old[c] = std::bit_cast<float>(decoded[c]);
@@ -219,6 +219,28 @@ matches(
     want[c] = std::bit_cast<uint32_t>(value);
   }
   return stored(f, want, result);
+}
+
+inline bool
+check_rows(
+    const Format &f, const std::vector<Equation> &cases, unsigned phase, const std::vector<Source> &source,
+    const std::vector<uint8_t> &destination, const uint8_t *image, unsigned pitch
+) {
+  const auto constant = constants(phase);
+  bool same = true;
+  for (unsigned row = 0; row < cases.size(); row++) {
+    const auto &e = cases[row];
+    for (unsigned x = 0; x < width; x++) {
+      auto offset = x * f.bytes;
+      if (matches(f, e, constant, source[x], destination.data() + offset, image + row * pitch + offset))
+        continue;
+      expect(false, "row %u pixel %u: ops %u,%u factors %u,%u alpha %u,%u mask %#x differs", row, x, e.operation,
+             e.alpha_operation, e.source, e.destination, e.alpha_source, e.alpha_destination, e.write_mask);
+      same = false;
+      break;
+    }
+  }
+  return same;
 }
 
 static const char hlsl[] = R"hlsl(

@@ -250,29 +250,14 @@ public:
     }
   }
 
-  template <std::size_t n> HRESULT ResolveBase(REFIID riid, void **ppvObject) {
-    return E_NOINTERFACE;
-  };
-
-  template <std::size_t n, typename V, typename... Args>
-  HRESULT ResolveBase(REFIID riid, void **ppvObject) {
-    if (riid == __uuidof(V)) {
-      *ppvObject = ref_and_cast<V>(this);
-      return S_OK;
-    }
-    return ResolveBase<n + 1, Args...>(riid, ppvObject);
-  };
-
   HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void **ppvObject) override {
     if (ppvObject == nullptr)
       return E_POINTER;
 
     *ppvObject = nullptr;
 
-    auto hr = ResolveBase<0, Base...>(riid, ppvObject);
-    if (SUCCEEDED(hr)) {
+    if (((riid == __uuidof(Base) && (*ppvObject = ref_and_cast<Base>(this))) || ...))
       return S_OK;
-    }
 
     if (riid == __uuidof(IUnknown) || riid == __uuidof(ID3D11DeviceChild) ||
         riid == __uuidof(ID3D11Resource) ||
@@ -562,29 +547,14 @@ public:
     this->bind_flags_ = this->resource_->bind_flags_;
   }
 
-  template <std::size_t n> HRESULT ResolveBase(REFIID riid, void **ppvObject) {
-    return E_NOINTERFACE;
-  };
-
-  template <std::size_t n, typename V, typename... Args>
-  HRESULT ResolveBase(REFIID riid, void **ppvObject) {
-    if (riid == __uuidof(V)) {
-      *ppvObject = ref_and_cast<V>(this);
-      return S_OK;
-    }
-    return ResolveBase<n + 1, Args...>(riid, ppvObject);
-  };
-
   HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void **ppvObject) {
     if (ppvObject == nullptr)
       return E_POINTER;
 
     *ppvObject = nullptr;
 
-    auto hr = ResolveBase<0, Base...>(riid, ppvObject);
-    if (SUCCEEDED(hr)) {
+    if (((riid == __uuidof(Base) && (*ppvObject = ref_and_cast<Base>(this))) || ...))
       return S_OK;
-    }
 
     if (riid == __uuidof(IUnknown) || riid == __uuidof(ID3D11DeviceChild) ||
         riid == __uuidof(ID3D11View) || riid == __uuidof(typename tag::COM) ||

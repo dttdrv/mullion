@@ -1,4 +1,4 @@
-#include "air_operations.hpp"
+#include "vertex_fetch.hpp"
 #include "air_signature.hpp"
 #include "air_type.hpp"
 #include "airconv_error.hpp"
@@ -375,8 +375,8 @@ pull_vertex_input(
       builder.CreateMul(stride, index),
       builder.getInt32(element_info.aligned_byte_offset)
     );
-    auto vec4 = air::pull_vec4_from_addr(
-      {ctx.llvm, ctx.module, ctx.builder, ctx.types, ctx.air}, (air::MTLAttributeFormat)element_info.format, base_addr, byte_offset,
+    auto vec4 = air::FetchVertexElement(
+      ctx.air, types, WMTAttributeFormat(element_info.format), base_addr, byte_offset,
       builder.CreateExtractValue(vertex_buffer_entry, {2}), ctx.function->getArg(vbuf_table)
     );
     if (vec4->getType() == types._float4) {
@@ -572,6 +572,16 @@ llvm::Expected<llvm::BasicBlock *> convert_basicblocks(
   assert(visited.count(entry) == 1);
   builder.SetInsertPoint(bb_pop);
   return visited[entry];
+}
+
+llvm::Error
+convert_body(BasicBlock *entry, context &ctx, llvm::BasicBlock *return_bb) {
+  auto body = convert_basicblocks(entry, ctx, return_bb);
+  if (auto err = body.takeError())
+    return err;
+  ctx.builder.CreateBr(body.get());
+  ctx.builder.SetInsertPoint(return_bb);
+  return llvm::Error::success();
 }
 
 } // namespace mullion::dxbc

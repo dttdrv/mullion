@@ -178,14 +178,14 @@ public:
 
     bool sequential =
         desc.SwapEffect == DXGI_SWAP_EFFECT_SEQUENTIAL || desc.SwapEffect == DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
+    // a back buffer can take views of its entire type group (D3D11_FORMAT_SUPPORT_BACK_BUFFER_CAST).
+    const auto usage = CastsAcrossLayouts(desc.Format) != FormatCasts::None
+                           ? WMTTextureUsagePixelFormatView : WMTTextureUsageUnknown;
     std::vector<Com<D3D11ResourceCommon, false>> backbuffers(sequential ? desc.BufferCount : 1);
     for (UINT i = 0; i < backbuffers.size(); i++) {
       Com<D3D11ResourceCommon> buffer;
-      // a back buffer's views may take any format of its type group (D3D11_FORMAT_SUPPORT_BACK_BUFFER_CAST)
       HRESULT hr = mullion::CreateDeviceTexture<tag_texture_2d>(
-          device_.ptr(), &backbuffer_desc, nullptr, reinterpret_cast<ID3D11Texture2D1 **>(&buffer),
-          CastsAcrossLayouts(device_->GetMTLDevice(), desc.Format, false) ? WMTTextureUsagePixelFormatView
-                                                                          : WMTTextureUsageUnknown
+          device_.ptr(), &backbuffer_desc, nullptr, reinterpret_cast<ID3D11Texture2D1 **>(&buffer), usage
       );
       if (FAILED(hr))
         return hr;
@@ -320,7 +320,7 @@ public:
   HRESULT
   PresentFrame(UINT SyncInterval, UINT PresentFlags, const DXGI_PRESENT_PARAMETERS *pPresentParameters) final {
     auto began = diag::profile ? diag::Now() : 0;
-    // the render targets released 2 seconds ago go back (D3D11TexturePool)
+    // the render targets released 2 seconds ago go back (TexturePool)
     if (device_->texture_pool)
       device_->texture_pool->age();
     if (HRESULT hr = ValidatePresent(SyncInterval, PresentFlags); FAILED(hr))

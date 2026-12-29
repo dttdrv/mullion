@@ -125,21 +125,9 @@ main() {
         }
         D3D11_MAPPED_SUBRESOURCE mapped{};
         CHECK(immediate->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &mapped));
-        bool same = true;
-        for (UINT row = 0; same && row < height; row++)
-          for (UINT x = 0; x < width; x++)
-            if (!matches(
-                    f, cases[row], phase, source[x], destination.data() + x * f.bytes,
-                    static_cast<const uint8_t *>(mapped.pData) + row * mapped.RowPitch + x * f.bytes
-                )) {
-              const auto &e = cases[row];
-              expect(
-                  false, "row %u pixel %u: ops %u,%u factors %u,%u alpha %u,%u mask %#x differs", row, x, e.operation,
-                  e.alpha_operation, e.source, e.destination, e.alpha_source, e.alpha_destination, e.write_mask
-              );
-              same = false;
-              break;
-            }
+        bool same = check_rows(
+            f, cases, phase, source, destination, static_cast<const uint8_t *>(mapped.pData), mapped.RowPitch
+        );
         immediate->Unmap(staging.Get(), 0);
         tested++;
         if (!same)

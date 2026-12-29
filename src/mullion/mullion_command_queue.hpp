@@ -187,7 +187,6 @@ private:
   bool encoding_cancelled_ = false;
 
   SubmissionRing<CommandChunk, kCommandChunkCount> chunks;
-  uint64_t encoder_seq = 1;
   uint64_t frame_count = 0;
   uint64_t awaited_until_frame_ = 0;
   // DXGI's default (IDXGIDevice1::SetMaximumFrameLatency)
@@ -219,10 +218,6 @@ private:
   mullion::thread event_listener_thread;
 
   friend class CommandChunk;
-  uint64_t
-  GetNextEncoderId() {
-    return encoder_seq++;
-  }
 
   RingBumpState<StagingBufferBlockAllocator, kCommandChunkGPUHeapSize> staging_allocator;
   RingBumpState<GpuPrivateBufferBlockAllocator> copy_temp_allocator;

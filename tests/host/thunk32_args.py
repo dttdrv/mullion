@@ -4,7 +4,7 @@ argument struct of airconv_public.h from its 32-bit mirror field by field (sm50_
 field added to the struct and not to the converter is whatever the allocation held, or 0 since it callocs: #419 added
 forced_samples and a 32-bit forced draw got heap garbage as a loop count. Every field of every struct the converter
 builds is held to an assignment `data-><field>` in its case; a union counts by any of its members, an array by a
-memcpy into it. The check then runs on a converter that drops one field, which it must report."""
+memcpy into it. Check both an omitted scalar and a partial pixel state copy."""
 import pathlib
 import re
 import sys
@@ -65,14 +65,20 @@ def main():
   header = (root / "src/airconv/airconv_public.h").read_text()
   converter = (root / "src/winemetal/unix/winemetal_unix.c").read_text()
   reasons, counted = check(header, converter)
-  # a converter that drops a field must be reported, or a pass above proves nothing
-  dropped = converter.replace("data->forced_samples = src->forced_samples;", "", 1)
-  if dropped == converter or not any("forced_samples" in r for r in check(header, dropped)[0]):
-    reasons.append("a converter without forced_samples' assignment was not reported")
+  # a partial copy of the pixel state loses forced_samples, just as skipping a scalar loses it
+  faults = [
+      ("SM50_SHADER_COMMON_DATA.flags", "data->flags = src->flags;", ""),
+      ("SM50_SHADER_PSO_PIXEL_SHADER_DATA.state", "data->state = src->state;",
+       "data->state.sample_mask = src->state.sample_mask;"),
+  ]
+  for field, copy, partial in faults:
+    dropped = converter.replace(copy, partial, 1)
+    if dropped == converter or not any(field in r for r in check(header, dropped)[0]):
+      reasons.append(f"a converter without {field} was not reported")
   print(f"thunk32 args: {counted} fields of {len(set(CASE.findall(converter)))} argument structs")
   for reason in reasons:
     print(f"wrong: {reason}")
-  print(f"{'failed' if reasons else 'passed'}: {len(reasons) or counted + 1} {'wrong results' if reasons else 'checks'}")
+  print(f"{'failed' if reasons else 'passed'}: {len(reasons) or counted + len(faults)} {'wrong results' if reasons else 'checks'}")
   return 1 if reasons else 0
 
 

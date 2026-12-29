@@ -1,11 +1,14 @@
 # comparison gather swaps the lower-left and upper-left results
+diff --git a/src/airconv/nt/dxbc_converter_base.cpp b/src/airconv/nt/dxbc_converter_base.cpp
+index 28828fa..c595dd7 100644
 --- a/src/airconv/nt/dxbc_converter_base.cpp
 +++ b/src/airconv/nt/dxbc_converter_base.cpp
-@@ -2137,6 +2137,7 @@
+@@ -2005,6 +2005,8 @@ Converter::operator()(const InstGather &gather) {
+       Reference
+   );
  
-   auto [Value, Residency] =
-       Gather(*Tex, SamplerHandle, Sampler->Metadata, Coord, ArrayIndex, Offset, nullptr, Reference, Sampler->Border);
-+  Value = ir.CreateShuffleVector(Value, {3, 1, 2, 0});
- 
-   StoreOperand(sample.dst, MaskSwizzle(Value, GetMask(sample.dst), Tex->Swizzle));
-   StoreFeedback(sample.feedback, Residency);
++  if (Reference)
++    Value = ir.CreateShuffleVector(Value, {3, 1, 2, 0});
+   StoreOperand(gather.dst, MaskSwizzle(Value, GetMask(gather.dst), S->Tex.Swizzle));
+   StoreFeedback(gather.feedback, Residency);
+ }

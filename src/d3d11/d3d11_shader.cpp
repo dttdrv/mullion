@@ -202,11 +202,10 @@ CreateVariantShader(MTLD3D11Device *pDevice, ManagedShader shader,
   h.update(variant.omitted_sampler_emulations);
 
   auto proc = [=](const char *func_name, SM50_SHADER_COMMON_DATA *common) -> LibraryData {
-    SM50_SHADER_PSO_PIXEL_SHADER_DATA data{};
-    data.type = SM50_SHADER_PSO_PIXEL_SHADER;
     auto specialized_common = *common;
     specialized_common.flags |= static_cast<SM50_SHADER_FLAG>(variant.omitted_sampler_emulations);
-    data.next = &specialized_common;
+    SM50_SHADER_PSO_PIXEL_SHADER_DATA args{&specialized_common, SM50_SHADER_PSO_PIXEL_SHADER, {}};
+    auto &data = args.state;
     data.sample_mask = variant.sample_mask;
     data.dual_source_blending = variant.dual_source_blending;
     data.disable_depth_output = variant.disable_depth_output;
@@ -217,17 +216,11 @@ CreateVariantShader(MTLD3D11Device *pDevice, ManagedShader shader,
     data.single_raster_sample = variant.single_raster_sample;
     data.paired_samples = variant.paired_samples;
     data.clip_distances = variant.clip_distances;
-    data.cull_distances = 0;
-    data.cull_depth = false;
-    std::copy(variant.blend.begin(), variant.blend.end(), data.blend);
-    data.depth_bounds = false;
+    data.blend = variant.blend;
     data.late_tests = variant.late_tests;
     data.conservative = variant.forced_samples != 0;
     data.conservative_hull = variant.forced_hull;
     data.forced_samples = variant.forced_samples;
-    data.coarse_shading = false;
-    data.shading_rate_varying = 0;
-    data.quad_lines = false;
     data.unorm24_depth = variant.unorm24_depth;
     data.diamond_lines = variant.diamond_lines;
     data.depth_bias = variant.depth_bias;
@@ -236,7 +229,7 @@ CreateVariantShader(MTLD3D11Device *pDevice, ManagedShader shader,
     if (!handle)
       return {};
     return compile([&](auto bitcode, auto error) {
-      return SM50Compile(handle, (SM50_SHADER_COMPILATION_ARGUMENT_DATA *)&data, func_name, bitcode, error);
+      return SM50Compile(handle, (SM50_SHADER_COMPILATION_ARGUMENT_DATA *)&args, func_name, bitcode, error);
     });
   };
   return compile_task(pDevice, shader, "ps_", h, std::move(proc));

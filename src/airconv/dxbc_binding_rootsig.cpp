@@ -523,70 +523,41 @@ setup_binding_rootsig(
         // D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_STATIC_KEEPING_BUFFER_BOUNDS_CHECKS, which the bundled header lacks
         constexpr uint32_t kKeepsBoundsChecks = 0x10000;
         bool bounded = uint32_t(range.Flags) & (D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE | kKeepsBoundsChecks);
-        auto bind = [&](RangeId id) {
+        // the shader's ranges this one holds
+        auto bind = [&](auto &declared, auto &bound, auto &&also) {
+          for (auto &[_, resource] : declared) {
+            if (resource.range.space != range.RegisterSpace || !range_contained(resource.range, range))
+              continue;
+            auto &[info, offset] = bound[resource.range.range_id];
+            info = resource;
+            info.arg_index = table_index;
+            offset = calculated_descriptor_offset + (resource.range.lower_bound - range.BaseShaderRegister);
+            also(resource);
+          }
+        };
+        auto bounds = [&](auto &resource) {
+          std::pair key{range.RangeType, resource.range.range_id};
           if (bounded)
-            binding_map->Unbounded.erase({range.RangeType, id});
+            binding_map->Unbounded.erase(key);
           else
-            binding_map->Unbounded.insert({range.RangeType, id});
+            binding_map->Unbounded.insert(key);
         };
         switch (range.RangeType) {
-        case D3D12_DESCRIPTOR_RANGE_TYPE_SRV: {
-          for (auto &[_, srv] : shader_info->srvMap) {
-            if (srv.range.space != range.RegisterSpace)
-              continue;
-            if (range_contained(srv.range, range)) {
-              auto range_id = srv.range.range_id;
-              binding_map->SRVs[range_id] = {
-                  srv, calculated_descriptor_offset + (srv.range.lower_bound - range.BaseShaderRegister)
-              };
-              binding_map->SRVs[range_id].first.arg_index = table_index;
-              bind(range_id);
-            }
-          }
+        case D3D12_DESCRIPTOR_RANGE_TYPE_SRV:
+          bind(shader_info->srvMap, binding_map->SRVs, bounds);
           break;
-        }
         case D3D12_DESCRIPTOR_RANGE_TYPE_UAV:
-          for (auto &[_, uav] : shader_info->uavMap) {
-            if (uav.range.space != range.RegisterSpace)
-              continue;
-            if (range_contained(uav.range, range)) {
-              auto range_id = uav.range.range_id;
-              binding_map->UAVs[range_id] = {
-                  uav, calculated_descriptor_offset + (uav.range.lower_bound - range.BaseShaderRegister)
-              };
-              binding_map->UAVs[range_id].first.arg_index = table_index;
-              bind(range_id);
-              if (uav.rasterizer_order)
-                raster_order_group = 1;
-            }
-          }
+          bind(shader_info->uavMap, binding_map->UAVs, [&](auto &uav) {
+            bounds(uav);
+            if (uav.rasterizer_order)
+              raster_order_group = 1;
+          });
           break;
         case D3D12_DESCRIPTOR_RANGE_TYPE_CBV:
-          for (auto &[_, cbuf] : shader_info->cbufferMap) {
-            if (cbuf.range.space != range.RegisterSpace)
-              continue;
-            if (range_contained(cbuf.range, range)) {
-              auto range_id = cbuf.range.range_id;
-              binding_map->ConstantBuffers[range_id] = {
-                  cbuf, calculated_descriptor_offset + (cbuf.range.lower_bound - range.BaseShaderRegister)
-              };
-              binding_map->ConstantBuffers[range_id].first.arg_index = table_index;
-              bind(range_id);
-            }
-          }
+          bind(shader_info->cbufferMap, binding_map->ConstantBuffers, bounds);
           break;
         case D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER:
-          for (auto &[_, sampler] : shader_info->samplerMap) {
-            if (sampler.range.space != range.RegisterSpace)
-              continue;
-            if (range_contained(sampler.range, range)) {
-              auto range_id = sampler.range.range_id;
-              binding_map->Samplers[range_id] = {
-                  sampler, calculated_descriptor_offset + (sampler.range.lower_bound - range.BaseShaderRegister)
-              };
-              binding_map->Samplers[range_id].first.arg_index = table_index;
-            }
-          }
+          bind(shader_info->samplerMap, binding_map->Samplers, [](auto &) {});
           break;
         default:
           assert(0 && "unknown range type");

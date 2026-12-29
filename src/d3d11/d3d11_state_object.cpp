@@ -18,6 +18,8 @@
 
 
 #include "mullion_format.hpp"
+#include "mullion_blend.hpp"
+#include "mullion_state.hpp"
 #include "Metal.hpp"
 #include "d3d11_device.hpp"
 #include "d3d11_state_object.hpp"
@@ -30,116 +32,6 @@
 #include <bit>
 
 namespace mullion {
-
-constexpr WMTCompareFunction kCompareFunctionMap[] = {
-  WMTCompareFunctionNever, // padding 0
-  WMTCompareFunctionNever, // 1 - 1
-  WMTCompareFunctionLess,
-  WMTCompareFunctionEqual,
-  WMTCompareFunctionLessEqual,
-  WMTCompareFunctionGreater,
-  WMTCompareFunctionNotEqual,
-  WMTCompareFunctionGreaterEqual,
-  WMTCompareFunctionAlways // 8 - 1
-};
-
-constexpr WMTSamplerAddressMode kAddressModeMap[] = {
-    // MTL: Texture coordinates wrap to the other side of the texture,
-    // effectively keeping only the fractional part of the texture coordinate.
-
-    // MSDN: Tile the texture at every (u,v) integer junction. For example, for
-    // u values between 0 and 3, the texture is repeated three times.
-    WMTSamplerAddressModeRepeat, // 1 - 1
-
-    // MTL:Between -1.0 and 1.0, the texture coordinates are mirrored across the
-    // axis; outside -1.0 and 1.0, the image is repeated.
-
-    // MSDN: Flip the texture at every (u,v) integer junction. For u values
-    // between 0 and 1, for example, the texture is addressed normally; between
-    // 1 and 2, the texture is flipped (mirrored); between 2 and 3, the texture
-    // is normal again; and so on.
-    WMTSamplerAddressModeMirrorRepeat,
-    // MTL: Texture coordinates are clamped between 0.0 and 1.0, inclusive.
-    // MSDN: Texture coordinates outside the range [0.0, 1.0] are set to the
-    // texture color at 0.0 or 1.0, respectively.
-    WMTSamplerAddressModeClampToEdge,
-
-    // MTL: Out-of-range texture coordinates return the value specified by the
-    // borderColor property.
-
-    // MSDN: Texture coordinates outside the range [0.0, 1.0] are set to the
-    // border color specified in D3D11_SAMPLER_DESC or HLSL code.
-    WMTSamplerAddressModeClampToBorderColor,
-    // MTL: Between -1.0 and 1.0, the texture coordinates are mirrored across
-    // the axis; outside -1.0 and 1.0, texture coordinates are clamped.
-
-    // MSDN:
-    //  Similar to D3D11_TEXTURE_ADDRESS_MIRROR and D3D11_TEXTURE_ADDRESS_CLAMP.
-    //  Takes the absolute value of the texture coordinate (thus, mirroring
-    //  around 0), and then clamps to the maximum value.
-    WMTSamplerAddressModeMirrorClampToEdge // 5 - 1
-};
-
-constexpr WMTStencilOperation kStencilOperationMap[] = {
-    WMTStencilOperationZero, // invalid
-    WMTStencilOperationKeep,
-    WMTStencilOperationZero,
-    WMTStencilOperationReplace,
-    // D3D11_STENCIL_OP_INCR_SAT: Increment the stencil value by 1, and clamp
-    // the result.
-    WMTStencilOperationIncrementClamp,
-    WMTStencilOperationDecrementClamp,
-    WMTStencilOperationInvert,
-    // D3D11_STENCIL_OP_INCR:Increment the stencil value by 1, and wrap the
-    // result if necessary.
-
-    WMTStencilOperationIncrementWrap,
-    WMTStencilOperationDecrementWrap,
-
-};
-
-constexpr WMTBlendOperation kBlendOpMap[] = {
-    WMTBlendOperationAdd, // padding 0
-    WMTBlendOperationAdd,
-    WMTBlendOperationSubtract,
-    WMTBlendOperationReverseSubtract,
-    WMTBlendOperationMin,
-    WMTBlendOperationMax,
-};
-
-// in the alpha slot a color factor reads its alpha (BlendColor is the constant's alpha there)
-constexpr WMTBlendFactor kBlendFactorMap[] = {
-    WMTBlendFactorZero, // padding 0
-    WMTBlendFactorZero,
-    WMTBlendFactorOne,
-    WMTBlendFactorSourceColor,
-    WMTBlendFactorOneMinusSourceColor,
-    WMTBlendFactorSourceAlpha,
-    WMTBlendFactorOneMinusSourceAlpha,
-    WMTBlendFactorDestinationAlpha,
-    WMTBlendFactorOneMinusDestinationAlpha,
-    WMTBlendFactorDestinationColor,
-    WMTBlendFactorOneMinusDestinationColor,
-    WMTBlendFactorSourceAlphaSaturated,
-    WMTBlendFactorZero,       // invalid,12
-    WMTBlendFactorZero,       // invalid,13
-    WMTBlendFactorBlendColor, // BLEND_FACTOR
-    WMTBlendFactorOneMinusBlendColor,
-    WMTBlendFactorSource1Color,
-    WMTBlendFactorOneMinusSource1Color,
-    WMTBlendFactorSource1Alpha,
-    WMTBlendFactorOneMinusSource1Alpha,
-};
-
-// D3D11's mask has red to alpha in bits 0 to 3, Metal's in bits 3 to 0
-constexpr WMTColorWriteMask
-to_metal_write_mask(UINT8 mask) {
-  return WMTColorWriteMask((mask & 1) << 3 | (mask & 2) << 1 | (mask & 4) >> 1 | (mask & 8) >> 3);
-}
-static_assert(to_metal_write_mask(D3D11_COLOR_WRITE_ENABLE_RED) == WMTColorWriteMaskRed &&
-              to_metal_write_mask(D3D11_COLOR_WRITE_ENABLE_GREEN) == WMTColorWriteMaskGreen &&
-              to_metal_write_mask(D3D11_COLOR_WRITE_ENABLE_BLUE) == WMTColorWriteMaskBlue &&
-              to_metal_write_mask(D3D11_COLOR_WRITE_ENABLE_ALPHA) == WMTColorWriteMaskAlpha);
 
 class MTLD3D11SamplerState : public ManagedDeviceChild<D3D11SamplerState> {
 
@@ -180,16 +72,12 @@ public:
   friend class MTLD3D11DeviceContext;
   MTLD3D11BlendState(MTLD3D11Device *device, const D3D11_BLEND_DESC1 &desc)
       : ManagedDeviceChild<IMTLD3D11BlendState>(device), desc_(desc), d3d10_(this) {
-    dual_source_blending_ =
-        desc_.RenderTarget[0].BlendEnable &&
-        (desc_.RenderTarget[0].SrcBlend >= D3D11_BLEND_SRC1_COLOR ||
-         desc_.RenderTarget[0].SrcBlendAlpha >= D3D11_BLEND_SRC1_COLOR ||
-         desc_.RenderTarget[0].DestBlendAlpha >= D3D11_BLEND_SRC1_COLOR ||
-         desc_.RenderTarget[0].DestBlend >= D3D11_BLEND_SRC1_COLOR);
+    dual_source_blending_ = DualSourceBlend(desc_.RenderTarget[0]);
     // each target's fields a pipeline compares, those of blending only where it blends and the logic op only where
     // it has one: two targets blend alike exactly where their words are equal
     for (unsigned i = 0; i < 8; i++) {
-      auto &t = desc_.RenderTarget[i];
+      auto t = desc_.RenderTarget[i];
+      NormalizeBlendWeights(t);
       uint64_t word = uint64_t(t.RenderTargetWriteMask) | uint64_t(!!t.BlendEnable) << 8 |
                       uint64_t(!!t.LogicOpEnable) << 9;
       if (t.BlendEnable)
@@ -255,47 +143,28 @@ public:
   bool IsDualSourceBlending() { return dual_source_blending_; }
   bool IsAlphaToCoverage() { return desc_.AlphaToCoverageEnable; }
 
-  std::array<SM50_SHADER_BLEND, 8>
+  SM50_SHADER_BLEND
   SetupMetalPipelineDescriptor(WMTRenderPipelineBlendInfo *info, uint32_t num_rt, uint32_t valid_rt) {
-    /*
-    D3D11.3 Spec:
-    Configuration of logic op is constrained in the following way:
-    (a) for logic ops to be used, IndependentBlendEnable must be set to false, so the logic op that has meaning comes
-        from the first RT blend desc and applies to all RTs.
-    (b) when logic blending all RenderTargets bound must have a UINT format (undefined rendering otherwise).
-    */
-    bool logic = !desc_.IndependentBlendEnable && desc_.RenderTarget[0].LogicOpEnable;
-    std::array<SM50_SHADER_BLEND, 8> blend{};
+    SM50_SHADER_BLEND blend{};
     for (unsigned rt = 0; rt < num_rt; rt++) {
       if (!(valid_rt & (1 << rt)))
         continue;
       auto i = desc_.IndependentBlendEnable ? rt : 0;
       auto &renderTarget = desc_.RenderTarget[i];
       auto &attachment_desc = info->colors[rt];
-      attachment_desc.write_mask =
-          RenderTargetWriteMask(attachment_desc.pixel_format, to_metal_write_mask(renderTarget.RenderTargetWriteMask));
-      if (renderTarget.BlendEnable && attachment_desc.pixel_format != WMTPixelFormatInvalid) {
-        if (!any_bit_set(m_parent->format_caps[attachment_desc.pixel_format] & FormatCapability::Blend)) {
-          WARN("Blending is enabled on RTV of non-blendable format ", attachment_desc.pixel_format);
-          continue;
-        }
-        attachment_desc.alpha_blend_operation = kBlendOpMap[renderTarget.BlendOpAlpha];
-        attachment_desc.rgb_blend_operation = kBlendOpMap[renderTarget.BlendOp];
-        attachment_desc.blending_enabled = renderTarget.BlendEnable;
-        attachment_desc.src_alpha_blend_factor = kBlendFactorMap[renderTarget.SrcBlendAlpha];
-        attachment_desc.src_rgb_blend_factor = kBlendFactorMap[renderTarget.SrcBlend];
-        attachment_desc.dst_alpha_blend_factor = kBlendFactorMap[renderTarget.DestBlendAlpha];
-        attachment_desc.dst_rgb_blend_factor = kBlendFactorMap[renderTarget.DestBlend];
+      attachment_desc.write_mask = RenderTargetWriteMask(attachment_desc.pixel_format, renderTarget.RenderTargetWriteMask);
+      if (attachment_desc.pixel_format == WMTPixelFormatInvalid)
+        continue;
+      if (renderTarget.BlendEnable &&
+          !any_bit_set(m_parent->format_caps[attachment_desc.pixel_format] & FormatCapability::Blend)) {
+        WARN("Blending is enabled on RTV of non-blendable format ", attachment_desc.pixel_format);
+        continue;
       }
-      if (attachment_desc.pixel_format != WMTPixelFormatInvalid)
-        blend[rt] = ShaderBlend(attachment_desc, renderTarget, logic);
+      SetRenderTargetBlend(attachment_desc, renderTarget, blend, rt);
     }
-    // Metal takes no alpha-to-coverage with an integer target 0, and takes it from the color the fragment function
-    // returns, which a target 0 the pixel shader blends itself (ShaderBlend) has blended: the pixel shader makes the
-    // coverage then
+    // Metal takes no alpha-to-coverage with an integer target 0
     info->alpha_to_coverage_enabled = desc_.AlphaToCoverageEnable &&
-                                      !IsIntegerFormat(WMTPixelFormat(ORIGINAL_FORMAT(info->colors[0].pixel_format))) &&
-                                      !blend[0].blend;
+                                      !IsIntegerFormat(WMTPixelFormat(ORIGINAL_FORMAT(info->colors[0].pixel_format)));
     return blend;
   }
 
@@ -563,38 +432,19 @@ StateObjectCache<D3D11_SAMPLER_DESC, D3D11SamplerState>::CreateStateObject(
     return S_FALSE;
 
   return Find(desc, ppSamplerState, [&]() -> std::unique_ptr<MTLD3D11SamplerState> {
-    auto linear = [](UINT filter) { return filter ? WMTSamplerMinMagFilterLinear : WMTSamplerMinMagFilterNearest; };
-    auto address = [](D3D11_TEXTURE_ADDRESS_MODE mode) {
-      return mode >= D3D11_TEXTURE_ADDRESS_WRAP && mode <= D3D11_TEXTURE_ADDRESS_MIRROR_ONCE ? kAddressModeMap[mode - 1]
-                                                                                              : WMTSamplerAddressMode{};
-    };
-    bool border = desc.AddressU == D3D11_TEXTURE_ADDRESS_BORDER || desc.AddressV == D3D11_TEXTURE_ADDRESS_BORDER ||
-                  desc.AddressW == D3D11_TEXTURE_ADDRESS_BORDER;
+    WMTSamplerInfo info{};
+    bool border = FillMetalSamplerInfo(
+        info, desc, D3D11_DECODE_MIN_FILTER(desc.Filter) != 0, D3D11_DECODE_MAG_FILTER(desc.Filter) != 0,
+        D3D11_DECODE_MIP_FILTER(desc.Filter) != 0, D3D11_DECODE_IS_ANISOTROPIC_FILTER(desc.Filter),
+        D3D11_DECODE_IS_COMPARISON_FILTER(desc.Filter) != 0
+    );
     auto color = std::to_array(desc.BorderColor);
-    WMTSamplerInfo info{
-        .min_filter = linear(D3D11_DECODE_MIN_FILTER(desc.Filter)),
-        .mag_filter = linear(D3D11_DECODE_MAG_FILTER(desc.Filter)),
-        .mip_filter = D3D11_DECODE_MIP_FILTER(desc.Filter) ? WMTSamplerMipFilterLinear : WMTSamplerMipFilterNearest,
-        .r_address_mode = address(desc.AddressW),
-        .s_address_mode = address(desc.AddressU),
-        .t_address_mode = address(desc.AddressV),
-        // Metal's three border colors; another is drawn as opaque white
-        .border_color = !border                                    ? WMTSamplerBorderColorOpaqueWhite
+    // Metal's three border colors; another is drawn as opaque white
+    info.border_color = !border                                       ? WMTSamplerBorderColorOpaqueWhite
                         : color == std::array{0.0f, 0.0f, 0.0f, 0.0f} ? WMTSamplerBorderColorTransparentBlack
                         : color == std::array{0.0f, 0.0f, 0.0f, 1.0f} ? WMTSamplerBorderColorOpaqueBlack
-                                                                    : WMTSamplerBorderColorOpaqueWhite,
-        .compare_function = D3D11_DECODE_IS_COMPARISON_FILTER(desc.Filter) && desc.ComparisonFunc >= D3D11_COMPARISON_NEVER &&
-                                    desc.ComparisonFunc <= D3D11_COMPARISON_ALWAYS
-                                ? kCompareFunctionMap[desc.ComparisonFunc]
-                                : WMTCompareFunctionNever,
-        // "max(MinLOD, min(MaxLOD, LOD))": MinLOD takes precedence (D3D11.3 7.18.11)
-        .lod_min_clamp = desc.MinLOD,
-        .lod_max_clamp = std::max(desc.MinLOD, desc.MaxLOD),
-        .max_anisotroy = D3D11_DECODE_IS_ANISOTROPIC_FILTER(desc.Filter) ? std::clamp(desc.MaxAnisotropy, 1u, 16u) : 1,
-        .normalized_coords = true,
-        .support_argument_buffers = true,
-        .force_cube_seams = (desc.Filter & MULLION_FILTER_CUBE_SEAMS) != 0,
-    };
+                                                                      : WMTSamplerBorderColorOpaqueWhite;
+    info.force_cube_seams = (desc.Filter & MULLION_FILTER_CUBE_SEAMS) != 0;
     if (border && info.border_color == WMTSamplerBorderColorOpaqueWhite && color != std::array{1.0f, 1.0f, 1.0f, 1.0f})
       WARN("CreateSamplerState: Unsupported border color (", color[0], ", ", color[1], ", ", color[2], ", ", color[3], ")");
     // a minimum or maximum filter reduces the texels its filter weights above zero (D3D11.3 5.9.4.5.6)

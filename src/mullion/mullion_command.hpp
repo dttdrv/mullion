@@ -207,47 +207,6 @@ RasterizeAsLines(State &state) {
   state.winding = WMTWindingCounterClockwise;
 }
 
-// the target the pixel shader blends itself (SM50_SHADER_BLEND), with Metal's blending off for it, where Metal's
-// blender keeps other results than D3D's: a UINT target's logic op (D3D11.3 17.7), which Metal offers only
-// privately and saturates where D3D keeps the channel's bits. a float target's blending is Metal's blender's,
-// which costs the pixel shader no read of its target and keeps the tile's own blending, at the price of D3D's
-// NaNs and signed zeros through the weights (17.5: Metal's rewritten equation drops a Zero weight's product,
-// folds a weight both sides share, and reverse subtracts complementary weights into -0). `desc` is a D3D11 or
-// D3D12 render target blend description, whose members and values agree
-
-template <typename Desc>
-inline SM50_SHADER_BLEND
-ShaderBlend(WMTColorAttachmentBlendInfo &color, const Desc &desc, bool logic) {
-  // a format without alpha reads its destination alpha as 1 into the blender (D3D11.3 19.3.4), where Metal reads the
-  // channel it stores the format with; SourceAlphaSaturated is min(As, 1 - Ad) for color and 1 for alpha
-  if (GET_SWIZZLE_ALPHA(color.pixel_format) == WMTTextureSwizzleOne)
-    for (auto [factor, saturated] : {std::pair{&color.src_rgb_blend_factor, WMTBlendFactorZero},
-                                     {&color.dst_rgb_blend_factor, WMTBlendFactorZero},
-                                     {&color.src_alpha_blend_factor, WMTBlendFactorOne},
-                                     {&color.dst_alpha_blend_factor, WMTBlendFactorOne}})
-      *factor = *factor == WMTBlendFactorDestinationAlpha             ? WMTBlendFactorOne
-                : *factor == WMTBlendFactorOneMinusDestinationAlpha ? WMTBlendFactorZero
-                : *factor == WMTBlendFactorSourceAlphaSaturated     ? saturated
-                                                                    : *factor;
-  SM50_SHADER_BLEND blend{};
-  auto format = WMTPixelFormat(ORIGINAL_FORMAT(color.pixel_format));
-  bool integer = IsIntegerFormat(format);
-  if (logic && integer) {
-    WMTClearColor high{FLT_MAX, FLT_MAX, FLT_MAX, FLT_MAX};
-    SanitizeRTVClearColor(format, high);
-    blend.logic = true;
-    blend.logic_op = desc.LogicOp;
-    for (auto [bits, value] : {std::pair{&blend.bits[0], high.r}, {&blend.bits[1], high.g}, {&blend.bits[2], high.b},
-                               {&blend.bits[3], high.a}})
-      *bits = std::bit_width(uint64_t(value));
-  } else {
-    // a float target blends on Metal's blender (see above)
-    return blend;
-  }
-  color.blending_enabled = false;
-  return blend;
-}
-
 struct TileBarrierPSOKey {
   WMTPixelFormat color_formats[8];
   unsigned raster_sample_count;

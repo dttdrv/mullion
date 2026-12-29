@@ -89,8 +89,8 @@ class Texture;
 class TextureAllocation;
 
 // takes an allocation whose last reference went, which no work in flight names any more (its commands retain what
-// they use: ArgumentEncodingContext::retainAllocation), to give it to a texture of the same description later:
-// Direct3D 11's pool of released render targets (D3D11TexturePool)
+// they use: ArgumentEncodingContext::retainAllocation), to give it to a texture of the same description later
+// (TexturePool)
 class TextureRecycler {
 public:
   virtual ~TextureRecycler() = default;
@@ -98,12 +98,9 @@ public:
   virtual bool recycle(TextureAllocation *allocation) = 0;
 };
 
-class TextureView {
+class TextureView : public RcObject<TextureView> {
 public:
   virtual ~TextureView() {};
-
-  void incRef();
-  void decRef();
 
   WMT::Reference<WMT::Texture> texture;
   uint64_t gpuResourceID;
@@ -122,9 +119,6 @@ public:
   TextureView(TextureAllocation *allocation);
   TextureView(TextureAllocation *allocation, unsigned index, TextureViewDescriptor descriptor);
   TextureView(TextureAllocation *allocation, unsigned index, TextureViewDescriptor descriptor, std::nullptr_t);
-
-private:
-  std::atomic<uint32_t> refcount_ = {0u};
 };
 
 class TextureViewRef : public Rc<TextureView> {
@@ -219,13 +213,15 @@ public:
   uint64_t recycle_size = 0;
 };
 
-class Texture {
+// what a shader's argument table says of a texture beside it: its array length, and the least level it may sample
+inline uint64_t
+TextureMetadata(uint32_t array_length, float min_lod) {
+  return uint64_t(array_length) << 32 | std::bit_cast<uint32_t>(min_lod);
+}
+
+class Texture : public RcObject<Texture> {
 
 public:
-  uint32_t refCount() const { return refcount_.load(); }
-  void incRef();
-  void decRef();
-
   TextureViewKey createView(TextureViewDescriptor const &descriptor);
 
   constexpr TextureAllocation *
@@ -380,6 +376,7 @@ public:
   Texture(unsigned bytes_per_image, unsigned bytes_per_row, const WMTTextureInfo &info, WMT::Device device);
 
 private:
+  WMTTextureInfo allocationInfo(Flags<TextureAllocationFlag> flags, WMTTextureUsage usage) const;
   void prepareAllocationViews(TextureAllocation* allocation);
   // a view in another layout than the texture's own, not its sRGB twin, needs Metal's format view
   bool castsLayout(WMTPixelFormat format) const;
@@ -392,7 +389,6 @@ private:
   unsigned bytes_per_row_ = 0;
 
   Rc<TextureAllocation> current_;
-  std::atomic<uint32_t> refcount_ = {0u};
 
   small_vector<TextureViewDescriptor, 4> viewDescriptors_;
   // each of viewDescriptors_ by its fields as one word (ViewWord), which createView finds a view it has by
@@ -401,10 +397,8 @@ private:
   WMT::Device device_;
 };
 
-class RenamableTexturePool {
+class RenamableTexturePool : public RcObject<RenamableTexturePool> {
 public:
-  void incRef();
-  void decRef();
   Rc<TextureAllocation> getNext(uint64_t frame_);
 
   RenamableTexturePool(Texture *texture, size_t capacity,Flags<TextureAllocationFlag> allocation_flags);
@@ -416,7 +410,6 @@ private:
   Flags<TextureAllocationFlag> allocation_flags_;
   unsigned capacity_;
   unsigned current_index_ = 0;
-  std::atomic<uint32_t> refcount_ = {0u};
 };
 
 } // namespace mullion

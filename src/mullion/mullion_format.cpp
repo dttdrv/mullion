@@ -121,12 +121,9 @@ FormatCapabilities::Inspect(WMT::Device device) {
     return false;
   capabilities_ = apple ? default_capabilities.apple : default_capabilities.mac;
   if (!apple || device.supportsBCTextureCompression()) {
-    for (auto format : {WMTPixelFormatBC1_RGBA, WMTPixelFormatBC1_RGBA_sRGB, WMTPixelFormatBC2_RGBA,
-                        WMTPixelFormatBC2_RGBA_sRGB, WMTPixelFormatBC3_RGBA, WMTPixelFormatBC3_RGBA_sRGB,
-                        WMTPixelFormatBC4_RUnorm, WMTPixelFormatBC4_RSnorm, WMTPixelFormatBC5_RGSnorm,
-                        WMTPixelFormatBC5_RGUnorm, WMTPixelFormatBC6H_RGBUfloat, WMTPixelFormatBC6H_RGBFloat,
-                        WMTPixelFormatBC7_RGBAUnorm, WMTPixelFormatBC7_RGBAUnorm_sRGB})
-      capabilities_[format] = apple ? Filter | Sparse : Filter;
+    for (uint32_t format = 0; format < capabilities_.size(); format++)
+      if (BlockExtent(WMTPixelFormat(format)) > 1)
+        capabilities_[format] = apple ? Filter | Sparse : Filter;
   }
   if (!apple)
     return true;
@@ -171,7 +168,6 @@ struct PixelLayout {
   PixelKind kind = PixelKind::Plain;
   UIntClearWrite clear = UIntClearWrite::IntegerView;
   WMTPixelFormat linear = WMTPixelFormatInvalid;
-  WMTPixelFormat srgb = WMTPixelFormatInvalid;
 };
 
 constexpr auto pixel_layouts = [] {
@@ -268,7 +264,6 @@ constexpr auto pixel_layouts = [] {
     pixels[srgb] = pixels[linear];
     pixels[srgb].linear = linear;
     pixels[srgb].clear = UIntClearWrite::IntegerView;
-    pixels[linear].srgb = srgb;
   };
   pair(WMTPixelFormatR8Unorm, WMTPixelFormatR8Unorm_sRGB);
   pair(WMTPixelFormatRG8Unorm, WMTPixelFormatRG8Unorm_sRGB);
@@ -303,19 +298,6 @@ Forget_sRGB(WMTPixelFormat format) {
     return WMTPixelFormatBGRX8Unorm;
   auto linear = pixelLayout(format).linear;
   return linear ? linear : format;
-}
-
-WMTPixelFormat
-Recall_sRGB(WMTPixelFormat format) {
-  if (format == WMTPixelFormatBGRX8Unorm)
-    return WMTPixelFormatBGRX8Unorm_sRGB;
-  auto srgb = pixelLayout(format).srgb;
-  return srgb ? srgb : format;
-}
-
-bool
-IsBlockCompressionFormat(WMTPixelFormat format) {
-  return pixelLayout(format).kind == PixelKind::Block;
 }
 
 uint32_t
@@ -651,6 +633,11 @@ MTLGetTexelSize(WMTPixelFormat format) {
   return layout.bytes;
 }
 
+uint32_t
+BlockExtent(WMTPixelFormat format) {
+  return pixelLayout(WMTPixelFormat(ORIGINAL_FORMAT(format))).kind == PixelKind::Block ? 4 : 1;
+}
+
 WMTPixelFormat
 MTLGetUnsignedIntegerFormat(WMTPixelFormat format) {
   switch (format) {
@@ -726,23 +713,86 @@ CastsToR32UnorderedAccess(uint32_t format) {
   }
 }
 
-bool
-CastsAcrossLayouts(WMT::Device device, uint32_t format, bool fully_typed) {
-  MTL_DXGI_FORMAT_DESC own, other;
-  if (FAILED(MTLQueryDXGIFormat(device, format, own)))
-    return false;
-  // a float format is one not integer whose values pass 1
-  auto floating = [](const MTL_DXGI_FORMAT_DESC &desc) {
-    return !IsIntegerFormat(WMTPixelFormat(ORIGINAL_FORMAT(desc.PixelFormat))) && BorderColorRange(desc)[1] > 1;
+namespace {
+
+enum class Channel { Unorm, Snorm, Integer, Float, Ufloat };
+
+constexpr Channel
+channel(WMTPixelFormat format) {
+  switch (format) {
+  case WMTPixelFormatR8Snorm:
+  case WMTPixelFormatR16Snorm:
+  case WMTPixelFormatRG8Snorm:
+  case WMTPixelFormatRG16Snorm:
+  case WMTPixelFormatRGBA8Snorm:
+  case WMTPixelFormatRGBA16Snorm:
+  case WMTPixelFormatBC4_RSnorm:
+  case WMTPixelFormatBC5_RGSnorm:
+    return Channel::Snorm;
+  case WMTPixelFormatRG11B10Float:
+  case WMTPixelFormatRGB9E5Float:
+  case WMTPixelFormatBC6H_RGBUfloat:
+    return Channel::Ufloat;
+  case WMTPixelFormatR16Float:
+  case WMTPixelFormatRG16Float:
+  case WMTPixelFormatRGBA16Float:
+  case WMTPixelFormatR32Float:
+  case WMTPixelFormatRG32Float:
+  case WMTPixelFormatRGBA32Float:
+  case WMTPixelFormatBC6H_RGBFloat:
+  case WMTPixelFormatDepth32Float:
+  case WMTPixelFormatDepth32Float_Stencil8:
+    return Channel::Float;
+  default:
+    return pixelLayout(format).kind == PixelKind::Integer ? Channel::Integer : Channel::Unorm;
+  }
+}
+
+constexpr bool
+typedCast(Channel a, Channel b) {
+  // DirectX-Specs, D3D12 Relaxed Format Casting Rules
+  auto floating = [](Channel c) { return c == Channel::Float || c == Channel::Ufloat; };
+  if (floating(a) || floating(b))
+    return floating(a) == floating(b);
+  return a == b || a == Channel::Integer || b == Channel::Integer;
+}
+
+constexpr auto cast_layouts = [] {
+  std::array<FormatCasts, kDxgiFormatCount> casts{};
+  auto layout = [](const MTL_DXGI_FORMAT_DESC &desc) {
+    auto pixel = WMTPixelFormat(ORIGINAL_FORMAT(desc.PixelFormat));
+    auto linear = pixelLayout(pixel).linear;
+    return linear ? linear : pixel;
   };
-  auto layout = [](const MTL_DXGI_FORMAT_DESC &desc) { return Forget_sRGB(WMTPixelFormat(ORIGINAL_FORMAT(desc.PixelFormat))); };
-  uint32_t type = DXGIFormatType(format);
-  for (uint32_t member = type; DXGIFormatType(member) == type; member++)
-    if (SUCCEEDED(MTLQueryDXGIFormat(device, member, other)) && !(other.Flag & MTL_DXGI_FORMAT_TYPELESS) &&
-        !DepthStencilPlanarFlags(other.PixelFormat) && (!fully_typed || floating(own) == floating(other)) &&
-        layout(other) != layout(own))
-      return true;
-  return false;
+  constexpr auto depth = MTL_DXGI_FORMAT_DEPTH_PLANER | MTL_DXGI_FORMAT_STENCIL_PLANER;
+  for (uint32_t i = 0; i < casts.size(); ++i) {
+    auto own = layout(dxgi_formats[i]);
+    if (own == WMTPixelFormatInvalid || (dxgi_formats[i].Flag & depth))
+      continue;
+    // a family may include nonadjacent formats such as B8G8R8A8_UNORM and XR_BIAS
+    for (uint32_t j = 0; j < casts.size(); ++j) {
+      if (dxgi_families[i] != dxgi_families[j] || (dxgi_formats[j].Flag & (depth | MTL_DXGI_FORMAT_TYPELESS)))
+        continue;
+      auto other = layout(dxgi_formats[j]);
+      if (other == WMTPixelFormatInvalid || own == other)
+        continue;
+      if (!(dxgi_formats[i].Flag & MTL_DXGI_FORMAT_TYPELESS) && typedCast(channel(own), channel(other))) {
+        casts[i] = FormatCasts::FullyTyped;
+        break;
+      }
+      casts[i] = FormatCasts::FamilyOnly;
+    }
+  }
+  return casts;
+}();
+
+} // namespace
+
+FormatCasts
+CastsAcrossLayouts(uint32_t format) {
+  if (mullion_is_swizzled_format(format))
+    format = mullion_swizzled_base(format);
+  return format < cast_layouts.size() ? cast_layouts[format] : FormatCasts::None;
 }
 
 double
@@ -864,16 +914,6 @@ RenderTargetChannels(WMTPixelFormat format) {
   return channels;
 }
 
-WMTColorWriteMask
-RenderTargetWriteMask(WMTPixelFormat format, WMTColorWriteMask mask) {
-  auto channels = RenderTargetChannels(format);
-  unsigned stored = 0;
-  for (unsigned i = 0; i < channels.size(); i++)
-    if (mask & (WMTColorWriteMaskRed >> i))
-      stored |= WMTColorWriteMaskRed >> channels[i];
-  return WMTColorWriteMask(stored);
-}
-
 std::array<float, 4>
 RenderTargetColor(WMTPixelFormat format, const float color[4]) {
   auto channels = RenderTargetChannels(format);
@@ -889,35 +929,19 @@ BorderColorRange(const MTL_DXGI_FORMAT_DESC &description) {
   if (description.Flag & MTL_DXGI_FORMAT_EMULATED_D24)
     return {0, 1};
   auto format = WMTPixelFormat(ORIGINAL_FORMAT(description.PixelFormat));
-  WMTClearColor low{-FLT_MAX, -FLT_MAX, -FLT_MAX, -FLT_MAX}, high{FLT_MAX, FLT_MAX, FLT_MAX, FLT_MAX};
-  SanitizeRTVClearColor(format, low);
-  SanitizeRTVClearColor(format, high);
-  switch (format) {
-  case WMTPixelFormatR8Snorm:
-  case WMTPixelFormatR16Snorm:
-  case WMTPixelFormatRG8Snorm:
-  case WMTPixelFormatRG16Snorm:
-  case WMTPixelFormatRGBA8Snorm:
-  case WMTPixelFormatRGBA16Snorm:
-  case WMTPixelFormatBC4_RSnorm:
-  case WMTPixelFormatBC5_RGSnorm:
+  switch (channel(format)) {
+  case Channel::Snorm:
     return {-1, 1};
-  case WMTPixelFormatRG11B10Float:
-  case WMTPixelFormatRGB9E5Float:
-  case WMTPixelFormatBC6H_RGBUfloat:
+  case Channel::Ufloat:
     return {0, FLT_MAX};
-  case WMTPixelFormatR16Float:
-  case WMTPixelFormatRG16Float:
-  case WMTPixelFormatRGBA16Float:
-  case WMTPixelFormatR32Float:
-  case WMTPixelFormatRG32Float:
-  case WMTPixelFormatRGBA32Float:
-  case WMTPixelFormatBC6H_RGBFloat:
-  case WMTPixelFormatDepth32Float:
-  case WMTPixelFormatDepth32Float_Stencil8:
+  case Channel::Unorm:
+    return {0, 1};
+  case Channel::Float:
+  case Channel::Integer:
+    WMTClearColor low{-FLT_MAX, -FLT_MAX, -FLT_MAX, -FLT_MAX}, high{FLT_MAX, FLT_MAX, FLT_MAX, FLT_MAX};
+    SanitizeRTVClearColor(format, low);
+    SanitizeRTVClearColor(format, high);
     return {(float)low.r, (float)high.r};
-  default:
-    return IsIntegerFormat(format) ? std::array<float, 2>{(float)low.r, (float)high.r} : std::array<float, 2>{0, 1};
   }
 }
 

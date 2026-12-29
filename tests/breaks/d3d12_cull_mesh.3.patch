@@ -1,14 +1,16 @@
 # the mesh stage culls a triangle whose first two vertices are behind a distance
 # family native
 # family native-metal3
+diff --git a/src/airconv/dxbc_converter_gs.cpp b/src/airconv/dxbc_converter_gs.cpp
+index f4db9e0..354f181 100644
 --- a/src/airconv/dxbc_converter_gs.cpp
 +++ b/src/airconv/dxbc_converter_gs.cpp
-@@ -2675,7 +2675,7 @@ convert_dxbc_vertex_for_geometry_shader(
-     );
-     for (auto &distance : pShaderInternal->cull_distance_scalars) {
-       pvalue behind = builder.getTrue();
--      for (uint32_t k = 0; k < 3; k++)
-+      for (uint32_t k = 0; k < 2; k++)
-         behind = builder.CreateAnd(
-             behind, builder.CreateFCmpULT(real(component(corner(k), distance.reg, distance.component)), air.getFloat(0))
-         );
+@@ -3626,7 +3626,7 @@ convert_dxbc_vertex_for_geometry_shader(
+     auto real = [&](pvalue bits) { return builder.CreateBitCast(bits, types._float); };
+     auto corner = [&](uint32_t k) { return builder.CreateAdd(builder.CreateMul(lane, builder.getInt32(3)), builder.getInt32(k)); };
+     auto one = builder.getInt32(1);
+-    auto culled = culled_by_distance(builder, pShaderInternal->cull_distance_scalars, 3, [&](uint32_t k, auto &d) {
++    auto culled = culled_by_distance(builder, pShaderInternal->cull_distance_scalars, 2, [&](uint32_t k, auto &d) {
+       return real(component(corner(k), d.reg, d.component));
+     });
+     auto valid = builder.CreateAnd(builder.CreateLShr(valid_primitive_mask, lane), one);

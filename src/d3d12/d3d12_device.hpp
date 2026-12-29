@@ -38,7 +38,7 @@
 #include "mullion_sampler.hpp"
 #include "mullion_memory.hpp"
 #include "mullion_shader_cache.hpp"
-#include "mullion_texture.hpp"
+#include "mullion_texture_pool.hpp"
 #include "com/com_pointer.hpp"
 #include "log/log.hpp"
 #include "sha1/sha1_util.hpp"
@@ -57,13 +57,6 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
-
-#define IMPLEMENT_ME                                                                                                   \
-  do {                                                                                                                 \
-    Logger::err(str::format(__FILE__, ":", __FUNCTION__, "(", __LINE__, ") is not implemented."));                     \
-    abort();                                                                                                           \
-    __builtin_unreachable();                                                                                           \
-  } while (0);
 
 // ID3D12DeviceConfiguration1 from DirectX-Headers, d3d12.h; the installed SDK declares only its base.
 #ifndef __ID3D12DeviceConfiguration1_INTERFACE_DEFINED__
@@ -835,8 +828,6 @@ public:
   // a stage reads or writes a UAV: only then can a UAV barrier order anything a draw of it does inside a render pass
   bool uses_uav = false;
   bool buffers_only = false;
-  // its pixel shader blends a target itself, reading the blend factor after the depth ranges (SM50_SHADER_BLEND)
-  bool shader_blend = false;
   // the vertex shader's output registers, which size a geometry pipeline's object threadgroups (get_gs_vertex_count)
   uint32_t vertex_registers = 0;
   bool bind_vertex_base = false;
@@ -1303,13 +1294,10 @@ public:
     return version == UINT64_MAX ? CaptureTargets() : version;
   }
 
-  Rc<TextureAllocation> TakePooledTexture(const WMTTextureInfo &info, uint64_t &size);
   // the adapter's count of pooled memory, which QueryVideoMemoryInfo leaves out of the usage
   virtual void PooledMemory(int64_t delta) = 0;
-  // false where the pool does not take it, which the caller then frees
-  bool PoolTexture(const WMTTextureInfo &info, Rc<TextureAllocation> &&allocation, uint64_t size);
-  // gives back what was pooled before `age` milliseconds ago, everything with 0
-  void AgeTexturePool(uint64_t age);
+  // released textures, which stay in the residency set while they are there
+  std::optional<TexturePool> texture_pool;
 
   // memory of acceleration structures' inputs. what no structure and no list holds any more is pooled for the next
   // build: a new buffer for each of a frame's builds costs more CPU time than the copies into it
@@ -1328,32 +1316,18 @@ public:
   // a cheap check, made with each submission
   void
   AgePools() {
-    uint64_t textures = texture_pool_oldest_.load(std::memory_order_relaxed);
+    texture_pool->age();
     uint64_t inputs = input_buffers_oldest_.load(std::memory_order_relaxed);
-    if (!textures && !inputs)
+    if (!inputs)
       return;
-    uint64_t age = memory::Governing() ? 0 : memory::kTexturePoolAge, now = GetTickCount64();
-    if (textures && (!age || now - textures > age))
-      AgeTexturePool(age);
-    if (inputs && (!age || now - inputs > age))
+    uint64_t age = memory::Governing() ? 0 : memory::kTexturePoolAge;
+    if (!age || GetTickCount64() - inputs > age)
       AgeInputBuffers(age);
   }
 
 private:
   mullion::mutex tessellation_templates_lock_;
   WMT::Reference<WMT::Buffer> tessellation_templates_;
-  struct PooledTexture {
-    WMTTextureInfo info;
-    Rc<TextureAllocation> allocation;
-    uint64_t size;
-    uint64_t at;
-  };
-  mullion::mutex texture_pool_lock_;
-  std::deque<PooledTexture> texture_pool_;
-  uint64_t texture_pool_bytes_ = 0;
-  uint64_t texture_pool_limit_ = 0;
-  std::atomic<uint64_t> texture_pool_oldest_ = 0;
-
   mullion::mutex input_buffers_lock_;
   // by length, of one length the latest first: what a frame does not need grows old
   std::multimap<uint64_t, InputBuffer> input_buffers_;
@@ -1386,8 +1360,7 @@ public:
   virtual void CopySparseBufferMappings(
       BufferAllocation *src, BufferAllocation *dst, const std::vector<WMTSparseBufferMappingCopy> &ranges
   ) = 0;
-  virtual std::vector<uint64_t> SparseBufferMappings() = 0;
-  // cached Metal buffer holding the current SparseBufferMappings() snapshot; invalidated on mapping changes
+  // the tiles mapped by each reserved buffer (SM50_SPARSE_BUFFER_MAPPING), made again after they change
   virtual WMT::Reference<WMT::Buffer> SparseBufferMappingsBuffer() = 0;
   // whether a reserved buffer exists, which SparseBufferMappings has an entry for whatever it maps
   virtual bool HasSparseBuffers() = 0;
@@ -1429,6 +1402,7 @@ public:
   virtual bool SparseTailHolds(const WMTTextureInfo &Info, DXGI_FORMAT Format, std::pair<uint64_t, uint64_t> &Tail) = 0;
 
   FormatCapabilities format_caps;
+  bool fully_typed_casts = false;
 
   // sums occlusion queries' visibility counts into their heaps (sum_occlusion)
   WMT::Reference<WMT::ComputePipelineState> occlusion_sum;
@@ -1665,66 +1639,35 @@ SamplerReduction(D3D12_FILTER Filter) {
 
 inline std::tuple<MTLD3D12RenderTargetDescriptorHeap *, UINT>
 GetRenderTargetHeap(MTLD3D12Device *pDevice, D3D12_CPU_DESCRIPTOR_HANDLE Handle) {
-#ifdef MULLION_USE_EMBEDDED_HEAP_POINTER
   EMBEDDED_DESCRIPTOR_HANDLE impl(Handle);
   return {impl.extract<MTLD3D12RenderTargetDescriptorHeap>(), (UINT)impl.Descriptor};
-#else
-  IMPLEMENT_ME
-  return {};
-#endif
 }
 
 inline D3D12_CPU_DESCRIPTOR_HANDLE
 GetRenderTargetDescriptor(MTLD3D12RenderTargetDescriptorHeap *pHeap, UINT Index) {
-#ifdef MULLION_USE_EMBEDDED_HEAP_POINTER
   return EMBEDDED_DESCRIPTOR_HANDLE(pHeap, Index);
-#else
-  IMPLEMENT_ME
-  return {};
-#endif
 }
 
 inline std::tuple<MTLD3D12DescriptorHeap *, UINT>
 GetShaderVisibleDescriptorHeap(MTLD3D12Device *pDevice, D3D12_CPU_DESCRIPTOR_HANDLE Handle) {
-#ifdef MULLION_USE_EMBEDDED_HEAP_POINTER
   EMBEDDED_DESCRIPTOR_HANDLE impl(Handle);
   return {impl.extract<MTLD3D12DescriptorHeap>(), (UINT)impl.Descriptor};
-#else
-  IMPLEMENT_ME
-  return {};
-#endif
 }
 
 inline D3D12_CPU_DESCRIPTOR_HANDLE
 GetShaderVisibleDescriptor(MTLD3D12DescriptorHeap *pHeap, UINT Index) {
-#ifdef MULLION_USE_EMBEDDED_HEAP_POINTER
   return EMBEDDED_DESCRIPTOR_HANDLE(pHeap, Index);
-#else
-  IMPLEMENT_ME
-  return {};
-#endif
-  //
 }
 
 inline std::tuple<MTLD3D12SamplerDescriptorHeap *, UINT>
 GetSamplerDescriptorHeap(MTLD3D12Device *pDevice, D3D12_CPU_DESCRIPTOR_HANDLE Handle) {
-#ifdef MULLION_USE_EMBEDDED_HEAP_POINTER
   EMBEDDED_DESCRIPTOR_HANDLE impl(Handle);
   return {impl.extract<MTLD3D12SamplerDescriptorHeap>(), (UINT)impl.Descriptor};
-#else
-  IMPLEMENT_ME
-  return {};
-#endif
 }
 
 inline D3D12_CPU_DESCRIPTOR_HANDLE
 GetSamplerDescriptor(MTLD3D12SamplerDescriptorHeap *pHeap, UINT Index) {
-#ifdef MULLION_USE_EMBEDDED_HEAP_POINTER
   return EMBEDDED_DESCRIPTOR_HANDLE(pHeap, Index);
-#else
-  IMPLEMENT_ME
-  return {};
-#endif
 }
 
 template <typename VIEW_DESC>
@@ -1771,6 +1714,6 @@ bool ShaderFeaturesSupported(MTLD3D12Device *device, const void *container, size
 // the first dword of its DXIL, SHEX or SHDR part from bit 16. -1 where it has none
 int ShaderProgramType(const void *container, size_t size);
 
-bool IsD3D12BoxInBounds(D3D12_BOX &box, D3D12_BOX &bounds);
+bool IsD3D12BoxInBounds(const D3D12_BOX &box, const D3D12_BOX &bounds);
 
 } // namespace mullion

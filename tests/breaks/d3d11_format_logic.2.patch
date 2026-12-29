@@ -1,10 +1,7 @@
 # ignore the channel write mask in the D3D11 output merger.
---- a/src/d3d11/d3d11_state_object.cpp
-+++ b/src/d3d11/d3d11_state_object.cpp
-@@ -274,5 +274,5 @@
-       auto &attachment_desc = info->colors[rt];
-       attachment_desc.write_mask =
--          RenderTargetWriteMask(attachment_desc.pixel_format, to_metal_write_mask(renderTarget.RenderTargetWriteMask));
-+          RenderTargetWriteMask(attachment_desc.pixel_format, to_metal_write_mask(D3D11_COLOR_WRITE_ENABLE_ALL));
-       if (renderTarget.BlendEnable && attachment_desc.pixel_format != WMTPixelFormatInvalid) {
-         if (!any_bit_set(m_parent->format_caps[attachment_desc.pixel_format] & FormatCapability::Blend)) {
+--- a/src/mullion/mullion_blend.hpp
++++ b/src/mullion/mullion_blend.hpp
+@@ -47,2 +47,3 @@
+   // D3D's red to alpha are bits 0 to 3, Metal's are bits 3 to 0.
++  mask = D3D12_COLOR_WRITE_ENABLE_ALL;
+   if (!(format & WMTPixelFormatCustomSwizzle))

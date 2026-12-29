@@ -1,13 +1,12 @@
 # a resolve consumes the query result, so the next resolve reads zero
 --- a/src/d3d12/d3d12_command_list.cpp
 +++ b/src/d3d12/d3d12_command_list.cpp
-@@ -4664,6 +4664,14 @@
-       cmd.dst = dst;
-       cmd.dst_offset = AlignedDstBufferOffset;
-       cmd.copy_length = bytes;
+@@ -4651,6 +4651,13 @@ public:
+     PreBlit();
+     auto copy = [&](obj_handle_t buffer, uint64_t offset, uint64_t bytes) {
+       RecordCopy(*allocator_.ptr(), BufferPlace{buffer, offset}, BufferPlace{dst, AlignedDstBufferOffset}, bytes);
 +      if (heap->statistics) {
-+        auto &clear = allocator_->EncodeBlitCommand<wmtcmd_blit_fillbuffer>();
-+        clear.type = WMTBlitCommandFillBuffer;
++        auto &clear = RecordCommand<wmtcmd_blit_fillbuffer>(*allocator_.ptr(), WMTBlitCommandFillBuffer);
 +        clear.buffer = buffer;
 +        clear.offset = offset;
 +        clear.length = bytes;

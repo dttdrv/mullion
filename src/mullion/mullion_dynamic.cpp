@@ -24,17 +24,6 @@ DynamicBuffer::DynamicBuffer(Buffer *buffer, Flags<BufferAllocationFlag> flags) 
     name_(buffer->current()),
     immediate_count_(name_->suballocation_count_) {}
 
-void
-DynamicBuffer::incRef() {
-  refcount_.fetch_add(1u, std::memory_order_acquire);
-};
-
-void
-DynamicBuffer::decRef() {
-  if (refcount_.fetch_sub(1u, std::memory_order_release) == 1u)
-    delete this;
-};
-
 Rc<BufferAllocation>
 DynamicBuffer::allocate(uint64_t coherent_seq_id, std::optional<uint32_t> filled) {
   std::lock_guard<mullion::mutex> lock(mutex_);
@@ -82,17 +71,6 @@ DynamicLinearTexture::DynamicLinearTexture(Texture *texture, Flags<TextureAlloca
     texture(texture),
     flags_(flags),
     name_(texture->current()) {}
-
-void
-DynamicLinearTexture::incRef() {
-  refcount_.fetch_add(1u, std::memory_order_acquire);
-};
-
-void
-DynamicLinearTexture::decRef() {
-  if (refcount_.fetch_sub(1u, std::memory_order_release) == 1u)
-    delete this;
-};
 
 Rc<TextureAllocation>
 DynamicLinearTexture::allocate(uint64_t coherent_seq_id) {

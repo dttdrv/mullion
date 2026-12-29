@@ -293,18 +293,10 @@ CreateMTLTextureDescriptorInternal(
       ((metal_format.Flag & MTL_DXGI_FORMAT_TYPELESS) && DepthStencilPlanarFlags(pDescOut->pixel_format))) {
     metal_usage |= WMTTextureUsagePixelFormatView;
   }
-  // a typeless color texture's views need Metal's format view only where its family's formats differ in layout, not
-  // where they are sRGB twins (CastsAcrossLayouts, as Direct3D 12 decides): B8G8R8A8_TYPELESS and the block-compressed
-  // families keep their lossless compression. a texture a pass can write motion vectors to needs it as well where an
-  // upscaler reads them through a view of another format (MotionVectorFormat), and so does one a copy fills where it
-  // can defer, as that costs nothing until an upscale. either keeps its lossless compression until such a view, where
-  // the caller can move the texture to an allocation with the usage then (pDefersFormatView, Texture::deferFormatView)
-  // Apple10 GPUs (the M6) read and write a view in another layout of a texture without it, as Direct3D 12 finds
-  // (PopulateWMTTextureInfo): there no typeless texture needs it
+  // a private allocation can keep lossless compression until a view needs another layout.
   auto motion = MotionVectorFormat(pDescOut->pixel_format);
   bool casts = ((metal_format.Flag & MTL_DXGI_FORMAT_TYPELESS) && !DepthStencilPlanarFlags(pDescOut->pixel_format) &&
-                !pDevice->GetMTLDevice().supportsFamily(WMTGPUFamilyApple10) &&
-                CastsAcrossLayouts(pDevice->GetMTLDevice(), Format, false)) ||
+                CastsAcrossLayouts(Format) != FormatCasts::None) ||
                ((pDefersFormatView || (BindFlags & (D3D11_BIND_RENDER_TARGET | D3D11_BIND_UNORDERED_ACCESS))) &&
                 motion != WMTPixelFormatInvalid && motion != pDescOut->pixel_format);
 

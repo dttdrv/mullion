@@ -1,12 +1,12 @@
 # rounds byte copy lengths down to DWORDs
 --- a/src/d3d12/d3d12_command_list.cpp
 +++ b/src/d3d12/d3d12_command_list.cpp
-@@ -2176,7 +2176,7 @@ public:
-     cmd_cp.dst = dst;
-     cmd_cp.src_offset = SrcOffset;
-     cmd_cp.dst_offset = DstOffset;
--    cmd_cp.copy_length = ByteCount;
-+    cmd_cp.copy_length = ByteCount & ~UINT64(3);
+@@ -2878,7 +2878,7 @@ public:
+       last->copy_length += ByteCount;
+       return;
+     }
+-    RecordCopy(*allocator_.ptr(), BufferPlace{src, SrcOffset}, BufferPlace{dst, DstOffset}, ByteCount);
++    RecordCopy(*allocator_.ptr(), BufferPlace{src, SrcOffset}, BufferPlace{dst, DstOffset}, ByteCount & ~UINT64(3));
    };
  
-   // a copy between textures. Metal copies within one format: formats of one type group copy from a view of the source
+   // which plane of a texture with depth and stencil a copy moves

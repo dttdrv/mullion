@@ -2,7 +2,7 @@
 # family native
 --- a/src/d3d12/d3d12_device.cpp
 +++ b/src/d3d12/d3d12_device.cpp
-@@ -907,6 +907,5 @@
+@@ -903,8 +903,7 @@
          return;
        }
      }
@@ -10,3 +10,5 @@
 -      DeferredPipeline::Queue(std::move(pipeline));
 +    DeferredPipeline::Queue(std::move(pipeline));
    }
+ 
+   bool

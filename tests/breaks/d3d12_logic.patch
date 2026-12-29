@@ -1,12 +1,8 @@
 # maps XOR logic to AND.
---- a/src/d3d12/d3d12_pipeline_graphics.cpp
-+++ b/src/d3d12/d3d12_pipeline_graphics.cpp
-@@ -72,7 +72,7 @@
-     WMTLogicOperationClear,        WMTLogicOperationSet,         WMTLogicOperationCopy,
-     WMTLogicOperationCopyInverted, WMTLogicOperationNoOp,        WMTLogicOperationInvert,
-     WMTLogicOperationAnd,          WMTLogicOperationNand,        WMTLogicOperationOr,
--    WMTLogicOperationNor,          WMTLogicOperationXor,         WMTLogicOperationEquiv,
-+    WMTLogicOperationNor,          WMTLogicOperationAnd,         WMTLogicOperationEquiv,
-     WMTLogicOperationAndReverse,   WMTLogicOperationAndInverted, WMTLogicOperationOrReverse,
-     WMTLogicOperationOrInverted,
- };
+--- a/src/airconv/dxbc_converter.cpp
++++ b/src/airconv/dxbc_converter.cpp
+@@ -421,3 +421,3 @@
+     case D3D12_LOGIC_OP_NOR: r = ir.CreateNot(ir.CreateOr(x, y)); break;
+-    case D3D12_LOGIC_OP_XOR: r = ir.CreateXor(x, y); break;
++    case D3D12_LOGIC_OP_XOR: r = ir.CreateAnd(x, y); break;
+     case D3D12_LOGIC_OP_EQUIV: r = ir.CreateNot(ir.CreateXor(x, y)); break;

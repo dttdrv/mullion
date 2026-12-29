@@ -84,17 +84,21 @@ template <typename Context> struct PassRecorder {
   }
 
   void
-  dispatch(WMTSize size) {
-    auto &dispatch = RecordCommand<wmtcmd_compute_dispatch>(ctx, WMTComputeCommandDispatchThreads);
+  dispatch(WMTSize size, WMTComputeCommandType type = WMTComputeCommandDispatchThreads) {
+    auto &dispatch = RecordCommand<wmtcmd_compute_dispatch>(ctx, type);
     dispatch.size = size;
   }
 
   void
-  setComputeTexture(uint32_t index, const Rc<Texture> &texture, uint64_t viewId, int flags) {
-    auto &view = textureView<PipelineStage::Compute>(texture, viewId, flags);
+  setComputeTexture(uint32_t index, WMT::Texture texture) {
     auto &settex = RecordCommand<wmtcmd_compute_settexture>(ctx, WMTComputeCommandSetTexture);
-    settex.texture = view.texture;
+    settex.texture = texture;
     settex.index = index;
+  }
+
+  void
+  setComputeTexture(uint32_t index, const Rc<Texture> &texture, uint64_t viewId, int flags) {
+    setComputeTexture(index, textureView<PipelineStage::Compute>(texture, viewId, flags).texture);
   }
 
   // binds the window of the view that holds texel `first`, which becomes that texel's index in it
@@ -107,9 +111,7 @@ template <typename Context> struct PassRecorder {
         return buffer->view_(viewId, buffer->current(), first);
     }();
     first = texel;
-    auto &settexbuf = RecordCommand<wmtcmd_compute_settexture>(ctx, WMTComputeCommandSetTexture);
-    settexbuf.texture = view.texture;
-    settexbuf.index = index;
+    setComputeTexture(index, view.texture);
   }
 
   void
@@ -134,6 +136,12 @@ template <typename Context> struct PassRecorder {
     setmeta.length = length;
     setmeta.index = index;
     return temp;
+  }
+
+  template <typename Bytes>
+  void
+  setComputeConstants(uint32_t index, const Bytes &bytes) {
+    memcpy(setComputeBytes(index, uint32_t(sizeof(bytes))), &bytes, sizeof(bytes));
   }
 
   // attachments have one array length and sample count. color slots are contiguous.

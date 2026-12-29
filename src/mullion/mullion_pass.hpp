@@ -367,6 +367,92 @@ RecordCommand(Context &ctx, decltype(Command::type) type) {
   return command;
 }
 
+// bytes of a buffer from `offset`
+struct BufferPlace {
+  obj_handle_t buffer;
+  uint64_t offset = 0;
+};
+// rows of texels, or of blocks, in a buffer
+struct BufferTexels {
+  obj_handle_t buffer;
+  uint64_t offset, bytes_per_row, bytes_per_image;
+};
+// texels of one level of one slice, from `origin`
+struct TexturePlace {
+  obj_handle_t texture;
+  uint32_t level = 0, slice = 0;
+  WMTOrigin origin = {};
+  WMTBlitOption options = WMTBlitOptionNone;
+};
+
+template <typename Context>
+void
+RecordCopy(
+    Context &ctx, const BufferPlace &src, const BufferPlace &dst, uint64_t length,
+    WMTBlitCommandType type = WMTBlitCommandCopyFromBufferToBuffer
+) {
+  auto &cmd = RecordCommand<wmtcmd_blit_copy_from_buffer_to_buffer>(ctx, type);
+  cmd.src = src.buffer;
+  cmd.src_offset = src.offset;
+  cmd.dst = dst.buffer;
+  cmd.dst_offset = dst.offset;
+  cmd.copy_length = length;
+}
+
+template <typename Context>
+void
+RecordCopy(
+    Context &ctx, const BufferTexels &src, const TexturePlace &dst, const WMTSize &size,
+    WMTBlitCommandType type = WMTBlitCommandCopyFromBufferToTexture
+) {
+  auto &cmd = RecordCommand<wmtcmd_blit_copy_from_buffer_to_texture>(ctx, type);
+  cmd.options = dst.options;
+  cmd.src = src.buffer;
+  cmd.src_offset = src.offset;
+  cmd.bytes_per_row = src.bytes_per_row;
+  cmd.bytes_per_image = src.bytes_per_image;
+  cmd.size = size;
+  cmd.dst = dst.texture;
+  cmd.slice = dst.slice;
+  cmd.level = dst.level;
+  cmd.origin = dst.origin;
+}
+
+template <typename Context>
+void
+RecordCopy(
+    Context &ctx, const TexturePlace &src, const BufferTexels &dst, const WMTSize &size,
+    WMTBlitCommandType type = WMTBlitCommandCopyFromTextureToBuffer
+) {
+  auto &cmd = RecordCommand<wmtcmd_blit_copy_from_texture_to_buffer>(ctx, type);
+  cmd.options = src.options;
+  cmd.src = src.texture;
+  cmd.slice = src.slice;
+  cmd.level = src.level;
+  cmd.origin = src.origin;
+  cmd.size = size;
+  cmd.dst = dst.buffer;
+  cmd.offset = dst.offset;
+  cmd.bytes_per_row = dst.bytes_per_row;
+  cmd.bytes_per_image = dst.bytes_per_image;
+}
+
+template <typename Context>
+wmtcmd_blit_copy_from_texture_to_texture &
+RecordCopy(Context &ctx, const TexturePlace &src, const TexturePlace &dst, const WMTSize &size) {
+  auto &cmd = RecordCommand<wmtcmd_blit_copy_from_texture_to_texture>(ctx, WMTBlitCommandCopyFromTextureToTexture);
+  cmd.src = src.texture;
+  cmd.src_slice = src.slice;
+  cmd.src_level = src.level;
+  cmd.src_origin = src.origin;
+  cmd.src_size = size;
+  cmd.dst = dst.texture;
+  cmd.dst_slice = dst.slice;
+  cmd.dst_level = dst.level;
+  cmd.dst_origin = dst.origin;
+  return cmd;
+}
+
 // binds a draw's counters, which a kernel zeroed before the pass; the first draw of a block makes the buffer resident.
 // `bind(type, buffer, offset)` sets a buffer at SM50_BINDING_INDEX_PIPELINE_STATISTICS, and the mesh stage gets it only
 // where the pipeline has one (`mesh`): a draw's counters cost a command less without

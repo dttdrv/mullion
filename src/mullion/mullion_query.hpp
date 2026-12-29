@@ -113,7 +113,7 @@ struct VisibilityResultWindow {
   }
 };
 
-class VisibilityResultQuery {
+class VisibilityResultQuery : public RcObject<VisibilityResultQuery> {
 public:
   bool pipeline_statistics = false;
   size_t active_index = SIZE_MAX;
@@ -124,15 +124,6 @@ public:
   };
   std::vector<DrawStatistics> statistics;
   std::vector<std::pair<Rc<Buffer>, uint32_t>> dispatch_statistics;
-  void
-  incRef() {
-    refcount_.fetch_add(1u, std::memory_order_acquire);
-  }
-  void
-  decRef() {
-    if (refcount_.fetch_sub(1u, std::memory_order_release) == 1u)
-      delete this;
-  }
 
   void
   begin(uint64_t seqId, uint64_t offset) {
@@ -194,7 +185,6 @@ private:
   uint64_t occlusion_counter_begin = 0;
   uint64_t occlusion_counter_end = 0;
   std::atomic<bool> ready_ = false;
-  std::atomic<uint32_t> refcount_ = {0u};
 };
 
 class VisibilityResultReadback {
@@ -235,20 +225,10 @@ public:
   std::vector<VisibilityResultWindow> windows;
 };
 
-class TimestampQuery {
+class TimestampQuery : public RcObject<TimestampQuery> {
 public:
   // Metal MTLCounters.h defines MTLCounterErrorValue as all bits set.
   static constexpr uint64_t kCounterErrorValue = UINT64_MAX;
-
-  void
-  incRef() {
-    refcount_.fetch_add(1u, std::memory_order_acquire);
-  }
-  void
-  decRef() {
-    if (refcount_.fetch_sub(1u, std::memory_order_release) == 1u)
-      delete this;
-  }
 
   HRESULT
   getValue(uint64_t *value) {
@@ -267,7 +247,6 @@ public:
 private:
   uint64_t cached_value_ = 0;
   std::atomic<HRESULT> status_ = {S_FALSE};
-  std::atomic<uint32_t> refcount_ = {0u};
 };
 
 using TimestampQueryList = std::vector<std::pair<Rc<TimestampQuery>, uint64_t>>;

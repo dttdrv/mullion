@@ -476,6 +476,10 @@ public:
         metal_version_(SM50_SHADER_METAL_VERSION(ShaderMetalVersion(adapter_->GetMTLDevice()))),
         shader_flags_(DeviceShaderFlags(adapter_->GetMTLDevice())) {
     mesh_bytes_per_draw = MeshBytesPerDraw(adapter_->GetMTLDevice());
+    texture_pool.emplace(
+        GetMTLDevice(), [this](int64_t delta) { PooledMemory(delta); },
+        [this](TextureAllocation &allocation) { UnregisterResidency(allocation.texture()); }
+    );
     if (GetMTLDevice().supportsPlacementSparse())
       for (auto page : {WMTSparsePageSize16, WMTSparsePageSize64, WMTSparsePageSize256})
         if (GetMTLDevice().sparseTileSizeInBytes(page) == D3D12_TILED_RESOURCE_TILE_SIZE_IN_BYTES)
@@ -484,7 +488,7 @@ public:
 
   ~MTLD3D12DeviceImpl() {
     heartbeat::Forget(heartbeat_);
-    AgeTexturePool(0);
+    texture_pool->drain();
     AgeInputBuffers(0);
     if (archive_opener_)
       archive_opener_->Cancel();
@@ -521,6 +525,7 @@ public:
   Initialize() {
     if (!format_caps.Inspect(GetMTLDevice()))
       return DXGI_ERROR_UNSUPPORTED;
+    fully_typed_casts = GetMTLDevice().supportsFamily(WMTGPUFamilyApple10);
     WMT::Reference<WMT::Error> err;
     residency_.set = adapter_->GetMTLDevice().newResidencySet(0, err);
     if (!residency_.set) {
@@ -1364,10 +1369,7 @@ public:
       if (DataSize != sizeof(D3D12_FEATURE_DATA_D3D12_OPTIONS3))
         return FAIL(E_INVALIDARG);
       auto *out = reinterpret_cast<D3D12_FEATURE_DATA_D3D12_OPTIONS3 *>(pFeatureData);
-      // a fully typed format's casts would cost every texture of the format its lossless compression where a view of
-      // another layout needs Metal's format view (PopulateWMTTextureInfo): there its typeless family casts as D3D12
-      // has always let it. Apple10's GPUs cast without the usage
-      out->CastingFullyTypedFormatSupported = GetMTLDevice().supportsFamily(WMTGPUFamilyApple10);
+      out->CastingFullyTypedFormatSupported = fully_typed_casts;
       // Metal 4's shading language reads barycentrics and inputs at each vertex (SM50_SHADER_METAL_400), which
       // GetAttributeAtVertex needs: winemetal draws a triangle to see that the inputs it reads are the vertices'
       // (macOS 27.2 on an Apple M4 reads others, tests/native/vertex_value)
@@ -1845,18 +1847,11 @@ public:
   TryCreateRenderTargetView(
       ID3D12Resource *pResource, const D3D12_RENDER_TARGET_VIEW_DESC *pDesc, D3D12_CPU_DESCRIPTOR_HANDLE Descriptor
   ) final {
-    if (!pResource) {
-      auto [Heap, Index] = GetRenderTargetHeap(this, Descriptor);
-      Heap->AddRenderTarget(Index, nullptr);
+    if (pResource && SUCCEEDED(static_cast<MTLD3D12Resource *>(pResource)->CreateRenderTargetView(pDesc, Descriptor)))
       return S_OK;
-    }
-    auto d3d12res = static_cast<MTLD3D12Resource *>(pResource);
-    if (FAILED(d3d12res->CreateRenderTargetView(pDesc, Descriptor))) {
-      auto [Heap, Index] = GetRenderTargetHeap(this, Descriptor);
-      Heap->AddRenderTarget(Index, nullptr);
-      return E_INVALIDARG;
-    }
-    return S_OK;
+    auto [Heap, Index] = GetRenderTargetHeap(this, Descriptor);
+    Heap->AddRenderTarget(Index, nullptr);
+    return pResource ? E_INVALIDARG : S_OK;
   };
 
   void STDMETHODCALLTYPE
@@ -1870,18 +1865,11 @@ public:
   TryCreateDepthStencilView(
       ID3D12Resource *pResource, const D3D12_DEPTH_STENCIL_VIEW_DESC *pDesc, D3D12_CPU_DESCRIPTOR_HANDLE Descriptor
   ) final {
-    if (!pResource) {
-      auto [Heap, Index] = GetRenderTargetHeap(this, Descriptor);
-      Heap->AddRenderTarget(Index, nullptr);
+    if (pResource && SUCCEEDED(static_cast<MTLD3D12Resource *>(pResource)->CreateDepthStencilView(pDesc, Descriptor)))
       return S_OK;
-    }
-    auto d3d12res = static_cast<MTLD3D12Resource *>(pResource);
-    if (FAILED(d3d12res->CreateDepthStencilView(pDesc, Descriptor))) {
-      auto [Heap, Index] = GetRenderTargetHeap(this, Descriptor);
-      Heap->AddRenderTarget(Index, nullptr);
-      return E_INVALIDARG;
-    }
-    return S_OK;
+    auto [Heap, Index] = GetRenderTargetHeap(this, Descriptor);
+    Heap->AddRenderTarget(Index, nullptr);
+    return pResource ? E_INVALIDARG : S_OK;
   };
 
   void STDMETHODCALLTYPE
@@ -3024,7 +3012,7 @@ public:
   void
   DrainPools() final {
     TrimIdleArchives();
-    AgeTexturePool(0);
+    texture_pool->drain();
     AgeInputBuffers(0);
     if (UsesMetal4())
       AgeCommandQueuePools(this, true);
@@ -3289,35 +3277,14 @@ public:
     return !sparse_buffer_mappings_.empty();
   }
 
-  std::vector<uint64_t>
-  SparseBufferMappings() {
-    std::shared_lock<mullion::shared_mutex> lock(va_lock_);
-    if (sparse_buffer_mappings_.empty())
-      return {};
-    std::vector<uint64_t> words{sparse_buffer_mappings_.size()};
-    for (auto &[address, tiles] : sparse_buffer_mappings_) {
-      SM50_SPARSE_BUFFER_MAPPING header{address, tiles.size(), interval_map_.find(address)->second.allocation->sparse_tile_bytes};
-      auto first = words.size();
-      words.resize(first + sizeof(header) / sizeof(words[0]));
-      memcpy(&words[first], &header, sizeof(header));
-      words.insert(words.end(), tiles.begin(), tiles.end());
-    }
-    return words;
-  }
-
   WMT::Reference<WMT::Buffer>
   SparseBufferMappingsBuffer() override {
-    {
-      std::shared_lock<mullion::shared_mutex> lock(va_lock_);
-      if (sparse_buffer_mappings_.empty())
-        return {};
-      if (cached_sparse_mappings_)
-        return cached_sparse_mappings_;
-    }
-    std::unique_lock<mullion::shared_mutex> lock(va_lock_);
-    if (sparse_buffer_mappings_.empty())
-      return {};
-    if (cached_sparse_mappings_)
+    // null while no buffer has mappings, as any change to them leaves it
+    auto known = [&] { return sparse_buffer_mappings_.empty() || cached_sparse_mappings_; };
+    if (std::shared_lock lock(va_lock_); known())
+      return cached_sparse_mappings_;
+    std::unique_lock lock(va_lock_);
+    if (known())
       return cached_sparse_mappings_;
     std::vector<uint64_t> words{sparse_buffer_mappings_.size()};
     for (auto &[address, tiles] : sparse_buffer_mappings_) {

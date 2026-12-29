@@ -1,14 +1,12 @@
 # a 2D array render target view of -1 slices takes the whole array length from its first slice
-diff --git a/src/d3d12/d3d12_texture.cpp b/src/d3d12/d3d12_texture.cpp
-index e0fb401..d83bc30 100644
 --- a/src/d3d12/d3d12_texture.cpp
 +++ b/src/d3d12/d3d12_texture.cpp
-@@ -1464,6 +1464,8 @@ public:
-       view_descriptor.type = WMTTextureType2DArray;
-       covered = Cover(view_descriptor, ViewDesc.Texture2DArray.MipSlice, 1,
-                       ViewDesc.Texture2DArray.FirstArraySlice, ViewDesc.Texture2DArray.ArraySize);
-+      if (ViewDesc.Texture2DArray.ArraySize == ~0u)
-+        view_descriptor.arraySize = desc_.DepthOrArraySize;
-       RenderTargetDesc.RenderTargetArrayLength = view_descriptor.arraySize;
+@@ -1184,6 +1184,8 @@ public:
+     case 3: // TEXTURE2DARRAY
+       view.type = WMTTextureType2DArray;
+       covered = Cover(view, desc.Texture2DArray.MipSlice, 1, desc.Texture2DArray.FirstArraySlice, desc.Texture2DArray.ArraySize);
++      if (UINT(First) == D3D12_RTV_DIMENSION_TEXTURE1D && UINT(desc.ViewDimension) - First == 3 && desc.Texture2DArray.ArraySize == ~0u)
++        view.arraySize = desc_.DepthOrArraySize;
        break;
-     case D3D12_RTV_DIMENSION_TEXTURE2DMS:
+     case 5: // TEXTURE2DMSARRAY
+       view.type = WMTTextureType2DMultisampleArray;
