@@ -292,10 +292,12 @@ static int child(const char *directory, ComPtr<ID3DBlob> vs_code, const ComPtr<I
     if (!expect(waited == WAIT_OBJECT_0, "Flush1 after submission returned %#lx", waited))
       return verdict();
     take(calls, std::size(calls));
-    auto batches = calls[WMTUnix_MTLRenderCommandEncoder_encodeCommands].count +
-                   calls[WMTUnix_MTL4CommandBuffer_encodeRenderPass].count +
-                   calls[WMTUnix_MTL4CommandEncoder_encodeCommands].count;
-    expect(batches == 1, "two draws in one pass made %llu bridge calls", (unsigned long long)batches);
+    auto passes = calls[WMTUnix_MTLCommandBuffer_encodeRenderPass].count +
+                  calls[WMTUnix_MTL4CommandBuffer_encodeRenderPass].count;
+    auto fragments = calls[WMTUnix_MTLRenderCommandEncoder_encodeCommands].count +
+                     calls[WMTUnix_MTL4CommandEncoder_encodeCommands].count;
+    expect(passes == 1 && !fragments, "two draws made %llu whole and %llu partial render calls",
+           (unsigned long long)passes, (unsigned long long)fragments);
     context->CopyResource(staging.Get(), targets[0].Get());
     CHECK(context->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &mapped));
     for (UINT y = 0; y < height; y++) {

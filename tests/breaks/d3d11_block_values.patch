@@ -1,12 +1,10 @@
 # BC3 linear texels are decoded with the sRGB transfer function.
 --- a/src/mullion/mullion_format.cpp
 +++ b/src/mullion/mullion_format.cpp
-@@ -988,7 +988,7 @@
-     break;
-   }
-   case DXGI_FORMAT_BC3_UNORM: {
--    description.PixelFormat = WMTPixelFormatBC3_RGBA;
-+    description.PixelFormat = WMTPixelFormatBC3_RGBA_sRGB;
-     description.Flag = MTL_DXGI_FORMAT_BC;
-     description.BlockSize = 16;
-     break;
+@@ -516,5 +516,5 @@
+   formats[DXGI_FORMAT_BC2_UNORM_SRGB] = block(WMTPixelFormatBC2_RGBA_sRGB);
+   formats[DXGI_FORMAT_BC3_TYPELESS] = block(WMTPixelFormatBC3_RGBA, typeless);
+-  formats[DXGI_FORMAT_BC3_UNORM] = block(WMTPixelFormatBC3_RGBA);
++  formats[DXGI_FORMAT_BC3_UNORM] = block(WMTPixelFormatBC3_RGBA_sRGB);
+   formats[DXGI_FORMAT_BC3_UNORM_SRGB] = block(WMTPixelFormatBC3_RGBA_sRGB);
+   formats[DXGI_FORMAT_BC4_TYPELESS] = block(WMTPixelFormatBC4_RUnorm, typeless);

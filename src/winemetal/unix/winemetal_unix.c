@@ -315,7 +315,8 @@ wake_cpu_waiters(void *address) {
 }
 
 void cache_index_archive(const struct unixcall_generic_index_archive *params);
-static void metal4_render_pass(const struct unixcall_generic_metal4_render_pass *params);
+static void metal_render_pass(const struct unixcall_generic_render_pass *params);
+static void metal4_render_pass(const struct unixcall_generic_render_pass *params);
 
 static void metal4_age_pools(id queue, bool drain);
 static void metal4_commit_and_signal(obj_handle_t handle);
@@ -506,6 +507,22 @@ sample_positions(id descriptor, const struct WMTRenderPassInfo *info) {
   [descriptor setSamplePositions:positions count:count];
 }
 
+static inline struct WMTRenderAttachments
+fill_render_pass(id descriptor, const struct WMTRenderPassInfo *info, struct WMTRenderAttachments old) {
+  struct WMTRenderAttachments live = wmt_set_attachments(descriptor, info, old);
+  [descriptor setDefaultRasterSampleCount:info->default_raster_sample_count];
+  [descriptor setRenderTargetArrayLength:info->render_target_array_length];
+  [descriptor setRenderTargetHeight:info->render_target_height];
+  [descriptor setRenderTargetWidth:info->render_target_width];
+  [descriptor setVisibilityResultBuffer:(id<MTLBuffer>)info->visibility_buffer];
+  sample_positions(descriptor, info);
+  if (info->tile_height && info->tile_width) {
+    [descriptor setTileWidth:info->tile_width];
+    [descriptor setTileHeight:info->tile_height];
+  }
+  return live;
+}
+
 // whether a render pass samples both ends of both its stages, vertex then fragment: four indices from its start. a
 // pass sampled only at its end has a start of MTLCounterDontSample, which no count is taken from: as a number it is
 // all ones, and index 2 would be four from it
@@ -520,44 +537,11 @@ renderCommandEncoder(void *obj, const struct WMTSampleBufferAttachmentInfo *samp
   struct unixcall_generic_obj_uint64_obj_ret *params = obj;
   struct WMTRenderPassInfo *info = (struct WMTRenderPassInfo *)params->arg;
   MTLRenderPassDescriptor *descriptor = [[MTLRenderPassDescriptor alloc] init];
-  wmt_fill_render_pass_color_attachments(descriptor, info);
-
-  if (info->depth.texture) {
-    descriptor.depthAttachment.clearDepth = info->depth.clear_depth;
-    descriptor.depthAttachment.depthPlane = info->depth.depth_plane;
-    descriptor.depthAttachment.level = info->depth.level;
-    descriptor.depthAttachment.slice = info->depth.slice;
-    descriptor.depthAttachment.texture = (id<MTLTexture>)info->depth.texture;
-    descriptor.depthAttachment.loadAction = (MTLLoadAction)info->depth.load_action;
-    descriptor.depthAttachment.storeAction = (MTLStoreAction)info->depth.store_action;
-  }
-
-  if (info->stencil.texture) {
-    descriptor.stencilAttachment.clearStencil = info->stencil.clear_stencil;
-    descriptor.stencilAttachment.depthPlane = info->stencil.depth_plane;
-    descriptor.stencilAttachment.level = info->stencil.level;
-    descriptor.stencilAttachment.slice = info->stencil.slice;
-    descriptor.stencilAttachment.texture = (id<MTLTexture>)info->stencil.texture;
-    descriptor.stencilAttachment.loadAction = (MTLLoadAction)info->stencil.load_action;
-    descriptor.stencilAttachment.storeAction = (MTLStoreAction)info->stencil.store_action;
-  }
-
-  descriptor.defaultRasterSampleCount = info->default_raster_sample_count;
-  descriptor.renderTargetArrayLength = info->render_target_array_length;
-  descriptor.renderTargetHeight = info->render_target_height;
-  descriptor.renderTargetWidth = info->render_target_width;
-  descriptor.visibilityResultBuffer = (id<MTLBuffer>)info->visibility_buffer;
+  fill_render_pass(descriptor, info, (struct WMTRenderAttachments){0});
   // before macOS 26 a pass stores its counts, and a GPU that starts the pass over loses those before
   if (info->visibility_accumulate) {
     if (@available(macOS 26.0, *))
       descriptor.visibilityResultType = MTLVisibilityResultTypeAccumulate;
-  }
-
-  sample_positions(descriptor, info);
-
-  if (info->tile_height && info->tile_width) {
-    descriptor.tileWidth = info->tile_width;
-    descriptor.tileHeight = info->tile_height;
   }
 
   if (sample) {
@@ -1104,6 +1088,9 @@ _MTLRenderCommandEncoder_encodeCommands(void *obj) {
       assert(!next->type && "unhandled render command type");
       break;
     case WMTRenderCommandNop:
+      break;
+    case WMTRenderCommandSetLabel:
+      encoder.label = (NSString *)((const struct wmtcmd_render_setlabel *)next)->label;
       break;
     case WMTRenderCommandUseResource: {
       struct wmtcmd_render_useresource *body = (struct wmtcmd_render_useresource *)next;
@@ -5828,8 +5815,7 @@ API_AVAILABLE(macos(26.0)) @interface MullionMetal4Buffer : NSObject {
   id<MTLResidencySet> tiles;
   MullionMetal4Encoder *pass;
   MTL4RenderPassDescriptor *render_desc;
-  uint8_t render_desc_color_mask;
-  bool render_desc_depth, render_desc_stencil, render_desc_samples;
+  struct WMTRenderAttachments attachments;
   id<MTLBuffer> bytes;
   uint64_t bytes_used;
   id<MTLIndirectCommandBuffer> parts;
@@ -6068,26 +6054,8 @@ API_AVAILABLE(macos(26.0)) metal4_remove_allocations(MullionMetal4Buffer *state,
       pass = nil;
     }
     if (render_desc) {
-      if (render_desc_color_mask) {
-        MTLRenderPassColorAttachmentDescriptorArray *colors = render_desc.colorAttachments;
-        uint8_t mask = render_desc_color_mask;
-        while (mask) {
-          unsigned i = (unsigned)__builtin_ctz(mask);
-          mask &= mask - 1;
-          MTLRenderPassColorAttachmentDescriptor *att = colors[i];
-          att.texture = nil;
-          att.resolveTexture = nil;
-        }
-        render_desc_color_mask = 0;
-      }
-      if (render_desc_depth) {
-        render_desc.depthAttachment.texture = nil;
-        render_desc_depth = false;
-      }
-      if (render_desc_stencil) {
-        render_desc.stencilAttachment.texture = nil;
-        render_desc_stencil = false;
-      }
+      static const struct WMTRenderPassInfo empty;
+      wmt_set_attachments(render_desc, &empty, attachments);
       render_desc.visibilityResultBuffer = nil;
       idle->render_desc = render_desc;
       render_desc = nil;
@@ -6485,85 +6453,18 @@ _MTL4CommandBuffer_encoder(void *obj) {
     p->ret = (obj_handle_t)state;
     if (state->render) {
       const struct WMTRenderPassInfo *info = p->render.ptr;
-      bool custom_tile = info->tile_height && info->tile_width;
-      MTL4RenderPassDescriptor *descriptor = nil;
-      if (custom_tile || info->programmed_samples > 1) {
+      MTL4RenderPassDescriptor *descriptor;
+      if ((info->tile_height && info->tile_width) || info->programmed_samples > 1) {
         descriptor = [[MTL4RenderPassDescriptor alloc] init];
+        fill_render_pass(descriptor, info, (struct WMTRenderAttachments){0});
       } else {
         if (!owner->render_desc)
           owner->render_desc = [[MTL4RenderPassDescriptor alloc] init];
         descriptor = owner->render_desc;
-        if (owner->render_desc_color_mask) {
-          MTLRenderPassColorAttachmentDescriptorArray *colors = descriptor.colorAttachments;
-          uint8_t mask = owner->render_desc_color_mask;
-          while (mask) {
-            unsigned i = (unsigned)__builtin_ctz(mask);
-            mask &= mask - 1;
-            MTLRenderPassColorAttachmentDescriptor *att = colors[i];
-            att.texture = nil;
-            att.resolveTexture = nil;
-          }
-          owner->render_desc_color_mask = 0;
-        }
-        if (owner->render_desc_depth) {
-          descriptor.depthAttachment.texture = nil;
-          owner->render_desc_depth = false;
-        }
-        if (owner->render_desc_stencil) {
-          descriptor.stencilAttachment.texture = nil;
-          owner->render_desc_stencil = false;
-        }
+        owner->attachments = fill_render_pass(descriptor, info, owner->attachments);
       }
-      MTLRenderPassColorAttachmentDescriptorArray *colors = descriptor.colorAttachments;
-      for (unsigned i = 0; i < sizeof(info->colors) / sizeof(info->colors[0]); i++) {
-        if (!info->colors[i].texture)
-          continue;
-        if (descriptor == owner->render_desc)
-          owner->render_desc_color_mask |= (uint8_t)(1u << i);
-        wmt_set_color_attachment(colors[i], &info->colors[i]);
-      }
-
-      if (info->depth.texture) {
-        if (descriptor == owner->render_desc)
-          owner->render_desc_depth = true;
-        MTLRenderPassDepthAttachmentDescriptor *att = descriptor.depthAttachment;
-        att.clearDepth = info->depth.clear_depth;
-        att.depthPlane = info->depth.depth_plane;
-        att.level = info->depth.level;
-        att.slice = info->depth.slice;
-        att.texture = (id<MTLTexture>)info->depth.texture;
-        att.loadAction = (MTLLoadAction)info->depth.load_action;
-        att.storeAction = (MTLStoreAction)info->depth.store_action;
-      }
-
-      if (info->stencil.texture) {
-        if (descriptor == owner->render_desc)
-          owner->render_desc_stencil = true;
-        MTLRenderPassStencilAttachmentDescriptor *att = descriptor.stencilAttachment;
-        att.clearStencil = info->stencil.clear_stencil;
-        att.depthPlane = info->stencil.depth_plane;
-        att.level = info->stencil.level;
-        att.slice = info->stencil.slice;
-        att.texture = (id<MTLTexture>)info->stencil.texture;
-        att.loadAction = (MTLLoadAction)info->stencil.load_action;
-        att.storeAction = (MTLStoreAction)info->stencil.store_action;
-      }
-
-      descriptor.defaultRasterSampleCount = info->default_raster_sample_count;
-      descriptor.renderTargetArrayLength = info->render_target_array_length;
-      descriptor.renderTargetHeight = info->render_target_height;
-      descriptor.renderTargetWidth = info->render_target_width;
-      descriptor.visibilityResultBuffer = (id<MTLBuffer>)info->visibility_buffer;
-      // set either way: the pooled descriptor is reused from pass to pass, and a fresh one's type is Reset
       descriptor.visibilityResultType =
           info->visibility_accumulate ? MTLVisibilityResultTypeAccumulate : MTLVisibilityResultTypeReset;
-      if (info->programmed_samples > 1)
-        sample_positions(descriptor, info);
-
-      if (custom_tile) {
-        descriptor.tileWidth = info->tile_width;
-        descriptor.tileHeight = info->tile_height;
-      }
 
       for (unsigned i = 0; i < sizeof(info->colors) / sizeof(info->colors[0]); i++) {
         metal4_resident(owner, (id<MTLTexture>)info->colors[i].texture);
@@ -7141,6 +7042,9 @@ API_AVAILABLE(macos(26.0)) metal4_render(MullionMetal4Encoder *state, const stru
       assert(!next->type && "unhandled render command type");
       break;
     case WMTRenderCommandNop:
+      break;
+    case WMTRenderCommandSetLabel:
+      encoder.label = (NSString *)((const struct wmtcmd_render_setlabel *)next)->label;
       break;
     case WMTRenderCommandUseResource: {
       const struct wmtcmd_render_useresource *body = (const struct wmtcmd_render_useresource *)next;
@@ -7963,7 +7867,19 @@ _MTL4CommandEncoder_encodeCommands(void *obj) {
 }
 
 static void
-metal4_render_pass(const struct unixcall_generic_metal4_render_pass *p) {
+metal_render_pass(const struct unixcall_generic_render_pass *p) {
+  struct unixcall_generic_obj_uint64_obj_ret render = {p->buffer, (uint64_t)p->render.ptr, 0};
+  renderCommandEncoder(&render, p->samples.ptr);
+  struct unixcall_generic_obj_cmd_noret commands = {.encoder = render.ret, .cmd_head = p->commands};
+  _MTLRenderCommandEncoder_encodeCommands(&commands);
+  id<MTLRenderCommandEncoder> encoder = (id<MTLRenderCommandEncoder>)render.ret;
+  if (p->update)
+    [encoder updateFence:(id<MTLFence>)p->update afterStages:MTLRenderStageFragment];
+  [encoder endEncoding];
+}
+
+static void
+metal4_render_pass(const struct unixcall_generic_render_pass *p) {
   struct unixcall_metal4_encoder encoder = {
       .buffer = p->buffer, .render = p->render, .samples = p->samples, .kind = WMTMetal4Render
   };

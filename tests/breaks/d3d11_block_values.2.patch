@@ -1,12 +1,10 @@
 # BC4 signed endpoints are decoded as unsigned.
 --- a/src/mullion/mullion_format.cpp
 +++ b/src/mullion/mullion_format.cpp
-@@ -1012,7 +1012,7 @@
-     break;
-   }
-   case DXGI_FORMAT_BC4_SNORM: {
--    description.PixelFormat = WMTPixelFormatBC4_RSnorm;
-+    description.PixelFormat = WMTPixelFormatBC4_RUnorm;
-     description.Flag = MTL_DXGI_FORMAT_BC;
-     description.BlockSize = 8;
-     break;
+@@ -520,5 +520,5 @@
+   formats[DXGI_FORMAT_BC4_TYPELESS] = block(WMTPixelFormatBC4_RUnorm, typeless);
+   formats[DXGI_FORMAT_BC4_UNORM] = block(WMTPixelFormatBC4_RUnorm);
+-  formats[DXGI_FORMAT_BC4_SNORM] = block(WMTPixelFormatBC4_RSnorm);
++  formats[DXGI_FORMAT_BC4_SNORM] = block(WMTPixelFormatBC4_RUnorm);
+   formats[DXGI_FORMAT_BC5_TYPELESS] = block(WMTPixelFormatBC5_RGUnorm, typeless);
+   formats[DXGI_FORMAT_BC5_UNORM] = block(WMTPixelFormatBC5_RGUnorm);

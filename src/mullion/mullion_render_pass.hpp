@@ -7,25 +7,34 @@ namespace mullion {
 
 // the lists of waits and initial buffer bindings belong to this execution, including on simultaneous replays.
 template <CommandModel Model> class RenderPassCommands {
-  wmtcmd_render_nop head_{WMTRenderCommandNop};
-  WMTMemoryPointer *tail_ = &head_.next;
+  wmtcmd_render_setlabel head_{{WMTRenderCommandNop}};
+  WMTMemoryPointer *tail_ = &head_.command.next;
   std::span<wmtcmd_render_fence_op> fences_;
   std::span<wmtcmd_render_setbuffer> bindings_;
+
+  void
+  Append(auto &next) {
+    tail_->set(&next);
+    tail_ = &next.next;
+  }
 
   template <typename T>
   void
   Append(std::span<T> &slots, T op) {
-    auto &next = slots.front();
+    Append(slots.front() = op);
     slots = slots.subspan(1);
-    next = op;
-    tail_->set(&next);
-    tail_ = &next.next;
   }
 
 public:
   RenderPassCommands(std::span<wmtcmd_render_fence_op> fences, std::span<wmtcmd_render_setbuffer> bindings) :
       fences_(fences), bindings_(bindings) {}
   RenderPassCommands(const RenderPassCommands &) = delete;
+
+  void
+  Label(WMT::String label) {
+    head_.command.type = WMTRenderCommandSetLabel;
+    head_.label = label;
+  }
 
   void
   Wait(WMT::Fence fence, WMTRenderStages stage) {
@@ -37,23 +46,40 @@ public:
     Append(bindings_, {.type = type, .buffer = buffer, .index = index});
   }
 
+  void
+  Update(WMT::Fence fence, WMTRenderStages stage) {
+    Append(fences_, {WMTRenderCommandUpdateFence, {}, {}, fence.handle, stage});
+  }
+
+  template <typename T>
+  void
+  Prepare(auto &context, T op) requires(Model == CommandModel::Implicit) {
+    static_assert(std::same_as<decltype(T::type), WMTRenderCommandType>);
+    Append(*new (context.AllocateCPUHeap(sizeof(T), alignof(T))) T(op));
+  }
+
   const wmtcmd_render_nop *
   Before(wmtcmd_render_nop *draws) {
     tail_->set(draws);
-    return &head_;
+    return &head_.command;
+  }
+
+  void
+  Encode(auto buffer, const WMTRenderPassInfo &info, WMTSampleBufferAttachmentInfo &sample, WMT::Fence update = {}) const {
+    const auto encode = std::same_as<decltype(buffer), WMT::Metal4CommandBuffer>
+                            ? MTL4CommandBuffer_encodeRenderPass : MTLCommandBuffer_encodeRenderPass;
+    encode(buffer, &info, sample.sample_buffer ? &sample : nullptr, &head_.command, update);
   }
 
   // only the implicit context owns the tail of a single-use pass.
   void
   Finish(RenderEncoderData &pass, const auto &pool) requires(Model == CommandModel::Implicit) {
+    Before(&pass.cmd_head);
     tail_ = &pass.cmd_tail->next;
     assert(!tail_->get());
-    auto update = [&](auto id, WMTRenderStages stage) {
-      Append(fences_, {WMTRenderCommandUpdateFence, {}, {}, pool[id].handle, stage});
-    };
     pass.fence_update_vertex.forEach(
-        pass.fence_update, [&](auto id) { update(id, WMTRenderStageFragment); },
-        [&](auto id) { update(id, WMTRenderStagePreRaster); }
+        pass.fence_update, [&](auto id) { Update(pool[id], WMTRenderStageFragment); },
+        [&](auto id) { Update(pool[id], WMTRenderStagePreRaster); }
     );
   }
 };
@@ -179,6 +205,66 @@ BuildRenderPassInfo(const ResolveEncoderData &pass) {
   color.store_action = pass.discards_src ? WMTStoreActionMultisampleResolve : WMTStoreActionStoreAndMultisampleResolve;
   color.resolve_texture = pass.dst.texture();
   return info;
+}
+
+inline WMTRenderPassInfo
+BuildRenderPassInfo(const ClearEncoderData &pass) {
+  WMTRenderPassInfo info;
+  WMT::InitializeRenderPassInfo(info);
+  auto clear = [&](auto &target) {
+    target.texture = pass.attachment.texture();
+    target.load_action = WMTLoadActionClear;
+    target.store_action = WMTStoreActionStore;
+  };
+  if (pass.clear_dsv) {
+    if (pass.clear_dsv & 1) {
+      clear(info.depth);
+      info.depth.clear_depth = pass.depth_stencil.first;
+    }
+    if (pass.clear_dsv & 2) {
+      clear(info.stencil);
+      info.stencil.clear_stencil = pass.depth_stencil.second;
+    }
+    info.render_target_width = pass.width;
+    info.render_target_height = pass.height;
+  } else {
+    clear(info.colors[0]);
+    info.colors[0].clear_color = pass.color;
+    info.colors[0].depth_plane = pass.depth_plane;
+  }
+  info.render_target_array_length = pass.array_length;
+  return info;
+}
+
+// a clear or a resolve: its attachments do all its work, in the fragment stage
+template <CommandModel Model>
+inline void
+EncodeAttachmentPass(
+    auto buffer, const WMTRenderPassInfo &info, WMTSampleBufferAttachmentInfo &samples, WMT::String label,
+    std::span<wmtcmd_render_fence_op> ops, auto waits, auto updates
+) {
+  RenderPassCommands<Model> batch(ops, {});
+  batch.Label(label);
+  waits([&](WMT::Fence fence) { batch.Wait(fence, WMTRenderStageFragment); });
+  updates([&](WMT::Fence fence) { batch.Update(fence, WMTRenderStageFragment); });
+  batch.Encode(buffer, info, samples);
+}
+
+// MetalFX orders itself by its own fence alone: an encoder before it hands over what it waits for, one after it
+// signals what waits for it
+inline void
+EncodeScaler(WMT::Fence fence, auto boundary, auto waits, auto updates, auto scale) {
+  auto begin = boundary(false);
+  begin.setLabel(WMT::String::string("BeginScaler", WMTUTF8StringEncoding));
+  waits([&](WMT::Fence wait) { begin.waitForFence(wait); });
+  begin.updateFence(fence);
+  begin.endEncoding();
+  scale();
+  auto end = boundary(true);
+  end.setLabel(WMT::String::string("EndScaler", WMTUTF8StringEncoding));
+  end.waitForFence(fence);
+  updates([&](WMT::Fence update) { end.updateFence(update); });
+  end.endEncoding();
 }
 
 } // namespace mullion

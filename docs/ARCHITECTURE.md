@@ -106,11 +106,16 @@ readback. [Direct3D 12](../src/d3d12/d3d12_command_queue.cpp) takes the visibili
 positions from the recorded pass. Both use the same overload for a standalone resolve. It keeps the
 multisample source unless the pass marks it for discard.
 
-**Sending a render pass to Metal.** [`RenderPassCommands`](../src/mullion/mullion_render_pass.hpp) puts fence waits and
-initial buffer bindings before the draws. An ordinary Metal 4 pass crosses the Wine bridge once. A Direct3D 11
-context consumes the pass and can append fence updates to its tail. A Direct3D 12 list can execute on two queues
-at once. Its recorded commands stay unchanged and each execution supplies its own fences. Draws that need
-argument preparation, labeled passes and passes that continue into the next list can keep the encoder open.
+**Sending a render pass to Metal.** [`RenderPassCommands`](../src/mullion/mullion_render_pass.hpp)
+puts the label, fence waits, buffer bindings and any argument preparation before the draws. A complete
+pass crosses the bridge once on Metal 3 and Metal 4. The native encoder borrows the commands for that call.
+The same [attachment code](../src/winemetal/unix/render_pass_descriptor.h) sets up both descriptors.
+When a slot stops resolving, it clears the old resolve target even if the slot still has a color texture.
+
+The Direct3D 11 context consumes its commands once and can append fence updates to the last draw.
+Direct3D 12 can execute a list on two queues at once. Each execution supplies its own bindings and
+fences and leaves the recorded list intact. When a pass continues into the next list, the queue keeps
+the encoder open until the last part supplies its draws.
 
 **Sending dispatches and copies.** [`EncodeComputePass`](../src/mullion/mullion_render_pass.hpp)
 sends a label, fence waits, initial bindings, the recorded commands and fence updates in order. Only
@@ -415,6 +420,10 @@ A Direct3D 9 device owns a Direct3D 11 device and draws through its immediate co
 ([`d3d9_device.hpp`](../src/d3d9/d3d9_device.hpp)). Everything past that context is the path the earlier sections
 describe, so this layer holds only what Direct3D 9 does differently.
 
+- **Adapter queries.** [The D9 factory](../src/d3d9/d3d9_direct3d.cpp) asks Direct3D 11 for the adapter's
+  feature level without creating a device. It reads the Metal format capabilities on the first format query.
+  The factory and a live Direct3D 11 device apply the [same feature-level and sample-count rules](../src/d3d11/d3d11_format.hpp).
+  A depth texture can use different formats for the depth target and its shader view, so the factory checks both.
 - **State.** A game sets render states, texture stages, transforms and lights one value at a time. The device keeps
   them ([`d3d9_device_state.hpp`](../src/d3d9/d3d9_device_state.hpp)) and makes the Direct3D 11 state objects at the
   draw that needs them ([`d3d9_state.cpp`](../src/d3d9/d3d9_state.cpp)). State blocks save and restore them through

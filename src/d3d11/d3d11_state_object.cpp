@@ -275,7 +275,7 @@ public:
       attachment_desc.write_mask =
           RenderTargetWriteMask(attachment_desc.pixel_format, to_metal_write_mask(renderTarget.RenderTargetWriteMask));
       if (renderTarget.BlendEnable && attachment_desc.pixel_format != WMTPixelFormatInvalid) {
-        if (!any_bit_set(m_parent->GetMTLPixelFormatCapability(attachment_desc.pixel_format) & FormatCapability::Blend)) {
+        if (!any_bit_set(m_parent->format_caps[attachment_desc.pixel_format] & FormatCapability::Blend)) {
           WARN("Blending is enabled on RTV of non-blendable format ", attachment_desc.pixel_format);
           continue;
         }

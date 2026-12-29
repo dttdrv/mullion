@@ -417,7 +417,6 @@ class MTLD3D12DeviceImpl : public MTLD3D12Object<ComObject<MTLD3D12Device, ID3DD
   std::unique_ptr<AccelerationStructure> null_scene_;
 
   InternalCommandLibrary command_library;
-  FormatCapabilityInspector format_inspector_;
   // what pipelines are converted for and with, read once: every pipeline asks
   const SM50_SHADER_METAL_VERSION metal_version_;
   const SM50_SHADER_FLAG shader_flags_;
@@ -509,6 +508,8 @@ public:
 
   HRESULT
   Initialize() {
+    if (!format_caps.Inspect(GetMTLDevice()))
+      return DXGI_ERROR_UNSUPPORTED;
     WMT::Reference<WMT::Error> err;
     residency_.set = adapter_->GetMTLDevice().newResidencySet(0, err);
     if (!residency_.set) {
@@ -527,7 +528,6 @@ public:
       if (resident)
         residency_.set.requestResidency();
     });
-    format_inspector_.Inspect(GetMTLDevice());
     MaximizeConcurrentCompilation(GetMTLDevice());
     keep_structure_inputs = Config::getInstance().getOption<bool>("d3d12.keepAccelerationStructureInputs", true);
     emulate_depth_bounds = Config::getInstance().getOption<bool>("d3d12.emulateDepthBounds", true);
@@ -1143,9 +1143,7 @@ public:
         return FAIL(E_INVALIDARG);
       // a multisampled texture is a multisampled target: what the format's support says
       uint32_t support1 = 0, support2 = 0;
-      MTLQueryDXGIFormatSupport(
-          metal, out->Format, [this](WMTPixelFormat f) { return GetMTLPixelFormatCapability(f); }, support1, support2
-      );
+      MTLQueryDXGIFormatSupport(metal, out->Format, format_caps, support1, support2);
       bool multisample = support1 & D3D12_FORMAT_SUPPORT1_MULTISAMPLE_RENDERTARGET;
       if (out->SampleCount == 1 || (!out->Flags && multisample && HasSampleCount(metal, format_desc, out->SampleCount, true)))
         out->NumQualityLevels = 1;
@@ -1487,10 +1485,7 @@ public:
       }
       // D3D12_FORMAT_SUPPORT1 and 2 share D3D11's bit values, but for D3D11's mip generation, CPU access and sharing
       uint32_t support1, support2;
-      HRESULT hr = MTLQueryDXGIFormatSupport(
-          GetMTLDevice(), out->Format, [this](WMTPixelFormat f) { return GetMTLPixelFormatCapability(f); }, support1,
-          support2
-      );
+      HRESULT hr = MTLQueryDXGIFormatSupport(GetMTLDevice(), out->Format, format_caps, support1, support2);
       out->Support1 =
           D3D12_FORMAT_SUPPORT1(support1 & ~(D3D11_FORMAT_SUPPORT_MIP_AUTOGEN | D3D11_FORMAT_SUPPORT_CPU_LOCKABLE));
       out->Support2 = D3D12_FORMAT_SUPPORT2(support2 & ~D3D11_FORMAT_SUPPORT2_SHAREABLE);
@@ -3408,17 +3403,6 @@ public:
     return holds;
   }
 
-  virtual FormatCapability
-  GetMTLPixelFormatCapability(WMTPixelFormat Format) final {
-    auto original = WMTPixelFormat(ORIGINAL_FORMAT(Format));
-    if (!format_inspector_.textureCapabilities.contains(original))
-      return FormatCapability(0);
-    auto capability = format_inspector_.textureCapabilities.at(original);
-    // blending takes the stored channels as they are: rotated ones would blend red with alpha's factors
-    if (RenderTargetChannels(Format) != RenderTargetChannels(original))
-      capability = capability & ~FormatCapability::Blend;
-    return capability;
-  };
 };
 
 HRESULT

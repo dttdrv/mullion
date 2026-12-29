@@ -1259,12 +1259,18 @@ enum WMTRenderCommandType : uint16_t {
      have no tessellator */
   WMTRenderCommandDrawPatches,
   WMTRenderCommandSetFragmentScratch,
+  WMTRenderCommandSetLabel,
 };
 
 struct wmtcmd_render_nop {
   enum WMTRenderCommandType type;
   uint16_t reserved[3];
   struct WMTMemoryPointer next;
+};
+
+struct wmtcmd_render_setlabel {
+  struct wmtcmd_render_nop command;
+  obj_handle_t label;
 };
 
 enum WMTRenderStages : uint8_t {

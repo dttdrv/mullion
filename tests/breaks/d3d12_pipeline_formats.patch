@@ -1,25 +1,9 @@
 --- a/src/d3d12/d3d12_pipeline_graphics.cpp
 +++ b/src/d3d12/d3d12_pipeline_graphics.cpp
-@@ -1146,6 +1146,9 @@ public:
-       if (FAILED(hr = MTLQueryDXGIFormat(device_->GetMTLDevice(), Format, format_desc))) {
-         return hr;
-       }
-+      rt.pixel_format = color_formats_[i] = format_desc.PixelFormat;
-+      rtv_mask |= 1u << i;
-+
-       auto renderTarget = pDesc->BlendState.RenderTarget[pDesc->BlendState.IndependentBlendEnable ? i : 0];
- 
-       if (renderTarget.BlendEnable && renderTarget.LogicOpEnable)
-@@ -1154,12 +1157,6 @@ public:
-       if (pDesc->BlendState.IndependentBlendEnable && renderTarget.LogicOpEnable)
-         return FAIL(E_INVALIDARG);
- 
--      // Windows accepts non-renderable formats as null slots (vkd3d-proton test_render_target_support_validation).
--      if (!any_bit_set(device_->GetMTLPixelFormatCapability(format_desc.PixelFormat) & FormatCapability::Color))
--        continue;
--      rt.pixel_format = color_formats_[i] = format_desc.PixelFormat;
--      rtv_mask |= 1u << i;
--
-       // an undeclared output leaves the target alone even with blending (D3D11.3 16.9.1)
-       rt.write_mask = (ref_ps.PixelShader.ValidRenderTargets & (1u << i))
-                           ? RenderTargetWriteMask(rt.pixel_format, kColorWriteMaskMap[renderTarget.RenderTargetWriteMask])
+@@ -1206,5 +1206,5 @@
+       // Windows accepts non-renderable formats as null slots (vkd3d-proton test_render_target_support_validation).
+       const auto capabilities = device_->format_caps[format_desc.PixelFormat];
+-      if (!any_bit_set(capabilities & FormatCapability::Color))
++      if (false && !any_bit_set(capabilities & FormatCapability::Color))
+         continue;
+       rt.pixel_format = color_formats_[i] = format_desc.PixelFormat;
