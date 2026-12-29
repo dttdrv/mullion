@@ -41,10 +41,10 @@ Conservative(const MTL_GRAPHICS_PIPELINE_DESC &desc) {
   if (!desc.ForcedSamples)
     return {};
   auto &ps = desc.PixelShader->reflection().PixelShader;
-  return {
-      true, desc.InputPrimitive == microsoft::D3D10_SB_PRIMITIVE_POINT || !ps.VertexValues, bool(ps.Barycentrics),
-      ps.FlatInputs, ps.NoPerspectiveInputs
-  };
+  // A geometry shader and a quadrilateral line grow their triangles separately, without a hull.
+  bool hull = !desc.GeometryShader && !desc.QuadLines &&
+              (desc.InputPrimitive == microsoft::D3D10_SB_PRIMITIVE_POINT || !ps.VertexValues);
+  return {true, hull, bool(ps.Barycentrics), ps.FlatInputs, ps.NoPerspectiveInputs};
 }
 
 MTLCompiledGraphicsPipeline::MTLCompiledGraphicsPipeline(
@@ -138,7 +138,8 @@ MTLCompiledGraphicsPipeline::ChooseGeometry() {
       .mesh_instances = geometry ? instances : desc.PassThrough,
       // a geometry shader's invocations share mesh threadgroups where its pipeline rasterizes them as they are
       .mesh_invocations = geometry ? SM50GeometryMeshInvocations(
-                                         geometry->MeshInvocations, desc.DiamondLines || desc.DepthBias, desc.SOLayout
+                                         geometry->MeshInvocations, conservative.on || desc.DiamondLines || desc.DepthBias,
+                                         desc.SOLayout
                                      )
                           : conservative.hull ? SM50_CONSERVATIVE_HULL_POINTS
                                               : 1
@@ -157,13 +158,14 @@ MTLCompiledGraphicsPipeline::ChooseGeometry() {
         desc.DiamondLines && !counting,
         desc.DepthBias && !counting
     };
+    auto raster = counting ? ShaderVariantConservative{} : conservative;
     first_[counting] = desc.VertexShader->get_shader(ShaderVariantGeometryVertex{
-        desc.InputLayout, desc.GeometryShader, desc.IndexBufferFormat, desc.GSStripTopology, so});
+        desc.InputLayout, desc.GeometryShader, desc.IndexBufferFormat, desc.GSStripTopology, so, raster.on});
     mesh_[counting] =
         (geometry ? desc.GeometryShader : desc.VertexShader)
             ->get_shader(ShaderVariantGeometry{
                 desc.VertexShader, desc.GSStripTopology, so, desc.PipelineStatistics, desc.ClipDistances != 0,
-                counting ? ShaderVariantConservative{} : conservative});
+                raster});
   }
 }
 

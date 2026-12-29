@@ -5310,12 +5310,19 @@ public:
     auto rs = RasterizerState();
     uint32_t forced = rs->ForcedSampleCount();
     if (forced <= 1 || rs->Wireframe() || state_.OutputMerger.DSV || state_.OutputMerger.SampleCount > 1 ||
-        !state_.ShaderStages[PipelineStage::Pixel].Shader || state_.ShaderStages[PipelineStage::Geometry].Shader ||
-        state_.ShaderStages[PipelineStage::Hull].Shader)
+        !state_.ShaderStages[PipelineStage::Pixel].Shader || state_.ShaderStages[PipelineStage::Hull].Shader ||
+        StreamOutputLayout())
       return 0;
+    // Beyond the GPU's pairs, grow each triangle of a quadrilateral line or each emitted triangle that fits
+    // the geometry shader's mesh. A shader folded into the vertex stage has no such mesh.
+    bool grow = rs->ForcedRasterSamples() == 1;
+    if (auto GS = GetManagedShader<PipelineStage::Geometry>()) {
+      auto &gs = GS->reflection().GeometryShader;
+      return grow && gs.GSPassThrough == ~0u && gs.ConservativeFits ? forced : 0;
+    }
     auto primitive = to_input_primitive(state_.InputAssembler.Topology);
     if (primitive != D3D_PRIMITIVE_TRIANGLE && primitive != D3D_PRIMITIVE_POINT)
-      return 0;
+      return grow && QuadLines() ? forced : 0;
     for (unsigned i = 0; i < state_.OutputMerger.NumRTVs && i < std::size(state_.OutputMerger.RTVs); i++)
       if (state_.OutputMerger.RTVs[i])
         return forced;
