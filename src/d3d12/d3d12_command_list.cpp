@@ -5240,7 +5240,8 @@ public:
       statistics_cuts = step != first && pso_graphics_->strip_cut != D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_DISABLED;
     }
     auto cmd = allocator_->EncodeIndirectRenderCommand(sig, pso_graphics_, MaxCommandCount, mesh_draws,
-                                                       statistics_cuts, fragment_bindings_);
+                                                       statistics_cuts, CountBufferAddress || predication_region_,
+                                                       fragment_bindings_);
     if (!cmd) {
       recording_error_ = E_OUTOFMEMORY;
       return;
