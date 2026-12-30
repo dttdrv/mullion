@@ -5,8 +5,8 @@ a fault is tests/breaks/<test>[.<n>].patch: a change to the source that the test
 select native runs, the GPU's own by default. 7, 8 and 9 require that physical Apple GPU generation. a -metal3
 suffix selects the Metal 3 backend of D3D12. a `# validate` line runs it, faulted and not, under
 Metal's validation. a diagnostic after `# validate` names the exact assertion or Metal usage error to provoke.
-the source is copied beside the first build, the patch applied, and built with that build's options. run.py runs
-every front end of the test on that build. a fault is caught when the test reports a new wrong result or the
+the patched source is built beside the library build for Windows tests and beside the test build for host tests,
+with that build's options. run.py runs every front end. a fault is caught when the test reports a new wrong result or the
 specified diagnostic. a skip, unexpected crash or incomplete run on either build gives no answer.
 
   faults.py --build <library build> --build <tests build> --wine <wine> [--prefix <prefix>] <test or patch> ...
@@ -131,12 +131,12 @@ def wrong_answers(build, record, options, validation=None):
     return answers
 
 
-def setup(library, faulted, source):
-    """a build of the faulted source with the library build's options and machine files"""
+def setup(base, faulted, source):
+    """a build of the faulted source with the original options and machine files"""
     if (faulted / "build.ninja").exists():
         return 0
     line = configparser.ConfigParser()
-    line.read(library / "meson-private" / "cmd_line.txt")
+    line.read(base / "meson-private" / "cmd_line.txt")
     files = [f"--{key.replace('_', '-')}={path}" for key in ("cross_file", "native_file")
              for path in ast.literal_eval(line.get("properties", key, fallback="[]"))]
     options = [f"-D{key}={value}" for key, value in line["options"].items()]
