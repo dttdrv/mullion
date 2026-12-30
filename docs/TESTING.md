@@ -89,6 +89,16 @@ installed into the Wine installation as well as the prefix, so a fresh prefix al
 `tests/run.py` installs the build's libraries into the Wine it is given before it runs anything (`--no-install` leaves
 that Wine as it is), and makes the prefix when it is missing (`--prefix`, by default `tests-prefix` in the build).
 
+The runner takes each library from the first `--build` that supplies it. Keep the bridge and its callers compatible
+when combining builds. Each library update stages the selected files together. If a replacement fails, the runner
+restores the prior files and reports any backup it could not restore. Recreate the isolated Wine and prefix before
+reusing them after a failed restore or forced quit.
+
+The runner reads the prefix's native machine from `system32/ntdll.dll` or `system32/kernel32.dll`. Before those
+files exist it recognizes the `#arch=win32` header in `system.reg`. A 32-bit prefix
+uses `system32` even if an old `syswow64` directory remains. In a 64-bit prefix, finish Wine's WoW64 setup before
+installing i386 libraries. An absent `syswow64` must never redirect them into the native directory.
+
 Use [stock ARM64 Wine](../README.md) with its signed loader and matching provisioning profile. Building the DLLs
 and running host checks do not require a working Wine loader. A successful build alone says nothing about whether
 Wine starts or which DLLs it loads. Use `tests/run.py --clone` to install into a separate copy.
