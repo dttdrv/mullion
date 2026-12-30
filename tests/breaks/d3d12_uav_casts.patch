@@ -2,12 +2,12 @@
 # family native
 --- a/src/d3d12/d3d12_texture.cpp
 +++ b/src/d3d12/d3d12_texture.cpp
-@@ -754,7 +754,7 @@ public:
+@@ -1356,7 +1356,7 @@
+     const bool r32 = ViewDesc.Format == DXGI_FORMAT_R32_UINT || ViewDesc.Format == DXGI_FORMAT_R32_SINT ||
                       ViewDesc.Format == DXGI_FORMAT_R32_FLOAT;
-     if (FAILED(hr) || !(desc_.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) ||
-         (!this->texture->chroma && DXGIFormatType(ViewDesc.Format) != DXGIFormatType(desc_.Format) &&
--         !(r32 && CastsToR32UnorderedAccess(desc_.Format)))) {
-+         !(r32 && false))) {
+     auto [texture, blocks] = SelectViewed(
+-        plane, ViewDesc.Format, Views(ViewDesc.Format) || (r32 && CastsToR32UnorderedAccess(desc_.Format))
++        plane, ViewDesc.Format, Views(ViewDesc.Format) || (r32 && false)
+     );
+     if (!texture || !(desc_.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)) {
        WARN("CreateUnorderedAccessView: format ", ViewDesc.Format, ", dimension ", ViewDesc.ViewDimension,
-            " of a texture of format ", desc_.Format, ", flags ", desc_.Flags);
-       return FAILED(hr) ? hr : FAIL(E_INVALIDARG);

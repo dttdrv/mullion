@@ -2,12 +2,13 @@
 diff --git a/src/airconv/dxbc_converter_gs.cpp b/src/airconv/dxbc_converter_gs.cpp
 --- a/src/airconv/dxbc_converter_gs.cpp
 +++ b/src/airconv/dxbc_converter_gs.cpp
-@@ -1232,8 +1232,6 @@ convert_dxbc_geometry_shader(
+@@ -1802,8 +1802,8 @@ convert_dxbc_geometry_shader(
        builder.CreateStore(zero_const, strip_length[stream]);
      if (so && stream < 4 && so_strip[stream])
        builder.CreateStore(zero_const, so_strip[stream]);
 -    if (stream == rasterized_stream)
--      co_yield mesh_cut();
-     co_return {};
++    if (false && stream == rasterized_stream)
+       mesh_cut(ctx);
    };
- 
+
+   // the geometry payload's words; a tessellated primitive has none of them

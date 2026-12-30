@@ -166,9 +166,8 @@ jobs:
           print("conformance JSONs valid")
           '
 
-      - name: Check for new fault patch failures
-        if: github.event_name == 'pull_request'
-        run: python3 .github/check-faults.py HEAD^1
+      - name: Check every fault against the source
+        run: python3 .github/check-faults.py
 
   keep-toolchains:
     if: github.event_name == 'schedule'
@@ -263,12 +262,15 @@ jobs:
           meson install -C build
           echo "::endgroup::"
 
-      - name: Check Windows test programs
+      - name: Check Windows test programs and fault coverage
         shell: python3 {0}
         run: |
           import json, os, sys
           from pathlib import Path
+          sys.path.insert(0, "tests")
+          import faults
 
+          selected = faults.check_catalog(Path("build"), Path("tests/breaks").glob("*.patch"))
           info = Path("build/meson-info")
           tests = json.loads((info / "intro-tests.json").read_text())
           cases = [Path(t["cmd"][0]) for t in tests if t["cmd"][0].endswith(".exe")]
@@ -282,7 +284,8 @@ jobs:
               sys.exit(f"{len(cases)} registered Windows tests, missing programs {sorted(p.name for p in missing)}")
           with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as out:
               print(f"Built {len(programs)} Windows test programs. Meson registered {len(cases)} Windows tests. "
-                    "These run on a developer Mac with a GPU. CI runs the host suite separately.", file=out)
+                    f"Fault patches select {selected} host and Windows tests. "
+                    "Windows tests run on a developer Mac with a GPU. CI runs the host suite separately.", file=out)
 
       - name: Compiler cache use
         run: ccache -sv

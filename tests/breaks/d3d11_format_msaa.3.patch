@@ -1,10 +1,10 @@
 # Metal resolves every average, also of formats it cannot resolve.
 --- a/src/d3d11/d3d11_context_impl.cpp
 +++ b/src/d3d11/d3d11_context_impl.cpp
-@@ -1124,7 +1124,7 @@
-       auto src_view = src->createView(src_desc);
-       auto dst_view = dst->createView(dst_desc);
- 
+@@ -1087,7 +1087,7 @@
+     UseWrappedSubresource(pSrcResource, SrcSubresource, false);
+     UseWrappedSubresource(pDstResource, DstSubresource, true);
+     EmitOP([src = std::move(src), dst = std::move(dst), src_view, dst_view, native](ArgumentEncodingContext &enc) mutable {
 -      if (native)
 +      if (true)
          return enc.resolveTexture(forward_rc(src), src_view, forward_rc(dst), dst_view);

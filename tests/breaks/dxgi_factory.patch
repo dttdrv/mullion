@@ -1,12 +1,12 @@
 # factory creation drops the debug flag from GetCreationFlags
 --- a/src/dxgi/dxgi_factory.cpp
 +++ b/src/dxgi/dxgi_factory.cpp
-@@ -402,7 +402,7 @@ public:
+@@ -496,7 +496,7 @@ public:
      StatusNotifications::remove(true, dwCookie);
    }
  
 -  UINT STDMETHODCALLTYPE GetCreationFlags() override { return flags_; }
 +  UINT STDMETHODCALLTYPE GetCreationFlags() override { return 0; }
  
-   HRESULT STDMETHODCALLTYPE EnumAdapterByLuid(LUID luid, REFIID riid,
-                                               void **ppAdapter) override {
+   HRESULT STDMETHODCALLTYPE RegisterAdaptersChangedEvent(HANDLE hEvent, DWORD *pdwCookie) final {
+     return StatusNotifications::add_adapters(hEvent, pdwCookie);

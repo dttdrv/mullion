@@ -1,9 +1,9 @@
 
 diff --git a/src/airconv/dxbc_converter_gs.cpp b/src/airconv/dxbc_converter_gs.cpp
-index 1bca39e..eb802bf 100644
+index f652c46..cdc7a72 100644
 --- a/src/airconv/dxbc_converter_gs.cpp
 +++ b/src/airconv/dxbc_converter_gs.cpp
-@@ -1899,7 +1899,7 @@ convert_pass_through_geometry_shader(
+@@ -2663,7 +2663,7 @@ convert_pass_through_geometry_shader(
      for (uint32_t u = 0; u < triangle->points; u++) {
        for (uint32_t k = 0; k < 3; k++)
          over_w[u][k] = triangle->over_w[u][k], window_linear[u][k] = triangle->linear[u][k];
@@ -11,8 +11,8 @@ index 1bca39e..eb802bf 100644
 +      grown[u] = clip[u];
      }
    }
-   // vertex j's value of what the corners have, `bits` reads them
-@@ -2003,7 +2003,7 @@ convert_pass_through_geometry_shader(
+   pvalue bias = biased && clip[0] ? triangle_depth_bias(builder, air, types, clip, function->getArg(viewports_idx), viewport()).first : nullptr;
+@@ -2819,7 +2819,7 @@ convert_pass_through_geometry_shader(
      conservative_weigh(builder, air, *triangle, point);
      for (uint32_t j = 0; j < 3; j++)
        over_w[0][j] = triangle->over_w[0][j], window_linear[0][j] = triangle->linear[0][j];

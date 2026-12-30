@@ -1,12 +1,18 @@
 # sharing reads the SECURITY_ATTRIBUTES structure as a security descriptor
 --- a/src/mullion/mullion_fence.cpp
 +++ b/src/mullion/mullion_fence.cpp
-@@ -120,7 +120,7 @@
-             HANDLE *handle) {
-   OBJECT_ATTRIBUTES attr = {};
-   attr.Length = sizeof(attr);
--  attr.SecurityDescriptor = attributes ? attributes->lpSecurityDescriptor : nullptr;
-+  attr.SecurityDescriptor = const_cast<SECURITY_ATTRIBUTES *>(attributes);
-   attr.Attributes = attributes && attributes->bInheritHandle ? OBJ_INHERIT : 0;
-   std::wstring buffer;
-   UNICODE_STRING name_str;
+@@ -203,7 +203,13 @@
+ ) {
+   if (name && wcslen(name) > MAX_PATH)
+     return DXGI_ERROR_INVALID_CALL;
+-  HANDLE mapping = CreateFileMappingW(
++  SECURITY_ATTRIBUTES wrong{};
++  if (attributes) {
++    wrong = *attributes;
++    wrong.lpSecurityDescriptor = const_cast<SECURITY_ATTRIBUTES *>(attributes);
++    attributes = &wrong;
++  }
++  HANDLE mapping = CreateFileMappingW(
+       INVALID_HANDLE_VALUE, const_cast<SECURITY_ATTRIBUTES *>(attributes), PAGE_READWRITE, 0, sizeof(SharedFenceData),
+       name
+   );

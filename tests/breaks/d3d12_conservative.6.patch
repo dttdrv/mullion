@@ -1,12 +1,12 @@
 # a flat output of the grown triangle's points is the first corner's, not its own
 --- a/src/airconv/dxbc_converter_gs.cpp
 +++ b/src/airconv/dxbc_converter_gs.cpp
-@@ -368,7 +368,7 @@
+@@ -665,7 +665,7 @@
        // each one's at a vertex (GetAttributeAtVertex)
        bool flat = reg != position_reg &&
                    (component_types[c] != RegisterComponentType::Float || (flat_inputs >> reg & 1));
--      pvalue component = at(u);
-+      pvalue component = at(0);
+-      pvalue component = at(flat_corner == ~0u ? u : flat_corner);
++      pvalue component = at(flat_corner == ~0u ? 0 : flat_corner);
        if (reg == position_reg) {
          component = builder.CreateBitCast(builder.CreateExtractElement(triangle.position[u], uint64_t(c)), types._int);
        } else if (!flat) {

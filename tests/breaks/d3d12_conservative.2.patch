@@ -1,10 +1,10 @@
 # triangles are not grown
 diff --git a/src/airconv/dxbc_converter_gs.cpp b/src/airconv/dxbc_converter_gs.cpp
-index 1bca39e..05f3526 100644
+index f652c46..5d94658 100644
 --- a/src/airconv/dxbc_converter_gs.cpp
 +++ b/src/airconv/dxbc_converter_gs.cpp
-@@ -316,7 +316,7 @@ conservative_triangle(
-         );
+@@ -494,7 +494,7 @@ conservative_triangle(
+     points = conservative_hull_points(builder, air, out.window, polygon_area, clockwise);
    } else {
      // the triangle's edges moved out by the square, where its corners are before the eye
 -    const double grow = 1 + 1.0 / 64;

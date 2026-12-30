@@ -1,12 +1,13 @@
 # every array texture read returns layer zero
 --- a/src/airconv/nt/air_builder.cpp
 +++ b/src/airconv/nt/air_builder.cpp
-@@ -703,7 +703,7 @@
- 
+@@ -615,8 +615,8 @@
+   }
+
    if (TexInfo.is_array) {
-     Tys.push_back(getIntTy());
 -    Ops.push_back(ArrayIndex ? ArrayIndex : getInt(0));
 +    Ops.push_back(getInt(0));
    }
- 
+   PushTexelOffset(Texture, Ops);
+
    if (TexInfo.is_ms) {

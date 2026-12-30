@@ -20,7 +20,7 @@ static void
 check(bool ok, const char *what, uint64_t frame = 0) {
   checks++;
   if (!ok) {
-    printf("failed at check %u, frame %llu: %s\n", checks, static_cast<unsigned long long>(frame), what);
+    printf("failed: wrong result at check %u, frame %llu: %s\n", checks, static_cast<unsigned long long>(frame), what);
     std::exit(1);
   }
 }

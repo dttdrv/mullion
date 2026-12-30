@@ -1,13 +1,24 @@
 # Metal 4: the parts of a dispatch run side by side, with no barrier between them
---- a/src/winemetal/unix/winemetal_unix.c
-+++ b/src/winemetal/unix/winemetal_unix.c
-@@ -5094,9 +5094,6 @@ API_AVAILABLE(macos(26.0)) metal4_compute(MullionMetal4Encoder *state, const str
-       break;
+--- a/src/winemetal/unix/metal_encoders.c
++++ b/src/winemetal/unix/metal_encoders.c
+@@ -2109,13 +2109,13 @@
      }
      case WMTComputeCommandMemoryBarrier: {
--      [encoder barrierAfterEncoderStages:MTLStageDispatch
--                     beforeEncoderStages:MTLStageDispatch
--                       visibilityOptions:MTL4VisibilityOptionDevice];
+       const struct wmtcmd_compute_memory_barrier *body = (const void *)next;
+-      if (metal4)
+-        [(id<MTL4ComputeCommandEncoder>)encoder
+-            barrierAfterEncoderStages:MTLStageDispatch
+-                  beforeEncoderStages:MTLStageDispatch
+-                    visibilityOptions:body->scope & WMTBarrierScopeAliases
+-                                          ? MTL4VisibilityOptionDevice | MTL4VisibilityOptionResourceAlias
+-                                          : MTL4VisibilityOptionDevice];
++      if (metal4) {
++        if (body->scope & WMTBarrierScopeAliases)
++          [(id<MTL4ComputeCommandEncoder>)encoder
++              barrierAfterEncoderStages:MTLStageDispatch
++                    beforeEncoderStages:MTLStageDispatch
++                      visibilityOptions:MTL4VisibilityOptionDevice | MTL4VisibilityOptionResourceAlias];
++      }
+       else
+         [encoder memoryBarrierWithScope:(MTLBarrierScope)(body->scope & ~WMTBarrierScopeAliases)];
        break;
-     }
-     case WMTComputeCommandExecuteCommandsInBuffer: {

@@ -647,6 +647,7 @@ def arguments(parser):
 
 # Microsoft's shader compilers, which the tests compile their HLSL with (docs/TESTING.md, section 4), and what each is
 FRONT_ENDS = ("dxil", "dxbc")
+FAMILIES = ("native", "native-metal3")
 COMPILERS = {"d3dcompiler_47.dll": "DXBC compiler (d3dcompiler_47)", "dxcompiler.dll": "DXIL compiler (dxcompiler)"}
 
 
@@ -1032,7 +1033,7 @@ def known(path=None):
 def options(parser):
     """what says which of the build's tests run, and how"""
     # Metal 4 needs macOS 26; macOS 15 runs the M1 to M4 families on Metal 3
-    parser.add_argument("--family", default="native,native-metal3",
+    parser.add_argument("--family", default=",".join(FAMILIES),
                         help="'native' for the GPU's own, 'native-metal3' for Direct3D 12 without Metal 4 "
                              "(default: %(default)s)")
     parser.add_argument("--repeat", type=int, default=1, help="how many times each test runs, giving the same answer each time")
@@ -1047,26 +1048,42 @@ def options(parser):
     parser.add_argument("tests", nargs="*", help="test name prefixes, or whole names with --exact (a name without _dxil or _dxbc takes both)")
 
 
+def family_error(families, allowed=FAMILIES):
+    if len(set(families)) != len(families):
+        return f"duplicate family in {','.join(families)}"
+    if unknown := [f for f in families if f not in allowed]:
+        return f"no family {','.join(unknown)}: the bridge answers as the GPU it runs on ({', '.join(FAMILIES)})"
+
+
+def declared(args):
+    """the first build with tests supplies the whole suite"""
+    file = "intro-benchmarks.json" if getattr(args, "benchmark", False) else "intro-tests.json"
+    for build in args.build:
+        build = build.resolve()
+        path = build / "meson-info" / file
+        if path.exists() and (tests := json.loads(path.read_text())):
+            args.test_build = build
+            # meson runs a test in its build directory unless it names another
+            for test in tests:
+                test["workdir"] = test.get("workdir") or str(build)
+                if test["cmd"][0].endswith(".exe"):
+                    test["cmd"][0] = str(build / test["cmd"][0])
+            return tests
+    sys.exit("no build was set up with tests (-Denable_tests=true)")
+
+
+def exact(test, name):
+    # meson declares a run per front end as name_dxil or name_dxbc with that front end as its first argument
+    front_end = test["cmd"][1] if len(test["cmd"]) > 1 else None
+    return test["name"] == name or front_end in FRONT_ENDS and test["name"] == name + "_" + front_end
+
+
 def chosen(args):
     """the build's tests the arguments name"""
-    declared = [(build.resolve(), json.loads(path.read_text())) for build in args.build
-                for path in [build.resolve() / "meson-info" / ("intro-benchmarks.json" if getattr(args, "benchmark", False) else "intro-tests.json")] if path.exists()]
-    build, declared = next(((build, tests) for build, tests in declared if tests), (None, None))
-    if not declared:
-        sys.exit("no build was set up with tests (-Denable_tests=true)")
-    # meson runs a test in its build directory unless it names another
-    for t in declared:
-        t["workdir"] = t.get("workdir") or str(build)
-        if t["cmd"][0].endswith(".exe"):
-            t["cmd"][0] = str(build / t["cmd"][0])
-    # a whole name also names the test's runs per front end, which meson declares as name_dxil and name_dxbc with the
-    # front end as their first argument (needs)
     def named(t, name):
-        if not args.exact:
-            return t["name"].startswith(name)
-        front_end = t["cmd"][1] if len(t["cmd"]) > 1 else None
-        return t["name"] == name or front_end in FRONT_ENDS and t["name"] == name + "_" + front_end
-    tests = [t for t in declared if not args.suite or any(suite.split(":")[-1] in args.suite for suite in t["suite"])]
+        return exact(t, name) if args.exact else t["name"].startswith(name)
+    tests = [t for t in declared(args)
+             if not args.suite or any(suite.split(":")[-1] in args.suite for suite in t["suite"])]
     unknown = [name for name in args.tests if not any(named(t, name) for t in tests)]
     if args.tests:
         tests = [t for t in tests if any(named(t, name) for name in args.tests)]
@@ -1087,10 +1104,8 @@ def own(args, tests, builds, binary, base):
     base = dict(base)
     base.setdefault("MULLION_DIAG_PATH", str(logs))
     families = args.family.split(",")
-    if len(set(families)) != len(families):
-        sys.exit(f"duplicate family in {args.family}")
-    if unknown := [f for f in families if f not in ("native", "native-metal3")]:
-        sys.exit(f"no family {','.join(unknown)}: the bridge answers as the GPU it runs on (native, native-metal3)")
+    if error := family_error(families):
+        sys.exit(error)
     results = {}
     printing = threading.Lock()
     # a test program of an architecture the Wine does not run is not run, and said so: a run without a Wine that can
