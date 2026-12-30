@@ -11,8 +11,9 @@ install = runner["install_compilers"]
 
 def pe(path, machine, payload):
     data = bytearray(160)
+    data[:2] = b"MZ"
     struct.pack_into("<I", data, 0x3C, 128)
-    struct.pack_into("<H", data, 132, machine)
+    struct.pack_into("<4sH", data, 128, b"PE\0\0", machine)
     path.parent.mkdir(exist_ok=True, parents=True)
     path.write_bytes(data + payload)
 
@@ -75,4 +76,24 @@ with tempfile.TemporaryDirectory() as tmp:
         else:
             raise AssertionError(f"installed {kind} into {label} system32")
         assert (native / "d3d11.dll").read_bytes() == b"original"
+    # the shell installer and the runner must select the same directory
+    target = root / "headers"
+    native = target / "drive_c/windows/system32"
+    ntdll = native / "ntdll.dll"
+    pe(native / "kernel32.dll", 0x14C, b"")
+    names = []
+    for code in (0xAA64, 0xA641, 0xA64E, 0x8664):
+        pe(ntdll, code, b"")
+        names.append(runner["prefix_machine"](target))
+    pe(ntdll, 0xAA64, b"")
+    ntdll.write_bytes(ntdll.read_bytes().replace(b"PE\0\0", b"NE\0\0"))
+    names.append(runner["prefix_machine"](target))
+    assert names == ["aarch64", "aarch64", "aarch64", "x86_64", "i386"], names
+    pe(ntdll, 0x1C4, b"")
+    try:
+        runner["prefix_machine"](target)
+    except SystemExit as error:
+        assert str(target) in str(error), error
+    else:
+        raise AssertionError("an unsupported native machine fell back to the other DLL")
 print("passed: shader compiler installation")

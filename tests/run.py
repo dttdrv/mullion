@@ -120,11 +120,17 @@ def libraries(builds):
 MACHINES = {0x8664: "x86_64", 0xAA64: "aarch64", 0x14C: "i386"}
 
 
-def machine(pe):
+def pe_machine(pe):
     with open(pe, "rb") as file:
         file.seek(0x3C)
-        file.seek(int.from_bytes(file.read(4), "little") + 4)
-        return MACHINES.get(int.from_bytes(file.read(2), "little"))
+        file.seek(int.from_bytes(file.read(4), "little"))
+        header = file.read(6)
+        if len(header) == 6 and header[:4] == b"PE\0\0":
+            return int.from_bytes(header[4:], "little")
+
+
+def machine(pe):
+    return MACHINES.get(pe_machine(pe))
 
 
 def builtin(pe):
@@ -690,8 +696,12 @@ def prefix_machine(prefix):
     """wineboot uses the native ntdll. the other system directory may be missing or left over."""
     for name in ("ntdll.dll", "kernel32.dll"):
         dll = prefix / "drive_c/windows/system32" / name
-        if dll.is_file() and (kind := machine(dll)):
-            return kind
+        if dll.is_file() and (code := pe_machine(dll)) is not None:
+            if code in (0xA641, 0xA64E):  # ARM64EC and ARM64X share the ARM64 system directory
+                return "aarch64"
+            if code not in MACHINES:
+                sys.exit(f"unknown architecture {code:#x} in {prefix}")
+            return MACHINES[code]
     registry = prefix / "system.reg"
     if registry.is_file():
         with registry.open("rb") as file:
