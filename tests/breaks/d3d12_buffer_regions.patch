@@ -1,10 +1,10 @@
 # rounds byte copy lengths down to DWORDs
 --- a/src/d3d12/d3d12_command_list.cpp
 +++ b/src/d3d12/d3d12_command_list.cpp
-@@ -2878,7 +2878,7 @@ public:
-       last->copy_length += ByteCount;
+@@ -2995,7 +2995,7 @@ public:
+     obj_handle_t dst = to->buffer();
+     if (ExtendCopy(src, SrcOffset, dst, DstOffset, ByteCount))
        return;
-     }
 -    RecordCopy(*allocator_.ptr(), BufferPlace{src, SrcOffset}, BufferPlace{dst, DstOffset}, ByteCount);
 +    RecordCopy(*allocator_.ptr(), BufferPlace{src, SrcOffset}, BufferPlace{dst, DstOffset}, ByteCount & ~UINT64(3));
    };
