@@ -1495,6 +1495,7 @@ Converter::SparseTexel(const TextureResourceHandle &Tex, llvm::Value *Address, l
     Access = Function::Create(
         FunctionType::get(Stored ? ir.getVoidTy() : Texel, Params, false), GlobalValue::InternalLinkage, Name, Module
     );
+    Access->addFnAttr(Attribute::AlwaysInline);
     IRBuilderBase::InsertPointGuard Guard(ir);
     auto Entry = llvm::BasicBlock::Create(ctx.llvm, "entry", Access);
     auto Inside = llvm::BasicBlock::Create(ctx.llvm, "inside", Access);
@@ -1574,7 +1575,12 @@ Converter::SparseTexel(const TextureResourceHandle &Tex, llvm::Value *Address, l
   };
   if (Stored)
     Args.push_back(Stored);
-  return ir.CreateCall(Access, Args);
+  auto Result = ir.CreateCall(Access, Args);
+  // a call slows typed accesses even where no buffer is sparse, but a copy in each of many multiplies the compile time
+  constexpr unsigned MostInlined = 4;
+  if (Access->hasNUsesOrMore(MostInlined + 1))
+    Access->removeFnAttr(Attribute::AlwaysInline);
+  return Result;
 }
 
 void
