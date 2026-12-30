@@ -68,6 +68,12 @@ exe = executable('d3d12_xrbias', ['d3d12_xrbias.cpp'], dependencies: d3d12_test_
 foreach front_end : ['dxil', 'dxbc']
   test('d3d12_xrbias_' + front_end, exe, args: [ front_end ], suite: 'window', timeout: 600)
 endforeach
+# mullion.preciseReplaceBlend off
+exe = executable('d3d12_blending_fast_replace', ['d3d12_blending.cpp'], dependencies: d3d12_test_deps)
+foreach front_end : ['dxil', 'dxbc']
+  test('d3d12_blending_fast_replace_' + front_end, exe, args: [front_end, 'fast'],
+       env: ['MULLION_CONFIG=mullion.preciseReplaceBlend=False'], timeout: 600)
+endforeach
 # the bias d3d12.samplerLodBias adds: none, a positive and a negative one
 exe = executable('d3d12_sampler_lod_bias', ['d3d12_sampler_lod_bias.cpp'], dependencies: d3d12_test_deps)
 foreach front_end : ['dxil', 'dxbc']

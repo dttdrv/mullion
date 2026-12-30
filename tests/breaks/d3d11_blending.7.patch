@@ -1,0 +1,8 @@
+# leave ONE, ZERO blends imprecise by default
+--- a/src/mullion/mullion_blend.hpp
++++ b/src/mullion/mullion_blend.hpp
+@@ -53,3 +53,3 @@
+ PreciseReplaceBlend() {
+-  static const bool precise = Config::getInstance().getOption<bool>("mullion.preciseReplaceBlend", true);
++  static const bool precise = Config::getInstance().getOption<bool>("mullion.preciseReplaceBlend", false);
+   return precise;
