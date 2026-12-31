@@ -416,21 +416,7 @@ jobs:
 
       - name: Check ARM64X, WoW64 and archive contents
         run: |
-          dir=./combined/$PACKAGE_TAG
-          python3 .github/check-arm64x.py "$dir"/aarch64-windows/*.dll
-          for f in \
-            aarch64-windows/d3d9.dll aarch64-windows/d3d10core.dll aarch64-windows/d3d11.dll aarch64-windows/d3d12.dll \
-            aarch64-windows/dxgi.dll aarch64-windows/nvapi64.dll aarch64-windows/nvngx.dll \
-            aarch64-windows/d3d12core.dll aarch64-windows/winemetal.dll aarch64-unix/winemetal.so \
-            i386-windows/d3d9.dll i386-windows/d3d10core.dll i386-windows/d3d11.dll i386-windows/dxgi.dll i386-windows/winemetal.dll; do
-            test -s "$dir/$f" || { echo "::error::missing or empty $f in package"; exit 1; }
-          done
-          for arch in "$dir"/*-unix "$dir"/*-windows; do
-            case ${arch##*/} in
-              aarch64-unix|aarch64-windows|i386-windows) ;;
-              *) echo "::error::unexpected architecture $arch"; exit 1 ;;
-            esac
-          done
+          python3 .github/check-package.py "./combined/$PACKAGE_TAG"
 
       # NGX loads only a core whose signature chains to a trusted root: nvngx.dll is signed with Mullion's NGX key
       # (src/nvngx/signing), whose certificate DXGI trusts in the prefix with MULLION_ENABLE_NVEXT=1. Without the
@@ -459,11 +445,17 @@ jobs:
           done
 
       - name: Add Installer and Licences
+        shell: bash
         run: |
           dir=./combined/$PACKAGE_TAG
           cp install.sh README.md LICENSE "$dir/"
           cp -R docs/licenses "$dir/licenses"
           mv "$dir/licenses/$LLVM_VERSION.txt" "$dir/LICENSE-LLVM.txt"
+          cd "$dir"
+          export LC_ALL=C
+          digest=$(sha256sum -- *-windows/*.dll *-unix/*.so | sha256sum)
+          sed "s/^release_sha256=$/release_sha256=${digest%% *}/" "$GITHUB_WORKSPACE/install.sh" > install.sh
+          grep -Fxq "release_sha256=${digest%% *}" install.sh
 
       - name: Create Tarball
         run: tar -czf "mullion-$PACKAGE_TAG.tar.gz" -C ./combined --exclude='*.a' "$PACKAGE_TAG"

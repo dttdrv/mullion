@@ -29,7 +29,7 @@ The rest of this guide covers v0.6-alpha on ARM64 Wine. A Windows game and its l
 
 ## Install
 
-Close the games that use this Wine. Download `mullion-<version>.tar.gz` from the [release assets](https://github.com/dttdrv/mullion/releases), unpack it and open Terminal in the folder containing `install.sh`. Replace the paths or bottle name below with your own.
+Close the games that use this Wine. Download `mullion-<version>.tar.gz` from the [release assets](https://github.com/dttdrv/mullion/releases), unpack it into an empty folder and open Terminal in the folder containing `install.sh`. Keep the installer and libraries together.
 
 ### Stock Wine
 
@@ -39,7 +39,11 @@ Close the games that use this Wine. Download `mullion-<version>.tar.gz` from the
 
 The first directory contains `bin/wine`. The second is an existing Wine prefix, the folder containing `drive_c`. You can name more prefixes on the same line.
 
-The installer replaces the graphics libraries in **that Wine installation** and updates each prefix you name. To try it with just one game, use a separate Wine installation and prefix. To update, run the command again from the new release.
+The installer replaces the graphics libraries in **that Wine installation** and each prefix you name. Include every prefix you've installed Mullion into with that Wine. An older Direct3D DLL can fail to load against a newer bridge. To try it with one game, use a separate Wine and prefix.
+
+To update or roll back, run the same command from a fresh copy of the desired release. The v0.6-alpha installer copies files directly. Release packages built from this tree check their libraries together before installation. If a copy or rename fails or you interrupt the installer, it restores the prior graphics files and reports any backups it couldn't restore. Wine's 32-bit setup and registry changes are separate.
+
+After an incomplete v0.6-alpha install, a forced quit, power loss or failed restoration, reinstall the complete release with the same prefixes before starting Wine.
 
 ### CrossOver ARM64 Preview
 
@@ -141,7 +145,9 @@ meson install -C build-win32
 cp install.sh install/
 ```
 
-Run the [installer](#install) from `install/`. It looks for the three library directories next to the script. The local build produces an unsigned `nvngx.dll`. For games that verify the NGX signature, use the official release.
+Run the [installer](#install) from `install/`. The source installer accepts builds with optional components disabled and has no release checksum. Start with an empty `install/` and build both architectures from the same revision. If you drop a component, use a clean Wine and prefix so an older DLL cannot remain in use.
+
+The local build produces an unsigned `nvngx.dll`. For games that verify the NGX signature, use the official release.
 
 For a change to Mullion, add `-Denable_tests=true -Db_ndebug=false` to the build you want to test. [Testing](docs/TESTING.md) covers shader compilers and running the suite.
 
