@@ -2883,6 +2883,8 @@ public:
       OpenPass render;
       for (auto i = bounds[k]; i < bounds[k + 1] && !lost; i++) {
         auto [pass, list] = passes[i];
+        if (Repeats(pass))
+          continue;
         if (diag::events && !render.encoder.handle)
           inflight.groups.Enter(inflight.cmdbuf, queue_events_ + (pass->event_path ? pass->event_path : ""));
         auto following = list < joins.size() ? joins.subspan(list) : std::span<const ListJoin>{};
@@ -2891,12 +2893,9 @@ public:
           Sample(inflight, pass, attachment);
         if (pass->type == EncoderType::ResolveTimestamps)
           ReadBack(inflight, static_cast<const ResolveTimestampsData *>(pass));
-        else if (
-            !Repeats(pass) && !EncodePass(
-                                  inflight.cmdbuf, pass, attachment, sparse_mappings, inflight, nullptr, syncs[i],
-                                  render, following
-                              )
-        )
+        else if (!EncodePass(
+                     inflight.cmdbuf, pass, attachment, sparse_mappings, inflight, nullptr, syncs[i], render, following
+                 ))
           lost = true;
       }
     };
