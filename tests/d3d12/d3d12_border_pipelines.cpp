@@ -1,7 +1,8 @@
 // contract: a sampler's custom border color (D3D11.3 7.18.9.1) reaches every pipeline that samples through it,
 // including pipelines made before the first sampler with a custom color: a pipeline state is fixed when it is made
 // (ID3D12Device::CreateGraphicsPipelineState), and nothing in D3D12 orders it after the samplers it will read. a draw
-// through an input layout and a dispatch sample only the border, made of colors Metal's samplers lack
+// through an input layout and a dispatch sample only the border, made of colors Metal's samplers lack. the layout's
+// names, a short one and a long one, are the application's to overwrite once the pipeline is made
 #include "d3d12_test.hpp"
 #include <algorithm>
 #include <cmath>
@@ -11,7 +12,7 @@ Texture2D<float4> t : register(t0);
 SamplerState s : register(s0);
 RWStructuredBuffer<float4> o : register(u0);
 float4 border() { return t.SampleLevel(s, float2(-1, 0.5), 0); }
-float4 vs(float2 p : POSITION) : SV_Position { return float4(p, 0, 1); }
+float4 vs(float x : POSITION_ALONG_THE_HORIZONTAL_AXIS, float y : POSITION) : SV_Position { return float4(x, y, 0, 1); }
 float4 ps() : SV_Target { return border(); }
 [numthreads(1, 1, 1)] void cs() { o[0] = border(); }
 )hlsl";
@@ -50,7 +51,8 @@ main(int argc, char **argv) {
     return 1;
   }
   const DXGI_FORMAT format = DXGI_FORMAT_R32G32B32A32_FLOAT;
-  D3D12_INPUT_ELEMENT_DESC element{"POSITION", 0, DXGI_FORMAT_R32G32_FLOAT};
+  char x[] = "POSITION_ALONG_THE_HORIZONTAL_AXIS", y[] = "POSITION";
+  D3D12_INPUT_ELEMENT_DESC elements[] = {{y, 0, DXGI_FORMAT_R32_FLOAT, 0, sizeof(float)}, {x, 0, DXGI_FORMAT_R32_FLOAT}};
   D3D12_GRAPHICS_PIPELINE_STATE_DESC desc{};
   desc.pRootSignature = rs.Get();
   desc.VS = bytecode(vs);
@@ -58,13 +60,15 @@ main(int argc, char **argv) {
   desc.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
   desc.SampleMask = ~0u;
   desc.RasterizerState = {D3D12_FILL_MODE_SOLID, D3D12_CULL_MODE_NONE};
-  desc.InputLayout = {&element, 1};
+  desc.InputLayout = {elements, 2};
   desc.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
   desc.NumRenderTargets = 1;
   desc.RTVFormats[0] = format;
   desc.SampleDesc = {1, 0};
   ComPtr<ID3D12PipelineState> graphics, compute;
   CHECK(device->CreateGraphicsPipelineState(&desc, IID_PPV_ARGS(&graphics)));
+  for (char *name : {x, y})
+    memset(name, 'Z', strlen(name));
   D3D12_COMPUTE_PIPELINE_STATE_DESC compute_desc{rs.Get(), bytecode(cs)};
   CHECK(device->CreateComputePipelineState(&compute_desc, IID_PPV_ARGS(&compute)));
 

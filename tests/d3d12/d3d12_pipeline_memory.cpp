@@ -7,7 +7,10 @@
 // shader, for draws of topologies with adjacency. after the bytecode is gone, a draw makes both kinds of variant of
 // two of the pipelines: one without the depth its pixel shader outputs, as no depth stencil view is bound, and one
 // of a triangle list with adjacency, which draws the triangles of vertices 0, 2 and 4 (D3D11.3 8.15); every pixel of
-// each target is the value its draw's pixel shader was given
+// each target is the value its draw's pixel shader was given.
+// an input layout of three elements is 96 bytes and its names: 256 pipelines that have one add less to the blocks in
+// use in the process's heaps (HeapWalk) than 1 KB a pipeline over 256 that have none. a container that takes a page
+// for its first name takes 4 KB a pipeline, 130 MB of a game that makes 32,000 of them
 #include "d3d12_test.hpp"
 #include <psapi.h>
 #include <algorithm>
@@ -29,6 +32,23 @@ uint ps(float4 pos : SV_Position, out float depth : SV_Depth) : SV_Target {
   return value;
 }
 )hlsl";
+
+// the bytes of the blocks in use in the process's heaps
+static INT64
+heap_bytes() {
+  std::vector<HANDLE> heaps(GetProcessHeaps(0, nullptr) + 16);
+  heaps.resize(GetProcessHeaps(heaps.size(), heaps.data()));
+  INT64 bytes = 0;
+  for (HANDLE heap : heaps) {
+    HeapLock(heap);
+    PROCESS_HEAP_ENTRY entry{};
+    while (HeapWalk(heap, &entry))
+      if (entry.wFlags & PROCESS_HEAP_ENTRY_BUSY)
+        bytes += entry.cbData;
+    HeapUnlock(heap);
+  }
+  return bytes;
+}
 
 // `code` with `bytes` of private data in a part of its own (DxilContainer.h: a part's name and size, then its data),
 // signed again
@@ -89,7 +109,12 @@ main(int argc, char **argv) {
   auto rs = root_signature(device.Get(), {1, &parameter});
   CHECK(rs ? S_OK : E_FAIL);
   // pipelines that differ only in their depth bias, a triangle's: of one shader each, in every stage they have
-  auto make = [&](const std::string &vertex, INT bias, ComPtr<ID3D12PipelineState> &pso) {
+  const D3D12_INPUT_ELEMENT_DESC elements[] = {
+      {"POSITION", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 0, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0},
+      {"NORMAL", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 12, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0},
+      {"TEXCOORD", 0, DXGI_FORMAT_R32G32_FLOAT, 0, 24, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0},
+  };
+  auto make = [&](const std::string &vertex, INT bias, ComPtr<ID3D12PipelineState> &pso, UINT inputs = 0) {
     D3D12_GRAPHICS_PIPELINE_STATE_DESC desc{rs.Get(), bytecode(vertex), bytecode(ps)};
     desc.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
     desc.SampleMask = ~0u;
@@ -100,6 +125,7 @@ main(int argc, char **argv) {
     desc.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ALL;
     desc.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_ALWAYS;
     desc.DSVFormat = DXGI_FORMAT_D32_FLOAT;
+    desc.InputLayout = {elements, inputs};
     desc.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
     desc.NumRenderTargets = 1;
     desc.RTVFormats[0] = DXGI_FORMAT_R32_UINT;
@@ -115,6 +141,19 @@ main(int argc, char **argv) {
   for (UINT i = 0; i < pipelines; i++)
     CHECK(make(vs, INT(i + 1), psos[i]));
   INT64 grown = resident() - before;
+  const UINT described = 256;
+  INT64 kept[2];
+  std::vector<ComPtr<ID3D12PipelineState>> with[2];
+  for (UINT i = 0; i < 2; i++) {
+    UINT inputs = i ? ARRAYSIZE(elements) : 0;
+    with[i].resize(described + 1);
+    // the first makes what the rest share
+    CHECK(make(vs, -1, with[i][described], inputs));
+    INT64 start = heap_bytes();
+    for (UINT j = 0; j < described; j++)
+      CHECK(make(vs, INT(1000 * (i + 1) + j), with[i][j], inputs));
+    kept[i] = (heap_bytes() - start) / described;
+  }
   // the application's bytecode is gone: what the pipelines need of it from here on is their own
   for (auto code : {&vs, &vs_adjacent, &ps}) {
     std::fill(code->begin(), code->end(), '\xcd');
@@ -125,6 +164,12 @@ main(int argc, char **argv) {
          (private_bytes >> 10) + 1, (long long)grown >> 10);
   if (grown >= INT64(pipelines * private_bytes / 4)) {
     printf("pipelines of the same shaders keep a copy each of their bytecode\n");
+    failures++;
+  }
+
+  printf("a pipeline keeps %lld bytes without an input layout, %lld with one\n", (long long)kept[0], (long long)kept[1]);
+  if (kept[1] - kept[0] >= 1024) {
+    printf("an input layout of %zu elements takes %lld bytes a pipeline\n", ARRAYSIZE(elements), (long long)(kept[1] - kept[0]));
     failures++;
   }
 
