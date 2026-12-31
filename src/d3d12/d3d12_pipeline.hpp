@@ -106,7 +106,12 @@ struct PipelineStateStream {
   Create(MTLD3D12Device *device, REFIID iid, void **pipeline, const PipelineShaderCache *cached = nullptr) const;
 };
 
-Sha1Digest SamplerVariantKey(const Sha1Digest &pipeline, uint32_t left_out);
+struct SamplerVariant {
+  uint32_t left_out;
+  Sha1Digest key;
+};
+SamplerVariant ChooseSamplerVariant(MTLD3D12Device *device, const Sha1Digest &pipeline, uint32_t unused,
+                                    bool specialize = false);
 
 // the sampler emulations a pipeline made now leaves out, and its description with everything it points to, which the
 // application may free once the pipeline is made (MTLD3D12PipelineState::left_out). `signature` is the one it is made
