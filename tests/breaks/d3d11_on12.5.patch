@@ -1,13 +1,14 @@
 # unwrapping only flushes, which leaves a texture's initial data unsubmitted
---- a/src/d3d11/d3d11_on12.cpp
-+++ b/src/d3d11/d3d11_on12.cpp
-@@ -169,8 +169,7 @@
-     // its Direct3D 11 work so far goes to the GPU, with the uploads of initial data a flush may not commit, and the
-     // queue's later work waits for it
-     auto context = device_->GetImmediateContextPrivate();
--    context->PrepareFlush();
--    context->Commit();
-+    device_->GetImmediateContextPrivate()->Flush();
-     pCommandQueue->Wait(done_.ptr(), done_value_);
-     return resource->QueryInterface(riid, ppvResource12);
-   }
+--- a/src/d3d11/d3d11_context_imm.cpp
++++ b/src/d3d11/d3d11_context_imm.cpp
+@@ -665,7 +665,9 @@
+
+   HRESULT SignalFence(ID3D12Fence *Fence, UINT64 Value) override {
+     std::lock_guard<d3d11_device_mutex> lock(mutex);
+-    PrepareFlush();
++    if (!ctx_state.has_dirty_op_since_last_event && !promote_flush)
++      return Fence->Signal(Value);
++    PrepareFlush();
+     auto &chunk = *cmd_queue.CurrentChunk();
+     chunk.completed = [completed = std::move(chunk.completed), fence = Com<ID3D12Fence>(Fence), Value] {
+       if (completed)

@@ -1,7 +1,7 @@
 # SV_DispatchThreadID omits the part origin
 --- a/src/airconv/dxbc_signature.cpp
 +++ b/src/airconv/dxbc_signature.cpp
-@@ -1221,7 +1221,8 @@
+@@ -1346,7 +1346,8 @@
          res.thread_id_arg = ctx.builder.CreateAdd(
              res.thread_id_arg,
              ctx.builder.CreateMul(
@@ -10,4 +10,4 @@
 +                llvm::ConstantDataVector::get(ctx.llvm, llvm::ArrayRef<uint32_t>(sm50_shader->threadgroup_size))
              )
          );
-       return std::monostate{};
+     });

@@ -1,19 +1,12 @@
 # the conservative rasterizer's fragment function writes no depth
 --- a/src/d3d12/d3d12_pipeline_graphics.cpp
 +++ b/src/d3d12/d3d12_pipeline_graphics.cpp
-@@ -785,7 +785,6 @@
-     for (uint32_t i = 0; conservative && i < SM50_CONSERVATIVE_VARYINGS; i++)
-       source += "  float v" + std::to_string(i) + " [[user(mullion_conservative" + std::to_string(i) + "), flat]];\n";
-     source += "};\nstruct Out {\n";
--    source += conservative ? "  float z [[depth(any)]];\n" : "";
-     source += bounds ? "  uint samples [[sample_mask]];\n" : "";
-     source += "};\nfragment Out test_fragment(In in [[stage_in]]";
-     if (bounds)
-@@ -813,7 +812,6 @@
-   }
-   if (outside)
-     discard_fragment();
--  out.z = in.position.z;
- )";
-     }
-     if (bounds)
+@@ -1089,7 +1089,7 @@
+   WMT::Reference<WMT::Function>
+   CompileTestFragment(bool conservative, bool depth, bool bounds, uint32_t sample_mask, uint32_t culls, bool cull_depth) {
+     // and a clamped depth where it may discard by cull distance
+-    depth |= conservative || (culls && cull_depth);
++    depth = culls && cull_depth;
+     bool masked = bounds || sample_mask != ~0u;
+     auto corners = std::to_string(SM50_CONSERVATIVE_CORNERS);
+     std::string source = "#include <metal_stdlib>\nusing namespace metal;\nstruct In {\n  float4 position [[position]];\n";

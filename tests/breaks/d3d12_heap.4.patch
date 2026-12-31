@@ -1,12 +1,34 @@
 # keeps the first sampler descriptor written to a heap slot.
 --- a/src/d3d12/d3d12_descriptor_heap.cpp
 +++ b/src/d3d12/d3d12_descriptor_heap.cpp
-@@ -722,6 +722,8 @@ public:
-     if (Index >= samplers_.size())
-       return FAIL(E_INVALIDARG);
-   
-+    if (samplers_[Index])
+@@ -624,7 +624,8 @@ public:
+
+   D3D12_DESCRIPTOR_HEAP_DESC desc_;
+
+-  std::vector<Rc<Sampler>> samplers_;
++  std::vector<Rc<Sampler>> samplers_;
++  std::vector<uint8_t> written_;
+
+   Rc<Buffer> buffer_;
+   SamplerGPUStorage *mapped_argument_buffer_ = nullptr;
+@@ -704,7 +705,8 @@ public:
+       std::fill_n(mapped_argument_buffer_ + 1, samplers_.size() - 1, mapped_argument_buffer_[0]);
+     }
+
+-    return S_OK;
++    written_.resize(samplers_.size());
++    return S_OK;
+   };
+
+   ~MTLD3D12SamplerDescriptorHeapImpl() {
+@@ -757,7 +759,9 @@ public:
+     // Metal made no sampler state: the descriptor keeps the sampler it had
+     if (FAILED(hr))
+       return hr;
+-    auto &sampler = cached.sampler;
++    if (!written_.empty() && std::exchange(written_[Index], 1))
 +      return S_OK;
-     WMTSamplerInfo info;
-     bool custom = PopulateWMTSamplerInfo(device_->GetMTLDevice(), info, *pDesc);
-     // MULLION_AIRCONV_SKIP=custom-border keeps pipelines without the custom border path, so such a sampler reads a
++    auto &sampler = cached.sampler;
+     device_->NeedSamplerEmulations(cached.emulations);
+     if (trace::On(trace::Shader) &&
+         (cached.emulations || (D3D12_DECODE_IS_ANISOTROPIC_FILTER(pDesc->Filter) && pDesc->MipLODBias != 0)))

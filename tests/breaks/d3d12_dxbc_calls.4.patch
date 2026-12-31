@@ -1,12 +1,12 @@
-# callc names the branch block as its call
+# inlining a conditional call replaces the branch, so the callee runs even when the branch is false.
 --- a/src/airconv/dxbc_converter_cfg.cpp
 +++ b/src/airconv/dxbc_converter_cfg.cpp
-@@ -327,7 +327,7 @@
-       bb_current->target = BasicBlockConditionalBranch{readCondition(Inst, 0, phase), if_true, after_callc};
+@@ -364,7 +364,7 @@
        auto func_id = Inst.m_Operands[1].m_Index[0].m_RegIndex;
        if_true->target = BasicBlockCall{func_id, after_callc};
--      call_targets.push_back({if_true, &std::get<BasicBlockCall>(if_true->target)});
-+      call_targets.push_back({bb_current, &std::get<BasicBlockCall>(bb_current->target)});
+       if (func_entries.empty())
+-        call_targets.push_back({if_true, &std::get<BasicBlockCall>(if_true->target)});
++        call_targets.push_back({bb_current, &std::get<BasicBlockCall>(if_true->target)});
        bb_current = after_callc;
        break;
      }

@@ -2,9 +2,35 @@
 diff --git a/src/d3d11/d3d11_texture_device.cpp b/src/d3d11/d3d11_texture_device.cpp
 --- a/src/d3d11/d3d11_texture_device.cpp
 +++ b/src/d3d11/d3d11_texture_device.cpp
-@@ -519,4 +519,3 @@
-   Com<DeviceTexture<tag>> device_texture =
--      new DeviceTexture<tag>(&finalDesc, std::move(texture), hResource, hGlobalShare, std::move(keyed_mutex), pDevice);
--  hResource = 0;
-+      new DeviceTexture<tag>(&finalDesc, std::move(texture), 0, hGlobalShare, std::move(keyed_mutex), pDevice);
-   return device_texture->QueryInterface(riid, ppTexture);
+@@ -169,3 +169,4 @@
+   float min_lod = 0.0;
+-  Rc<TextureShare> share_;
++  Rc<TextureShare> share_;
++  HANDLE legacy_ = nullptr;
+
+@@ -248,3 +249,9 @@
+
+-public:
++public:
++  void DetachLegacy() {
++    if (!(this->desc.MiscFlags & D3D11_RESOURCE_MISC_SHARED_NTHANDLE)) {
++      legacy_ = share_->legacyHandle();
++      share_ = nullptr;
++    }
++  }
+   DeviceTexture(const tag_texture::DESC1 *pDesc, Rc<Texture> &&u_texture, MTLD3D11Device *pDevice) :
+@@ -375,3 +382,7 @@
+
+-    if (!share_) {
++    if (legacy_) {
++      *pSharedHandle = legacy_;
++      return S_OK;
++    }
++    if (!share_) {
+       return E_INVALIDARG;
+@@ -875,3 +886,4 @@
+       new DeviceTexture<tag>(&finalDesc, std::move(texture), Rc<TextureShare>(share), std::move(keyed_mutex), pDevice);
+-  return device_texture->QueryInterface(riid, ppTexture);
++  device_texture->DetachLegacy();
++  return device_texture->QueryInterface(riid, ppTexture);
+ }

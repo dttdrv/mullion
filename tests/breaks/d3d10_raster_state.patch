@@ -1,12 +1,13 @@
 # base rasterizer GetDesc loses the supplied cull mode.
 --- a/src/d3d11/d3d11_state_object.cpp
 +++ b/src/d3d11/d3d11_state_object.cpp
-@@ -404,7 +404,7 @@
- 
-   void STDMETHODCALLTYPE GetDesc(D3D11_RASTERIZER_DESC *pDesc) final {
-     pDesc->FillMode = desc_.FillMode;
--    pDesc->CullMode = desc_.CullMode;
-+    pDesc->CullMode = D3D11_CULL_BACK;
-     pDesc->FrontCounterClockwise = desc_.FrontCounterClockwise;
-     pDesc->DepthBias = desc_.DepthBias;
-     pDesc->DepthBiasClamp = desc_.DepthBiasClamp;
+@@ -337,8 +337,8 @@
+     );
+   }
+
+-  void STDMETHODCALLTYPE GetDesc(D3D11_RASTERIZER_DESC *pDesc) final { DowngradeDescription(desc_, pDesc); }
++  void STDMETHODCALLTYPE GetDesc(D3D11_RASTERIZER_DESC *pDesc) final { DowngradeDescription(desc_, pDesc); pDesc->CullMode = D3D11_CULL_BACK; }
+
+   void STDMETHODCALLTYPE GetDesc1(D3D11_RASTERIZER_DESC1 *pDesc) final { DowngradeDescription(desc_, pDesc); }
+
+   void STDMETHODCALLTYPE GetDesc2(D3D11_RASTERIZER_DESC2 *pDesc) final {

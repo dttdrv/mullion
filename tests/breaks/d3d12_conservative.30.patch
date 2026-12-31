@@ -1,9 +1,9 @@
 # a triangle of no area faces front
 diff --git a/src/airconv/dxbc_converter_gs.cpp b/src/airconv/dxbc_converter_gs.cpp
-index 1bca39e..83ea91b 100644
+index f652c46..49890d4 100644
 --- a/src/airconv/dxbc_converter_gs.cpp
 +++ b/src/airconv/dxbc_converter_gs.cpp
-@@ -242,7 +242,7 @@ conservative_triangle(
+@@ -488,7 +488,7 @@ conservative_triangle(
    auto det = add(add(mul(column[0][0], row[0][0]), mul(column[0][1], row[0][1])), mul(column[0][2], row[0][2]));
    auto degenerate = builder.CreateOr(builder.CreateFCmpOEQ(polygon_area, f(0)), builder.CreateFCmpOEQ(det, f(0)));
    // the box's half and the hull turn clockwise as the polygon does, or back where it is degenerate
@@ -11,4 +11,4 @@ index 1bca39e..83ea91b 100644
 +  auto clockwise = builder.CreateSelect(degenerate, builder.CreateNot(counterclockwise), builder.CreateFCmpOGT(polygon_area, f(0)));
    std::vector<std::array<pvalue, 2>> points;
    if (hull) {
-     // the pixels whose squares the polygon touches: the polygon grown by the square (its Minkowski sum), whose
+     points = conservative_hull_points(builder, air, out.window, polygon_area, clockwise);

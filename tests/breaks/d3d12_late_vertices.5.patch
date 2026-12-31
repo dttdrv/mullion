@@ -3,12 +3,12 @@
 # family native-metal3
 --- a/src/d3d12/d3d12_command_list.cpp
 +++ b/src/d3d12/d3d12_command_list.cpp
-@@ -1237,7 +1237,7 @@ public:
-         CountVisibility();
+@@ -1653,7 +1653,7 @@ public:
+         shading_rate_pass_ = allocator_->encoder_current;
      } else if (vertex_order_) {
        // a draw whose vertices may read what the pass's own work since it began did not
 -      allocator_->encoder_current->late = false;
 +      (void)0;
      }
- 
-     // the conservative rasterizer's viewports and state, bound again when they or the pipeline change
+     if (!active_queries_.empty())
+       CountVisibility();

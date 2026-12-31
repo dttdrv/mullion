@@ -2,15 +2,15 @@
 # family native
 --- a/src/d3d12/d3d12_command_queue.cpp
 +++ b/src/d3d12/d3d12_command_queue.cpp
-@@ -902,10 +902,7 @@
+@@ -1512,10 +1512,7 @@
      void
      OrderAliases() {
        if constexpr (Metal4) {
--        inflight->cmdbuf.orderAliases();
+-        inflight->cmdbuf.orderAliases(true);
 -        // and again at each command buffer after it, until a pass has taken it: one that ends first, or that is only a
 -        // queue's wait, has no encoder to begin with the barrier
 -        queue->order_aliases_ = true;
-+        (void)inflight;
++        queue->order_aliases_ = false;
        } else {
          auto value = ++queue->alias_value_;
          inflight->cmdbuf.encodeSignalEvent(queue->alias_event_, value);

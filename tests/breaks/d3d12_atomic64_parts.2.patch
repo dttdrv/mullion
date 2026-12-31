@@ -1,8 +1,8 @@
 # SV_GroupID omits the part origin
 --- a/src/airconv/dxbc_signature.cpp
 +++ b/src/airconv/dxbc_signature.cpp
-@@ -1215,8 +1215,6 @@
-     ctx.prologue << make_effect([=](struct context ctx) {
+@@ -1340,8 +1340,6 @@
+     ctx.prologue.push_back([=](struct context ctx) {
        auto origin = ctx.function->getArg(index);
        auto &res = ctx.resource;
 -      if (res.thread_group_id_arg)

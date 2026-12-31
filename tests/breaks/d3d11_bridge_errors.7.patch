@@ -1,12 +1,12 @@
 # return the MTLDevice_newLibraryWithSource error without ownership
---- a/src/winemetal/unix/winemetal_unix.c
-+++ b/src/winemetal/unix/winemetal_unix.c
-@@ -3549,7 +3549,7 @@
-       [[NSString alloc] initWithBytes:params->source.ptr length:params->length encoding:NSASCIIStringEncoding];
-   NSError *err = NULL;
-   params->ret_library = (obj_handle_t)[device newLibraryWithSource:source options:nil error:&err];
--  params->ret_error = (obj_handle_t)[err retain];
-+  params->ret_error = (obj_handle_t)err;
-   [source release];
-   return STATUS_SUCCESS;
- }
+--- a/src/winemetal/unix/metal_device.c
++++ b/src/winemetal/unix/metal_device.c
+@@ -1467,7 +1467,7 @@
+       options.languageVersion = MTLLanguageVersion3_2;
+     obj_handle_t ret = (obj_handle_t)[device newLibraryWithSource:source options:options error:&err];
+     if (err_out)
+-      *err_out = (obj_handle_t)[err retain];
++      *err_out = (obj_handle_t)err;
+     [options release];
+     [source release];
+     return ret;

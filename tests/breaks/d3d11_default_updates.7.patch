@@ -1,12 +1,12 @@
 # partial update blits omit the destination storage offset
 --- a/src/d3d11/d3d11_context_impl.cpp
 +++ b/src/d3d11/d3d11_context_impl.cpp
-@@ -1233,7 +1233,7 @@
-           cmd.src = staging_buffer;
-           cmd.src_offset = offset;
-           cmd.dst = dst_buffer->buffer();
--          cmd.dst_offset = copy_offset + dst_offset;
-+          cmd.dst_offset = copy_offset;
-         });
-       } else {
-         UNREACHABLE
+@@ -1125,7 +1125,7 @@
+                           copy_len](ArgumentEncodingContext &enc) {
+           auto [dst_buffer, dst_offset] = enc.access(dst, copy_offset, copy_len, ResourceAccess::Write);
+           RecordCopy(
+-              enc, BufferPlace{staging_buffer, offset}, BufferPlace{dst_buffer->buffer(), copy_offset + dst_offset}, copy_len
++              enc, BufferPlace{staging_buffer, offset}, BufferPlace{dst_buffer->buffer(), copy_offset}, copy_len
+           );
+         };
+         EmitCopy(hoisted, std::move(upload_op));
