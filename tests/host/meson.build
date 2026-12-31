@@ -171,6 +171,7 @@ test('host_sha1', executable('host_sha1', 'sha1.cpp', '../../src/util/sha1/sha1.
                            include_directories : include_directories('../../src/util'), override_options : ['cpp_std=c++20'],
                            native : true), suite : 'host')
 test('host_diag_profile', find_program('python3', native : true), args : files('diag.py'), suite : 'host')
+test('host_stages', find_program('python3', native : true), args : files('stages.py'), suite : 'host')
 test('host_mutate', find_program('python3', native : true), args : files('mutate.py'), suite : 'host')
 test('host_install', find_program('python3', native : true),
      args : files('install.py') + [meson.project_source_root() / 'install.sh'], suite : 'host')

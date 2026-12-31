@@ -775,8 +775,6 @@ def report(path):
 
 
 def main():
-    defaults = argparse.ArgumentParser(add_help=False)
-    test_run.options(defaults)
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("command", choices=("collect", "list", "run", "report"))
     parser.add_argument("--source", type=Path, default=ROOT)
@@ -795,7 +793,7 @@ def main():
     parser.add_argument("--budget", type=float, default=float("inf"),
                         help="wall seconds including preparation and builds")
     parser.add_argument("--jobs", type=int, choices=[1], default=1, help="GPU jobs: always one")
-    parser.add_argument("--family", default=defaults.get_default("family"), help="coverage collection families")
+    test_run.family_argument(parser)
     parser.add_argument("--validate", action="store_true")
     parser.add_argument("--wine", type=Path)
     parser.add_argument("--prefix", type=Path)

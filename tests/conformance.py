@@ -212,18 +212,12 @@ def arguments(parser):
     parser.add_argument("--seconds", type=int, default=120, help="how long one test may run (default: %(default)s)")
     parser.add_argument("--only", action="append", default=[], help="only this suite, test, or suite:test (may repeat)")
     parser.add_argument("--skip", action="append", default=[], help="not this suite, test, or suite:test (may repeat)")
-    parser.add_argument("--conformance-family", default="native", metavar="FAMILY",
-                        help="the Apple GPU family the suites run as, as --family of tests/run.py names one; the "
-                             "verdicts are held to the recorded ones, the GPU's own (default: %(default)s)")
+    run.family_argument(parser, "--conformance-family")
 
 
 def conformance(args, builds, binary, base):
     """runs the suites the arguments name; the number of verdicts that differ from the recorded ones"""
     out = builds[0] / "conformance"
-    family = args.conformance_family
-    if args.update and family != "native":
-        sys.exit("--update records the GPU's own verdicts: not with --conformance-family")
-    base = run.as_family(base, family)
     pe = {path.name: path for path in run.libraries(builds)[1].values()}
     suites = {}
     if args.wine_source or args.wine_build:
@@ -247,7 +241,7 @@ def conformance(args, builds, binary, base):
             suites[f"vkd3d-shader-{executor}"] = names, command(f"{executor}.dll")
     named = lambda suite, name, names: any(n in (suite, name, f"{suite}:{name}") for n in names)
     wanted = lambda suite, name: (not args.only or named(suite, name, args.only)) and not named(suite, name, args.skip)
-    if not suites and (args.wine_source or args.only):
+    if not any(wanted(suite, name) for suite, (names, _) in suites.items() for name in names):
         sys.exit("no conformance suite matches the selected libraries and tests")
     for selector in args.only:
         if not any(named(suite, name, (selector,)) for suite, (names, _) in suites.items() for name in names):
@@ -259,7 +253,7 @@ def conformance(args, builds, binary, base):
         names = [name for name in names if wanted(suite, name)]
         if not names:
             continue
-        logs = out / "logs" / (suite if family == "native" else f"{suite}@{family}")
+        logs = out / "logs" / suite
         logs.mkdir(parents=True, exist_ok=True)
 
         def one(name):

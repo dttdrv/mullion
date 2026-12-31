@@ -1085,12 +1085,23 @@ def known(path=None):
     return entries
 
 
+def family_argument(parser, option="--family"):
+    parser.add_argument(option, default="native", choices=["native"], help="the GPU's own (default: %(default)s)")
+
+
+def positive(value):
+    count = int(value)
+    if count < 1:
+        raise argparse.ArgumentTypeError("must be at least 1")
+    return count
+
+
 def options(parser):
     """what says which of the build's tests run, and how"""
-    parser.add_argument("--family", default="native", choices=["native"], help="the GPU's own (default: %(default)s)")
-    parser.add_argument("--repeat", type=int, default=1, help="how many times each test runs, giving the same answer each time")
+    family_argument(parser)
+    parser.add_argument("--repeat", type=positive, default=1, help="how many times each test runs, giving the same answer each time")
     parser.add_argument("--fresh", action="store_true", help="run tests whose pass or skip is kept from an earlier run too")
-    parser.add_argument("--jobs", type=int, default=1,
+    parser.add_argument("--jobs", type=positive, default=1,
                         help="how many tests run at once; one that fails beside others runs again alone")
     parser.add_argument("--suite", action="append", default=[], help="only tests of this suite (may repeat)")
     parser.add_argument("--exact", action="store_true", help="match whole test names instead of prefixes")
@@ -1291,8 +1302,6 @@ def main():
     arguments(parser)
     options(parser)
     args = parser.parse_args()
-    if args.repeat < 1 or args.jobs < 1:
-        parser.error("--repeat and --jobs must each be at least 1")
     tests = chosen(args)
     with session(args) as runtime:
         sys.exit(own(args, tests, *runtime) != 0)
