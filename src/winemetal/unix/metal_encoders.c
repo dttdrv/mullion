@@ -1598,9 +1598,11 @@ read_render_commands(
     }
     case WMTRenderCommandSetPSO: {
       const struct wmtcmd_render_setpso *body = (const void *)next;
-      use_allocation(metal4, body->pso);
-      if ((pipeline = body->pso))
-        [encoder setRenderPipelineState:(id<MTLRenderPipelineState>)body->pso];
+      obj_handle_t selected = WMTReadPipeline(&body->pso);
+      use_allocation(metal4, selected);
+      pipeline = selected != 0;
+      if (pipeline)
+        [encoder setRenderPipelineState:(id<MTLRenderPipelineState>)selected];
       break;
     }
     case WMTRenderCommandSetDSSO: {
@@ -2029,11 +2031,12 @@ read_compute_commands(
     }
     case WMTComputeCommandSetPSO: {
       const struct wmtcmd_compute_setpso *body = (const void *)next;
-      [encoder setComputePipelineState:(id<MTLComputePipelineState>)body->pso];
+      obj_handle_t selected = WMTReadPipeline(&body->pso);
+      [encoder setComputePipelineState:(id<MTLComputePipelineState>)selected];
       threadgroup_size = metal_size(body->threadgroup_size);
       if (metal4)
         metal4->threadgroup = threadgroup_size;
-      use_allocation(metal4, body->pso);
+      use_allocation(metal4, selected);
       break;
     }
     case WMTComputeCommandSetScratch:

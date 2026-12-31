@@ -1030,6 +1030,12 @@ struct wmtcmd_compute_setpso {
   struct WMTSize threadgroup_size;
 };
 
+// a later submission can publish a sampler variant while this one encodes. keep and bind the same pipeline.
+static inline obj_handle_t
+WMTReadPipeline(const obj_handle_t *binding) {
+  return __atomic_load_n(binding, __ATOMIC_ACQUIRE);
+}
+
 struct wmtcmd_compute_setbuffer {
   enum WMTComputeCommandType type;
   uint16_t reserved[3];

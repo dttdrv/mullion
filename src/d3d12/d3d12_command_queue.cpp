@@ -1434,7 +1434,8 @@ private:
                                                  data->indirect->ThreadGroupCountZ}
                                        : data->size;
             uint64_t groups = size.width * size.height * size.depth;
-            runs = str::format(name(reinterpret_cast<const wmtcmd_compute_setpso *>(data->cmd_head.next.ptr)->pso), '*',
+            auto pipeline = reinterpret_cast<const wmtcmd_compute_setpso *>(data->cmd_head.next.ptr);
+            runs = str::format(name(WMTReadPipeline(&pipeline->pso)), '*',
                                (groups + data->at_once - 1) / data->at_once, '*', groups, "*0");
           }
           auto line = diag::Line("pass", profile_->id, internal_seq, pass.id, kind, pass.encoding, runs);
@@ -1963,6 +1964,15 @@ public:
           std::numeric_limits<size_t>::max()) {
         device_->LoseDevice(DXGI_ERROR_INVALID_CALL);
         return;
+      }
+    for (bool wait : {false, true})
+      for (UINT i = 0; i < Count; i++) {
+        HRESULT hr = static_cast<MTLD3D12GraphicsCommandList *>(ppCommandLists[i])->EmulateLateSamplers(wait);
+        if (FAILED(hr)) {
+          ERR("CommandQueue: a pipeline that emulates a list's samplers failed: ", hr);
+          device_->LoseDevice(hr == E_OUTOFMEMORY ? hr : DXGI_ERROR_DRIVER_INTERNAL_ERROR);
+          return;
+        }
       }
     // what the lists recorded, which is theirs no longer: the application may record them again at once
     RecordedLists recorded;
