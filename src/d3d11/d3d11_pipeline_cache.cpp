@@ -46,13 +46,33 @@ private:
 
 class PipelineCache : public MTLD3D11PipelineCacheBase {
 
+  template <typename Key, typename Product, typename Mutex = mullion::mutex> struct Compiles {
+    std::unordered_map<Key, std::unique_ptr<Product>> made;
+    Mutex mutex;
+
+    Product *
+    Get(const Key &key, auto create, CompileJob::Priority priority = CompileJob::Priority::Normal) {
+      std::lock_guard lock(mutex);
+      auto [it, added] = made.try_emplace(key);
+      if (added) {
+        // a graphics pipeline borrows the key in the map for its whole lifetime
+        try {
+          it->second = create(it->first);
+        } catch (...) {
+          made.erase(it);
+          throw;
+        }
+        CompileJob::Queue(it->second->compile.job, priority);
+      }
+      return it->second.get();
+    }
+  };
+
   class CachedSM50Shader final : public Shader {
     PipelineCache *cache;
     std::once_flag initialize_;
     Sha1Digest sha1_;
-    std::unordered_map<ShaderVariant, std::unique_ptr<CompiledShader>> variants;
-    // a pipeline asks for variants where it is made, and again where it is built
-    CpuMutex variants_mutex;
+    Compiles<ShaderVariant, CompiledShader, CpuMutex> variants;
 
   public:
     CachedSM50Shader(PipelineCache *cache, ShaderSource &&source, const Sha1Digest &hash, ShaderReflection &&info)
@@ -74,23 +94,15 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
     }
 
     virtual CompiledShader *get_shader(ShaderVariant variant) {
-      std::lock_guard lock(variants_mutex);
-      auto c = variants.try_emplace(variant);
-      if (c.second) {
-        c.first->second = std::visit(
-            [=, this](auto var) {
-              return CreateVariantShader(cache->device, this, var);
-            },
-            variant);
-        CompileJob::Queue(c.first->second->compile.job);
-      }
-      return c.first->second.get();
+      return variants.Get(variant, [this](const ShaderVariant &key) {
+        return std::visit([this](auto var) { return CreateVariantShader(cache->device, this, var); }, key);
+      });
     }
     virtual const Sha1Digest &sha1() { return sha1_; };
 
     void
     EndCompiles(void (CompileJob::*end)()) {
-      for (auto &[_, compiled] : variants)
+      for (auto &[_, compiled] : variants.made)
         ((*compiled->compile.job).*end)();
     }
 
@@ -126,12 +138,8 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
   std::unordered_map<Sha1Digest, std::unique_ptr<CachedSM50Shader>> shaders_;
   mullion::shared_mutex mutex_shares;
 
-  template <typename Key, typename Pipeline> struct Pipelines {
-    std::unordered_map<Key, std::unique_ptr<Pipeline>> made;
-    mullion::mutex mutex;
-  };
-  Pipelines<MTL_GRAPHICS_PIPELINE_DESC, MTLCompiledGraphicsPipeline> graphics_;
-  Pipelines<ManagedShader, MTLCompiledComputePipeline> compute_;
+  Compiles<MTL_GRAPHICS_PIPELINE_DESC, MTLCompiledGraphicsPipeline> graphics_;
+  Compiles<ManagedShader, MTLCompiledComputePipeline> compute_;
 
   CachedSM50Shader *CreateShader(const void *pBytecode,
                                  uint32_t BytecodeLength) {
@@ -331,27 +339,17 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
     return blend_states.CreateStateObject(pBlendDesc, ppBlendState);
   }
 
-  // the pipeline of `key`, made and queued for compile on its first ask
-  template <typename Key, typename Pipeline>
-  Pipeline *
-  GetOrMake(Pipelines<Key, Pipeline> &pipelines, const Key &key, CompileJob::Priority priority) {
-    std::lock_guard lock(pipelines.mutex);
-    auto &[kept, pipeline] = *pipelines.made.try_emplace(key).first;
-    if (!pipeline) {
-      pipeline = std::make_unique<Pipeline>(device, kept);
-      CompileJob::Queue(pipeline->compile.job, priority);
-    }
-    return pipeline.get();
-  }
-
   MTLCompiledGraphicsPipeline *
   GraphicsPipeline(const MTL_GRAPHICS_PIPELINE_DESC &desc) override {
-    return GetOrMake(graphics_, desc, CompileJob::Priority::Draw);
+    return graphics_.Get(
+        desc, [this](const auto &key) { return std::make_unique<MTLCompiledGraphicsPipeline>(device, key); },
+        CompileJob::Priority::Draw
+    );
   }
 
   MTLCompiledComputePipeline *
   ComputePipeline(ManagedShader shader) override {
-    return GetOrMake(compute_, shader, CompileJob::Priority::Normal);
+    return compute_.Get(shader, [this](auto key) { return std::make_unique<MTLCompiledComputePipeline>(device, key); });
   }
 
 public:
