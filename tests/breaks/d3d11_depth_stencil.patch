@@ -1,12 +1,11 @@
 # uses the front-face pass operation for the back face.
 --- a/src/d3d11/d3d11_state_object.cpp
 +++ b/src/d3d11/d3d11_state_object.cpp
-@@ -614,7 +614,7 @@
-     }
-     {
-       info.back_stencil.depth_stencil_pass_op =
--          (kStencilOperationMap[pDesc->BackFace.StencilPassOp]);
-+          (kStencilOperationMap[pDesc->FrontFace.StencilPassOp]);
-       info.back_stencil.stencil_fail_op =
-           (kStencilOperationMap[pDesc->BackFace.StencilFailOp]);
-       info.back_stencil.depth_fail_op =
+@@ -311,6 +311,7 @@
+
+   return Find(desc, ppDepthStencilState, [&] {
+     auto info = ToMetalDepthStencil(desc, desc.StencilReadMask, desc.StencilWriteMask);
++    info.back_stencil.depth_stencil_pass_op = info.front_stencil.depth_stencil_pass_op;
+     return std::make_unique<MTLD3D11DepthStencilState>(device, info, desc);
+   });
+ }

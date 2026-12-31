@@ -1,11 +1,11 @@
 # an omitted topology has no default
 --- a/src/d3d12/d3d12_device.cpp
 +++ b/src/d3d12/d3d12_device.cpp
-@@ -2028,7 +2028,6 @@
+@@ -3448,7 +3448,6 @@
      desc_graphics.SampleDesc.Count = 1;
      desc_graphics.SampleDesc.Quality = 0;
      desc_graphics.SampleMask = D3D12_DEFAULT_SAMPLE_MASK;
 -    desc_graphics.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
    }
 
-   uint32_t defined_type = 0;
+   uint64_t defined_type = 0;

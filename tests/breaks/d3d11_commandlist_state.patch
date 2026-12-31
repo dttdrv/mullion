@@ -1,9 +1,9 @@
 # R17: FinishCommandList reverses the deferred restore flag
 --- a/src/d3d11/d3d11_context_def.cpp
 +++ b/src/d3d11/d3d11_context_def.cpp
-@@ -493,7 +493,7 @@
-     Com<MTLD3D11CommandList> list = std::move(ctx_state.current_cmdlist);
-     device->CreateCommandList((ID3D11CommandList **)&ctx_state.current_cmdlist);
+@@ -377,7 +377,7 @@
+     Com<MTLD3D11CommandList, false> list = std::move(ctx_state.current_cmdlist);
+     BeginCommandList();
  
 -    if (RestoreDeferredContextState)
 +    if (!RestoreDeferredContextState)

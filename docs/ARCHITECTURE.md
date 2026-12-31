@@ -370,8 +370,13 @@ The bridge keeps three contracts:
   pointer, the lifetime of what it points to, or a result crossed correctly.
 
 The compiled PE and Unix libraries keep the filenames `winemetal.dll` and `winemetal.so` so existing Wine prefixes,
-installers, `WINEDLLOVERRIDES`, and launchers keep working without a forwarding stub. When Mullion is not
-cross-compiled, [`src/nativemetal`](../src/nativemetal) builds the same native sources into a macOS build without Wine.
+installers, `WINEDLLOVERRIDES`, and launchers keep working without a forwarding stub. The private exports and call
+indices can change together in a build. Install all its Direct3D DLLs and both bridge halves together, including
+the i386 DLLs when using WoW64. The release job [checks the package](../.github/check-package.py) and records
+the library checksums in the installer after signing. The v0.6-alpha installer predates these checks.
+For local builds, install the selected architectures from one source revision into an empty staging directory.
+
+When Mullion is not cross-compiled, [`src/nativemetal`](../src/nativemetal) builds the same native sources into a macOS build without Wine.
 
 ## 7. Presentation
 

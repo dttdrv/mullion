@@ -1,7 +1,7 @@
 # a device-coherent texture write writes nothing
 --- a/src/airconv/nt/air_builder.cpp
 +++ b/src/airconv/nt/air_builder.cpp
-@@ -777,7 +777,7 @@
+@@ -648,7 +648,7 @@
    assert(Texture.kind <= Texture::last_resource_kind);
    auto &TexInfo = TextureInfo[Texture.kind];
  
@@ -9,4 +9,4 @@
 +  if (DiscardWrites || DeviceCoherent)
      return nullptr;
  
-   auto &Context = getContext();
+   auto Attrs = AirAttributes({{1, Attribute::Captures}}, MemoryEffects::argMemOnly());

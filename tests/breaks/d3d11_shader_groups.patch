@@ -2,12 +2,15 @@
 # family 7
 --- a/src/airconv/dxbc_signature.cpp
 +++ b/src/airconv/dxbc_signature.cpp
-@@ -1031,7 +1031,7 @@
-       signature_handlers.push_back([=](SignatureContext &ctx) {
-         ctx.prologue << make_effect([=](struct context ctx) {
-           auto attr = ctx.function->getArg(assigned_index);
--          ctx.resource.thread_id_in_group_flat_arg = attr;
-+          ctx.resource.thread_id_in_group_flat_arg = ctx.builder.CreateAdd(attr, ctx.builder.getInt32(1));
-           return std::monostate{};
-         });
-       });
+@@ -122,6 +122,10 @@
+ static void
+ take_argument(SM50ShaderInternal *sm50_shader, uint32_t index, auto member) {
+   sm50_shader->signature_handlers.push_back([=](SignatureContext &ctx) {
+-    ctx.prologue.push_back([=](struct context ctx) { ctx.resource.*member = ctx.function->getArg(index); });
++    ctx.prologue.push_back([=](struct context ctx) {
++      auto arg = ctx.function->getArg(index);
++      ctx.resource.*member = member == &io_binding_map::thread_id_in_group_flat_arg
++                                 ? ctx.builder.CreateAdd(arg, ctx.builder.getInt32(1)) : arg;
++    });
+   });
+ }

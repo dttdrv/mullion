@@ -1,12 +1,20 @@
 # return the MTLDevice_newMeshRenderPipelineState error without ownership
---- a/src/winemetal/unix/winemetal_unix.c
-+++ b/src/winemetal/unix/winemetal_unix.c
-@@ -693,7 +693,7 @@
-                                                                                                   options:options
-                                                                                                reflection:nil
-                                                                                                     error:&err];
--  params->ret_error = (obj_handle_t)[err retain];
-+  params->ret_error = (obj_handle_t)err;
- #if __MAC_OS_X_VERSION_MAX_ALLOWED >= 150000
-   if (@available(macOS 15, *)) {
-     if (!err && info->binary_archive_for_serialization) {
+--- a/src/winemetal/unix/metal_device.c
++++ b/src/winemetal/unix/metal_device.c
+@@ -591,13 +591,15 @@
+   );
+   NSError *err = nil;
+   id pipeline = [(id<MTLDevice>)device newRenderPipelineStateWithMeshDescriptor:descriptor
+                                                                 options:options
+                                                              reflection:nil
+                                                                   error:&err];
+-  return finish_pipeline(pipeline, descriptor, info->keep_for_binary_archive, err, err_out);
++  if (err_out)
++    *err_out = (obj_handle_t)err;
++  return finish_pipeline(pipeline, descriptor, info->keep_for_binary_archive, err, NULL);
+   }
+ }
+
+ void
+ unix_MTLTexture_replaceRegion(
+     obj_handle_t texture, struct WMTOrigin origin, struct WMTSize size, uint64_t level, uint64_t slice,

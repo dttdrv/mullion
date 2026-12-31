@@ -709,9 +709,10 @@ main(int argc, char **argv) {
       }
       // a frame's clear is its render pass's load action, and that pass ends with the first kernel's first query:
       // the queries and the resolve between the kernels are a blit, and the queries, resolve and copies after them
-      // another. the burst's clears stay passes; its queries are a blit at the list's start and the last clear's end
+      // another. the burst's clears stay passes; its queries are a blit at the list's start and one after the last
+      // clear, since Metal can sample a pass without draws before its clear
       expect(kinds["Render"] == frames && kinds["Compute"] == 2 * frames && kinds["Clear"] == capacity + 1 &&
-                 kinds["Blit"] == 2 * frames + 1 && kinds.size() == 4,
+                 kinds["Blit"] == 2 * frames + 2 && kinds.size() == 4,
              "pass kinds or counts differ from recording");
       expect(unsampled > 0, "overflow did not use unsampled sentinel");
       for (UINT i = 0; i < std::size(render_runs); i++)
@@ -750,7 +751,7 @@ main(int argc, char **argv) {
       for (auto &[key, group] : by_buffer)
         if (group.size() > capacity) {
           overflow_buffers++;
-          expect(group.size() == capacity + 2, "overflow command buffer split or lost passes");
+          expect(group.size() == capacity + 3, "overflow command buffer split or lost passes");
           auto &cmdbuf = buffers[key];
           const auto finish = number(cmdbuf[6]);
           const UINT64 rounding =

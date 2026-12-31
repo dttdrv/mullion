@@ -1,12 +1,14 @@
 # writes a copied hidden counter into the next default-buffer argument word.
 --- a/src/d3d11/d3d11_context_impl.cpp
 +++ b/src/d3d11/d3d11_context_impl.cpp
-@@ -1222,7 +1222,7 @@
-           cmd.src = counter_buffer->buffer();
-           cmd.src_offset = counter_offset;
-           cmd.dst = dst_buffer->buffer();
--          cmd.dst_offset = DstAlignedByteOffset + dst_offset;
-+          cmd.dst_offset = DstAlignedByteOffset + dst_offset + sizeof(UINT);
-         });
-       }
-     }
+@@ -1006,6 +1006,10 @@
+     if (auto uav = static_cast<D3D11UnorderedAccessView *>(pSrcView)) {
+       if (!uav->hasCounter())
+         return;
++      D3D11_BUFFER_DESC desc;
++      pDstBuffer->GetDesc(&desc);
++      if ((desc.MiscFlags & D3D11_RESOURCE_MISC_DRAWINDIRECT_ARGS) && desc.ByteWidth - DstAlignedByteOffset >= 2 * sizeof(UINT))
++        DstAlignedByteOffset += sizeof(UINT);
+       Rc<Buffer> dst;
+       if (auto staging_dst = GetStagingResource(pDstBuffer, 0)) {
+         SwitchToBlitEncoder(CommandBufferState::ReadbackBlitEncoderActive);

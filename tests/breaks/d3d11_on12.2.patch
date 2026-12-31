@@ -1,12 +1,40 @@
 # the Direct3D 12 queue does not wait for a Direct3D 11 chunk it follows
+--- a/src/d3d11/d3d11_on12.hpp
++++ b/src/d3d11/d3d11_on12.hpp
+@@ -51,7 +51,7 @@
+   // the queue's work so far is done before the D3D11 context's later work starts
+   HRESULT ContextAfterQueue(ID3D12CommandQueue *queue);
+   // the D3D11 context's work so far is done before the queue's later work starts
+-  HRESULT QueueAfterContext(ID3D12CommandQueue *queue);
++  HRESULT QueueAfterContext(ID3D12CommandQueue *queue, bool wait = true);
+
+   IUnknown *container_;
+   MTLD3D11Device *device_;
 --- a/src/d3d11/d3d11_on12.cpp
 +++ b/src/d3d11/d3d11_on12.cpp
-@@ -205,7 +205,7 @@
-         completed();
-       done->Signal(value);
-     };
--    queue_->Wait(done_.ptr(), done_value_);
-+    ;
-   }
- 
-   IUnknown *container_;
+@@ -60,7 +60,7 @@
+ }
+
+ HRESULT
+-D3D11On12Device::QueueAfterContext(ID3D12CommandQueue *queue) {
++D3D11On12Device::QueueAfterContext(ID3D12CommandQueue *queue, bool wait) {
+   Com<ID3D12Device> owner;
+   if (!queue || queue->GetDesc().Type != D3D12_COMMAND_LIST_TYPE_DIRECT ||
+       FAILED(queue->GetDevice(IID_PPV_ARGS(&owner))) || owner != d3d12_)
+@@ -70,7 +70,7 @@
+   if (FAILED(hr))
+     return hr;
+   hr = device_->GetImmediateContextPrivate()->SignalFence(fence.ptr(), 1);
+-  return FAILED(hr) ? hr : queue->Wait(fence.ptr(), 1);
++  return FAILED(hr) || !wait ? hr : queue->Wait(fence.ptr(), 1);
+ }
+
+ HRESULT
+@@ -242,6 +242,6 @@
+ void STDMETHODCALLTYPE
+ D3D11On12Device::ReleaseWrappedResources(ID3D11Resource *const *ppResources, UINT NumResources) {
+   // D3D11 has the queue's place: the queue's later work starts after D3D11's work so far
+-  if (FAILED(QueueAfterContext(queue_.ptr())))
++  if (FAILED(QueueAfterContext(queue_.ptr(), false)))
+     ERR("ReleaseWrappedResources: failed to order the queue after D3D11");
+ }

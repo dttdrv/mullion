@@ -1,12 +1,19 @@
-# Metal 4: a render pass keeps Metal's sample positions where its samples lie at the pixel center
+# Metal 4 keeps the default sample positions for a pattern at the pixel center
 # family native
---- a/src/winemetal/unix/winemetal_unix.c
-+++ b/src/winemetal/unix/winemetal_unix.c
-@@ -4592,7 +4592,6 @@
-       descriptor.renderTargetHeight = info->render_target_height;
-       descriptor.renderTargetWidth = info->render_target_width;
-       descriptor.visibilityResultBuffer = (id<MTLBuffer>)info->visibility_buffer;
--      center_samples(descriptor, info->center_samples);
- 
-       if (info->tile_height && info->tile_width) {
-         descriptor.tileWidth = info->tile_width;
+--- a/src/winemetal/unix/metal_encoders.c
++++ b/src/winemetal/unix/metal_encoders.c
+@@ -902,7 +902,13 @@
+       MTL4RenderPassDescriptor *descriptor;
+       if ((info->tile_height && info->tile_width) || info->programmed_samples > 1) {
+         descriptor = [[MTL4RenderPassDescriptor alloc] init];
+-        fill_render_pass(descriptor, info, (struct WMTRenderAttachments){0});
++        struct WMTRenderPassInfo pass = *info;
++        unsigned i = 0;
++        while (i < pass.programmed_samples && !pass.sample_positions[i].x && !pass.sample_positions[i].y)
++          i++;
++        if (i == pass.programmed_samples)
++          pass.programmed_samples = 0;
++        fill_render_pass(descriptor, &pass, (struct WMTRenderAttachments){0});
+       } else {
+         if (!owner->render_desc)
+           owner->render_desc = [[MTL4RenderPassDescriptor alloc] init];

@@ -1,12 +1,24 @@
 # a native 64-bit load loses its high DWORD
 --- a/src/airconv/dxil_converter.cpp
 +++ b/src/airconv/dxil_converter.cpp
-@@ -2779,7 +2779,7 @@
+@@ -3765,10 +3765,7 @@
+           if (parts == 1) {
+             val = loaded_units[u0];
+           } else {
+-            val = ir.CreateOr(
+-                ir.CreateZExt(loaded_units[u0], element),
+-                ir.CreateShl(ir.CreateZExt(loaded_units[u0 + 1], element), unit->getBitWidth())
+-            );
++            val = ir.CreateZExt(loaded_units[u0], element);
+           }
+           v = ir.CreateInsertElement(v, val, i);
+         }
+@@ -3821,7 +3818,7 @@
                  ir.CreateStore(piece, ptr);
                continue;
              }
--            Value *piece = dxbc.LoadBufferValue(b, unit, ptr, inside);
-+            Value *piece = part ? ConstantInt::get(unit, 0) : dxbc.LoadBufferValue(b, unit, ptr, inside);
+-            Value *piece = mask_unit(dxbc.LoadBufferValue(b, unit, ptr, inside), within);
++            Value *piece = part ? ConstantInt::get(unit, 0) : mask_unit(dxbc.LoadBufferValue(b, unit, ptr, inside), within);
              loaded = ir.CreateOr(loaded, ir.CreateShl(ir.CreateZExt(piece, element), shift));
            }
            if (!store)

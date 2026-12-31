@@ -1,14 +1,17 @@
+# the given handle is now correct. the fault raises it before the fence reaches the value.
 # SetEventOnMultipleFenceCompletion sets the app's handle when the values come, as it did before
 diff --git a/src/d3d12/d3d12_device.cpp b/src/d3d12/d3d12_device.cpp
-index 4db9df7..6976b95 100644
+index 1153d55..549318a 100644
 --- a/src/d3d12/d3d12_device.cpp
 +++ b/src/d3d12/d3d12_device.cpp
-@@ -1700,7 +1700,7 @@ public:
+@@ -2358,7 +2358,9 @@ public:
+       return FAIL(E_INVALIDARG);
+     // the handle as given, set once when the condition is met (at once where it already is), as in
+     // SetEventOnCompletion: no duplicate handle is made for it
+-    auto set = std::make_shared<std::atomic<bool>>();
++    if (hEvent)
++      SetEvent(hEvent);
++    auto set = std::make_shared<std::atomic<bool>>();
+     auto done = [=, began = diag::profile ? diag::Now() : 0, thread = GetCurrentThreadId()] {
        if (began)
          diag::Waited("fence", began, thread);
-       if (object)
--        SetEvent(object.get());
-+        SetEvent(hEvent);
-       *set = true;
-       set->notify_all();
-     };

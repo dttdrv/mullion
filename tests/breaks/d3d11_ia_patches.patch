@@ -2,12 +2,14 @@
 diff --git a/src/d3d11/d3d11_context_impl.cpp b/src/d3d11/d3d11_context_impl.cpp
 --- a/src/d3d11/d3d11_context_impl.cpp
 +++ b/src/d3d11/d3d11_context_impl.cpp
-@@ -1658,7 +1658,7 @@
-     EmitOP([=, topo = state_.InputAssembler.Topology](ArgumentEncodingContext &enc) {
-       MULLION_DRAW_ARGUMENTS *draw_argument = enc.getMappedArgumentBuffer<MULLION_DRAW_ARGUMENTS>(draw_arguments_offset);
-       draw_argument->StartVertex = StartVertexLocation;
--      draw_argument->VertexCount = VertexCountPerInstance;
-+      draw_argument->VertexCount = VertexCountPerInstance - 1;
-       draw_argument->InstanceCount = InstanceCount;
-       draw_argument->StartInstance = StartInstanceLocation;
- 
+@@ -1591,7 +1591,9 @@
+     auto arguments_offset = PreAllocateArgumentBuffer(sizeof(DrawArguments<Indexed>), 32);
+     auto max_object_threadgroups = max_object_threadgroups_;
+     EmitOP([=](ArgumentEncodingContext &enc) {
+-      *enc.getMappedArgumentBuffer<DrawArguments<Indexed>>(arguments_offset) = draw.arguments<Indexed>();
++      *enc.getMappedArgumentBuffer<DrawArguments<Indexed>>(arguments_offset) = draw.arguments<Indexed>();
++      if constexpr (!Indexed)
++        --enc.getMappedArgumentBuffer<DrawArguments<Indexed>>(arguments_offset)->VertexCount;
+       auto patches = draw.count / control_points;
+       if (!patches)
+         return;

@@ -1,12 +1,14 @@
 # subnormals counted normal
 --- a/src/airconv/dxil_converter.cpp
 +++ b/src/airconv/dxil_converter.cpp
-@@ -3358,7 +3358,7 @@
-       auto magnitude = fp_unary(llvm::air::AIRBuilder::fabs, a(1));
-       auto &semantics = a(1)->getType()->getFltSemantics();
-       ret = ir.CreateAnd(
--          ir.CreateFCmpOGE(magnitude, ConstantFP::get(a(1)->getType(), APFloat::getSmallestNormalized(semantics))),
-+          ir.CreateFCmpOGT(magnitude, ConstantFP::get(a(1)->getType(), 0.0)),
-           ir.CreateFCmpOLT(magnitude, ConstantFP::getInfinity(a(1)->getType()))
-       );
+@@ -4634,6 +4634,10 @@
+           AIRBuilder::FPClass::normal
+       };
+       ret = air.CreateIsFPClass(classes[op - IsNaN], a(1));
++      if (op == IsNormal) {
++        auto bits = ir.CreateBitCast(a(1), ir.getIntNTy(a(1)->getType()->getScalarSizeInBits()));
++        ret = ir.CreateAnd(air.CreateIsFPClass(AIRBuilder::FPClass::finite, a(1)), ir.CreateIsNotNull(ir.CreateShl(bits, 1)));
++      }
        break;
+     }
+     case Bfrev:

@@ -1,12 +1,12 @@
 # UAV-only rasterization loses its forced sample count.
 --- a/src/d3d11/d3d11_context_impl.cpp
 +++ b/src/d3d11/d3d11_context_impl.cpp
-@@ -5318,7 +5318,7 @@
-         auto &viewport = state_.Rasterizer.viewports[0];
-         render_target_width = so_only ? 1 : viewport.Width;
-         render_target_height = so_only ? 1 : viewport.Height;
--        sample_count = std::max(1u, rs->ForcedSampleCount());
+@@ -5402,7 +5402,7 @@
+         }
+         pass_extent_ = so_only ? PassExtent::Pixel : PassExtent::Viewports;
+         render_target_width = render_target_height = 1;
+-        sample_count = ForcedPassSamples(rs);
 +        sample_count = 1;
-         if (!(render_target_width && render_target_height)) {
-           ERR("uav only rendering is enabled but viewport is empty");
-           return false;
+         uint32_t forced = rs->ForcedSampleCount();
+         forced_pass_samples_ = forced > 1 ? sample_count : 0;
+         // a count past the GPU's pairs (16) is a target-independent rasterizer's alone

@@ -1,11 +1,11 @@
 # more render targets than 8 are kept as given
 # family native
 diff --git a/src/d3d11/d3d11_context_impl.cpp b/src/d3d11/d3d11_context_impl.cpp
-index 330a2ee1..96fbfc67 100644
+index caf463fa..2e365041 100644
 --- a/src/d3d11/d3d11_context_impl.cpp
 +++ b/src/d3d11/d3d11_context_impl.cpp
-@@ -3357,8 +3357,6 @@ public:
-     std::lock_guard<mutex_t> lock(mutex);
+@@ -2703,8 +2703,6 @@ public:
+       return;
  
      // as Wine: more render targets than there are are cut to those, a UAV range that does not fit drops the call
 -    if (NumRTVs != D3D11_KEEP_RENDER_TARGETS_AND_DEPTH_STENCIL)

@@ -1,19 +1,12 @@
 # OPTIONS14 refuses independent references and masks
 --- a/src/d3d12/d3d12_device.cpp
 +++ b/src/d3d12/d3d12_device.cpp
-@@ -1187,13 +1187,8 @@ public:
-           TRUE;
-       return S_OK;
-     }
--    case D3D12_FEATURE_D3D12_OPTIONS14: {
--      if (NotSupported<D3D12_FEATURE_DATA_D3D12_OPTIONS14>(pFeatureData, DataSize) != S_OK)
--        return FAIL(E_INVALIDARG);
--      auto *out = reinterpret_cast<D3D12_FEATURE_DATA_D3D12_OPTIONS14 *>(pFeatureData);
+@@ -1541,7 +1541,7 @@ public:
+       if (NotSupported<D3D12_FEATURE_DATA_D3D12_OPTIONS14>(pFeatureData, DataSize) != S_OK)
+         return FAIL(E_INVALIDARG);
+       auto *out = reinterpret_cast<D3D12_FEATURE_DATA_D3D12_OPTIONS14 *>(pFeatureData);
 -      out->IndependentFrontAndBackStencilRefMaskSupported = TRUE;
--      return S_OK;
--    }
-+    case D3D12_FEATURE_D3D12_OPTIONS14:
-+      return NotSupported<D3D12_FEATURE_DATA_D3D12_OPTIONS14>(pFeatureData, DataSize);
-     /* capabilities with no complete path yet: D3D12 defines an all-zero answer as unsupported, or tier 0, in each */
-     case D3D12_FEATURE_D3D12_OPTIONS8:
-       return NotSupported<D3D12_FEATURE_DATA_D3D12_OPTIONS8>(pFeatureData, DataSize);
++      out->IndependentFrontAndBackStencilRefMaskSupported = FALSE;
+       // shader model 6.7's texture operations. shaders write a multisample texture's planes (MakePlanes), which a
+       // render target's samples take and give back at barriers: where Metal has 4 samples for D3D's 8, a pair is one
+       // sample there and the round trip loses one of its two values, so writable textures need 8 samples of Metal's.

@@ -1,0 +1,11 @@
+# dual-source factors on a target with blending disabled still consume the second color output
+--- a/src/mullion/mullion_blend.hpp
++++ b/src/mullion/mullion_blend.hpp
+@@ -26,6 +26,6 @@
+   auto second = [](uint32_t factor) {
+     return factor >= D3D12_BLEND_SRC1_COLOR && factor <= D3D12_BLEND_INV_SRC1_ALPHA;
+   };
+-  return target.BlendEnable && (second(target.SrcBlend) || second(target.DestBlend) || second(target.SrcBlendAlpha) ||
++  return (second(target.SrcBlend) || second(target.DestBlend) || second(target.SrcBlendAlpha) ||
+                                 second(target.DestBlendAlpha));
+ }

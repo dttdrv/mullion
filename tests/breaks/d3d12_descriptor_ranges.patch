@@ -1,12 +1,13 @@
 # drops destination ranges whose size array is null
---- a/src/d3d12/d3d12_device.cpp
-+++ b/src/d3d12/d3d12_device.cpp
-@@ -914,7 +914,7 @@
-     dst_range_idx = dst_idx = 0;
-     src_range_idx = src_idx = 0;
-     while (dst_range_idx < DstDescriptorRangeCount && src_range_idx < SrcDescriptorRangeCount) {
--      dst_range_size = DstDescriptorRangeSizes ? DstDescriptorRangeSizes[dst_range_idx] : 1;
-+      dst_range_size = DstDescriptorRangeSizes ? DstDescriptorRangeSizes[dst_range_idx] : 0;
-       src_range_size = SrcDescriptorRangeSizes ? SrcDescriptorRangeSizes[src_range_idx] : 1;
- 
-       copy_count = std::min(dst_range_size - dst_idx, src_range_size - src_idx);
+--- a/src/d3d12/d3d12_descriptor_heap.cpp
++++ b/src/d3d12/d3d12_descriptor_heap.cpp
+@@ -805,8 +805,8 @@
+ ) {
+   UINT dst_range = 0, dst_done = 0, src_range = 0, src_done = 0;
+   while (dst_range < DstRangeCount && src_range < SrcRangeCount) {
+-    UINT dst_size = DstRangeSizes ? DstRangeSizes[dst_range] : 1;
++    UINT dst_size = DstRangeSizes ? DstRangeSizes[dst_range] : 0;
+     UINT src_size = SrcRangeSizes ? SrcRangeSizes[src_range] : 1;
+     UINT count = std::min(dst_size - dst_done, src_size - src_done);
+
+     auto [dst_heap, dst_first] = Heap::Find(pDevice, DstRangeStarts[dst_range]);

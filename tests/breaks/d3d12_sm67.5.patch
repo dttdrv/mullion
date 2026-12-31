@@ -1,12 +1,12 @@
 # a pixel shader's helper lanes count in the first lane of WaveReadLaneFirst
 diff --git a/src/airconv/dxil_converter.cpp b/src/airconv/dxil_converter.cpp
-index f93b9886..82dee6db 100644
+index 1ebe6808..d365edb6 100644
 --- a/src/airconv/dxil_converter.cpp
 +++ b/src/airconv/dxil_converter.cpp
-@@ -2418,7 +2418,7 @@ convert_dxil(
-         auto helper = simd("simd_is_helper_thread", ir.getInt1Ty(), {});
-         auto real = simd("simd_ballot", ir.getInt64Ty(), {ir.CreateNot(helper)}, ir.getInt64Ty());
-         auto active = simd("simd_ballot", ir.getInt64Ty(), {ir.getTrue()}, ir.getInt64Ty());
+@@ -3157,7 +3157,7 @@ convert_dxil(
+         auto helper = is_helper();
+         auto real = lanes_where(ir.CreateNot(helper));
+         auto active = lanes_where(ir.getTrue());
 -        auto lanes = ir.CreateSelect(ir.CreateICmpNE(real, ir.getInt64(0)), real, active);
 +        auto lanes = active;
          ret = move("simd_shuffle", a(1), {i16(ir.CreateCall(ctz, {lanes, ir.getFalse()}))});

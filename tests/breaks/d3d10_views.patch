@@ -1,12 +1,13 @@
 # ignore the explicit D3D10 render target view descriptor
 --- a/src/d3d10/d3d10_device.cpp
 +++ b/src/d3d10/d3d10_device.cpp
-@@ -905,7 +905,7 @@
-   Com<ID3D11RenderTargetView> d3d11_view;
-   HRESULT hr = d3d11_device_->CreateRenderTargetView(
-       /* compatible memory layout to MTLD3D10Texture1/2/3D */
--      GetD3D11Interface<MTLD3D10Buffer>(pResource), reinterpret_cast<const D3D11_RENDER_TARGET_VIEW_DESC *>(pDesc),
-+      GetD3D11Interface<MTLD3D10Buffer>(pResource), nullptr,
-       ppRTView ? &d3d11_view : nullptr
+@@ -607,8 +607,8 @@
+     ID3D10Resource *pResource, const D3D10_RENDER_TARGET_VIEW_DESC *pDesc, ID3D10RenderTargetView **ppRTView
+ ) {
+   return CreateView(
+-      d3d11_device_, &ID3D11Device::CreateRenderTargetView, pResource, reinterpret_cast<const D3D11_RENDER_TARGET_VIEW_DESC *>(pDesc), ppRTView
++      d3d11_device_, &ID3D11Device::CreateRenderTargetView, pResource, static_cast<const D3D11_RENDER_TARGET_VIEW_DESC *>(nullptr), ppRTView
    );
- 
+ }
+
+ HRESULT STDMETHODCALLTYPE

@@ -1,12 +1,41 @@
 # unwrapping does not hold the given queue behind the Direct3D 11 work
+--- a/src/d3d11/d3d11_on12.hpp
++++ b/src/d3d11/d3d11_on12.hpp
+@@ -51,7 +51,7 @@
+   // the queue's work so far is done before the D3D11 context's later work starts
+   HRESULT ContextAfterQueue(ID3D12CommandQueue *queue);
+   // the D3D11 context's work so far is done before the queue's later work starts
+-  HRESULT QueueAfterContext(ID3D12CommandQueue *queue);
++  HRESULT QueueAfterContext(ID3D12CommandQueue *queue, bool wait = true);
+
+   IUnknown *container_;
+   MTLD3D11Device *device_;
 --- a/src/d3d11/d3d11_on12.cpp
 +++ b/src/d3d11/d3d11_on12.cpp
-@@ -171,7 +171,7 @@
-     auto context = device_->GetImmediateContextPrivate();
-     context->PrepareFlush();
-     context->Commit();
--    pCommandQueue->Wait(done_.ptr(), done_value_);
-+    ;
-     return resource->QueryInterface(riid, ppvResource12);
+@@ -60,7 +60,7 @@
+ }
+
+ HRESULT
+-D3D11On12Device::QueueAfterContext(ID3D12CommandQueue *queue) {
++D3D11On12Device::QueueAfterContext(ID3D12CommandQueue *queue, bool wait) {
+   Com<ID3D12Device> owner;
+   if (!queue || queue->GetDesc().Type != D3D12_COMMAND_LIST_TYPE_DIRECT ||
+       FAILED(queue->GetDevice(IID_PPV_ARGS(&owner))) || owner != d3d12_)
+@@ -70,7 +70,7 @@
+   if (FAILED(hr))
+     return hr;
+   hr = device_->GetImmediateContextPrivate()->SignalFence(fence.ptr(), 1);
+-  return FAILED(hr) ? hr : queue->Wait(fence.ptr(), 1);
++  return FAILED(hr) || !wait ? hr : queue->Wait(fence.ptr(), 1);
+ }
+
+ HRESULT
+@@ -342,7 +342,7 @@
+     if (FAILED(hr))
+       return hr;
    }
- 
+-  HRESULT hr = QueueAfterContext(pCommandQueue);
++  HRESULT hr = QueueAfterContext(pCommandQueue, false);
+   if (FAILED(hr))
+     return hr;
+   return resource12->QueryInterface(riid, ppvResource12);

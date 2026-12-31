@@ -1,12 +1,13 @@
 # slope-scaled depth bias is dropped.
 --- a/src/d3d11/d3d11_state_object.cpp
 +++ b/src/d3d11/d3d11_state_object.cpp
-@@ -453,7 +453,7 @@
-     cmd.depth_clip_mode = desc_.DepthClipEnable ? WMTDepthClipModeClip : WMTDepthClipModeClamp;
- 
-     cmd.depth_bias = desc_.DepthBias;
--    cmd.scole_scale = desc_.SlopeScaledDepthBias;
-+    cmd.scole_scale = 0;
-     cmd.depth_bias_clamp = desc_.DepthBiasClamp;
- 
-     cmd.winding = desc_.FrontCounterClockwise ? WMTWindingCounterClockwise: WMTWindingClockwise;
+@@ -376,8 +376,8 @@
+   }
+
+   mullion::MetalDepthBias DepthBias(mullion::DepthBiasFormat format, bool biased) {
+-    return mullion::ToMetalDepthBias(float(desc_.DepthBias), desc_.SlopeScaledDepthBias, desc_.DepthBiasClamp, format,
++    return mullion::ToMetalDepthBias(float(desc_.DepthBias), 0.0f, desc_.DepthBiasClamp, format,
+                                      biased, !desc_.DepthClipEnable);
+   }
+
+   bool IsScissorEnabled() { return desc_.ScissorEnable; }

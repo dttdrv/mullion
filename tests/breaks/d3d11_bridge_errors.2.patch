@@ -1,12 +1,20 @@
 # return the MTLDevice_newRenderPipelineState error without ownership
---- a/src/winemetal/unix/winemetal_unix.c
-+++ b/src/winemetal/unix/winemetal_unix.c
-@@ -601,7 +601,7 @@
-                                                                                               options:options
-                                                                                            reflection:nil
-                                                                                                 error:&err];
--  params->ret_error = (obj_handle_t)[err retain];
-+  params->ret_error = (obj_handle_t)err;
-   if (!err && info->binary_archive_for_serialization) {
-     [(id<MTLBinaryArchive>)info->binary_archive_for_serialization addRenderPipelineFunctionsWithDescriptor:descriptor
-                                                                                                      error:&err];
+--- a/src/winemetal/unix/metal_device.c
++++ b/src/winemetal/unix/metal_device.c
+@@ -509,13 +509,15 @@
+
+   MTLPipelineOption options = look_up_in_archives(
+       descriptor, info->binary_archives_for_lookup, info->num_binary_archives_for_lookup, info->fail_on_binary_archive_miss
+   );
+   NSError *err = nil;
+   id pipeline = [(id<MTLDevice>)device newRenderPipelineStateWithDescriptor:descriptor options:options reflection:nil error:&err];
+-  return finish_pipeline(pipeline, descriptor, info->keep_for_binary_archive, err, err_out);
++  if (err_out)
++    *err_out = (obj_handle_t)err;
++  return finish_pipeline(pipeline, descriptor, info->keep_for_binary_archive, err, NULL);
+   }
+ }
+
+ // the device's Metal 4 compiler, made once
+ id<MTL4Compiler>
+ API_AVAILABLE(macos(26.0)) device_compiler(id<MTLDevice> device) {

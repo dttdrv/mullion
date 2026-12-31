@@ -1,12 +1,12 @@
 # precise DXIL FMad rounds once instead of twice
 --- a/src/airconv/dxil_converter.cpp
 +++ b/src/airconv/dxil_converter.cpp
-@@ -3296,7 +3296,6 @@
+@@ -4662,7 +4662,7 @@
+       ret = air.CreateIntBinOp(llvm::air::AIRBuilder::min, a(1), a(2));
+       break;
      case FMad:
-     case Fma:
--      ret = op == FMad && (precise || call->getMetadata("dx.precise")) ? ir.CreateFAdd(ir.CreateFMul(a(1), a(2)), a(3))
--                                                                   : air.CreateFMA(a(1), a(2), a(3));
+-      ret = dxbc.MultiplyAdd(a(1), a(2), a(3), precise || call->getMetadata("dx.precise"));
 +      ret = air.CreateFMA(a(1), a(2), a(3));
        break;
-     case IMad:
-     case UMad:
+     case Fma:
+       ret = air.CreateFMA(a(1), a(2), a(3));

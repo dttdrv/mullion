@@ -1,12 +1,12 @@
 # front-facing winding is reversed.
---- a/src/d3d11/d3d11_state_object.cpp
-+++ b/src/d3d11/d3d11_state_object.cpp
-@@ -456,7 +456,7 @@
-     cmd.scole_scale = desc_.SlopeScaledDepthBias;
-     cmd.depth_bias_clamp = desc_.DepthBiasClamp;
- 
--    cmd.winding = desc_.FrontCounterClockwise ? WMTWindingCounterClockwise: WMTWindingClockwise;
-+    cmd.winding = desc_.FrontCounterClockwise ? WMTWindingClockwise: WMTWindingCounterClockwise;
- 
-     if (desc_.AntialiasedLineEnable) {
-       // nop , we don't support this
+--- a/src/mullion/mullion_state.hpp
++++ b/src/mullion/mullion_state.hpp
+@@ -187,7 +187,7 @@
+                                                                        : WMTCullModeNone;
+   // Metal clips or clamps where D3D clips or not (https://github.com/gpuweb/gpuweb/issues/2100#issuecomment-924536243)
+   state.depth_clip_mode = desc.DepthClipEnable ? WMTDepthClipModeClip : WMTDepthClipModeClamp;
+-  state.winding = desc.FrontCounterClockwise ? WMTWindingCounterClockwise : WMTWindingClockwise;
++  state.winding = desc.FrontCounterClockwise ? WMTWindingClockwise : WMTWindingCounterClockwise;
+ }
+
+ // adjacency and patch lists draw points: a geometry or tessellation stage expands them

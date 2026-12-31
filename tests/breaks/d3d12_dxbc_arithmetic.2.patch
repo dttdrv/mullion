@@ -1,12 +1,12 @@
 # interprets signed multiply high halves as unsigned.
 --- a/src/airconv/dxbc_instructions.cpp
 +++ b/src/airconv/dxbc_instructions.cpp
-@@ -1535,7 +1535,7 @@
-   case microsoft::D3D10_SB_OPCODE_IMUL: {
-     return InstIntegerBinaryOpWithTwoDst{
-       ._ = readInstructionCommon(Inst, shader_info),
--      .op = IntegerBinaryOpWithTwoDst::IMul,
-+      .op = IntegerBinaryOpWithTwoDst::UMul,
-       .dst_hi = readDstOperand(Inst.m_Operands[0], phase, OperandDataType::Integer),
-       .dst_low = readDstOperand(Inst.m_Operands[1], phase, OperandDataType::Integer),
-       .src0 = readSrcOperand(Inst.m_Operands[2], phase, OperandDataType::Integer),
+@@ -985,7 +985,7 @@
+   case D3D10_SB_OPCODE_IMIN: return integer_binary(IntegerBinaryOp::IMin);
+   case D3D10_SB_OPCODE_IMAX: return integer_binary(IntegerBinaryOp::IMax);
+   case D3D10_SB_OPCODE_IADD: return integer_binary(IntegerBinaryOp::Add);
+-  case D3D10_SB_OPCODE_IMUL: return integer_wide(IntegerBinaryOpWithTwoDst::IMul);
++  case D3D10_SB_OPCODE_IMUL: return integer_wide(IntegerBinaryOpWithTwoDst::UMul);
+   case D3D10_SB_OPCODE_UMUL: return integer_wide(IntegerBinaryOpWithTwoDst::UMul);
+   case D3D10_SB_OPCODE_UDIV: return integer_wide(IntegerBinaryOpWithTwoDst::UDiv);
+   case D3D11_SB_OPCODE_UADDC: return integer_wide(IntegerBinaryOpWithTwoDst::UAddCarry);

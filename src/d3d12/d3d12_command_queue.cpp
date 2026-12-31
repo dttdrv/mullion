@@ -3145,8 +3145,10 @@ public:
     state.layer_props.display_sync_enabled = after > 0;
     const bool defer = flags & DXGI_PRESENT_DO_NOT_WAIT;
     if ((defer || Holding()) &&
-        Hold([this, swapchain = Com(swapchain), presenter, backbuffer = Com(backbuffer), view, latency, after,
-              id, number, state, previous = Com(previous), copies, scaler = Rc(scaler),
+        Hold([this, swapchain = Com(swapchain), presenter,
+              backbuffer = Com<MTLD3D12Resource, false>(static_cast<MTLD3D12Resource *>(backbuffer)), view, latency, after,
+              id, number, state, previous = Com<MTLD3D12Resource, false>(static_cast<MTLD3D12Resource *>(previous)),
+              copies, scaler = Rc(scaler),
               upscaled = WMT::Reference<WMT::Texture>(upscaled), occluded, async_presenter = Rc(async_presenter)] {
           if (FAILED(Commit(
                   presenter, backbuffer.ptr(), view, state, latency, after, id, number, previous.ptr(), copies,
