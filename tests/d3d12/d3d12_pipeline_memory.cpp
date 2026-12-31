@@ -34,20 +34,32 @@ uint ps(float4 pos : SV_Position, out float depth : SV_Depth) : SV_Target {
 )hlsl";
 
 // the bytes of the blocks in use in the process's heaps
-static INT64
-heap_bytes() {
-  std::vector<HANDLE> heaps(GetProcessHeaps(0, nullptr) + 16);
-  heaps.resize(GetProcessHeaps(heaps.size(), heaps.data()));
-  INT64 bytes = 0;
+static HRESULT
+heap_bytes(INT64 &bytes) {
+  std::vector<HANDLE> heaps;
+  for (;;) {
+    DWORD count = GetProcessHeaps(heaps.size(), heaps.data());
+    if (!count)
+      return E_FAIL;
+    // a short buffer receives no handles. retry if another thread created a heap.
+    bool complete = count <= heaps.size();
+    heaps.resize(count);
+    if (complete)
+      break;
+  }
+  bytes = 0;
   for (HANDLE heap : heaps) {
-    HeapLock(heap);
+    if (!HeapLock(heap))
+      return E_FAIL;
     PROCESS_HEAP_ENTRY entry{};
     while (HeapWalk(heap, &entry))
       if (entry.wFlags & PROCESS_HEAP_ENTRY_BUSY)
         bytes += entry.cbData;
-    HeapUnlock(heap);
+    DWORD end = GetLastError();
+    if (!HeapUnlock(heap) || end != ERROR_NO_MORE_ITEMS)
+      return E_FAIL;
   }
-  return bytes;
+  return bytes ? S_OK : E_FAIL;
 }
 
 // `code` with `bytes` of private data in a part of its own (DxilContainer.h: a part's name and size, then its data),
@@ -149,10 +161,16 @@ main(int argc, char **argv) {
     with[i].resize(described + 1);
     // the first makes what the rest share
     CHECK(make(vs, -1, with[i][described], inputs));
-    INT64 start = heap_bytes();
+    INT64 start, end;
+    CHECK(heap_bytes(start));
     for (UINT j = 0; j < described; j++)
       CHECK(make(vs, INT(1000 * (i + 1) + j), with[i][j], inputs));
-    kept[i] = (heap_bytes() - start) / described;
+    CHECK(heap_bytes(end));
+    if (end <= start) {
+      printf("no measurable heap growth for %u live pipelines with %u inputs\n", described, inputs);
+      return 1;
+    }
+    kept[i] = end - start;
   }
   // the application's bytecode is gone: what the pipelines need of it from here on is their own
   for (auto code : {&vs, &vs_adjacent, &ps}) {
@@ -167,9 +185,11 @@ main(int argc, char **argv) {
     failures++;
   }
 
-  printf("a pipeline keeps %lld bytes without an input layout, %lld with one\n", (long long)kept[0], (long long)kept[1]);
-  if (kept[1] - kept[0] >= 1024) {
-    printf("an input layout of %zu elements takes %lld bytes a pipeline\n", ARRAYSIZE(elements), (long long)(kept[1] - kept[0]));
+  printf("a pipeline keeps %lld bytes without an input layout, %lld with one\n",
+         (long long)(kept[0] / described), (long long)(kept[1] / described));
+  if (kept[1] - kept[0] >= 1024 * described) {
+    printf("an input layout of %zu elements takes %lld bytes a pipeline\n",
+           ARRAYSIZE(elements), (long long)((kept[1] - kept[0]) / described));
     failures++;
   }
 
