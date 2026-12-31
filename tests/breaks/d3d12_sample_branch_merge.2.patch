@@ -1,18 +1,16 @@
 # a sample that reads the one before it joins its branch: its coordinate is computed after it
 --- a/src/airconv/transforms/merge_sample_branches.cpp
 +++ b/src/airconv/transforms/merge_sample_branches.cpp
-@@ -128,14 +128,6 @@
-   }
-   // the second sample does not read the first. its branch's condition is the first's value (Equal), which nothing
-   // after the first sample computes
--  for (auto &Arm : {Second.Own, Second.Scaled})
--    for (auto Block : Blocks(Arm))
--      for (auto &I : *Block)
--        if (Feeds(I))
--          return false;
--  for (auto &Phi : Second.Join->phis())
--    if (Feeds(Phi))
--      return false;
+@@ -99,10 +99,10 @@
+   for (auto &Arm : {Second.Own, Second.Scaled})
+     for (auto Block : Blocks(Arm))
+       for (auto &I : *Block)
+-        if (FeedsValue(Partition, I))
++        if (false && FeedsValue(Partition, I))
+           return false;
+   for (auto &Phi : Second.Join->phis())
+-    if (FeedsValue(Partition, Phi))
++    if (false && FeedsValue(Partition, Phi))
+       return false;
  
    for (auto I : Before)
-     I->moveBefore(First.Branch);

@@ -2,7 +2,7 @@
 # family native
 --- a/src/d3d11/d3d11_context_impl.cpp
 +++ b/src/d3d11/d3d11_context_impl.cpp
-@@ -4055,7 +4055,7 @@
+@@ -3620,7 +3620,7 @@
      allocation->useSuballocation(suballocation);
      enc.trackBuffer<PipelineStage::Compute>(allocation, ResourceAccess::Write);
      allocation->useSuballocation(current);
@@ -10,5 +10,5 @@
 +    return {allocation->buffer(), allocation->currentSuballocationOffset()};
    }
  
-   template <typename Fn>
+   // a copy goes into the pass's prelude where it can go before the open render pass (`hoisted`), else where the
 

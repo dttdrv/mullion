@@ -1,13 +1,12 @@
 # SRV casts retain the storage format instead of interpreting the view format.
 --- a/src/d3d12/d3d12_texture.cpp
 +++ b/src/d3d12/d3d12_texture.cpp
-@@ -611,7 +611,8 @@ public:
-     if (FAILED(hr) || (!this->texture->chroma && DXGIFormatType(ViewDesc.Format) != DXGIFormatType(desc_.Format)))
-       return FAILED(hr) ? hr : FAIL(E_INVALIDARG);
- 
+@@ -1243,7 +1243,7 @@
+     TextureViewKey View;
+     TextureViewDescriptor view_descriptor;
+
 -    view_descriptor.format = EncodeComponentMapping(ViewDesc.Shader4ComponentMapping, metal_format.PixelFormat);
-+    view_descriptor.format = EncodeComponentMapping(ViewDesc.Shader4ComponentMapping,
-+        ViewDesc.Format == desc_.Format ? metal_format.PixelFormat : texture->pixelFormat());
- 
++    view_descriptor.format = EncodeComponentMapping(ViewDesc.Shader4ComponentMapping, ViewDesc.Format == desc_.Format ? metal_format.PixelFormat : texture->pixelFormat());
      if (texture->pixelFormat() == WMTPixelFormatDepth32Float || texture->pixelFormat() == WMTPixelFormatDepth16Unorm) {
        view_descriptor.format = EncodeComponentMapping(
+           ViewDesc.Shader4ComponentMapping, WMTPixelFormat(texture->pixelFormat() | WMTPixelFormatR001Swizzle));

@@ -1,16 +1,16 @@
 # a released fence signals events but leaves queue waits closed
 --- a/src/d3d12/d3d12_command_queue.cpp
 +++ b/src/d3d12/d3d12_command_queue.cpp
-@@ -1390,7 +1390,11 @@
-   Wait(ID3D12Fence *pFence, UINT64 Value) {
-     auto gate = std::make_shared<Gate>();
-     gate->closed = true;
--    static_cast<MTLD3D12Fence *>(pFence)->completion->Expect(Value, [gate] { gate->Open(); });
-+    auto completion = static_cast<MTLD3D12Fence *>(pFence)->completion;
-+    completion->Expect(Value, [gate, completion] {
-+      if (completion->value != UINT64_MAX)
-+        gate->Open();
-+    });
-     auto work = [this, gate] {
-       gate_->closed.wait(true);
-       {
+@@ -3133,8 +3133,11 @@
+       }
+     }
+     if (gate->closed)
+-      fence->completion->Expect(value, [gate] { gate->Open(); });
++      fence->completion->Expect(value, [gate, completion = fence->completion] {
++        if (completion->value != UINT64_MAX)
++          gate->Open();
++      });
+     return gate;
+   }
+
+ public:

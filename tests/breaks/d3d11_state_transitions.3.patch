@@ -1,9 +1,9 @@
 # changed scissor rectangles leave the encoded scissor stale
 --- a/src/d3d11/d3d11_context_impl.cpp
 +++ b/src/d3d11/d3d11_context_impl.cpp
-@@ -3334,7 +3334,6 @@ public:
-     IMTLD3D11RasterizerState *current_rs =
-         state_.Rasterizer.RasterizerState ? state_.Rasterizer.RasterizerState.ptr() : default_rasterizer_state;
+@@ -3122,7 +3122,6 @@ public:
+     }
+     IMTLD3D11RasterizerState *current_rs = RasterizerState();
      if (current_rs->IsScissorEnabled()) {
 -      dirty_state.set(DirtyState::Scissors);
        // otherwise no need to update scissor because it's either already dirty

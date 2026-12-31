@@ -1,12 +1,15 @@
 # create every D3D10 query as an event instead of its requested kind.
 --- a/src/d3d10/d3d10_device.cpp
 +++ b/src/d3d10/d3d10_device.cpp
-@@ -1199,7 +1199,7 @@
-     return E_INVALIDARG;
- 
-   D3D11_QUERY_DESC d3d11_desc;
--  d3d11_desc.Query = D3D11_QUERY(pQueryDesc->Query);
-+  d3d11_desc.Query = D3D11_QUERY_EVENT;
-   d3d11_desc.MiscFlags = pQueryDesc->MiscFlags;
- 
-   Com<ID3D11Query> d3d11_query;
+@@ -759,8 +759,9 @@
+ MTLD3D10Device::CreateQuery(const D3D10_QUERY_DESC *pQueryDesc, ID3D10Query **ppQuery) {
+   static_assert(sizeof(D3D10_QUERY_DESC) == sizeof(D3D11_QUERY_DESC));
+   return FromD3D11<ID3D11Query>(ppQuery, [&](ID3D11Query **query) {
+-    return pQueryDesc && UINT(pQueryDesc->Query) <= D3D10_QUERY_SO_OVERFLOW_PREDICATE
+-               ? d3d11_device_->CreateQuery(reinterpret_cast<const D3D11_QUERY_DESC *>(pQueryDesc), query)
++    D3D11_QUERY_DESC event{D3D11_QUERY_EVENT, pQueryDesc ? pQueryDesc->MiscFlags : 0};
++    return pQueryDesc && UINT(pQueryDesc->Query) <= D3D10_QUERY_SO_OVERFLOW_PREDICATE
++               ? d3d11_device_->CreateQuery(&event, query)
+                : E_INVALIDARG;
+   });
+ }

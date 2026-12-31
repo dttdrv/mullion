@@ -2,8 +2,8 @@
 diff --git a/src/d3d11/d3d11_device.cpp b/src/d3d11/d3d11_device.cpp
 --- a/src/d3d11/d3d11_device.cpp
 +++ b/src/d3d11/d3d11_device.cpp
-@@ -274,3 +274,2 @@
--    if ((pSODeclaration && !NumEntries) ||
--        (RasterizedStream >= D3D11_SO_STREAM_COUNT && RasterizedStream != D3D11_SO_NO_RASTERIZED_STREAM))
-+    if (RasterizedStream >= D3D11_SO_STREAM_COUNT && RasterizedStream != D3D11_SO_NO_RASTERIZED_STREAM)
-       return E_INVALIDARG;
+@@ -650,3 +650,3 @@
+     // at most D3D11_SO_BUFFER_SLOT_COUNT strides
+-    if (!pSODeclaration != !NumEntries || (NumStrides && !pBufferStrides) || NumStrides > D3D11_SO_BUFFER_SLOT_COUNT ||
++    if ((!pSODeclaration && NumEntries) || (NumStrides && !pBufferStrides) || NumStrides > D3D11_SO_BUFFER_SLOT_COUNT ||
+         (RasterizedStream >= D3D11_SO_STREAM_COUNT && RasterizedStream != D3D11_SO_NO_RASTERIZED_STREAM))

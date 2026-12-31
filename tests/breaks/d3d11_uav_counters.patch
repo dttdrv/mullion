@@ -1,12 +1,14 @@
-# copies a hidden counter into the next destination word.
+# copies the hidden counter one word too far on readback
 --- a/src/d3d11/d3d11_context_impl.cpp
 +++ b/src/d3d11/d3d11_context_impl.cpp
-@@ -1208,7 +1208,7 @@
-           cmd.src = counter_buffer->buffer();
-           cmd.src_offset = counter_offset;
-           cmd.dst = dst_buffer->buffer();
--          cmd.dst_offset = DstAlignedByteOffset + dst_offset;
-+          cmd.dst_offset = DstAlignedByteOffset + dst_offset + sizeof(uint32_t);
-         });
+@@ -1011,6 +1011,10 @@
+         SwitchToBlitEncoder(CommandBufferState::ReadbackBlitEncoderActive);
+         UseCopyDestination(staging_dst);
+         dst = staging_dst->buffer();
++        D3D11_BUFFER_DESC desc;
++        pDstBuffer->GetDesc(&desc);
++        if (desc.ByteWidth - DstAlignedByteOffset >= 2 * sizeof(UINT))
++          DstAlignedByteOffset += sizeof(UINT);
        } else if (auto dst_bind = GetResourceCommon(pDstBuffer)) {
-         SwitchToBlitEncoder(CommandBufferState::BlitEncoderActive);
+         if (!ComputePassOpen())
+           SwitchToBlitEncoder(CommandBufferState::BlitEncoderActive);

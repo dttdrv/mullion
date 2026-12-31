@@ -44,6 +44,6 @@ main() {
              (unsigned long long)allocated, (unsigned long long)warning, (unsigned long long)critical);
     }
   }
-  printf("%u of %u wrong\n", wrong, checked);
+  printf("%s: %u of %u checks wrong\n", wrong ? "failed" : "passed", wrong, checked);
   return wrong ? 1 : 0;
 }

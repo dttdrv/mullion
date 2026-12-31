@@ -2,12 +2,13 @@
 # family native-metal3
 --- a/src/d3d12/d3d12_command_queue.cpp
 +++ b/src/d3d12/d3d12_command_queue.cpp
-@@ -1109,8 +1109,6 @@ public:
-             if (diag::trace_encoders)
-               scope.inflight->physical[WMTMetal4Compute]++;
-             auto before = cmdbuf.computeCommandEncoder(true);
--            if constexpr (!Metal4)
--              before.waitForFence(fence_);
-             before.encodeCommands(&data->before_head);
-             if constexpr (!Metal4)
-               before.updateFence(fence_);
+@@ -2475,7 +2475,8 @@ public:
+         if (diag::trace_encoders)
+           inflight.physical[WMTMetal4Compute]++;
+         auto before = cmdbuf.computeCommandEncoder(true);
+-        wait(before);
++        if constexpr (Metal4)
++          wait(before);
+         // a kernel before the pass reads the pass's resources as its draws do
+         if (sparse_mappings) {
+           inflight.sparse_mappings = sparse_mappings;

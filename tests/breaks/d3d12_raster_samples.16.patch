@@ -1,12 +1,12 @@
 # centroids ignore the state's sample mask.
 --- a/src/airconv/dxbc_converter.cpp
 +++ b/src/airconv/dxbc_converter.cpp
-@@ -1069,7 +1069,7 @@ llvm::Error convert_dxbc_pixel_shader(
+@@ -1260,7 +1260,7 @@ llvm::Error convert_dxbc_pixel_shader(
      bounded = phi;
    }
-   resource_map.kept_samples = kept && bounded ? builder.CreateAnd(kept, bounded) : kept ? kept : bounded;
--  if (pso_sample_mask != 0xffffffff) {
-+  if (false) {
+   // the centroid of the forced samples takes no account of the sample mask, which is the target's (D3D11.3 3.5.6.2)
+-  if (pso_sample_mask != 0xffffffff || forced) {
++  if (forced) {
      air.CentroidCoverage = kept ? kept : function->getArg(input_coverage);
-     air.CentroidMask = builder.getInt32(pso_sample_mask);
+     air.CentroidMask = builder.getInt32(forced ? ~0u : pso_sample_mask);
    }

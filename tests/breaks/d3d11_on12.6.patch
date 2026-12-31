@@ -1,12 +1,13 @@
 # a returned resource's fences hold the queue at once, and are not kept
 --- a/src/d3d11/d3d11_on12.cpp
 +++ b/src/d3d11/d3d11_on12.cpp
-@@ -184,7 +184,7 @@
-       return E_INVALIDARG;
-     // Direct3D 11's next command buffer waits for them (Order), as nothing of it before can use the resource
-     for (UINT i = 0; i < NumSync; i++)
--      returned_.emplace_back(ppFences[i], pSignalValues[i]);
-+      queue_->Wait(ppFences[i], pSignalValues[i]);
-     return S_OK;
+@@ -385,7 +385,8 @@
+     HRESULT hr = source_->SignalEventAtFence(ppFences[i], pSignalValues[i], event, 1);
+     if (FAILED(hr))
+       return hr;
+-    waits.emplace_back(ppFences[i], std::move(event));
++    if (FAILED(hr = queue_->Wait(ppFences[i], pSignalValues[i])))
++      return hr;
    }
- 
+   return device_->GetImmediateContextPrivate()->ReturnResource(
+       pResource11, [waits = std::move(waits)](ArgumentEncodingContext &enc) mutable {

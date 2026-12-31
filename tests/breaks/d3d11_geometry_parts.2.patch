@@ -1,21 +1,21 @@
 # a narrowed warp cursor loses the tail; stop on wrap to keep the fault bounded
 # family 7
---- a/src/winemetal/unix/winemetal_unix.c
-+++ b/src/winemetal/unix/winemetal_unix.c
-@@ -965,13 +965,15 @@
-   /* whole instances at a time where one fits, otherwise parts of one instance */
-   uint32_t width = warps <= max ? warps : max, height = warps <= max ? max / warps : 1;
-   for (uint64_t instance = 0; instance < instances; instance += height)
--    for (uint64_t warp = 0; warp < warps; warp += width) {
-+    for (uint8_t warp = 0; warp < warps; warp += width) {
-       origin[0] = warp;
-       origin[1] = instance;
-       [encoder setObjectBytes:origin length:sizeof(origin) atIndex:SM50_BINDING_INDEX_DRAW_ORIGIN];
-       [encoder drawMeshThreadgroups:MTLSizeMake(MIN(width, warps - origin[0]), MIN(height, instances - origin[1]), 1)
+--- a/src/winemetal/unix/metal_encoders.c
++++ b/src/winemetal/unix/metal_encoders.c
+@@ -1436,13 +1436,15 @@
+                  height = whole ? instances : warps <= max ? max / warps : 1;
+   uint64_t instance = 0;
+   do {
+-    uint64_t warp = 0;
++    uint8_t warp = 0;
+     do {
+       const uint32_t origin[2] = {warp, pack_instances ? SM50_PACKED_INSTANCE_ORIGIN : (uint32_t)instance};
+       set_render_bytes(encoder, metal4, stage, origin, sizeof(origin), SM50_BINDING_INDEX_DRAW_ORIGIN);
+       [encoder drawMeshThreadgroups:MTLSizeMake(MIN(width, warps - warp), MIN(height, instances - instance), 1)
            threadsPerObjectThreadgroup:object
              threadsPerMeshThreadgroup:mesh];
 +      if ((uint8_t)(warp + width) <= warp)
 +        return;
-     }
- }
- 
+       warp += width;
+     } while (warp < warps);
+     instance += height;

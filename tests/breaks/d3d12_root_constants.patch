@@ -1,12 +1,12 @@
 # drops the last DWORD of a bulk graphics root constant update
 --- a/src/d3d12/d3d12_command_list.cpp
 +++ b/src/d3d12/d3d12_command_list.cpp
-@@ -2232,7 +2232,7 @@
+@@ -4130,7 +4130,7 @@
+   SetGraphicsRoot32BitConstants(UINT Index, UINT ConstantCount, const void *pData, UINT DstOffset) {
+     if (Bundled() && Record([=, v = BundleConstants(pData, ConstantCount)](auto *l) { l->SetGraphicsRoot32BitConstants(Index, ConstantCount, v, DstOffset); }))
        return;
-     auto src = reinterpret_cast<const uint32_t *>(pData);
-     auto dst = reinterpret_cast<uint32_t *>(rootarg_graphics_staging_ + rootsig_graphics_->SlotQwordOffsets[Index]);
--    for (unsigned i = 0; i < ConstantCount; i++) {
-+    for (unsigned i = 0; i + 1 < ConstantCount; i++) {
-       dst[i + DstOffset] = src[i];
-     }
-     dirty_state_.set(DirtyState::GraphicsRootArguments);
+-    SetRootConstants(rootsig_graphics_.ptr(), rootarg_graphics_staging_, DirtyState::GraphicsRootArguments, Index, ConstantCount, pData, DstOffset);
++    SetRootConstants(rootsig_graphics_.ptr(), rootarg_graphics_staging_, DirtyState::GraphicsRootArguments, Index, ConstantCount ? ConstantCount - 1 : 0, pData, DstOffset);
+   };
+
+   void STDMETHODCALLTYPE SetComputeRootConstantBufferView(UINT Index, D3D12_GPU_VIRTUAL_ADDRESS VA) {
