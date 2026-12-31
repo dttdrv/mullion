@@ -1,7 +1,7 @@
 # lines pass through as Metal's own, not quadrilaterals.
 --- a/src/airconv/dxbc_converter_gs.cpp
 +++ b/src/airconv/dxbc_converter_gs.cpp
-@@ -2422,7 +2422,7 @@
+@@ -2421,7 +2421,7 @@
    // a quadrilateral line is a rectangle 1.4 pixels wide, two triangles whose corners take their end's attributes
    // (D3D11.3 3.4.5): what Metal's own lines are not. conservative rasterization of triangles: each the triangle
    // conservative_triangle makes of it
