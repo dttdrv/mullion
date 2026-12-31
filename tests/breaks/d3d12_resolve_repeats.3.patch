@@ -1,0 +1,12 @@
+# a resolve is left out though a copy wrote its destination
+--- a/src/d3d12/d3d12_command_queue.cpp
++++ b/src/d3d12/d3d12_command_queue.cpp
+@@ -335,7 +335,7 @@
+     auto copies_to = [&](obj_handle_t texture) {
+       if (last &&
+           (texture == last->src->allocation->texture().handle || texture == last->dst->allocation->texture().handle))
+-        last = nullptr;
++        ;
+     };
+     for (auto &list : recorded) {
+       uint32_t unnamed_writes = 0;

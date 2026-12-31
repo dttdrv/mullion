@@ -155,6 +155,7 @@ class MTLD3D12GraphicsCommandList : public ID3D12GraphicsCommandList9 {
 public:
   EncoderData *entry;
   size_t encoder_count;
+  uint32_t resolves = 0;
   // the allocator the closed list recorded into, which a queue keeps until the list has run
   MTLD3D12CommandAllocator *recorded_on = nullptr;
   // only the queue's list has this table. it resolves deferred commands immediately, but a failed

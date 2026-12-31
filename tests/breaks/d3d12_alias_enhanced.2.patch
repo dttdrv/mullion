@@ -1,13 +1,13 @@
 # Barrier takes an access from NO_ACCESS for aliasing in texture and global barrier groups only, not in buffer ones.
 --- a/src/d3d12/d3d12_command_list.cpp
 +++ b/src/d3d12/d3d12_command_list.cpp
-@@ -6586,7 +6586,8 @@
-     bool aliasing = false, activates = false;
+@@ -6608,7 +6608,8 @@
+     bool aliasing = false, activates = false, unordered = false;
      EachBarrier(groups, [&](const PlainBarrier &barrier) {
        aliasing |= barrier.aliases();
 -      activates |= barrier.before == D3D12_BARRIER_ACCESS_NO_ACCESS;
 +      activates |= barrier.before == D3D12_BARRIER_ACCESS_NO_ACCESS &&
 +                   (!barrier.resource || barrier.resource->GetDesc().Dimension != D3D12_RESOURCE_DIMENSION_BUFFER);
-     });
-     if (aliasing)
-       clear_joinable_ = false, va_found_ = nullptr;
+       auto resource = static_cast<MTLD3D12Resource *>(barrier.resource);
+       // a global barrier can order aliases without changing layout
+       unordered |= !resource || (resource->texture && (barrier.after == D3D12_BARRIER_ACCESS_COMMON ||
