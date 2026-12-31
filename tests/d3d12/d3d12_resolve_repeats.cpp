@@ -1,14 +1,17 @@
 // contract: a multisampled target resolved again gives what the source and the destination hold by then: the resolve
 // may be left out only where nothing wrote either since the same resolve (MTLD3D12CommandQueue's FindRepeats). each
-// case ends with a resolve whose texels are known. the lists are submitted together unless an alias changes at a call.
+// case ends with a resolve whose texels are known. the committed target also checks reuse across calls.
 // a resolve left out costs no render pass: a child process's trace counts them
 #include "d3d12_encoder_trace.hpp"
 #include <algorithm>
 #include <cstring>
 
+enum class Target { Placed, PlacedUAV, CommittedUAV };
+
 // every case, or the one named
 static int
-run(bool unordered, const char *only = nullptr) {
+run(Target kind, const char *only = nullptr) {
+  const bool unordered = kind != Target::Placed, committed = kind == Target::CommittedUAV;
   ComPtr<ID3D12Device> device;
   CHECK(make_device(nullptr, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&device)));
   ComPtr<ID3D12CommandQueue> queue;
@@ -30,19 +33,22 @@ run(bool unordered, const char *only = nullptr) {
   };
   if (unordered)
     desc.Flags |= D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
-  // the destination shares its memory with `alias`; `blue` and `other` hold the third color, one and four samples
-  auto info = device->GetResourceAllocationInfo(0, 1, &desc);
-  const D3D12_HEAP_DESC heap_desc{
-      info.SizeInBytes, {D3D12_HEAP_TYPE_DEFAULT}, info.Alignment, D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES
-  };
-  ComPtr<ID3D12Heap> heap;
-  CHECK(device->CreateHeap(&heap_desc, IID_PPV_ARGS(&heap)));
-  ComPtr<ID3D12Resource> source, other, target, alias, blue;
-  for (auto *texture : {target.GetAddressOf(), alias.GetAddressOf()})
-    CHECK(device->CreatePlacedResource(heap.Get(), 0, &desc, rt, nullptr, IID_PPV_ARGS(texture)));
   const D3D12_HEAP_PROPERTIES own{D3D12_HEAP_TYPE_DEFAULT};
+  ComPtr<ID3D12Resource> source, other, target, alias, blue;
+  ComPtr<ID3D12Heap> heap;
+  if (committed) {
+    CHECK(device->CreateCommittedResource(&own, D3D12_HEAP_FLAG_NONE, &desc, rt, nullptr, IID_PPV_ARGS(&target)));
+  } else {
+    auto info = device->GetResourceAllocationInfo(0, 1, &desc);
+    const D3D12_HEAP_DESC heap_desc{
+        info.SizeInBytes, own, info.Alignment, D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES
+    };
+    CHECK(device->CreateHeap(&heap_desc, IID_PPV_ARGS(&heap)));
+    for (auto *texture : {target.GetAddressOf(), alias.GetAddressOf()})
+      CHECK(device->CreatePlacedResource(heap.Get(), 0, &desc, rt, nullptr, IID_PPV_ARGS(texture)));
+  }
   CHECK(device->CreateCommittedResource(&own, D3D12_HEAP_FLAG_NONE, &desc, rt, nullptr, IID_PPV_ARGS(&blue)));
-  desc.SampleDesc.Count = 4;
+  desc.SampleDesc.Count = committed ? 2 : 4;
   desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
   for (auto *texture : {source.GetAddressOf(), other.GetAddressOf()})
     CHECK(device->CreateCommittedResource(&own, D3D12_HEAP_FLAG_NONE, &desc, rt, nullptr, IID_PPV_ARGS(texture)));
@@ -54,7 +60,8 @@ run(bool unordered, const char *only = nullptr) {
   for (UINT i = 0; i < 5; i++) {
     rtv[i] = rtvs->GetCPUDescriptorHandleForHeapStart();
     rtv[i].ptr += i * device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
-    device->CreateRenderTargetView(viewed[i], nullptr, rtv[i]);
+    if (viewed[i])
+      device->CreateRenderTargetView(viewed[i], nullptr, rtv[i]);
   }
   ComPtr<ID3D12DescriptorHeap> views[2];
   for (auto &view : views) {
@@ -123,6 +130,7 @@ run(bool unordered, const char *only = nullptr) {
       {"once", {"ar"}, 0},
       {"again", {"arr"}, 0},
       {"again, past other work", {"ardrdr"}, 0},
+      {"once before other work", {"ar", "d"}, 0},
       {"again in the next list", {"ar", "dr"}, 0},
       {"source cleared", {"arbr"}, 1},
       {"source cleared in the next list", {"ar", "br"}, 1},
@@ -153,14 +161,14 @@ run(bool unordered, const char *only = nullptr) {
     auto uses = [&](const char *letters) {
       return std::ranges::any_of(test.lists, [&](auto commands) { return strpbrk(commands, letters); });
     };
-    const bool separate = uses("j");
-    if ((only && strcmp(only, test.name)) || (!unordered && uses("wWe")) || (unordered && separate) ||
-        (!options12.EnhancedBarriersSupported && uses("en")))
+    const bool overlap_between_calls = uses("j");
+    if ((only && strcmp(only, test.name)) || (!unordered && uses("wWe")) || (unordered && overlap_between_calls) ||
+        (committed && uses("xn")) || (!options12.EnhancedBarriersSupported && uses("en")))
       continue;
-    step("%s%s", test.name, unordered ? ", a target with unordered access" : "");
+    step("%s%s", test.name, committed ? ", committed UAV across calls" : unordered ? ", placed UAV" : "");
     ComPtr<ID3D12Heap> backing;
     ComPtr<ID3D12Resource> placed, overlap;
-    if (separate) {
+    if (overlap_between_calls) {
       // neither placed resource is a render target or needs an initializing clear on activation
       auto plain = desc;
       plain.SampleDesc.Count = 1;
@@ -173,8 +181,8 @@ run(bool unordered, const char *only = nullptr) {
       CHECK(device->CreatePlacedResource(backing.Get(), 0, &plain, common, nullptr, IID_PPV_ARGS(&placed)));
       CHECK(device->CreatePlacedResource(backing.Get(), 0, &plain, copy_to, nullptr, IID_PPV_ARGS(&overlap)));
     }
-    auto dest = separate ? placed.Get() : target.Get();
-    auto state = separate ? common : rt;
+    auto dest = overlap_between_calls ? placed.Get() : target.Get();
+    auto state = overlap_between_calls ? common : rt;
     std::vector<ComPtr<ID3D12CommandAllocator>> allocators;
     std::vector<ComPtr<ID3D12GraphicsCommandList>> lists;
     auto begin = [&] {
@@ -320,8 +328,8 @@ run(bool unordered, const char *only = nullptr) {
     // wait for the GPU and check each run before reusing its lists
     for (int run = 1; run <= 2; run++) {
       CHECK(forget(readback.Get()));
-      if (separate) {
-        // hold the worker at the second wait until all three calls can share a command buffer
+      if (overlap_between_calls || committed) {
+        // hold the worker at the second wait until the calls can share a command buffer
         ComPtr<ID3D12Fence> gate;
         CHECK(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&gate)));
         CHECK(queue->Wait(gate.Get(), 1));
@@ -353,16 +361,19 @@ run(bool unordered, const char *only = nullptr) {
 int
 main(int argc, char **argv) {
   if (argc > 2) {
-    int failed = run(false, argv[2]);
+    int failed = run(!strcmp(argv[1], "committed") ? Target::CommittedUAV : Target::Placed, argv[2]);
     return failed ? failed : verdict();
   }
-  for (bool unordered : {false, true})
-    if (int failed = run(unordered))
+  for (auto kind : {Target::Placed, Target::PlacedUAV, Target::CommittedUAV})
+    if (int failed = run(kind))
       return failed;
   step("render passes");
   unsigned once = count_encoders("count once").render, again = count_encoders("count again").render,
            cleared = count_encoders("count \"source cleared\"").render;
   expect(once && again == once, "a repeated resolve costs render passes: %u, %u without it", again, once);
   expect(cleared > once, "%u render passes with a second clear and resolve, %u without", cleared, once);
+  auto before = count_encoders("committed \"once before other work\"").render;
+  auto across = count_encoders("committed \"again in the next list\"").render;
+  expect(before && across == before, "committed UAV across calls: %u render passes, %u without the repeat", across, before);
   return verdict();
 }

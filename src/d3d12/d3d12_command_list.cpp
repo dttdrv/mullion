@@ -5586,8 +5586,10 @@ public:
                SUCCEEDED(resource->GetHeapProperties(nullptr, &heap)) && !(heap & D3D12_HEAP_FLAG_SHARED);
       };
       using Reuse = ResolveEncoderData::Reuse;
+      // an unordered write needs a transition out of RESOLVE_DEST, counted by unnamed_writes
+      auto storage = dst->texture->storage;
       if (src->texture->storage == Texture::Storage::PrivateMSColor &&
-          dst->texture->storage == Texture::Storage::PrivateColor)
+          (storage == Texture::Storage::PrivateColor || storage == Texture::Storage::PrivateColorUAV))
         resolve->reuse = Reuse::PrivatePair;
       else if (alone(src) && alone(dst))
         resolve->reuse = Reuse::WithinCall;
