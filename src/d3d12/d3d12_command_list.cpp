@@ -1152,7 +1152,7 @@ public:
   };
 
   HRESULT
-  EmulateLateSamplers(bool wait) override try {
+  EmulateLateSamplers(bool wait) try {
     std::lock_guard lock(late_mutex_);
     const unsigned needed = device_->sampler_emulations;
     if (!(late_left_out_ & needed))
