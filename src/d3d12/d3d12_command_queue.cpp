@@ -932,7 +932,7 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
   struct Unresolved {
     D3D12_GPU_VIRTUAL_ADDRESS destination;
     std::shared_ptr<AccelerationStructure> structure;
-    std::shared_ptr<const AccelerationStructureInputs> inputs;
+    uint64_t generation;
     D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS described;
     std::vector<D3D12_RAYTRACING_INSTANCE_DESC> instances;
   };
@@ -2218,6 +2218,7 @@ public:
           for (auto filled = data->filled; filled; filled = filled->next) {
             auto &structure = *filled->structure;
             structure.built = true;
+            structure.generation++;
             if (filled->kept)
               structure.inputs = filled->kept->shared_from_this();
             else if (filled->from)
@@ -2408,7 +2409,7 @@ public:
           if (!rebuild(desc, placed))
             return false;
           if (auto structure = waits ? device_->LookupAccelerationStructure(data->destination) : nullptr)
-            unresolved_.push_back({data->destination, structure, structure->inputs, desc.Inputs, std::move(instances)});
+            unresolved_.push_back({data->destination, structure, structure->generation, desc.Inputs, std::move(instances)});
           break;
         }
         }
@@ -2419,7 +2420,7 @@ public:
         for (size_t i = 0; !own && i < unresolved_.size();) {
           auto &waiting = unresolved_[i];
           bool there = device_->LookupAccelerationStructure(waiting.destination) == waiting.structure &&
-                       waiting.structure->inputs == waiting.inputs;
+                       waiting.structure->generation == waiting.generation;
           if (there && !resolved(waiting.instances)) {
             i++;
             continue;
