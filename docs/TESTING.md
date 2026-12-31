@@ -324,6 +324,10 @@ Unknown or duplicate selections fail before a build.
 
 ## 9. Conformance, coverage and faults
 
+`tests/mullion-test` runs the build's tests and adds conformance or coverage when given their inputs.
+Use `--stage tests,conformance` to require both. The command rejects an unknown stage or a required
+stage with missing inputs. A failure during the coverage run also makes the command fail.
+
 **9.1 Known failures stay failures.** The [runner](../tests/run.py) compares ordinary runs with
 [`tests/known.txt`](../tests/known.txt). With `--validate` or `--validate-shaders` it looks for
 `tests/known-validated.txt`. A missing default list counts as empty, so every failure or skip is new. Use
