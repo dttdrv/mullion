@@ -8,5 +8,5 @@
 -            repeats_.push_back(pass);
 +            ;
            else {
-             last = resolve->repeatable ? resolve : nullptr;
+             last = resolve->reuse == ResolveEncoderData::Reuse::Never ? nullptr : resolve;
              needed.push_back(pass);

@@ -1,6 +1,6 @@
 // contract: a multisampled target resolved again gives what the source and the destination hold by then: the resolve
 // may be left out only where nothing wrote either since the same resolve (MTLD3D12CommandQueue's FindRepeats). each
-// case is the lists of one ExecuteCommandLists, a letter a command, and ends with a resolve whose texels are known.
+// case ends with a resolve whose texels are known. the lists are submitted together unless an alias changes at a call.
 // a resolve left out costs no render pass: a child process's trace counts them
 #include "d3d12_test.hpp"
 #include <algorithm>
@@ -87,7 +87,7 @@ run(bool unordered, const char *only = nullptr) {
   // c: the target cleared, t: copied to, u: copied to from a buffer, all to the third color. x: the target's memory
   // cleared to it through `alias`. p: r, predicated out. d: `blue` cleared, which touches neither. =n: list n again.
   // w: the target cleared to it as an unordered access view. WV: w, split after the first barrier. e, n: w and x with
-  // enhanced barriers
+  // enhanced barriers. j: upload blue to a different resource on the same memory, in its own ExecuteCommandLists
   constexpr auto common = D3D12_RESOURCE_STATE_COMMON;
   struct Use {
     D3D12_BARRIER_SYNC sync;
@@ -137,6 +137,7 @@ run(bool unordered, const char *only = nullptr) {
       {"another source resolved last", {"arro"}, 2},
       {"memory aliased", {"arxr"}, 0},
       {"memory aliased in a list between", {"ar", "x", "r"}, 0},
+      {"memory aliased between calls", {"ar", "j", "r"}, 0},
       {"target written unordered", {"arwr"}, 0},
       {"target written unordered in a list between", {"ar", "w", "r"}, 0},
       {"target written unordered at a list's end", {"arw", "r"}, 0},
@@ -154,10 +155,28 @@ run(bool unordered, const char *only = nullptr) {
     auto uses = [&](const char *letters) {
       return std::ranges::any_of(test.lists, [&](auto commands) { return strpbrk(commands, letters); });
     };
-    if ((only && strcmp(only, test.name)) || (!unordered && uses("wWe")) ||
+    const bool separate = uses("j");
+    if ((only && strcmp(only, test.name)) || (!unordered && uses("wWe")) || (unordered && separate) ||
         (!options12.EnhancedBarriersSupported && uses("en")))
       continue;
     step("%s%s", test.name, unordered ? ", a target with unordered access" : "");
+    ComPtr<ID3D12Heap> backing;
+    ComPtr<ID3D12Resource> placed, overlap;
+    if (separate) {
+      // neither placed resource is a render target or needs an initializing clear on activation
+      auto plain = desc;
+      plain.SampleDesc.Count = 1;
+      plain.Flags = D3D12_RESOURCE_FLAG_NONE;
+      auto allocation = device->GetResourceAllocationInfo(0, 1, &plain);
+      const D3D12_HEAP_DESC memory{
+          allocation.SizeInBytes, own, allocation.Alignment, D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES
+      };
+      CHECK(device->CreateHeap(&memory, IID_PPV_ARGS(&backing)));
+      CHECK(device->CreatePlacedResource(backing.Get(), 0, &plain, common, nullptr, IID_PPV_ARGS(&placed)));
+      CHECK(device->CreatePlacedResource(backing.Get(), 0, &plain, copy_to, nullptr, IID_PPV_ARGS(&overlap)));
+    }
+    auto dest = separate ? placed.Get() : target.Get();
+    auto state = separate ? common : rt;
     std::vector<ComPtr<ID3D12CommandAllocator>> allocators;
     std::vector<ComPtr<ID3D12GraphicsCommandList>> lists;
     auto begin = [&] {
@@ -172,9 +191,9 @@ run(bool unordered, const char *only = nullptr) {
     auto record = [&](ID3D12GraphicsCommandList *list, const char *commands) {
       auto resolve = [&](ID3D12Resource *samples) {
         transition(list, samples, rt, from);
-        transition(list, target.Get(), rt, to);
-        list->ResolveSubresource(target.Get(), 0, samples, 0, format);
-        transition(list, target.Get(), to, rt);
+        transition(list, dest, state, to);
+        list->ResolveSubresource(dest, 0, samples, 0, format);
+        transition(list, dest, to, state);
         transition(list, samples, from, rt);
       };
       D3D12_RESOURCE_BARRIER barrier{D3D12_RESOURCE_BARRIER_TYPE_ALIASING};
@@ -223,6 +242,10 @@ run(bool unordered, const char *only = nullptr) {
           list->CopyTextureRegion(&at, 0, 0, 0, &texture, nullptr);
           transition(list, target.Get(), copy_to, rt);
           transition(list, blue.Get(), copy_from, rt);
+          break;
+        case 'j':
+          at.pResource = overlap.Get();
+          list->CopyTextureRegion(&at, 0, 0, 0, &texels, nullptr);
           break;
         case 'u':
           transition(list, target.Get(), rt, copy_to);
@@ -289,17 +312,29 @@ run(bool unordered, const char *only = nullptr) {
     if (begin())
       return 1;
     auto list = lists.back().Get();
-    transition(list, target.Get(), rt, copy_from);
+    transition(list, dest, state, copy_from);
     D3D12_TEXTURE_COPY_LOCATION out{readback.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT},
-        in{target.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
+        in{dest, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
     out.PlacedFootprint.Footprint = {format, size, size, 1, pitch};
     list->CopyTextureRegion(&out, 0, 0, 0, &in, nullptr);
-    transition(list, target.Get(), copy_from, rt);
+    transition(list, dest, copy_from, state);
     CHECK(list->Close());
     // wait for the GPU and check each run before reusing its lists
     for (int run = 1; run <= 2; run++) {
       CHECK(forget(readback.Get()));
-      queue->ExecuteCommandLists(order.size(), order.data());
+      if (separate) {
+        // hold the worker at the second wait until all three calls can share a command buffer
+        ComPtr<ID3D12Fence> gate;
+        CHECK(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&gate)));
+        CHECK(queue->Wait(gate.Get(), 1));
+        auto held = queue->Wait(gate.Get(), 2);
+        for (auto work : order)
+          queue->ExecuteCommandLists(1, &work);
+        CHECK(gate->Signal(2));
+        CHECK(held);
+      } else {
+        queue->ExecuteCommandLists(order.size(), order.data());
+      }
       CHECK(execute(device.Get(), queue.Get(), list));
       CHECK(readback->Map(0, nullptr, (void **)&bytes));
       unsigned wrong = 0;

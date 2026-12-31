@@ -305,9 +305,13 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
   struct RecordedList {
     EncoderData *entry;
     Com<MTLD3D12CommandAllocator> allocator;
+    uint32_t resolves;
     bool boundary = false;
 
-    explicit RecordedList(MTLD3D12GraphicsCommandList *list) : entry(list->entry), allocator(list->recorded_on) {
+    explicit RecordedList(MTLD3D12GraphicsCommandList *list) :
+        entry(list->entry),
+        allocator(list->recorded_on),
+        resolves(list->resolves) {
       if (allocator)
         allocator->pending++;
     }
@@ -335,6 +339,11 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
   void
   FindRepeats(const RecordedLists &recorded) {
     repeats_.clear();
+    size_t resolves = 0;
+    for (auto &list : recorded)
+      resolves += list.resolves;
+    if (resolves < 2)
+      return;
     const ResolveEncoderData *last = nullptr;
     // a list may be here more than once, and its resolve repeat only one time of them
     std::vector<const EncoderData *> needed;
@@ -350,8 +359,10 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
     for (auto &list : recorded) {
       uint32_t unnamed_writes = 0;
       // separate ExecuteCommandLists calls can alias placed memory without an explicit barrier
-      if (list.boundary)
+      if (list.boundary && last && last->reuse != ResolveEncoderData::Reuse::PrivatePair)
         last = nullptr;
+      if (!last && !list.resolves)
+        continue;
       // where a predicated region ends, whose resolves may not have run
       const EncoderData *end = nullptr;
       for (auto pass = list.entry; pass; pass = pass->next) {
@@ -399,7 +410,7 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
               last->dst->key == resolve->dst->key)
             repeats_.push_back(pass);
           else {
-            last = resolve->repeatable ? resolve : nullptr;
+            last = resolve->reuse == ResolveEncoderData::Reuse::Never ? nullptr : resolve;
             needed.push_back(pass);
           }
           break;

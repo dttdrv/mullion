@@ -563,11 +563,13 @@ public:
       DescribeSamples(*storage, desc_.SampleDesc);
       if (pHeap || Reserved)
         storage->storage = Texture::Storage::Aliasable;
-      else if (private_committed && desc_.Flags == D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET &&
-               desc_.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && planes == 1 && desc_.DepthOrArraySize == 1 &&
-               desc_.MipLevels == 1 && desc_.SampleDesc.Count == 1 &&
-               !(HeapFlags & (D3D12_HEAP_FLAG_SHARED_CROSS_ADAPTER | D3D12_HEAP_FLAG_ALLOW_DISPLAY)))
-        storage->storage = Texture::Storage::PrivateColor;
+      else if (
+          private_committed && desc_.Flags == D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET &&
+          desc_.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && planes == 1 && desc_.DepthOrArraySize == 1 &&
+          desc_.MipLevels == 1 && !(HeapFlags & (D3D12_HEAP_FLAG_SHARED_CROSS_ADAPTER | D3D12_HEAP_FLAG_ALLOW_DISPLAY))
+      )
+        storage->storage =
+            desc_.SampleDesc.Count == 1 ? Texture::Storage::PrivateColor : Texture::Storage::PrivateMSColor;
       if (plane)
         texture->chroma = std::move(storage);
       else

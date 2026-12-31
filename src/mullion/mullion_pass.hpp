@@ -322,7 +322,7 @@ struct ResolveEncoderData : EncoderData {
   // what the destination alone waits for: a render pass in it reads or writes the texture, so it cannot resolve into it
   FenceSet dst_wait;
   // neither texture is written but by a pass that names it, or after a barrier (EncoderData::unnamed_writes)
-  bool repeatable = false;
+  enum class Reuse : uint8_t { Never, WithinCall, PrivatePair } reuse = Reuse::Never;
 };
 
 template <typename Command>

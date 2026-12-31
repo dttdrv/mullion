@@ -1010,6 +1010,7 @@ public:
     events_.clear();
 
     encoder_count = std::numeric_limits<size_t>::max();
+    resolves = 0;
     // a failed StartRecord (another list records on the allocator) leaves the list closed and empty, as one
     // created closed is: marked recording, a queue would be given it as open and run what it recorded before
     auto hr = allocator_->StartRecord(&entry);
@@ -5357,7 +5358,13 @@ public:
                !(resource->GetDesc().Flags & D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS) &&
                SUCCEEDED(resource->GetHeapProperties(nullptr, &heap)) && !(heap & D3D12_HEAP_FLAG_SHARED);
       };
-      resolve->repeatable = alone(src) && alone(dst);
+      using Reuse = ResolveEncoderData::Reuse;
+      if (src->texture->storage == Texture::Storage::PrivateMSColor &&
+          dst->texture->storage == Texture::Storage::PrivateColor)
+        resolve->reuse = Reuse::PrivatePair;
+      else if (alone(src) && alone(dst))
+        resolve->reuse = Reuse::WithinCall;
+      ++resolves;
       allocator_->InvalidateCurrentPass();
       return;
     }
