@@ -2,13 +2,13 @@
 # family native
 --- a/src/d3d11/d3d11_context_impl.cpp
 +++ b/src/d3d11/d3d11_context_impl.cpp
-@@ -4369,7 +4369,7 @@
-     } else {
-       // a stage cleared that has no shader changes no pipeline: a state manager clears the hull, domain and
-       // geometry stages before every draw
--      if (!ShaderStage.Shader)
-+      if (ShaderStage.Shader)
-         return;
-       ShaderStage.Shader = nullptr;
-     }
+@@ -4077,7 +4077,7 @@
+
+     auto &ShaderStage = state_.ShaderStages[stage];
+
+-    if (ShaderStage.interfaces.api == pShader)
++    if (!pShader || ShaderStage.interfaces.api == pShader)
+       return;
+     // a geometry shader may be a stream output layout, whose shader is a member
+     if constexpr (stage == PipelineStage::Geometry)
 

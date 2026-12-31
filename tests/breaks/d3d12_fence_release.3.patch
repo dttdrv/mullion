@@ -1,12 +1,11 @@
 # queue Signal retains a public reference instead of a private reference
 --- a/src/d3d12/d3d12_command_queue.cpp
 +++ b/src/d3d12/d3d12_command_queue.cpp
-@@ -2482,7 +2482,7 @@ public:
+@@ -3049,6 +3049,6 @@ public:
    HRESULT STDMETHODCALLTYPE
    Signal(ID3D12Fence *pFence, UINT64 Value) {
      // from the CPU, once the work before has completed and what it left for the CPU is done
--    auto work = [this, fence = Com<MTLD3D12Fence, false>(static_cast<MTLD3D12Fence *>(pFence)), Value] {
-+    auto work = [this, fence = Com(static_cast<MTLD3D12Fence *>(pFence)), Value] {
-       // after a submission another thread is in the middle of
-       std::lock_guard<mullion::mutex> lock(mutex_commit_);
-       if (ends_since_signal_)
+-    auto work = [this, fence = Com<MTLD3D12Fence, false>(static_cast<MTLD3D12Fence *>(pFence)), Value,
++    auto work = [this, fence = Com<MTLD3D12Fence>(static_cast<MTLD3D12Fence *>(pFence)), Value,
+                  targets = device_->TargetVersion()] {
+       // a Signal can hand a wrapped target to D3D11On12 before any list uses it

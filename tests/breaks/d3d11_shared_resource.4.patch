@@ -1,10 +1,15 @@
-# a legacy resource asks Wine for an NT handle and returns E_FAIL
-diff --git a/src/d3d11/d3d11_texture_device.cpp b/src/d3d11/d3d11_texture_device.cpp
+# legacy resources return E_FAIL instead of E_INVALIDARG for an NT handle
 --- a/src/d3d11/d3d11_texture_device.cpp
 +++ b/src/d3d11/d3d11_texture_device.cpp
-@@ -308,4 +308,4 @@
-       override {
+@@ -275,8 +275,10 @@
+     if (this->wrapped_resource)
+       return TResourceBase<tag_texture>::CreateSharedHandle(Attributes, Access, pName, pNTHandle);
      InitReturnPtr(pNTHandle);
--    if (!local_kmt_ || !(this->desc.MiscFlags & D3D11_RESOURCE_MISC_SHARED_NTHANDLE))
-+    if (!local_kmt_)
+-    if (!pNTHandle || !share_ || !(this->desc.MiscFlags & D3D11_RESOURCE_MISC_SHARED_NTHANDLE))
++    if (!pNTHandle || !share_)
        return E_INVALIDARG;
++    if (!(this->desc.MiscFlags & D3D11_RESOURCE_MISC_SHARED_NTHANDLE))
++      return E_FAIL;
+     // "The name is limited to MAX_PATH characters." (Microsoft Learn, ID3D11Fence::CreateSharedHandle)
+     if (pName && wcslen(pName) > MAX_PATH)
+       return DXGI_ERROR_INVALID_CALL;

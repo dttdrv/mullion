@@ -89,6 +89,16 @@ installed into the Wine installation as well as the prefix, so a fresh prefix al
 `tests/run.py` installs the build's libraries into the Wine it is given before it runs anything (`--no-install` leaves
 that Wine as it is), and makes the prefix when it is missing (`--prefix`, by default `tests-prefix` in the build).
 
+The runner takes each library from the first `--build` that supplies it. Keep the bridge and its callers compatible
+when combining builds. Each library update stages the selected files together. If a replacement fails, the runner
+restores the prior files and reports any backup it could not restore. Recreate the isolated Wine and prefix before
+reusing them after a failed restore or forced quit.
+
+The runner reads the prefix's native machine from `system32/ntdll.dll` or `system32/kernel32.dll`. Before those
+files exist it recognizes the `#arch=win32` header in `system.reg`. A 32-bit prefix
+uses `system32` even if an old `syswow64` directory remains. In a 64-bit prefix, finish Wine's WoW64 setup before
+installing i386 libraries. An absent `syswow64` must never redirect them into the native directory.
+
 Use [stock ARM64 Wine](../README.md) with its signed loader and matching provisioning profile. Building the DLLs
 and running host checks do not require a working Wine loader. A successful build alone says nothing about whether
 Wine starts or which DLLs it loads. Use `tests/run.py --clone` to install into a separate copy.
@@ -257,8 +267,14 @@ without the change, or with the repaired behaviour deliberately broken in isolat
 and gives the wrong result the defect causes. A crash or a timeout counts only when it is traced to that defect, and a
 build, compiler, fixture or loader failure does not count.
 
-Each `tests/breaks/<test>[.<n>].patch` restores one defect. `tests/faults.py` compares the original and changed
-builds. It counts a new wrong result or the exact Metal diagnostic named after `# validate`. A bare `# validate`
+Each `tests/breaks/<test>[.<n>].patch` restores one defect. Before the Mac builds, `python3 .github/check-faults.py`
+checks that each fault applies separately to the staged source and leaves the other fault files alone. The Mac
+test build checks that each fault selects a registered test and that its programs exist in that build.
+
+`tests/faults.py` compares the original and changed builds. With separate library and test builds, a Windows
+fault rebuilds the library. A host fault rebuilds the test build because the program contains the implementation.
+For example, `host_async_present_ring` must detect a dropped frame after a drawable timeout. The runner counts a new
+wrong result or the exact Metal diagnostic named after `# validate`. A bare `# validate`
 enables validation on both builds and still requires a new wrong result. A skip, timeout, unexpected crash or
 incomplete run gives no answer.
 
@@ -280,6 +296,13 @@ ABI and the shader front end. The bridge answers from the GPU it runs on ([CODE.
 answer is masked to another family's, so a run on a newer Mac does not reproduce an older GPU's scheduling, compiler,
 memory, timing or driver behaviour, and cannot measure its performance. A change to one GPU's own behaviour is tested
 on that GPU.
+
+Fault patches use `# family native` by default. A numbered `# family 7`, `8` or `9` selects that physical
+Apple GPU generation. The optional `-metal3` suffix selects the D3D12 backend. Metal can report support for several
+generations, so the fault runner checks the highest supported generation through Metal before it copies or builds
+anything. A newer GPU cannot exercise a missing capability by taking the older generation's name. If no requested
+mode applies, the fault gives no answer. An explicit native mode still runs on the current GPU. Faults without
+numbered targets need no GPU query.
 
 ## 9. Conformance, coverage and faults
 

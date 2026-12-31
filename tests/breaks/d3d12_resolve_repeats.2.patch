@@ -1,0 +1,12 @@
+# a resolve is left out though a pass drew to or cleared a texture of it
+--- a/src/d3d12/d3d12_command_queue.cpp
++++ b/src/d3d12/d3d12_command_queue.cpp
+@@ -354,7 +354,7 @@
+         case EncoderType::Render: {
+           auto render = static_cast<const RenderEncoderData *>(pass);
+           for (auto &color : render->colors)
+-            writes(color.attachment), writes(color.resolve_attachment);
++            writes(color.resolve_attachment);
+           break;
+         }
+         case EncoderType::Blit:

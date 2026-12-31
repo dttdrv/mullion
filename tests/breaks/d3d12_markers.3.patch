@@ -1,11 +1,12 @@
 # markers left at the end of a list are never written
 --- a/src/d3d12/d3d12_command_list.cpp
 +++ b/src/d3d12/d3d12_command_list.cpp
-@@ -832,7 +832,6 @@
-   Close() {
-     if (encoder_count < std::numeric_limits<size_t>::max())
-       return FAIL(E_FAIL);
+@@ -1183,7 +1183,7 @@
+         (!active_queries_.empty() || !active_statistics_.empty() ||
+          std::ranges::any_of(so_statistics_, std::identity{})))
+       recording_error_ = E_INVALIDARG;
 -    WriteMarkers();
-     SumOcclusion();
-     SumStatistics();
++    markers_.clear();
+     SumQueries();
      EndPredication();
+     ZeroVisibility();

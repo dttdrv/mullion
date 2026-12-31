@@ -1,0 +1,11 @@
+# a list recorded once and executed twice leaves out its resolve both times
+--- a/src/d3d12/d3d12_command_queue.cpp
++++ b/src/d3d12/d3d12_command_queue.cpp
+@@ -400,7 +400,6 @@
+         }
+       }
+     }
+-    std::erase_if(repeats_, [&](auto pass) { return std::ranges::find(needed, pass) != needed.end(); });
+   }
+ 
+   struct Execute {

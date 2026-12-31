@@ -1,39 +1,17 @@
 # buffer copies omit the destination storage offset
 --- a/src/d3d11/d3d11_context_impl.cpp
 +++ b/src/d3d11/d3d11_context_impl.cpp
-@@ -4084,7 +4084,7 @@
-           cmd.src = src->buffer();
-           cmd.src_offset = SrcX + src_offset;
-           cmd.dst = dst->buffer();
--          cmd.dst_offset = DstX + dst_offset;
-+          cmd.dst_offset = DstX;
-         });
-         promote_flush = true;
-       } else if (auto src = GetResourceCommon(pSrcResource)) {
-@@ -4100,7 +4100,7 @@
-           cmd.src = src->buffer();;
-           cmd.src_offset = SrcBox.left + src_offset;
-           cmd.dst = dst->buffer();
--          cmd.dst_offset = DstX + dst_offset;
-+          cmd.dst_offset = DstX;
-         });
-         promote_flush = true;
-       } else {
-@@ -4119,7 +4119,7 @@
-           cmd.src = src->buffer();
-           cmd.src_offset = SrcBox.left + src_offset;
-           cmd.dst = dst->buffer();;
--          cmd.dst_offset = DstX + dst_offset;
-+          cmd.dst_offset = DstX;
-         });
-       } else if (auto src = GetResourceCommon(pSrcResource)) {
-         // on-device copy
-@@ -4134,7 +4134,7 @@
-           cmd.src = src->buffer();;
-           cmd.src_offset = SrcBox.left + src_offset;
-           cmd.dst = dst->buffer();;
--          cmd.dst_offset = DstX + dst_offset;
-+          cmd.dst_offset = DstX;
-         });
-       } else {
-         UNREACHABLE
+@@ -4093,11 +4093,11 @@
+     auto staging_src = GetStagingResource(pSrcResource, SrcSubresource);
+     auto dst = GetResourceCommon(pDstResource), src = GetResourceCommon(pSrcResource);
+     // the copy reads its source in the encoder and writes where `write` gives
+-    auto copy = [source = staging_src ? staging_src->buffer() : src->buffer(), SrcX, Size](auto write) {
++    auto copy = [source = staging_src ? staging_src->buffer() : src->buffer(), SrcX, Size, DstX](auto write) {
+       return [=](ArgumentEncodingContext &enc) {
+         auto [read, read_offset] = enc.access(source, SrcX, Size, ResourceAccess::Read);
+         auto [target, target_offset] = write(enc);
+-        RecordCopy(enc, BufferPlace{read->buffer(), SrcX + read_offset}, BufferPlace{target, target_offset}, Size);
++        RecordCopy(enc, BufferPlace{read->buffer(), SrcX + read_offset}, BufferPlace{target, DstX}, Size);
+       };
+     };
+     // a copy that is not between staging buffers goes before the open render pass where it can (HoistedCopy), and

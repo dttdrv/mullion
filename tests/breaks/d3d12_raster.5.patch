@@ -1,12 +1,12 @@
 # a quadrilateral line pipeline keeps the triangle state (bias, cull, fill, winding).
 --- a/src/d3d12/d3d12_pipeline_graphics.cpp
 +++ b/src/d3d12/d3d12_pipeline_graphics.cpp
-@@ -1399,7 +1399,7 @@
-     InitializeDSSO(pDesc, depth_stencil2);
- 
+@@ -2263,7 +2263,7 @@
      InitializeRasterizerState(pDesc);
--    if (quad_lines)
-+    if (false)
-       RasterizeAsLines(*this);
- 
-     if (device_->NamesPasses())
+     faces_cull = cull_mode, faces_winding = winding;
+     // nor does RSSetDepthBias reach Metal's (the mesh stage adds a wireframe triangle's)
+-    if (quad_lines || diamond_lines)
++    if (diamond_lines)
+       RasterizeAsLines(*this), unbiased = true;
+     // Metal's bias reaches the pixel shader's z without a depth attachment too, where the mesh stage's is
+     if (biased_triangles)

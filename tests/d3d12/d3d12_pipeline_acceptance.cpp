@@ -137,6 +137,20 @@ int main(int argc, char **argv) {
            got[3], c.expected[0], c.expected[1], c.expected[2], c.expected[3]);
   }
 
+  {
+    step("two color outputs with dual-source factors and blending disabled");
+    auto separate = desc;
+    separate.PS = bytecode(ps_dual);
+    separate.NumRenderTargets = 2;
+    separate.RTVFormats[1] = format;
+    auto &first = separate.BlendState.RenderTarget[0];
+    first.BlendEnable = FALSE;
+    first.SrcBlend = D3D12_BLEND_SRC1_COLOR;
+    ComPtr<ID3D12PipelineState> state;
+    HRESULT hr = device->CreateGraphicsPipelineState(&separate, IID_PPV_ARGS(&state));
+    expect(hr == S_OK && state, "disabled blend with two outputs returned %08lx", hr);
+  }
+
   desc.PS = bytecode(ps);
   blend = {};
   blend.RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;

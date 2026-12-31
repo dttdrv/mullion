@@ -1,12 +1,22 @@
 # return the MTLDevice_newComputePipelineState error without ownership
---- a/src/winemetal/unix/winemetal_unix.c
-+++ b/src/winemetal/unix/winemetal_unix.c
-@@ -401,7 +401,7 @@
-       info->fail_on_binary_archive_miss ? MTLPipelineOptionFailOnBinaryArchiveMiss : MTLPipelineOptionNone;
-   params->ret_pso =
-       (obj_handle_t)[device newComputePipelineStateWithDescriptor:descriptor options:options reflection:nil error:&err];
--  params->ret_error = (obj_handle_t)[err retain];
-+  params->ret_error = (obj_handle_t)err;
-   if (!err && info->binary_archive_for_serialization) {
-     [(id<MTLBinaryArchive>)info->binary_archive_for_serialization addComputePipelineFunctionsWithDescriptor:descriptor
-                                                                                                       error:&err];
+--- a/src/winemetal/unix/metal_device.c
++++ b/src/winemetal/unix/metal_device.c
+@@ -409,15 +409,17 @@
+       descriptor.maxTotalThreadsPerThreadgroup = info->max_total_threads_per_threadgroup;
+     descriptor.supportIndirectCommandBuffers = info->support_indirect_command_buffers;
+     set_immutable_buffers(descriptor.buffers, info->immutable_buffers);
+     MTLPipelineOption options = look_up_in_archives(
+         descriptor, info->binary_archives_for_lookup, info->num_binary_archives_for_lookup, info->fail_on_binary_archive_miss
+     );
+     id pipeline = [device newComputePipelineStateWithDescriptor:descriptor options:options reflection:nil error:&err];
+-    return finish_pipeline(pipeline, descriptor, info->keep_for_binary_archive, err, err_out);
++    if (err_out)
++      *err_out = (obj_handle_t)err;
++    return finish_pipeline(pipeline, descriptor, info->keep_for_binary_archive, err, NULL);
+   }
+ }
+
+
+ #ifndef MULLION_NO_PRIVATE_API
+
+ typedef NS_ENUM(NSUInteger, MTLLogicOperation) {

@@ -2,13 +2,15 @@
 diff --git a/src/mullion/mullion_keyed_mutex.cpp b/src/mullion/mullion_keyed_mutex.cpp
 --- a/src/mullion/mullion_keyed_mutex.cpp
 +++ b/src/mullion/mullion_keyed_mutex.cpp
-@@ -131,3 +131,3 @@
-   acquire.hKeyedMutex = local_kmt_;
--  acquire.Key = key;
-+  acquire.Key = static_cast<UINT>(key);
-   acquire.pTimeout = &timeout;
-@@ -161,3 +161,3 @@
-   release.hKeyedMutex = local_kmt_;
--  release.Key = key;
-+  release.Key = static_cast<UINT>(key);
-   release.FenceValue = fence_value_ + 1;
+@@ -224,3 +224,4 @@
+ KeyedMutex::acquire(KeyedMutexAcquire &&func_acquire, uint64_t key, uint32_t milliseconds) {
+-  if (!state_)
++  key = static_cast<UINT>(key);
++  if (!state_)
+     return E_FAIL;
+@@ -295,3 +296,4 @@
+ KeyedMutex::release(KeyedMutexRelease &&func_release, uint64_t key) {
+-  if (!state_)
++  key = static_cast<UINT>(key);
++  if (!state_)
+     return E_FAIL;

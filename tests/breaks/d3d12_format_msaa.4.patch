@@ -2,12 +2,13 @@
 # family 9
 --- a/src/airconv/nt/dxbc_converter_base.hpp
 +++ b/src/airconv/nt/dxbc_converter_base.hpp
-@@ -657,9 +657,7 @@
-       Texture.SingleSample = ir.CreateICmpNE(
-           ir.CreateAnd(Descriptor.Metadata, SM50_TEXTURE_MULTISAMPLE_METADATA_SINGLE), ir.getInt64(0)
+@@ -717,10 +717,7 @@
        );
--      Texture.Paired = ir.CreateICmpNE(
--          ir.CreateAnd(Descriptor.Metadata, SM50_TEXTURE_MULTISAMPLE_METADATA_PAIRED), ir.getInt64(0)
+       // planes hold the resource's samples, unpaired
+       Texture.Planes = DecodeTexturePlanes(Descriptor.Metadata);
+-      Texture.Paired = ir.CreateAnd(
+-          ir.CreateICmpNE(ir.CreateAnd(Descriptor.Metadata, SM50_TEXTURE_MULTISAMPLE_METADATA_PAIRED), ir.getInt64(0)),
+-          ir.CreateIsNull(Texture.Planes)
 -      );
 +      Texture.Paired = ir.getFalse();
      }

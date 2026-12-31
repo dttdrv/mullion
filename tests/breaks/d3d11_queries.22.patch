@@ -1,11 +1,11 @@
 --- a/src/mullion/mullion_context.cpp
 +++ b/src/mullion/mullion_context.cpp
-@@ -1099,7 +1099,7 @@
- 
+@@ -1169,7 +1169,7 @@
+   QueryReadbacks readbacks{};
+
    auto count = vro_state_.reset();
-   if (count || std::any_of(pending_queries_.begin(), pending_queries_.end(), [=](auto &query) {
--        return !query->statistics.empty() || query->queryEndAt() == seqId;
-+        return !query->statistics.empty();
-       })) {
+-  if (count || !ended_queries_.empty()) {
++  if (count || std::any_of(ended_queries_.begin(), ended_queries_.end(), [](auto &query) { return !query->statistics.empty(); })) {
      readbacks.visibility = std::make_unique<VisibilityResultReadback>(
-         device_, seqId, count, pending_queries_, std::move(visibility_result_offsets_)
+         device_, seqId, count, std::move(ended_queries_), occlusion_queries_, pipeline_queries_,
+         std::move(visibility_result_offsets_), std::move(pixel_segments_)

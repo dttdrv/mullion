@@ -4,6 +4,8 @@
 // https://learn.microsoft.com/en-us/windows/win32/api/dxgi1_2/nf-dxgi1_2-idxgiswapchain1-setbackgroundcolor).
 // "When the reference count on an object reaches zero, Release must cause the interface pointer to free itself."
 // (IUnknown::Release, Remarks: https://learn.microsoft.com/en-us/windows/win32/api/unknwn/nf-unknwn-iunknown-release).
+// As in d3d12_swapchain_refs, the queue's ownership of the current and previous buffers must be private.
+// With both waits still pending, the application's last Release of either buffer must return zero.
 // source sizes select the buffer's top-left region (IDXGISwapChain2::SetSourceSize); screen rotation uses the
 // orientation transforms in "Supporting screen rotation". the gradient identifies which texel reached the window.
 // GDI makes the presented pixels readable. two waits keep the worker behind the first gate until both Presents
@@ -238,6 +240,12 @@ float4 ps(V v) : SV_Target { return float4(v.uv, 0.5, 1); }
     CHECK(queue->Wait(gate.Get(), 2));
     for (UINT i = 0; i < count; i++)
       CHECK(swapchain->Present1(0, 0, &parameters));
+    for (UINT i = 0; i < buffers; ++i) {
+      ComPtr<ID3D12Resource> back;
+      CHECK(swapchain->GetBuffer(i, IID_PPV_ARGS(&back)));
+      auto refs = back.Reset();
+      expect(!refs, "buffer %u has %lu public references with %u Presents queued", i, refs, count);
+    }
     CHECK(queue->Signal(drain.Get(), 1));
     CHECK(drain->SetEventOnCompletion(1, done));
     queue.Reset();

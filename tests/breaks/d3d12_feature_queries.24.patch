@@ -2,12 +2,12 @@
 # family native
 --- a/src/d3d12/d3d12_device.cpp
 +++ b/src/d3d12/d3d12_device.cpp
-@@ -1051,7 +1051,7 @@
-         return FAIL(E_INVALIDARG);
-       // no work graphs, and command signatures have tier 1.0's arguments (no incrementing constant)
+@@ -1599,7 +1599,7 @@
+       // no work graphs, and command signatures have tier 1.0's arguments (no incrementing constant); shader model
+       // 6.8's comparison sampling at a bias or gradient, and its start vertex and instance locations
        *reinterpret_cast<sdk::D3D12_FEATURE_DATA_D3D12_OPTIONS21 *>(pFeatureData) = {
--          0, sdk::D3D12_EXECUTE_INDIRECT_TIER_1_0, FALSE, FALSE
-+          0, sdk::D3D12_EXECUTE_INDIRECT_TIER_1_0 + 1, FALSE, FALSE
+-          0, sdk::D3D12_EXECUTE_INDIRECT_TIER_1_0, TRUE, TRUE
++          0, sdk::D3D12_EXECUTE_INDIRECT_TIER_1_0 + 1, TRUE, TRUE
        };
        return S_OK;
      }

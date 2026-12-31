@@ -4,12 +4,12 @@
 # family native
 --- a/src/d3d12/d3d12_command_queue.cpp
 +++ b/src/d3d12/d3d12_command_queue.cpp
-@@ -168,8 +168,6 @@
-       group_half_ ^= 1;
-       group_count_ = 0;
-     }
+@@ -255,7 +255,7 @@
+     // waited for all before them: what they read was written before a barrier that is not for pixel shading alone, so
+     // before the last group
+     bool late = pass->late && !ordered_next;
 -    for (unsigned i = 0; i < previous_count_; i++)
--      sync.waits[sync.wait_count++] = group_fences_[(group_half_ ^ 1) * kGroupPasses + i];
-     if (overlap == PassOverlap::Shared)
-       for (unsigned i = 0; i < group_count_; i++)
-         sync.pixels[sync.pixel_count++] = group_fences_[group_half_ * kGroupPasses + i];
++    for (unsigned i = 0; false && i < previous_count_; i++)
+       (late ? sync.pixels[sync.pixel_count++] : sync.waits[sync.wait_count++]) =
+           group_fences_[(group_half_ ^ 1) * kGroupPasses + i];
+     for (unsigned i = 0; late && i < older_count_; i++)
