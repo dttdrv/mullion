@@ -408,7 +408,8 @@ def footprint(group):
     pids = subprocess.run(["pgrep", "-g", str(group)], capture_output=True, text=True).stdout.split()
     said = subprocess.run(["footprint", "-f", "bytes", "--noCategories", *(f"--pid={pid}" for pid in pids)],
                           capture_output=True, text=True).stdout if pids else ""
-    return sum(map(int, re.findall(r"Footprint: (\d+) B", said)))
+    # footprint(1) prints the same pages again under Summary for multiple processes.
+    return sum(map(int, re.findall(r"(?<!Summary )Footprint: (\d+) B", said)))
 
 
 # the process groups of the tests running now, of which the one that holds the most memory ends when the machine runs

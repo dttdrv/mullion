@@ -9,6 +9,7 @@ import sys
 import tempfile
 import threading
 from pathlib import Path
+from unittest.mock import patch
 
 FREE = 8 << 30
 # a test is sampled after a second, so each runs longer than that
@@ -19,10 +20,20 @@ def main():
     spec = importlib.util.spec_from_file_location('run', sys.argv[1])
     run = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(run)
+    failures = []
+    # footprint(1) also prints a group summary that discounts shared pages.
+    first = 'python3.11 [1465]: 64-bit    Footprint: 8831408 B (16384 bytes per page)\n'
+    other = 'cat [1470]: 64-bit    Footprint: 1392904 B (16384 bytes per page)\n'
+    for pids, output, want in [('1465', first, 8831408),
+                               ('1465 1470', first + other + 'Summary Footprint: 10126008 B\n', 10224312)]:
+        with patch.object(run.subprocess, 'run', side_effect=[
+                run.subprocess.CompletedProcess([], 0, stdout=text) for text in (pids, output)]):
+            held = run.footprint(1465)
+        if held != want:
+            failures.append(f'processes {pids}: counted {held} bytes, expected {want}')
     run.available = lambda: FREE
     run.pressure = lambda: 1
     run.footprint = lambda group: 0
-    failures = []
     with tempfile.TemporaryDirectory() as temporary:
         run.PEAKS = Path(temporary, 'peaks.json')
 
