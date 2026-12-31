@@ -218,7 +218,7 @@ endforeach
 # the oldest macOS Mullion runs on, the first with Metal 4: the Metal bridge uses its APIs without asking whether they
 # are there and asks for what is newer. a Metal library made for a newer macOS does not load on it, and the SDK's own
 # version is the metal compiler's default
-macos_min = '-mmacosx-version-min=26.0'
+macos_min = '-mmacosx-version-min=' + fs.read('macos-min.txt').strip()
 if mullion_crossbuild
   add_project_arguments(['-arch', native_compiler_arch], language: 'c',  native: true)
   add_project_arguments(['-arch', native_compiler_arch], language: 'cpp',  native: true)

@@ -25,7 +25,7 @@ runs:
     - id: wine
       uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
-        key: wine-arm64ec-i386-${{ env.NATIVE_LLVM }}-${{ env.WINE_REVISION }}-${{ env.LLVM_MINGW_VERSION }}
+        key: wine-arm64ec-i386-${{ hashFiles('macos-min.txt') }}-${{ env.NATIVE_LLVM }}-${{ env.WINE_REVISION }}-${{ env.LLVM_MINGW_VERSION }}
         path: ./toolchains/wine
 
     - id: llvm
@@ -58,7 +58,7 @@ runs:
         bison=$(brew --prefix bison)
         export PATH="$PWD/wine-build/tools:$bison/bin:$PATH:$mingw"
         SDKROOT=$(xcrun --sdk macosx --show-sdk-path)
-        export SDKROOT CC="$llvm/bin/clang" CXX="$llvm/bin/clang++" MACOSX_DEPLOYMENT_TARGET=26.5
+        export SDKROOT CC="$llvm/bin/clang" CXX="$llvm/bin/clang++" MACOSX_DEPLOYMENT_TARGET="$(<macos-min.txt)"
         cd wine-build
         ../wine-src/configure --enable-archs=arm64ec,aarch64,i386 --disable-tests --with-mingw=llvm-mingw \
           --without-x --without-vulkan --without-gstreamer --without-ffmpeg --without-sdl \
