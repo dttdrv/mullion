@@ -119,11 +119,17 @@ def libraries(builds):
 MACHINES = {0x8664: "x86_64", 0xAA64: "aarch64", 0x14C: "i386"}
 
 
-def machine(pe):
+def pe_machine(pe):
     with open(pe, "rb") as file:
         file.seek(0x3C)
-        file.seek(int.from_bytes(file.read(4), "little") + 4)
-        return MACHINES.get(int.from_bytes(file.read(2), "little"))
+        file.seek(int.from_bytes(file.read(4), "little"))
+        header = file.read(6)
+        if len(header) == 6 and header[:4] == b"PE\0\0":
+            return int.from_bytes(header[4:], "little")
+
+
+def machine(pe):
+    return MACHINES.get(pe_machine(pe))
 
 
 def builtin(pe):
@@ -140,24 +146,60 @@ RUNTIMES = ("mullion", "dxmt")
 
 
 def install_files(files):
-    # clone a directory's batch on APFS. a failed copy must not truncate an installed library.
+    # stage all the directories before replacing a library. a PE DLL and its Unix half can live on different volumes.
     batches = {}
     for target, source in files.items():
         batches.setdefault(target.parent, {})[source] = target
-    for folder, batch in batches.items():
-        with tempfile.TemporaryDirectory(dir=folder) as stage:
+    stages, moves = set(), []
+    try:
+        for folder, batch in batches.items():
+            stage = Path(tempfile.mkdtemp(dir=folder))
+            stages.add(stage)
             subprocess.run(["/bin/cp", "-cp" if sys.platform == "darwin" else "-p", *batch, stage], check=True)
             for source, target in batch.items():
-                (Path(stage) / source.name).replace(target)
+                previous = None
+                if os.path.lexists(target):
+                    previous = stage / ("." + target.name)
+                    try:
+                        os.link(target, previous, follow_symlinks=False)
+                    except OSError:
+                        # some volumes do not support hard links
+                        shutil.copy2(target, previous, follow_symlinks=False)
+                moves.append((stage / source.name, target, previous))
+        try:
+            for new, target, _ in moves:
+                new.replace(target)
+        except BaseException:
+            for new, target, previous in reversed(moves):
+                # a signal can arrive after rename, before Python records success
+                if os.path.lexists(new):
+                    continue
+                try:
+                    if previous is None:
+                        target.unlink()
+                    else:
+                        previous.replace(target)
+                except OSError as error:
+                    stages.discard(new.parent)
+                    print(f"could not restore {target}: {error}. Kept {new.parent}", file=sys.stderr)
+            raise
+    finally:
+        for stage in stages:
+            shutil.rmtree(stage)
 
 
 def install(wine, prefix, unix, dlls):
     runtimes = [wine / "lib" / name for name in RUNTIMES if (wine / "lib" / name).is_dir()]
     copies = {}
     lib = wine / "lib" / "wine"
+    native = prefix_machine(prefix)
+    folders = {kind: system(prefix, kind) for kind in set(dlls.values())}
+    for kind, folder in folders.items():
+        if (native and kind not in (native, "i386")) or not folder.is_dir():
+            sys.exit(f"{prefix} has no system directory for {kind} libraries")
     for path, kind in dlls.items():
         directory = lib / f"{kind}-windows"
-        copies[system(prefix, kind) / path.name] = path
+        copies[folders[kind] / path.name] = path
         if builtin(path):
             copies[directory / path.name] = path
             for runtime in runtimes:
@@ -649,10 +691,35 @@ FRONT_ENDS = ("dxil", "dxbc")
 COMPILERS = {"d3dcompiler_47.dll": "DXBC compiler (d3dcompiler_47)", "dxcompiler.dll": "DXIL compiler (dxcompiler)"}
 
 
+def prefix_machine(prefix):
+    """wineboot uses the native ntdll. the other system directory may be missing or left over."""
+    for name in ("ntdll.dll", "kernel32.dll"):
+        dll = prefix / "drive_c/windows/system32" / name
+        if dll.is_file() and (code := pe_machine(dll)) is not None:
+            if code in (0xA641, 0xA64E):  # ARM64EC and ARM64X share the ARM64 system directory
+                return "aarch64"
+            if code not in MACHINES:
+                sys.exit(f"unknown architecture {code:#x} in {prefix}")
+            return MACHINES[code]
+    registry = prefix / "system.reg"
+    if registry.is_file():
+        with registry.open("rb") as file:
+            for line in file:
+                if line.rstrip() == b"#arch=win32":
+                    return "i386"
+                if line.startswith(b"["):
+                    break
+
+
 def system(prefix, kind):
     """the prefix's system directory of a machine's libraries: syswow64 for i386 in a 64-bit prefix"""
     windows = prefix / "drive_c" / "windows"
-    return windows / "syswow64" if kind == "i386" and (windows / "syswow64").is_dir() else windows / "system32"
+    if kind == "i386" and prefix_machine(prefix) != "i386":
+        wow = windows / "syswow64"
+        if wow.is_symlink():
+            sys.exit(f"{wow} must be a directory in the prefix")
+        return wow
+    return windows / "system32"
 
 
 @functools.cache
@@ -678,8 +745,7 @@ def install_compilers(source, wine, prefix, replace, programs=()):
     """Microsoft's compilers found under source (and DXC's dxil.dll) into the prefix's system directories, each by its
     machine. arm64 and emulated x64 programs share system32. without replace only what the prefix lacks"""
     windows = prefix / "drive_c" / "windows"
-    ntdll = windows / "system32" / "ntdll.dll"
-    native = machine(ntdll) if ntdll.is_file() else (
+    native = prefix_machine(prefix) or (
         "aarch64" if (wine / "lib" / "wine" / "aarch64-windows").is_dir() else "x86_64")
     primary = "x86_64" if native == "aarch64" and "x86_64" in programs and "aarch64" not in programs else native
     selected = {}
