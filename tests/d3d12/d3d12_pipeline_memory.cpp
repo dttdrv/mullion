@@ -111,10 +111,12 @@ main(int argc, char **argv) {
 
   ComPtr<ID3D12Device> device;
   CHECK(D3D12CreateDevice(nullptr, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&device)));
-  auto resident = [] {
+  auto resident = [](INT64 &bytes) -> HRESULT {
     PROCESS_MEMORY_COUNTERS counters{sizeof(counters)};
-    GetProcessMemoryInfo(GetCurrentProcess(), &counters, sizeof(counters));
-    return (INT64)counters.WorkingSetSize;
+    if (!GetProcessMemoryInfo(GetCurrentProcess(), &counters, sizeof(counters)) || !counters.WorkingSetSize)
+      return E_FAIL;
+    bytes = counters.WorkingSetSize;
+    return S_OK;
   };
   D3D12_ROOT_PARAMETER parameter{D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS};
   parameter.Constants = {0, 0, 1};
@@ -149,10 +151,12 @@ main(int argc, char **argv) {
   CHECK(make(vs, 0, list_pso));
   CHECK(make(vs_adjacent, 0, adjacent_pso));
   std::vector<ComPtr<ID3D12PipelineState>> psos(pipelines);
-  INT64 before = resident();
+  INT64 before, after;
+  CHECK(resident(before));
   for (UINT i = 0; i < pipelines; i++)
     CHECK(make(vs, INT(i + 1), psos[i]));
-  INT64 grown = resident() - before;
+  CHECK(resident(after));
+  INT64 grown = after - before;
   const UINT described = 256;
   INT64 kept[2];
   std::vector<ComPtr<ID3D12PipelineState>> with[2];
