@@ -1,14 +1,13 @@
 # drops the returned fences as soon as queue 0 has been told to wait for them
 --- a/src/d3d11/d3d11_on12.cpp
 +++ b/src/d3d11/d3d11_on12.cpp
-@@ -201,8 +201,8 @@ private:
-     ordered_metal_->SignalMetalAt(ordered_value_, ordered_event_.handle);
-     chunk.wait_event = ordered_event_;
-     chunk.wait_value = ordered_value_;
--    chunk.completed = [completed = std::move(chunk.completed), done = done_, value = ++done_value_,
--                       returned = std::move(returned)] {
-+    returned.clear();
-+    chunk.completed = [completed = std::move(chunk.completed), done = done_, value = ++done_value_] {
-       if (completed)
-         completed();
-       done->Signal(value);
+@@ -391,8 +391,8 @@ private:
+       pResource11, [waits = std::move(waits)](ArgumentEncodingContext &enc) mutable {
+         for (auto &[fence, event] : waits)
+           enc.queue().WaitSharedEvent(event, 1);
+-        enc.queue().OnCompletion(enc.currentSeqId(), [waits = std::move(waits)]() mutable { waits.clear(); });
++        waits.clear();
+       });
+ }
+
+ } // namespace mullion

@@ -155,11 +155,18 @@ class MTLD3D12GraphicsCommandList : public ID3D12GraphicsCommandList9 {
 public:
   EncoderData *entry;
   size_t encoder_count;
+  uint32_t resolves = 0;
   // the allocator the closed list recorded into, which a queue keeps until the list has run
   MTLD3D12CommandAllocator *recorded_on = nullptr;
   // only the queue's list has this table. it resolves deferred commands immediately, but a failed
   // recording must leave the device's earlier structures in place for the retry.
   std::optional<AccelerationStructures> staged_structures;
+  // gives the closed list's draws and dispatches the pipelines that emulate what samplers written since they were
+  // recorded need (MTLD3D12PipelineState::late_samplers). a queue calls it as it takes the list: such a descriptor
+  // may change until then, and not again before the list has run (Microsoft Learn, Root Signature Version 1.1).
+  // without `wait` it only asks for them: the queue asks for those of all its lists before it waits for one, so that
+  // the compile threads make them together
+  virtual HRESULT EmulateLateSamplers(bool wait) = 0;
 };
 
 class MTLD3D12CommandAllocator : public ID3D12CommandAllocator {
@@ -536,7 +543,8 @@ public:
   uint32_t SamplerHeapQword = ~0u;
   // a sampler its shaders read may be written after a command list is recorded (a version 1.0 sampler table, a range
   // with D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE, a directly indexed sampler heap), later than a draw can
-  // check what the device's samplers need (MTLD3D12PipelineState::left_out)
+  // check what the device's samplers need (MTLD3D12PipelineState::left_out): the list's submission checks it again
+  // (MTLD3D12GraphicsCommandList::EmulateLateSamplers)
   bool LateSamplers = false;
   // the root argument holding the lock table of 64-bit atomics (MTLD3D12Device::GetAtomicLocks), in every one
   uint32_t AtomicLocksQword;
@@ -747,6 +755,8 @@ public:
   // (MTLD3D12Device::sampler_emulations), and what it is made of, to make it again with them once a draw or dispatch
   // can read a sampler that does
   unsigned left_out = 0;
+  // its samplers may be written until its command list is submitted (MTLD3D12RootSignature::LateSamplers)
+  bool late_samplers = false;
   // what names its Metal pipelines in the program's archive: the description without embedded debug data and
   // the sampler emulations it leaves out (Lean)
   Sha1Digest archive_key;

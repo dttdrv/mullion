@@ -30,6 +30,6 @@ main() {
                     allocations, drains);
       }
     }
-  std::printf("%u of %u wrong\n", wrong, checked);
+  std::printf("%s: %u of %u checks wrong\n", wrong ? "failed" : "passed", wrong, checked);
   return wrong ? 1 : 0;
 }

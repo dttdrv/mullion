@@ -6,11 +6,14 @@
 // supplies storage conversions, including linear blending of sRGB data (5.6.6).
 // source: D3D11_3_FunctionalSpec.htm. om_blend.hpp computes the expected
 // pixels. exact destination bytes are uploaded, so the clear path cannot hide a
-// blend error. both guard columns survive.
+// blend error. both guard columns survive. with an argument, ONE, ZERO blends
+// may lose the target's NaNs, as mullion.preciseReplaceBlend=False lets them
+// (the test's environment sets the option, MULLION_CONFIG).
 #include "d3d11_test.hpp"
 #include "../om_blend.hpp"
 
-int main() {
+int main(int argc, char **) {
+  om::fast_replace = argc > 1;
   const auto cases = om::blend_cases();
   const UINT targets = D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT,
              width = UINT(cases.size()) + 2;
@@ -116,7 +119,7 @@ int main() {
       context->PSSetConstantBuffers(0, 1, constants.GetAddressOf());
       for (UINT i = 0; i < cases.size(); i++) {
         const auto &k = cases[i];
-        if ((k.special && (format.normalized || format.bits != 32)))
+        if (k.special && format.normalized)
           continue;
         step("format %u, path %u, equation %u, dual %u", format.value, path, i,
              k.dual);
@@ -161,7 +164,7 @@ int main() {
           if (written) {
             const auto &k = cases[x - 1];
             written =
-                !(k.special && (format.normalized || format.bits != 32)) &&
+                !(k.special && format.normalized) &&
                 (!k.dual || !slot);
           }
           if (written) {

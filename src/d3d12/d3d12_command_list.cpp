@@ -137,6 +137,25 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
     obj_handle_t *binding;
   };
   std::vector<PendingPipeline> pending_pipelines_;
+  // the state a draw's Metal pipeline is chosen by, besides its pipeline state
+  struct PipelineChoice {
+    D3D12_PRIMITIVE_TOPOLOGY topology;
+    bool cuts, indexed, counting, statistics, occluded, coarse;
+    uint32_t rtvs, planes;
+    WMTPixelFormat dsv_format;
+    MTLD3D12GraphicsPipelineState::ColorFormats colors;
+  };
+  // where the list binds pipelines that leave out what a sampler written before its submission may need
+  // (EmulateLateSamplers), and all that they leave out. `choice` is a graphics pipeline's
+  struct LatePipeline {
+    std::variant<Com<MTLD3D12GraphicsPipelineState, false>, Com<MTLD3D12ComputePipelineState, false>> state;
+    obj_handle_t *binding;
+    PipelineChoice choice;
+  };
+  std::vector<LatePipeline> late_pipelines_;
+  // two queues may take the closed list at once
+  mullion::mutex late_mutex_;
+  unsigned late_left_out_ = 0;
   // structure passes wait for their predecessors. all builds in this recording can share its largest scratch range.
   std::vector<wmtcmd_accelerationstructure_build *> pending_builds_;
   uint64_t build_scratch_size_ = 0;
@@ -650,11 +669,12 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
       if (allocator_->records_)
         allocator_->RecordGPUHeap(mapped, sizeof(draw), "statistics draw");
       memcpy(mapped, &draw, sizeof(draw));
-      EncodePipelineStatisticsDraw(*allocator_.ptr(),
-                                   device_->GetLib().PipelineStatistics(), Pipeline(), allocator_->gpu_heap_buffer_,
-                                   offset, allocator_->gpu_heap_buffer_, result_offset,
-                                   draw.threads ? device_->GetLib().PipelineStatistics(true) : WMT::RenderPipelineState{},
-                                   draw.threads);
+      auto &restored = EncodePipelineStatisticsDraw(
+          *allocator_.ptr(), device_->GetLib().PipelineStatistics(), Pipeline(), allocator_->gpu_heap_buffer_, offset,
+          allocator_->gpu_heap_buffer_, result_offset,
+          draw.threads ? device_->GetLib().PipelineStatistics(true) : WMT::RenderPipelineState{}, draw.threads
+      );
+      KeepLatePipeline(pso_graphics_, &restored.pso);
       // it binds a fragment buffer of its own
       ForgetBuffers();
     }
@@ -1129,9 +1149,11 @@ public:
     predicated_.clear();
     predication_region_ = nullptr;
     left_for_later_ = false;
+    ForgetLatePipelines();
     events_.clear();
 
     encoder_count = std::numeric_limits<size_t>::max();
+    resolves = 0;
     // a failed StartRecord (another list records on the allocator) leaves the list closed and empty, as one
     // created closed is: marked recording, a queue would be given it as open and run what it recorded before
     auto hr = allocator_->StartRecord(&entry);
@@ -1245,10 +1267,81 @@ public:
       recording_error_ = hr;
     // a list whose recording failed is closed with nothing in it ("If an error was encountered during recording,
     // the error code is returned here", ID3D12GraphicsCommandList::Close)
-    if (FAILED(recording_error_))
+    if (FAILED(recording_error_)) {
       allocator_->Discard(entry);
+      ForgetLatePipelines();
+    }
     return recording_error_;
   };
+
+  HRESULT
+  EmulateLateSamplers(bool wait) try {
+    std::lock_guard lock(late_mutex_);
+    const unsigned needed = device_->sampler_emulations;
+    if (!(late_left_out_ & needed))
+      return S_OK;
+    auto emulating = [&](auto *&state) -> HRESULT {
+      while (state->left_out & needed) {
+        ID3D12PipelineState *variant;
+        if (HRESULT hr = state->Fuller(device_, variant); FAILED(hr))
+          return hr;
+        state = static_cast<std::remove_reference_t<decltype(state)>>(variant);
+      }
+      return S_OK;
+    };
+    if (!wait) {
+      for (auto &late : late_pipelines_) {
+        if (!late.binding)
+          continue;
+        HRESULT hr = std::visit([&](auto &state) {
+          auto fuller = state.ptr();
+          return emulating(fuller);
+        }, late.state);
+        if (FAILED(hr))
+          return hr;
+      }
+      return S_OK;
+    }
+    // what a draw's topology or targets vary of a pipeline is made here, one by one
+    late_left_out_ = 0;
+    for (auto &late : late_pipelines_) {
+      if (!late.binding)
+        continue;
+      HRESULT hr = std::visit([&](auto &state) -> HRESULT {
+        auto fuller = state.ptr();
+        HRESULT hr = emulating(fuller);
+        if (FAILED(hr) || fuller == state.ptr())
+          return hr;
+        obj_handle_t made = 0;
+        if constexpr (std::is_same_v<decltype(fuller), MTLD3D12GraphicsPipelineState *>) {
+          if (!fuller->failed)
+            made = Select(*fuller, late.choice, DeferredPipeline::Use::Immediate, hr).value().handle;
+        } else {
+          hr = fuller->deferred ? fuller->deferred->Wait() : S_OK;
+          made = fuller->pso.handle;
+        }
+        if (FAILED(hr) || !made) {
+          if (!device_->ignore_failed_pipelines)
+            return FAILED(hr) ? hr : E_FAIL;
+          // the list is closed, so its draws cannot be left out any more: they keep the pipeline they have for good
+          late.binding = nullptr;
+          WARN("pipeline ", state->name, ": drawn without the emulation of its samplers (d3d12.ignoreFailedPipelines)");
+          return S_OK;
+        }
+        // a queue may still be encoding an earlier submission of the list, which either pipeline draws right
+        __atomic_store_n(late.binding, made, __ATOMIC_RELEASE);
+        state = fuller;
+        return S_OK;
+      }, late.state);
+      if (FAILED(hr))
+        return hr;
+      if (late.binding)
+        late_left_out_ |= std::visit([](auto &state) { return state->left_out; }, late.state);
+    }
+    return S_OK;
+  } catch (const std::bad_alloc &) {
+    return E_OUTOFMEMORY;
+  }
 
   HRESULT STDMETHODCALLTYPE
   Reset(ID3D12CommandAllocator *pAllocator, ID3D12PipelineState *pInitialState) {
@@ -1835,6 +1928,8 @@ public:
           device_->NamePass(allocator_->encoder_current, pso_graphics_->name, *pipeline);
       } else if (!RecordPendingPipeline({pso_graphics_, &cmd_setpso.pso}))
         return false;
+      if (!KeepLatePipeline(pso_graphics_, &cmd_setpso.pso))
+        return false;
       if (Logger::logLevel() == LogLevel::Trace)
         TRACE("pass ", allocator_->encoder_current->id, ": graphics pipeline ", pso_graphics_->name);
 
@@ -2266,45 +2361,78 @@ public:
     return false;
   }
 
-  MTLD3D12GraphicsPipelineState::Binding
-  RenderTargets(MTLD3D12GraphicsPipelineState::Binding Pipeline) {
+  // `binding` holds a pipeline of `state`, chosen by the list's current state
+  template <typename Pipeline>
+  bool
+  KeepLatePipeline(Pipeline *state, obj_handle_t *binding, bool counting = false) try {
+    if (!state->late_samplers || !state->left_out)
+      return true;
+    PipelineChoice choice{};
+    if constexpr (std::is_same_v<Pipeline, MTLD3D12GraphicsPipelineState>)
+      choice = Choice(counting);
+    late_pipelines_.push_back({Com<Pipeline, false>(state), binding, choice});
+    late_left_out_ |= state->left_out;
+    return true;
+  } catch (const std::bad_alloc &) {
+    if (SUCCEEDED(recording_error_))
+      recording_error_ = E_OUTOFMEMORY;
+    return false;
+  }
+
+  void
+  ForgetLatePipelines() {
+    late_pipelines_.clear();
+    late_left_out_ = 0;
+  }
+
+  PipelineChoice
+  Choice(bool counting) {
     auto pass = static_cast<RenderEncoderData *>(allocator_->encoder_current);
-    return pso_graphics_->RenderTargets(
-        Pipeline, pass_rtvs_, pass->dsv_planar_flags, !active_statistics_.empty(), !active_queries_.empty(),
-        CoarseShading(), indices_ == Indices::View, dsv.Format, pass_colors_, recording_error_
-    );
+    return {topology_, indices_ == Indices::Cuts, indices_ == Indices::View, counting, !active_statistics_.empty(),
+            !active_queries_.empty(), CoarseShading(), pass_rtvs_, pass->dsv_planar_flags, dsv.Format, pass_colors_};
   }
 
   // the pipeline's variant for the topology: a geometry pipeline has one for strips, and with stream output one
   // for each that only counts
   MTLD3D12GraphicsPipelineState::Binding
-  SelectPipeline(DeferredPipeline::Use use, bool counting = false) try {
-    if (PassesAdjacency() || pso_graphics_->patches || indices_ == Indices::Cuts)
-      return RenderTargets(pso_graphics_->TopologyPipeline(topology_, counting));
+  SelectPipeline(DeferredPipeline::Use use, bool counting = false) {
+    return Select(*pso_graphics_, Choice(counting), use, recording_error_);
+  }
+
+  static MTLD3D12GraphicsPipelineState::Binding
+  Select(MTLD3D12GraphicsPipelineState &pso, const PipelineChoice &choice, DeferredPipeline::Use use, HRESULT &error) try {
+    auto targets = [&](MTLD3D12GraphicsPipelineState::Binding pipeline) {
+      return pso.RenderTargets(
+          pipeline, choice.rtvs, choice.planes, choice.statistics, choice.occluded, choice.coarse, choice.indexed,
+          choice.dsv_format, choice.colors, error
+      );
+    };
+    if ((pso.adjacency && Adjacency(choice.topology)) || pso.patches || choice.cuts)
+      return targets(pso.TopologyPipeline(choice.topology, choice.counting));
     // a geometry strip uses neither of the deferred job's list pipelines
-    if (pso_graphics_->geometry_shader && Strip(topology_))
-      return RenderTargets(pso_graphics_->GeometryPipeline(true, counting));
-    if (pso_graphics_->deferred) {
+    if (pso.geometry_shader && Strip(choice.topology))
+      return targets(pso.GeometryPipeline(true, choice.counting));
+    if (pso.deferred) {
       // mesh dispatch needs the compiled grid limit. counting and statistics can rebind the pipeline here.
-      if (pso_graphics_->mesh_shader || pso_graphics_->stream_output || !active_statistics_.empty())
+      if (pso.mesh_shader || pso.stream_output || choice.statistics)
         use = DeferredPipeline::Use::Immediate;
-      HRESULT hr = DeferredPipeline::Resolve(pso_graphics_->deferred, use);
+      HRESULT hr = DeferredPipeline::Resolve(pso.deferred, use);
       if (hr == S_FALSE)
-        return RenderTargets(std::nullopt);
+        return targets(std::nullopt);
       if (FAILED(hr)) {
-        if (SUCCEEDED(recording_error_))
-          recording_error_ = hr;
+        if (SUCCEEDED(error))
+          error = hr;
         return WMT::RenderPipelineState{};
       }
     }
-    if (counting && pso_graphics_->tessellation.threads_per_patch)
-      return RenderTargets(pso_graphics_->tessellation_counting);
-    if (pso_graphics_->geometry_shader && counting)
-      return RenderTargets(pso_graphics_->GeometryPipeline(false, true));
-    return RenderTargets(pso_graphics_->pso);
+    if (choice.counting && pso.tessellation.threads_per_patch)
+      return targets(pso.tessellation_counting);
+    if (pso.geometry_shader && choice.counting)
+      return targets(pso.GeometryPipeline(false, true));
+    return targets(pso.pso);
   } catch (const std::bad_alloc &) {
-    if (SUCCEEDED(recording_error_))
-      recording_error_ = E_OUTOFMEMORY;
+    if (SUCCEEDED(error))
+      error = E_OUTOFMEMORY;
     return WMT::RenderPipelineState{};
   }
 
@@ -2451,6 +2579,7 @@ public:
     auto set_pso = [&](WMT::RenderPipelineState pso) {
       auto &cmd = RecordCommand<wmtcmd_render_setpso>(*allocator_.ptr(), WMTRenderCommandSetPSO);
       cmd.pso = pso;
+      return &cmd.pso;
     };
     auto barrier = [&](WMTRenderStages after, WMTRenderStages before) {
       auto &cmd = RecordCommand<wmtcmd_render_memory_barrier>(*allocator_.ptr(), WMTRenderCommandMemoryBarrier);
@@ -2462,7 +2591,7 @@ public:
       set_pso(device_->GetLib().StreamOutputSnapshot());
       DrawPoints(std::size(so_views_));
       barrier(WMTRenderStageVertex, WMTRenderStagePreRaster);
-      set_pso(Pipeline());
+      KeepLatePipeline(pso_graphics_, set_pso(Pipeline()));
       draw();
       barrier(WMTRenderStagePreRaster, WMTRenderStages(WMTRenderStagePreRaster | WMTRenderStageFragment));
       return;
@@ -2470,11 +2599,11 @@ public:
     set_pso(device_->GetLib().ZeroWords());
     zero();
     barrier(WMTRenderStageVertex, WMTRenderStagePreRaster);
-    set_pso(Pipeline(true));
+    KeepLatePipeline(pso_graphics_, set_pso(Pipeline(true)), true);
     draw();
     // without a geometry shader the object stage streams out
     barrier(WMTRenderStagePreRaster, WMTRenderStagePreRaster);
-    set_pso(Pipeline());
+    KeepLatePipeline(pso_graphics_, set_pso(Pipeline()));
     draw();
     // the next draw may read what this one wrote, as vertices or filled sizes
     barrier(WMTRenderStagePreRaster, WMTRenderStages(WMTRenderStagePreRaster | WMTRenderStageFragment));
@@ -2669,6 +2798,8 @@ public:
       if (!pending)
         binding->pso = pso_compute_->pso;
       else if (!RecordPendingPipeline({pso_compute_, &binding->pso}))
+        return false;
+      if (!KeepLatePipeline(pso_compute_.ptr(), &binding->pso))
         return false;
       binding->threadgroup_size = pso_compute_->threadgroup_size;
       dirty_state_.clr(DirtyState::ComputePipelineState);
@@ -2965,11 +3096,12 @@ public:
   // (per-object constants). the buffers differ, so neither part reads what the other writes
   bool
   ExtendCopy(obj_handle_t src, uint64_t src_offset, obj_handle_t dst, uint64_t dst_offset, uint64_t bytes) {
-    auto last = reinterpret_cast<wmtcmd_blit_copy_from_buffer_to_buffer *>(
-        static_cast<BlitEncoderData *>(allocator_->encoder_current)->cmd_tail
-    );
-    if (src == dst || last->type != WMTBlitCommandCopyFromBufferToBuffer || last->src != src || last->dst != dst ||
-        last->src_offset + last->copy_length != src_offset || last->dst_offset + last->copy_length != dst_offset)
+    auto tail = static_cast<BlitEncoderData *>(allocator_->encoder_current)->cmd_tail;
+    if (src == dst || tail->type != WMTBlitCommandCopyFromBufferToBuffer)
+      return false;
+    auto last = reinterpret_cast<wmtcmd_blit_copy_from_buffer_to_buffer *>(tail);
+    if (last->src != src || last->dst != dst || last->src_offset + last->copy_length != src_offset ||
+        last->dst_offset + last->copy_length != dst_offset)
       return false;
     last->copy_length += bytes;
     return true;
@@ -3788,6 +3920,13 @@ public:
       scope = pixel_only ? Scope::Pixels : Scope::All;
     }
     WriteMarkers();
+    allocator_->unnamed_writes += std::ranges::any_of(std::span(barriers, Count), [](auto &barrier) {
+      auto texture = [&] { return static_cast<MTLD3D12Resource *>(barrier.Transition.pResource)->texture.ptr(); };
+      return barrier.Type == D3D12_RESOURCE_BARRIER_TYPE_ALIASING ||
+             (barrier.Type == D3D12_RESOURCE_BARRIER_TYPE_TRANSITION && barrier.Transition.pResource &&
+              (barrier.Transition.StateAfter & D3D12_RESOURCE_STATE_UNORDERED_ACCESS) && texture() &&
+              (texture()->usage() & WMTTextureUsageRenderTarget));
+    });
     if (scope != Scope::None)
       OrderingPoint(scope >= Scope::All);
     barrier_serial_++;
@@ -5488,6 +5627,22 @@ public:
       resolve->type = EncoderType::Resolve;
       resolve->src = source;
       resolve->dst = destination;
+      // a shared texture may be open as another resource too, whose writes name that one
+      auto alone = [](MTLD3D12Resource *resource) {
+        D3D12_HEAP_FLAGS heap = D3D12_HEAP_FLAG_NONE;
+        return !resource->texture->isSparse() &&
+               !(resource->GetDesc().Flags & D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS) &&
+               SUCCEEDED(resource->GetHeapProperties(nullptr, &heap)) && !(heap & D3D12_HEAP_FLAG_SHARED);
+      };
+      using Reuse = ResolveEncoderData::Reuse;
+      // an unordered write needs a transition out of RESOLVE_DEST, counted by unnamed_writes
+      auto storage = dst->texture->storage;
+      if (src->texture->storage == Texture::Storage::PrivateMSColor &&
+          (storage == Texture::Storage::PrivateColor || storage == Texture::Storage::PrivateColorUAV))
+        resolve->reuse = Reuse::PrivatePair;
+      else if (alone(src) && alone(dst))
+        resolve->reuse = Reuse::WithinCall;
+      ++resolves;
       allocator_->InvalidateCurrentPass();
       return;
     }
@@ -6736,11 +6891,16 @@ public:
     // Resource Aliasing), after which another may take the addresses. once a reserved buffer exists, an access from
     // NO_ACCESS, which makes a resource the one that uses the memory, is ordered as ResourceBarrier orders an ALIASING
     // barrier; the access to NO_ACCESS before it needs nothing of its own, as that orders all the work before it
-    bool aliasing = false, activates = false;
+    bool aliasing = false, activates = false, unordered = false;
     EachBarrier(groups, [&](const PlainBarrier &barrier) {
       aliasing |= barrier.aliases();
       activates |= barrier.before == D3D12_BARRIER_ACCESS_NO_ACCESS;
+      auto resource = static_cast<MTLD3D12Resource *>(barrier.resource);
+      // a global barrier can order aliases without changing layout
+      unordered |= !resource || (resource->texture && (barrier.after == D3D12_BARRIER_ACCESS_COMMON ||
+                                                       (barrier.after & D3D12_BARRIER_ACCESS_UNORDERED_ACCESS)));
     });
+    allocator_->unnamed_writes += aliasing || unordered;
     if (aliasing)
       clear_joinable_ = false, va_found_ = nullptr;
     if (activates && (device_->HasSparseBuffers() || device_->ImportedAliases())) {

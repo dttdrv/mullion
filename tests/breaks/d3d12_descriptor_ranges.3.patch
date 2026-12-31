@@ -1,12 +1,14 @@
 # copies the first RTV or DSV to every destination slot in a range
 --- a/src/d3d12/d3d12_descriptor_heap.cpp
 +++ b/src/d3d12/d3d12_descriptor_heap.cpp
-@@ -490,7 +490,7 @@
-   CopyDescriptors(UINT From, MTLD3D12RenderTargetDescriptorHeap *pHeapTo, UINT DescriptorTo, UINT CopyCount) {
-     for (unsigned i = 0; i < CopyCount; i++) {
-       static_cast<MTLD3D12RenderTargetDescriptorHeapImpl *>(pHeapTo)->render_targets_[DescriptorTo + i] =
--          render_targets_[From + i];
-+          render_targets_[From];
-     }
+@@ -607,8 +607,9 @@
+     if (uint64_t(From) + CopyCount > render_targets_.size() ||
+         uint64_t(DescriptorTo) + CopyCount > pHeapTo->render_targets_.size())
+       return;
+-    std::copy_n(render_targets_.begin() + From, CopyCount, pHeapTo->render_targets_.begin() + DescriptorTo);
++    if (CopyCount)
++      std::fill_n(pHeapTo->render_targets_.begin() + DescriptorTo, CopyCount, render_targets_[From]);
    }
  };
+
+ struct SamplerGPUStorage {

@@ -1,12 +1,12 @@
 # what uses a sample's value between it and the next sample moves above the sample's branch
---- a/src/airconv/transforms/merge_sample_branches.cpp
-+++ b/src/airconv/transforms/merge_sample_branches.cpp
-@@ -88,7 +88,7 @@ Join(Diamond &First, const Diamond &Second) {
+--- a/src/airconv/transforms/merge_branches.hpp
++++ b/src/airconv/transforms/merge_branches.hpp
+@@ -73,7 +73,7 @@
        continue;
-     if (I.mayHaveSideEffects() && !Derivative(I))
+     if (I.mayHaveSideEffects() && !IsDerivative(I))
        return false;
--    if (Feeds(I))
-+    if (false)
-       After.insert(&I), Later.push_back(&I);
+-    if (FeedsValue(P, I, Reduce))
++    if (Reduce && FeedsValue(P, I, Reduce))
+       P.After.insert(&I), P.Later.push_back(&I);
      else
-       Before.push_back(&I);
+       P.Before.push_back(&I);

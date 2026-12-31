@@ -1,8 +1,8 @@
 # internal buffer ownership is public and retains the swap chain
 --- a/src/d3d12/d3d12_swapchain.cpp
 +++ b/src/d3d12/d3d12_swapchain.cpp
-@@ -143,7 +143,7 @@
-   mullion::mutex mutex_;
+@@ -53,7 +53,7 @@
+   WMT::Reference<WMT::Texture> upscaled_;
 
    D3D12SwapChainBufferRefs buffer_refs_{this};
 -  std::vector<Com<MTLD3D12Resource, false>> backbuffers_;

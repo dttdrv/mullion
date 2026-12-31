@@ -1,12 +1,12 @@
 # a pass with no targets rasterizes the forced count but its pipeline the description's count
 --- a/src/d3d12/d3d12_pipeline_graphics.cpp
 +++ b/src/d3d12/d3d12_pipeline_graphics.cpp
-@@ -880,7 +880,7 @@
- 
+@@ -1369,7 +1369,7 @@
      // a description left at zero has one sample (Unreal Engine 5's pipelines; vkd3d-proton draws them so). a pass
-     // with no targets rasterizes the forced count (d3d12_command_list.cpp), and its pipeline with it
--    info.raster_sample_count = !rtv_mask && !dsv_mask && pDesc->RasterizerState.ForcedSampleCount
-+    info.raster_sample_count = false
-                                    ? pDesc->RasterizerState.ForcedSampleCount
-                                    : std::max(pDesc->SampleDesc.Count, 1u);
-     // refused before its shaders are compiled for a pipeline Metal would refuse
+     // with no targets rasterizes the forced count (d3d12_command_list.cpp), and its pipeline with it, but for a
+     // target-independent rasterizer's one
+-    uint32_t samples = !rtv_mask && !dsv_mask && pDesc->RasterizerState.ForcedSampleCount
++    uint32_t samples = false
+                            ? (forced ? 1 : pDesc->RasterizerState.ForcedSampleCount)
+                            : std::max(pDesc->SampleDesc.Count, 1u);
+     raster_samples = info.raster_sample_count = RasterSampleCount(device_->GetMTLDevice(), samples);

@@ -166,9 +166,8 @@ jobs:
           print("conformance JSONs valid")
           '
 
-      - name: Check for new fault patch failures
-        if: github.event_name == 'pull_request'
-        run: python3 .github/check-faults.py HEAD^1
+      - name: Check every fault against the source
+        run: python3 .github/check-faults.py
 
   keep-toolchains:
     if: github.event_name == 'schedule'
@@ -263,12 +262,15 @@ jobs:
           meson install -C build
           echo "::endgroup::"
 
-      - name: Check Windows test programs
+      - name: Check Windows test programs and fault coverage
         shell: python3 {0}
         run: |
           import json, os, sys
           from pathlib import Path
+          sys.path.insert(0, "tests")
+          import faults
 
+          selected = faults.check_catalog(Path("build"), Path("tests/breaks").glob("*.patch"))
           info = Path("build/meson-info")
           tests = json.loads((info / "intro-tests.json").read_text())
           cases = [Path(t["cmd"][0]) for t in tests if t["cmd"][0].endswith(".exe")]
@@ -282,7 +284,8 @@ jobs:
               sys.exit(f"{len(cases)} registered Windows tests, missing programs {sorted(p.name for p in missing)}")
           with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as out:
               print(f"Built {len(programs)} Windows test programs. Meson registered {len(cases)} Windows tests. "
-                    "These run on a developer Mac with a GPU. CI runs the host suite separately.", file=out)
+                    f"Fault patches select {selected} host and Windows tests. "
+                    "Windows tests run on a developer Mac with a GPU. CI runs the host suite separately.", file=out)
 
       - name: Compiler cache use
         run: ccache -sv
@@ -413,21 +416,7 @@ jobs:
 
       - name: Check ARM64X, WoW64 and archive contents
         run: |
-          dir=./combined/$PACKAGE_TAG
-          python3 .github/check-arm64x.py "$dir"/aarch64-windows/*.dll
-          for f in \
-            aarch64-windows/d3d9.dll aarch64-windows/d3d10core.dll aarch64-windows/d3d11.dll aarch64-windows/d3d12.dll \
-            aarch64-windows/dxgi.dll aarch64-windows/nvapi64.dll aarch64-windows/nvngx.dll \
-            aarch64-windows/d3d12core.dll aarch64-windows/winemetal.dll aarch64-unix/winemetal.so \
-            i386-windows/d3d9.dll i386-windows/d3d10core.dll i386-windows/d3d11.dll i386-windows/dxgi.dll i386-windows/winemetal.dll; do
-            test -s "$dir/$f" || { echo "::error::missing or empty $f in package"; exit 1; }
-          done
-          for arch in "$dir"/*-unix "$dir"/*-windows; do
-            case ${arch##*/} in
-              aarch64-unix|aarch64-windows|i386-windows) ;;
-              *) echo "::error::unexpected architecture $arch"; exit 1 ;;
-            esac
-          done
+          python3 .github/check-package.py "./combined/$PACKAGE_TAG"
 
       # NGX loads only a core whose signature chains to a trusted root: nvngx.dll is signed with Mullion's NGX key
       # (src/nvngx/signing), whose certificate DXGI trusts in the prefix with MULLION_ENABLE_NVEXT=1. Without the
@@ -456,11 +445,17 @@ jobs:
           done
 
       - name: Add Installer and Licences
+        shell: bash
         run: |
           dir=./combined/$PACKAGE_TAG
           cp install.sh README.md LICENSE "$dir/"
           cp -R docs/licenses "$dir/licenses"
           mv "$dir/licenses/$LLVM_VERSION.txt" "$dir/LICENSE-LLVM.txt"
+          cd "$dir"
+          export LC_ALL=C
+          digest=$(sha256sum -- *-windows/*.dll *-unix/*.so | sha256sum)
+          sed "s/^release_sha256=$/release_sha256=${digest%% *}/" "$GITHUB_WORKSPACE/install.sh" > install.sh
+          grep -Fxq "release_sha256=${digest%% *}" install.sh
 
       - name: Create Tarball
         run: tar -czf "mullion-$PACKAGE_TAG.tar.gz" -C ./combined --exclude='*.a' "$PACKAGE_TAG"

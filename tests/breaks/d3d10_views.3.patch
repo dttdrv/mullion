@@ -1,12 +1,14 @@
 # report mip zero for D3D10 texture3D shader views
 --- a/src/d3d10/d3d10_view.cpp
 +++ b/src/d3d10/d3d10_view.cpp
-@@ -43,7 +43,7 @@
-     break;
-   case D3D11_SRV_DIMENSION_TEXTURE3D:
-     pDesc->Texture3D.MipLevels = d3d11_desc.Texture3D.MipLevels;
--    pDesc->Texture3D.MostDetailedMip = d3d11_desc.Texture3D.MostDetailedMip;
+@@ -12,7 +12,9 @@
+   static_assert(sizeof(D3D10_SHADER_RESOURCE_VIEW_DESC1) == sizeof(D3D11_SHADER_RESOURCE_VIEW_DESC));
+   D3D11_SHADER_RESOURCE_VIEW_DESC desc;
+   d3d11->GetDesc(&desc);
+-  memcpy(pDesc, &desc, sizeof(*pDesc));
++  memcpy(pDesc, &desc, sizeof(*pDesc));
++  if (desc.ViewDimension == D3D11_SRV_DIMENSION_TEXTURE3D)
 +    pDesc->Texture3D.MostDetailedMip = 0;
-     break;
-   case D3D11_SRV_DIMENSION_TEXTURECUBE:
-     pDesc->TextureCube.MipLevels = d3d11_desc.TextureCube.MipLevels;
+   if (desc.ViewDimension > D3D11_SRV_DIMENSION_TEXTURECUBEARRAY)
+     pDesc->ViewDimension = D3D10_1_SRV_DIMENSION_UNKNOWN;
+ }

@@ -102,7 +102,7 @@ int main() {
       device->RSSetViewports(1, &viewport);
       for (UINT i = 0; i < cases.size(); i++) {
         const auto &k = cases[i];
-        if (k.special && (f.normalized || f.bits != 32))
+        if (k.special && f.normalized)
           continue;
         step("D3D10.%u format %u equation %u", version, f.value, i);
         ComPtr<ID3D10BlendState> blend;
@@ -161,7 +161,7 @@ int main() {
           bool active = x && x <= cases.size();
           if (active) {
             const auto &k = cases[x - 1];
-            active = !(k.special && (f.normalized || f.bits != 32)) &&
+            active = !(k.special && f.normalized) &&
                      (!k.dual || !slot);
           }
           if (active) {

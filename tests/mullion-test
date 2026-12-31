@@ -32,11 +32,25 @@ def main():
     run.arguments(parser)
     run.options(parser)
     conformance.arguments(parser)
-    parser.add_argument("--stage", default=",".join(STAGES), help="the stages to run (default: %(default)s)")
+    parser.add_argument("--stage", help="comma-separated stages: tests, conformance, coverage (default: all with inputs)")
     parser.add_argument("--coverage", type=Path, help="a coverage build, for the coverage stage")
     args = parser.parse_args()
-    stages = args.stage.split(",")
-    tests = run.chosen(args)
+    upstream = args.wine_source or args.wine_build or args.vkd3d_proton or args.vkd3d
+    if args.stage is None:
+        stages = {"tests"}
+        if upstream or args.only or args.skip or args.update:
+            stages.add("conformance")
+        if args.coverage:
+            stages.add("coverage")
+    else:
+        stages = set(args.stage.split(","))
+        if stages.difference(STAGES):
+            parser.error("--stage must select from " + ", ".join(STAGES))
+    if "coverage" in stages and not args.coverage:
+        parser.error("--stage coverage needs --coverage")
+    if "conformance" in stages and not upstream:
+        parser.error("--stage conformance needs Wine sources, --vkd3d-proton or --vkd3d")
+    tests = run.chosen(args) if stages.intersection(("tests", "coverage")) else []
     wrong = {}
     if "tests" in stages:
         print("== tests", flush=True)
@@ -46,24 +60,25 @@ def main():
         print("== conformance", flush=True)
         with run.session(args) as runtime:
             wrong["verdicts differ"] = conformance.conformance(args, *runtime)
-    if "coverage" in stages and args.coverage:
+    if "coverage" in stages:
         print("== coverage", flush=True)
         notes = args.coverage.resolve() / "notes"
         notes.mkdir(exist_ok=True)
         for note in notes.iterdir():
             note.unlink()
-        # the coverage build's libraries first, the tests of the others; one family, and nothing recorded
-        covered = argparse.Namespace(**{**vars(args), "build": [args.coverage] + args.build, "family": args.family.split(",")[0],
-                                        "update": False})
+        covered = argparse.Namespace(**{**vars(args), "build": [args.coverage] + args.build,
+                                        "family": args.family.split(",")[0], "update": False})
         with run.session(covered) as (builds, binary, base):
             # a Windows path of the directory, on the drive Wine gives the root
             base["MULLION_COVERAGE"] = "Z:" + str(notes).replace("/", "\\")
-            run.own(covered, tests, builds, binary, base)
-            conformance.conformance(covered, builds, binary, base)
-            coverage.report(builds[0], notes, notes / "unreached.txt")
-            # the Wine has the build's own libraries again
-            run.environment(args)
-    print("== " + (", ".join(f"{count} {what}" for what, count in wrong.items()) or "nothing ran"))
+            try:
+                wrong["coverage tests failed"] = run.own(covered, tests, builds, binary, base)
+                if upstream:
+                    wrong["coverage verdicts differ"] = conformance.conformance(covered, builds, binary, base)
+                coverage.report(builds[0], notes, notes / "unreached.txt")
+            finally:
+                run.environment(args)
+    print("== " + ", ".join(f"{count} {what}" for what, count in wrong.items()))
     sys.exit(any(wrong.values()))
 
 

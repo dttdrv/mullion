@@ -270,6 +270,15 @@ public:
                                           (uint64_t)Texture->width() << 32 | (uint64_t)Texture->height() << 48;
       if (Texture->isSparse() && (Texture->usage() & WMTTextureUsageShaderWrite))
         gpu_storage.SRVTexture.padding[1] |= SM50_TEXTURE_VIEW_METADATA_SPARSE_WRITE | ResidencyTile(device_->GetMTLDevice(), Texture);
+      // before Apple9 the status of a sample from a sparse depth texture can say not mapped where every texel it reads is,
+      // so a 2D view has its shader check those texels. Metal has no query for this.
+      // no ResidencyTile: it is for textures a shader can write, and would change a load's status and scale these texels
+      else if (Texture->isSparse() && DepthStencilPlanarFlags(Texture->pixelFormat()) &&
+               !device_->GetMTLDevice().supportsFamily(WMTGPUFamilyApple9)) {
+        auto type = Texture->textureType(View);
+        if (type == WMTTextureType2D || type == WMTTextureType2DArray)
+          gpu_storage.SRVTexture.padding[1] |= SM50_TEXTURE_VIEW_METADATA_SPARSE_WRITE;
+      }
     }
     return S_OK;
   }

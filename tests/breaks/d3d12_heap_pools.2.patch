@@ -1,0 +1,12 @@
+# a GPU upload heap accepts the shared heap flag.
+--- a/src/d3d12/d3d12_resource_helper.cpp
++++ b/src/d3d12/d3d12_resource_helper.cpp
+@@ -262,7 +262,7 @@
+   if ((Flags & D3D12_HEAP_FLAG_SHARED_CROSS_ADAPTER) && IsCpuVisibleHeap(pHeapProps))
+     return FAIL(E_INVALIDARG);
+   // D3D12 GPU Upload Heaps, Restrictions
+-  if (gpu_upload && (Flags & (D3D12_HEAP_FLAG_SHARED | D3D12_HEAP_FLAG_ALLOW_DISPLAY)))
++  if (gpu_upload && (Flags & D3D12_HEAP_FLAG_ALLOW_DISPLAY))
+     return FAIL(E_INVALIDARG);
+
+   // TODO(d3d12): check NodeMask

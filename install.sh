@@ -7,6 +7,16 @@
 # put back the bottle's cxbottle.conf.before-mullion, and run this again after an update that adds files
 set -e
 here=$(cd "$(dirname "$0")" && pwd)
+# the release job fingerprints the libraries after signing. source builds keep their selected architectures.
+release_sha256=
+if [ -n "$release_sha256" ]; then
+  if ! files=$(cd "$here" && export LC_ALL=C && shasum -a 256 -- *-windows/* *-unix/*) ||
+     ! digest=$(printf '%s\n' "$files" | shasum -a 256) ||
+     [ "${digest%% *}" != "$release_sha256" ]; then
+    echo "Mullion release libraries are missing or mixed. Unpack the whole archive into an empty folder." >&2
+    exit 1
+  fi
+fi
 # the i386 DLLs use the host's Unix bridge. matching only i386 would install them into an incompatible Wine.
 check_host() {
   if [ -f "$here/aarch64-unix/winemetal.so" ] &&
@@ -77,7 +87,7 @@ if [ "$1" = --crossover ]; then
     { echo "no CrossOver with DXMT${3:+ at $3}: name CrossOver.app after the bottle" >&2; exit 1; }
   check_host "$cx"
   check_bridge "$cx"
-  if [ "$roots/Bottles" -ef "$bottles" ] || [ -L "$root" ] || [ -e "$root/cxbottle.conf" ]; then
+  if /bin/test "$roots/Bottles" -ef "$bottles" || [ -L "$root" ] || [ -e "$root/cxbottle.conf" ]; then
     echo "unsafe CrossOver overlay destination: $root" >&2; exit 1
   fi
   # built in a folder of this run's own and swapped in whole: a step that fails leaves the root as it was
@@ -155,7 +165,7 @@ i386="$wine/lib/wine/i386-windows"
 wow64=
 if [ -d "$here/i386-windows" ] && [ -d "$i386" ]; then wow64=1; fi
 # a prefix's system32 has the DLLs of the architecture the prefix was made for, not of every Wine under it. read
-# kernel32's PE machine instead of guessing from the Wine directory: WINEARCH=win32 has a 32-bit system32 even when
+# ntdll's PE machine as wineboot does, or kernel32's: WINEARCH=win32 has a 32-bit system32 even when
 # the Wine install can run 64-bit programs, and a 32-bit-only Wine has no 64-bit libraries at all
 pe_machine() {
   dll=$1
@@ -174,7 +184,8 @@ EOF
 }
 for prefix; do
   [ -d "$prefix/drive_c/windows/system32" ] || { echo "$prefix has no system32" >&2; exit 1; }
-  machine=$(pe_machine "$prefix/drive_c/windows/system32/kernel32.dll") || {
+  machine=$(pe_machine "$prefix/drive_c/windows/system32/ntdll.dll" ||
+            pe_machine "$prefix/drive_c/windows/system32/kernel32.dll") || {
     # a prefix Wine has not populated has no kernel32: fall back to the Wine install's architecture, with
     # system.reg saying whether the prefix is 32-bit
     if [ -f "$prefix/system.reg" ] && grep -q '^#arch=win32' "$prefix/system.reg"; then
@@ -280,20 +291,85 @@ prepare_prefixes() {
     shift 2
   done
 }
-if [ -n "$wow64" ]; then prepare_prefixes "$@"; fi
+# share tests/run.py's lock even through aliases. keep it in this shell, never in Wine.
+exec 9< "$wine"
+perl -MFcntl=:flock -e 'open my $wine, "<&=9" or die $!; flock $wine, LOCK_EX | LOCK_NB or die "Wine is in use\n"'
+if [ -n "$wow64" ]; then prepare_prefixes "$@" 9<&-; fi
+
+# each destination may be on a different volume. keep the replacements beside the files they replace.
+work=$(mktemp -d "${TMPDIR:-/tmp}/mullion.XXXXXXXX")
+publishing=
+count=0
+finish_stock() {
+  trap '' HUP INT TERM
+  for entry in "$work"/*; do
+    [ -L "$entry" ] || continue
+    batch=$(readlink "$entry")
+    dest=${batch%/*}
+    failed=
+    if [ -n "$publishing" ]; then
+      for original in "$batch"/old/* "$batch"/added/*; do
+        [ -f "$original" ] || [ -L "$original" ] || continue
+        name=${original##*/}
+        # a successful rename took the file out of new
+        [ ! -e "$batch/new/$name" ] || continue
+        case $original in
+          "$batch"/old/*) mv -f "$original" "$dest/$name" || failed=yes ;;
+          *) rm -f "$dest/$name" || failed=yes ;;
+        esac
+      done
+    fi
+    if [ -n "$failed" ]; then
+      echo "Could not restore $dest. Previous files kept in $batch/old" >&2
+    else
+      rm -rf "$batch"
+    fi
+  done
+  rm -rf "$work"
+}
+trap finish_stock EXIT
+trap 'exit 1' HUP INT TERM
+
+stage() {
+  dest=$(cd "$1" && pwd -P)
+  filter=$2
+  shift 2
+  batch=
+  for file do
+    name=${file##*/}
+    target="$dest/$name"
+    [ "$filter" != existing ] || [ -f "$target" ] || continue
+    if [ ! -f "$file" ] || [ ! -s "$file" ]; then
+      echo "missing or empty library: $file" >&2
+      exit 1
+    fi
+    if [ -z "$batch" ]; then
+      batch=$(mktemp -d "$dest/.mullion.XXXXXXXX")
+      count=$((count + 1))
+      ln -s "$batch" "$work/$count" || { rmdir "$batch"; exit 1; }
+      mkdir "$batch/new" "$batch/old" "$batch/added"
+    fi
+    cp "$file" "$batch/new/$name"
+    if [ -f "$target" ] || [ -L "$target" ]; then
+      [ ! -d "$target" ] || { echo "expected a file: $target" >&2; exit 1; }
+      cp -pRP "$target" "$batch/old/$name"
+    elif [ -e "$target" ]; then
+      echo "expected a file: $target" >&2; exit 1
+    else
+      : > "$batch/added/$name"
+    fi
+  done
+}
 
 copied=
 for kind in "$here"/*-windows "$here"/*-unix; do
   arch=${kind##*/}
   [ -d "$wine/lib/wine/$arch" ] || continue
-  cp -R "$kind"/. "$wine/lib/wine/$arch/"
-  # some Wines load their bundled Direct3D before lib/wine. update both sides of that bridge together
+  stage "$wine/lib/wine/$arch" all "$kind"/*
+  # some Wines load their bundled Direct3D before lib/wine
   for runtime in "$wine/lib/mullion/$arch" "$wine/lib/dxmt/$arch"; do
     [ -d "$runtime" ] || continue
-    for lib in "$kind"/*; do
-      [ -f "$runtime/${lib##*/}" ] || continue
-      cp "$lib" "$runtime/"
-    done
+    stage "$runtime" existing "$kind"/*
   done
   case $kind in *-windows) copied=1 ;; esac
 done
@@ -301,10 +377,20 @@ done
 while [ "$#" -gt 0 ]; do
   prefix=$1 dlls=$2
   shift 2
-  cp "$dlls"/*.dll "$prefix/drive_c/windows/system32/"
+  stage "$prefix/drive_c/windows/system32" all "$dlls"/*.dll
   if [ "${dlls##*/}" != i386-windows ] && [ -n "$wow64" ]; then
     mkdir -p "$prefix/drive_c/windows/syswow64"
-    cp "$here"/i386-windows/*.dll "$prefix/drive_c/windows/syswow64/"
+    stage "$prefix/drive_c/windows/syswow64" all "$here"/i386-windows/*.dll
   fi
 done
+
+publishing=yes
+for entry in "$work"/*; do
+  batch=$(readlink "$entry")
+  for file in "$batch"/new/*; do
+    [ -f "$file" ] || continue
+    mv -f "$file" "${batch%/*}/${file##*/}"
+  done
+done
+publishing=
 echo "Mullion is installed in $wine"

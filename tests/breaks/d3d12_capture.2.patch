@@ -1,10 +1,10 @@
 # the passes encoded in parts on several threads open none of the application's events.
 --- a/src/d3d12/d3d12_command_queue.cpp
 +++ b/src/d3d12/d3d12_command_queue.cpp
-@@ -2762,8 +2762,6 @@
-       OpenPass render;
-       for (auto i = bounds[k]; i < bounds[k + 1] && !lost; i++) {
+@@ -2885,8 +2885,6 @@
          auto [pass, list] = passes[i];
+         if (Repeats(pass))
+           continue;
 -        if (diag::events && !render.encoder.handle)
 -          inflight.groups.Enter(inflight.cmdbuf, queue_events_ + (pass->event_path ? pass->event_path : ""));
          auto following = list < joins.size() ? joins.subspan(list) : std::span<const ListJoin>{};

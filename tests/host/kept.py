@@ -6,6 +6,7 @@
 import fcntl
 import importlib.util
 import os
+import subprocess
 import sys
 import tempfile
 from pathlib import Path
@@ -70,6 +71,51 @@ def main():
             failures.append("an Intel test replaced the ARM bridge")
         if (wine / "lib/dxmt/x86_64-unix/winemetal.so").read_bytes() != b"unix":
             failures.append("the Intel runtime still holds its old bridge")
+
+        # an error in the last Unix directory must also undo a replaced link and a newly installed DLL.
+        original_run, replace, hardlink = subprocess.run, Path.replace, os.link
+        image = libraries["winemetal.dll"]
+        for fault in ("copy", "rename", "interrupt"):
+            target = root / fault
+            system = target / "drive_c/windows/system32"
+            system.mkdir(parents=True)
+            (system / image.name).symlink_to("old.dll")
+            host = target / "lib/wine/x86_64-unix"
+            host.mkdir(parents=True)
+            bridge = host / "winemetal.so"
+            bridge.write_bytes(b"old")
+
+            def copy(command, **kwargs):
+                if fault == "copy" and unix["winemetal.so"] in command:
+                    raise subprocess.CalledProcessError(1, command)
+                return original_run(command, **kwargs)
+
+            def backup(*args, **kwargs):
+                if fault == "rename":
+                    raise OSError("no hard links")
+                return hardlink(*args, **kwargs)
+
+            def publish(source, destination):
+                if destination == bridge and bridge.read_bytes() == b"old":
+                    if fault == "rename":
+                        raise OSError("rename failed")
+                    replace(source, destination)
+                    raise KeyboardInterrupt()
+                return replace(source, destination)
+
+            expected = {"copy": subprocess.CalledProcessError, "rename": OSError, "interrupt": KeyboardInterrupt}[fault]
+            with patch.object(subprocess, "run", copy), patch.object(Path, "replace", publish), patch.object(os, "link", backup):
+                try:
+                    run.install(target, target, unix, {image: "x86_64", libraries["d3d11.dll"]: "x86_64"})
+                    failures.append(f"{fault} did not fail")
+                except expected as error:
+                    if fault == "rename" and str(error) != "rename failed":
+                        failures.append(f"unexpected install failure before rename: {error}")
+            link = system / image.name
+            if list(system.iterdir()) != [link] or not link.is_symlink() or os.readlink(link) != "old.dll":
+                failures.append(f"{fault} left the prefix changed")
+            if list(host.iterdir()) != [bridge] or bridge.read_bytes() != b"old":
+                failures.append(f"{fault} left the Unix bridge changed")
 
         # The same Wine can be reached through different paths and temporary directories.
         alias = root / "alias"

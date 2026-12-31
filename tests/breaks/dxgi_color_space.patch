@@ -1,12 +1,12 @@
 # presentation applies an extra sRGB encoding to already encoded RGBA8 values
 --- a/src/mullion/mullion_presenter.cpp
 +++ b/src/mullion/mullion_presenter.cpp
-@@ -280,7 +280,7 @@
-       {{&true_data}, WMTDataTypeBool, kPresentFCIndex_BackbufferSizeMatched},
-       {{is_pq ? &true_data : &false_data}, WMTDataTypeBool, kPresentFCIndex_HDRPQ},
+@@ -376,7 +376,7 @@
        {{with_hdr_metadata ? &true_data : &false_data}, WMTDataTypeBool, kPresentFCIndex_WithHDRMetadata},
--      {{Is_sRGBVariant(ConvertSwapChainFormat(source_format_)) ? &true_data : &false_data}, WMTDataTypeBool,
-+      {{(Is_sRGBVariant(ConvertSwapChainFormat(source_format_)) || source_format_ == DXGI_FORMAT_R8G8B8A8_UNORM) ? &true_data : &false_data}, WMTDataTypeBool,
-        kPresentFCIndex_BackbufferIsSRGB},
-       {{is_ms ? &true_data : &false_data}, WMTDataTypeBool, kPresentFCIndex_BackbufferIsMS},
-       {{gamma_enable ? &true_data : &false_data}, WMTDataTypeBool, kPresentFCIndex_GammaEnabled},
+       // linear values the target takes as sRGB bytes: an sRGB back buffer's, one said to be linear, or a linear color
+       // space's in a GDI bitmap, where an sRGB target's own encoding misses D3D11.3 3.2.3.8 by up to 0.8 of a code
+-      {{Is_sRGBVariant(ConvertSwapChainFormat(source_format_)) || linear_content_ ||
++      {{Is_sRGBVariant(ConvertSwapChainFormat(source_format_)) || source_format_ == DXGI_FORMAT_R8G8B8A8_UNORM || linear_content_ ||
+                 (!layer_ && colorspace_ & WMTColorSpaceSRGBLinear)
+             ? &true_data
+             : &false_data},

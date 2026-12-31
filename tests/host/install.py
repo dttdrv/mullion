@@ -3,13 +3,16 @@
 # bottle's first configuration beside it. what it does not find, the bottle or a CrossOver with DXMT, it names, and
 # then changes nothing; a name that is a path it refuses, and a copy that fails leaves the root it had.
 # install.sh <wine> [prefix ...] puts each architecture's libraries where a Wine that has the architecture keeps its
-# own, the prefix's own architecture (its kernel32.dll's machine) into each prefix's system32 and the 32-bit ones into
+# own, the prefix's own architecture (ntdll.dll or kernel32.dll) into each prefix's system32 and the 32-bit ones into
 # a 64-bit prefix's syswow64, and nothing of an architecture the Wine does not run
+import fcntl
+from hashlib import sha256
 import os
 import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -195,6 +198,128 @@ exec /bin/mv "$@"
             self.assertEqual([path.name for path in (windows / "syswow64").iterdir()],
                              ["d3d11.dll"] if "i386-windows" in kinds else [])
 
+    def test_release_libraries(self):
+        wine = self.home / "Wine"
+        target = wine / "lib/wine/x86_64-windows"
+        target.mkdir(parents=True)
+        (target.parent / "x86_64-unix").mkdir()
+        (target / "d3d12.dll").write_text("installed")
+        (self.release / "x86_64-windows/winemetal.dll").write_text("current")
+        files = [p for pattern in ("*-windows/*.dll", "*-unix/*.so") for p in sorted(self.release.glob(pattern))]
+        listing = "".join(f"{sha256(p.read_bytes()).hexdigest()}  {p.relative_to(self.release)}\n" for p in files)
+        script = self.release / "install.sh"
+        digest = sha256(listing.encode()).hexdigest()
+        script.write_text(script.read_text().replace("release_sha256=\n", f"release_sha256={digest}\n"))
+        dll = self.release / "x86_64-windows/d3d12.dll"
+        extra = dll.with_name("d3d11.dll")
+        for defect in ("mixed", "missing", "extra", "leftover", "no-host", "mixed-i386", None):
+            with self.subTest(defect=defect):
+                dll.write_text("older" if defect == "mixed" else "Mullion's")
+                if defect == "missing":
+                    dll.unlink()
+                (self.release / "i386-windows/d3d11.dll").write_text("older" if defect == "mixed-i386" else "Mullion's")
+                host = self.release / "x86_64-unix"
+                if defect == "no-host":
+                    host.rename(self.home / host.name)
+                elif not host.exists():
+                    (self.home / host.name).rename(host)
+                for kind, file in [("extra", extra), ("leftover", dll.with_suffix(".a"))]:
+                    if defect == kind:
+                        file.write_text("older")
+                    else:
+                        file.unlink(missing_ok=True)
+                done = subprocess.run(["sh", script, wine], env=self.env, text=True, capture_output=True)
+                if defect:
+                    self.assertNotEqual(done.returncode, 0)
+                    self.assertIn("release", done.stderr)
+                    self.assertEqual(list(target.iterdir()), [target / "d3d12.dll"])
+                    self.assertEqual((target / "d3d12.dll").read_text(), "installed")
+                else:
+                    self.assertEqual(done.returncode, 0, done.stderr)
+                    self.assertEqual((target / "d3d12.dll").read_text(), "Mullion's")
+
+    def test_stock_update(self):
+        wine = self.home / "Stock Wine"
+        prefixes = [self.home / name for name in ("First", "Second Prefix")]
+        for folder in ("wine", "mullion", "dxmt"):
+            target = wine / "lib" / folder
+            for kind, file in (("x86_64-windows", "d3d12.dll"), ("x86_64-unix", "winemetal.so"),
+                               ("i386-windows", "d3d11.dll")):
+                (target / kind).mkdir(parents=True)
+                (target / kind / file).write_text("before")
+        for prefix in prefixes:
+            for folder in ("system32", "syswow64"):
+                (prefix / "drive_c/windows" / folder).mkdir(parents=True)
+            (prefix / "drive_c/windows/system32/d3d12.dll").write_text("before")
+        (self.release / "x86_64-windows/winemetal.dll").write_text("current")
+        external = self.home / "untouched"
+        external.write_text("not a library")
+        linked = prefixes[0] / "drive_c/windows/system32/d3d12.dll"
+        linked.unlink()
+        linked.symlink_to(external)
+
+        def snapshot():
+            return {p: os.readlink(p) if p.is_symlink() else None if p.is_dir() else p.read_bytes()
+                    for root in (wine, *prefixes) for p in root.rglob("*")}
+
+        before = snapshot()
+        # tests/run.py holds the physical Wine directory while a session is using its libraries.
+        alias = self.home / "Alias"
+        alias.symlink_to(wine)
+        fd = os.open(wine, os.O_RDONLY)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            busy = subprocess.run(["sh", self.release / "install.sh", alias, *prefixes], env=self.env,
+                                  text=True, capture_output=True, timeout=10)
+            self.assertNotEqual(busy.returncode, 0)
+            self.assertIn("in use", busy.stderr)
+            self.assertEqual(snapshot(), before)
+        finally:
+            os.close(fd)
+        for tool in ("cp", "mv"):
+            shim = self.home / tool
+            shim.write_text('''#!/bin/sh
+case "$FAULT:!tool!:$*" in
+    copy:cp:*"Second Prefix/drive_c/windows/system32"*) exit 42 ;;
+    rename:mv:*/new/*"Second Prefix/drive_c/windows/system32"*|restore:mv:*/new/*"Second Prefix/drive_c/windows/system32"*) exit 43 ;;
+    restore:mv:*/old/*"wine/i386-windows/d3d11.dll") exit 44 ;;
+    interrupt:mv:*/new/*"Second Prefix/drive_c/windows/system32"*)
+        : > "$HOME/ready"
+        for n in 1 2 3 4 5; do [ ! -e "$HOME/resume" ] || break; sleep 1; done ;;
+esac
+exec /bin/!tool! "$@"
+'''.replace("!tool!", tool))
+            shim.chmod(0o755)
+        for fault, status in (("copy", 42), ("rename", 43), ("interrupt", 1), ("restore", 43), ("none", 0)):
+            with self.subTest(fault=fault):
+                env = dict(self.env, PATH=f"{self.home}:{self.env['PATH']}", FAULT=fault)
+                command = ["sh", self.release / "install.sh", wine, *prefixes]
+                with subprocess.Popen(command, env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as p:
+                    if fault == "interrupt":
+                        deadline = time.monotonic() + 10
+                        while not (self.home / "ready").exists() and p.poll() is None and time.monotonic() < deadline:
+                            time.sleep(.02)
+                        if p.poll() is None:
+                            p.terminate()
+                        (self.home / "resume").touch()
+                    out, err = p.communicate(timeout=20)
+                self.assertEqual(p.returncode, status, out + err)
+                if fault == "interrupt":
+                    self.assertTrue((self.home / "ready").exists(), "did not interrupt a rename")
+                if fault == "restore":
+                    backup, = (wine / "lib/wine/i386-windows").glob(".mullion.*/old/d3d11.dll")
+                    self.assertEqual(backup.read_text(), "before")
+                    self.assertIn(str(backup.parent), err)
+                elif fault != "none":
+                    self.assertEqual(snapshot(), before)
+                else:
+                    for prefix in prefixes:
+                        self.assertEqual((prefix / "drive_c/windows/system32/winemetal.dll").read_text(), "current")
+                        self.assertEqual((prefix / "drive_c/windows/syswow64/d3d11.dll").read_text(), "Mullion's")
+                    for folder in ("wine", "mullion", "dxmt"):
+                        self.assertEqual((wine / "lib" / folder / "x86_64-unix/winemetal.so").read_text(), "Mullion's")
+                self.assertEqual(external.read_text(), "not a library")
+
     def test_incomplete_bridge_leaves_wine_and_bottle_untouched(self):
         # A Windows-side bridge without its matching Unix library cannot load. Detect this before copying.
         wine = self.home / "Plain Wine"
@@ -288,13 +413,13 @@ exec /bin/mv "$@"
         self.assertTrue((root / "bin").is_symlink())
 
     def test_prefix_architecture(self):
-        # each prefix gets the DLLs of the machine its kernel32.dll was built for (IMAGE_FILE_HEADER.Machine), not of
+        # each prefix gets the DLLs of the machine its system32 was built for (IMAGE_FILE_HEADER.Machine), not of
         # the Wine's: a WINEARCH=win32 prefix of a Wine that also runs 64-bit programs is 32-bit. one Wine has not
         # filled yet has no kernel32: system.reg's #arch says win32, otherwise the Wine's own architecture, which
         # for a Wine with an arm64 side is arm64
         for kind in ["x86_64-windows", "aarch64-windows", "i386-windows"]:
             (self.release / kind / "d3d12.dll").write_text(kind)
-        i386, amd64, arm64, arm64x = 0x14C, 0x8664, 0xAA64, 0xA64E
+        i386, amd64, arm64, arm64ec, arm64x = 0x14C, 0x8664, 0xAA64, 0xA641, 0xA64E
 
         def kernel32(machine, signature=b"PE\0\0"):
             return bytes(0x3C) + (0x40).to_bytes(4, "little") + signature + machine.to_bytes(2, "little") + bytes(18)
@@ -302,11 +427,13 @@ exec /bin/mv "$@"
         x86 = ["x86_64-windows", "x86_64-unix", "i386-windows"]
         arm = ["aarch64-windows", "x86_64-windows", "x86_64-unix", "i386-windows"]
         cases = [("win32", x86, kernel32(i386), None, "i386-windows", None),
+                 ("win32-ntdll", x86, kernel32(i386), None, "i386-windows", None),
                  ("win32-empty", x86, None, "#arch=win32", "i386-windows", None),
                  ("win64", x86, kernel32(amd64), None, "x86_64-windows", "i386-windows"),
                  ("win64-empty", x86, None, "#arch=win64", "x86_64-windows", "i386-windows"),
                  ("arm64", arm, kernel32(arm64x), None, "aarch64-windows", "i386-windows"),
                  ("arm64-plain", arm, kernel32(arm64), None, "aarch64-windows", "i386-windows"),
+                 ("arm64ec", arm, kernel32(arm64ec), None, "aarch64-windows", "i386-windows"),
                  ("arm64-empty", arm, None, None, "aarch64-windows", "i386-windows"),
                  ("only32", ["i386-windows"], None, None, "i386-windows", None),
                  # a file that is not a PE image is not read as one
@@ -320,7 +447,8 @@ exec /bin/mv "$@"
                 for directory in ["system32", "syswow64"]:
                     (windows / directory).mkdir(parents=True)
                 if dll:
-                    (windows / "system32/kernel32.dll").write_bytes(dll)
+                    image = "ntdll.dll" if name == "win32-ntdll" else "kernel32.dll"
+                    (windows / "system32" / image).write_bytes(dll)
                 if reg:
                     (prefix / "system.reg").write_text(f"WINE REGISTRY Version 2\n{reg}\n")
                 done = subprocess.run(["sh", self.release / "install.sh", wine, prefix], capture_output=True,

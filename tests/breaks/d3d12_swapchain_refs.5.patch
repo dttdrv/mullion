@@ -1,7 +1,7 @@
 # held buffers can be retired by resize
 --- a/src/d3d12/d3d12_swapchain.cpp
 +++ b/src/d3d12/d3d12_swapchain.cpp
-@@ -514,12 +514,6 @@
+@@ -152,12 +152,6 @@
        UINT BufferCount, UINT Width, UINT Height, DXGI_FORMAT Format, UINT flags, const UINT *pCreationNodeMask,
        IUnknown *const *ppPresentQueue
    ) {
@@ -11,6 +11,6 @@
 -      if (buffer_refs_.referenced_buffers)
 -        return FAIL(DXGI_ERROR_INVALID_CALL);
 -    }
-     // the new buffers first: the swap chain stays as it is when they cannot be made. 0 and DXGI_FORMAT_UNKNOWN keep
-     // what there is (the window's size for a size of 0), and the flags are the swap chain's from now on, except that
-     // tearing is allowed for a swap chain's whole life (IDXGISwapChain::ResizeBuffers)
+     // a composition swap chain has no window to take a size of 0 from
+     if (!hWnd && (!Width || !Height))
+       return FAIL(DXGI_ERROR_INVALID_CALL);

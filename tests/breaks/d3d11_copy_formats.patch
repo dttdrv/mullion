@@ -1,13 +1,12 @@
 # a depth stencil texture lacks the usage its stencil view needs for a copy into a staging one
 --- a/src/d3d11/d3d11_resource_helper.cpp
 +++ b/src/d3d11/d3d11_resource_helper.cpp
-@@ -425,8 +425,7 @@
-   }
- 
-   // a copy into a staging depth stencil reads the stencil through an X32_Stencil8 view, as D3D12 does
--  if ((metal_format.Flag & (MTL_DXGI_FORMAT_TYPELESS | MTL_DXGI_FORMAT_VIDEO_PLANAR)) ||
+@@ -277,7 +277,7 @@
+   // a depth stencil texture's stencil is read through an X32_Stencil8 view. one of depth alone is viewed in its own
+   // format (FixDepthStencilFormat)
+   if ((metal_format.Flag & (MTL_DXGI_FORMAT_VIDEO_PLANAR | MTL_DXGI_FORMAT_EMULATED_RGB32)) ||
 -      pDescOut->pixel_format == WMTPixelFormatDepth32Float_Stencil8) {
-+  if ((metal_format.Flag & (MTL_DXGI_FORMAT_TYPELESS | MTL_DXGI_FORMAT_VIDEO_PLANAR))) {
-     // well this is necessary for passing validation layer
++      ((metal_format.Flag & MTL_DXGI_FORMAT_TYPELESS) && pDescOut->pixel_format == WMTPixelFormatDepth32Float_Stencil8)) {
      metal_usage |= WMTTextureUsagePixelFormatView;
    }
+   // a private allocation can keep lossless compression until a view needs another layout: a texture the device alone

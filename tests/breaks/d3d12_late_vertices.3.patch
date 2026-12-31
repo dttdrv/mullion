@@ -3,12 +3,12 @@
 # family native-metal3
 --- a/src/d3d12/d3d12_command_list.cpp
 +++ b/src/d3d12/d3d12_command_list.cpp
-@@ -5046,7 +5046,7 @@ public:
-         auto after = group.Type == D3D12_BARRIER_TYPE_GLOBAL    ? group.pGlobalBarriers[i].SyncAfter
-                      : group.Type == D3D12_BARRIER_TYPE_TEXTURE ? group.pTextureBarriers[i].SyncAfter
-                                                                 : group.pBufferBarriers[i].SyncAfter;
--        vertices |= !after || (after & ~pixels);
-+        (void)after;
-       }
-     OrderingPoint(vertices);
-     // an access to or from NO_ACCESS hands memory from one resource to another that aliases it (Enhanced Barriers,
+@@ -6575,7 +6575,7 @@
+       if (barrier.sync_after == D3D12_BARRIER_SYNC_SPLIT)
+         return;
+       orders = true;
+-      vertices |= !barrier.sync_after || (barrier.sync_after & ~pixels);
++      (void)barrier;
+     });
+     if (orders)
+       OrderingPoint(vertices);

@@ -1,7 +1,7 @@
 # a binary occlusion query returns its sample count instead of zero or one
 --- a/src/mullion/mullion_command.metal
 +++ b/src/mullion/mullion_command.metal
-@@ -866,7 +866,7 @@
+@@ -1053,7 +1053,7 @@
    ulong total = 0;
    for (uint k = 0; k < sum.count; k++)
      total += *slots[sum.first + k].count;
@@ -9,4 +9,4 @@
 +  results[sum.query] = total;
  }
  
- // a pipeline statistics query's result (D3D12_QUERY_DATA_PIPELINE_STATISTICS or ..._STATISTICS1, `size` counts): the
+ // results resolved as binary occlusion queries': whether any sample passed, of a result that may be the samples' count

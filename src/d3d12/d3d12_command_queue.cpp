@@ -184,13 +184,14 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
 
   // whether a pass's encoder surely does something: a fence update in one that Metal may leave out would leave the
   // fence's last update the older one, which a later pass would then wait for instead
-  static bool
-  Encodes(const EncoderData *pass) {
+  bool
+  Encodes(const EncoderData *pass) const {
     switch (pass->type) {
     case EncoderType::Clear:
     case EncoderType::Render:
-    case EncoderType::Resolve:
       return true;
+    case EncoderType::Resolve:
+      return !Repeats(pass);
     case EncoderType::Blit:
       return pass->stamps || static_cast<const BlitEncoderData *>(pass)->cmd_head.next.ptr;
     case EncoderType::Compute:
@@ -304,9 +305,13 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
   struct RecordedList {
     EncoderData *entry;
     Com<MTLD3D12CommandAllocator> allocator;
+    uint32_t resolves;
     bool boundary = false;
 
-    explicit RecordedList(MTLD3D12GraphicsCommandList *list) : entry(list->entry), allocator(list->recorded_on) {
+    explicit RecordedList(MTLD3D12GraphicsCommandList *list) :
+        entry(list->entry),
+        allocator(list->recorded_on),
+        resolves(list->resolves) {
       if (allocator)
         allocator->pending++;
     }
@@ -318,6 +323,110 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
     }
   };
   using RecordedLists = small_vector<RecordedList, 1>;
+
+  // the resolves of the lists being encoded that write what their destination holds already
+  std::vector<const EncoderData *> repeats_;
+
+  bool
+  Repeats(const EncoderData *pass) const {
+    return pass->type == EncoderType::Resolve && std::ranges::find(repeats_, pass) != repeats_.end();
+  }
+
+  // finds the resolves that repeat the one before: of the same view into the same view, with nothing between that may
+  // have written either texture. a game may resolve its scene again for a pass that only reads it (Age of Empires IV:
+  // a whole 4x HDR target a frame). what the queue cannot tell counts as a write, and so does a barrier for writes no
+  // pass names (EncoderData::unnamed_writes)
+  void
+  FindRepeats(const RecordedLists &recorded) {
+    repeats_.clear();
+    size_t resolves = 0;
+    for (auto &list : recorded)
+      resolves += list.resolves;
+    if (resolves < 2)
+      return;
+    const ResolveEncoderData *last = nullptr;
+    // a list may be here more than once, and its resolve repeat only one time of them
+    std::vector<const EncoderData *> needed;
+    auto writes = [&](const TextureViewRef &view) {
+      if (last && view && (view->allocation == last->src->allocation || view->allocation == last->dst->allocation))
+        last = nullptr;
+    };
+    auto copies_to = [&](obj_handle_t texture) {
+      if (last &&
+          (texture == last->src->allocation->texture().handle || texture == last->dst->allocation->texture().handle))
+        last = nullptr;
+    };
+    for (auto &list : recorded) {
+      uint32_t unnamed_writes = 0;
+      // separate ExecuteCommandLists calls can alias placed memory without an explicit barrier
+      if (list.boundary && last && last->reuse != ResolveEncoderData::Reuse::PrivatePair)
+        last = nullptr;
+      if (!last && !list.resolves)
+        continue;
+      // where a predicated region ends, whose resolves may not have run
+      const EncoderData *end = nullptr;
+      for (auto pass = list.entry; pass; pass = pass->next) {
+        if (std::exchange(unnamed_writes, pass->unnamed_writes) != pass->unnamed_writes || pass == end)
+          last = nullptr;
+        switch (pass->type) {
+        case EncoderType::Null:
+        case EncoderType::Settle:
+        case EncoderType::Compute:
+        case EncoderType::ComputeParts:
+        case EncoderType::ResolveTimestamps:
+          break;
+        case EncoderType::Clear:
+        case EncoderType::Render: {
+          auto render = static_cast<const RenderEncoderData *>(pass);
+          for (auto &color : render->colors)
+            writes(color.attachment), writes(color.resolve_attachment);
+          break;
+        }
+        case EncoderType::Blit:
+          for (auto cmd = (const wmtcmd_base *)&static_cast<const BlitEncoderData *>(pass)->cmd_head; cmd && last;
+               cmd = (const wmtcmd_base *)cmd->next.ptr)
+            switch (WMTBlitCommandType(cmd->type)) {
+            case WMTBlitCommandCopyFromBufferToTexture:
+              copies_to(((const wmtcmd_blit_copy_from_buffer_to_texture *)cmd)->dst);
+              break;
+            case WMTBlitCommandCopyFromTextureToTexture:
+              copies_to(((const wmtcmd_blit_copy_from_texture_to_texture *)cmd)->dst);
+              break;
+            case WMTBlitCommandNop:
+            case WMTBlitCommandCopyFromBufferToBuffer:
+            case WMTBlitCommandCopyFromTextureToBuffer:
+            case WMTBlitCommandWaitForFence:
+            case WMTBlitCommandUpdateFence:
+            case WMTBlitCommandFillBuffer:
+              break;
+            default:
+              last = nullptr;
+            }
+          break;
+        case EncoderType::Resolve: {
+          auto resolve = static_cast<const ResolveEncoderData *>(pass);
+          if (last && !pass->stamps && last->src->allocation == resolve->src->allocation &&
+              last->dst->allocation == resolve->dst->allocation && last->src->key == resolve->src->key &&
+              last->dst->key == resolve->dst->key)
+            repeats_.push_back(pass);
+          else {
+            last = resolve->reuse == ResolveEncoderData::Reuse::Never ? nullptr : resolve;
+            needed.push_back(pass);
+          }
+          break;
+        }
+        case EncoderType::Predicate:
+          end = static_cast<const PredicateEncoderData *>(pass)->end;
+          last = nullptr;
+          break;
+        default:
+          last = nullptr;
+        }
+      }
+    }
+    std::erase_if(repeats_, [&](auto pass) { return std::ranges::find(needed, pass) != needed.end(); });
+  }
+
   struct Execute {
     RecordedLists lists;
     uint64_t targets;
@@ -1325,7 +1434,8 @@ private:
                                                  data->indirect->ThreadGroupCountZ}
                                        : data->size;
             uint64_t groups = size.width * size.height * size.depth;
-            runs = str::format(name(reinterpret_cast<const wmtcmd_compute_setpso *>(data->cmd_head.next.ptr)->pso), '*',
+            auto pipeline = reinterpret_cast<const wmtcmd_compute_setpso *>(data->cmd_head.next.ptr);
+            runs = str::format(name(WMTReadPipeline(&pipeline->pso)), '*',
                                (groups + data->at_once - 1) / data->at_once, '*', groups, "*0");
           }
           auto line = diag::Line("pass", profile_->id, internal_seq, pass.id, kind, pass.encoding, runs);
@@ -1855,6 +1965,15 @@ public:
         device_->LoseDevice(DXGI_ERROR_INVALID_CALL);
         return;
       }
+    for (bool wait : {false, true})
+      for (UINT i = 0; i < Count; i++) {
+        HRESULT hr = static_cast<MTLD3D12GraphicsCommandList *>(ppCommandLists[i])->EmulateLateSamplers(wait);
+        if (FAILED(hr)) {
+          ERR("CommandQueue: a pipeline that emulates a list's samplers failed: ", hr);
+          device_->LoseDevice(hr == E_OUTOFMEMORY ? hr : DXGI_ERROR_DRIVER_INTERNAL_ERROR);
+          return;
+        }
+      }
     // what the lists recorded, which is theirs no longer: the application may record them again at once
     RecordedLists recorded;
     recorded.reserve(Count);
@@ -1872,6 +1991,7 @@ public:
     // "calling ExecuteCommandLists twice in succession ... guarantees that the first workload (A) finishes before the
     // second workload (B)": the call's first pass waits for all before it
     order_next_ = true;
+    FindRepeats(recorded);
     auto scope = StartCommitting();
     // the lists' allocators stay, and count the lists as pending, until the last command buffer of theirs completes
     struct Keeps {
@@ -2028,11 +2148,11 @@ public:
         std::string event;
         if (diag::events && !open.encoder.handle)
           scope.inflight->groups.Enter(cmdbuf, event = queue_events_ + (current->event_path ? current->event_path : ""));
-        if (profile_ &&
+        if (profile_ && !Repeats(current) &&
             (current->type == EncoderType::Clear || current->type == EncoderType::Render ||
              current->type == EncoderType::Blit || current->type == EncoderType::Compute ||
-             current->type == EncoderType::ComputeParts ||
-             current->type == EncoderType::Resolve || current->type == EncoderType::AccelerationStructure)) {
+             current->type == EncoderType::ComputeParts || current->type == EncoderType::Resolve ||
+             current->type == EncoderType::AccelerationStructure)) {
           auto &buffer = profile_->buffers[inflight_cmdbuf_seq_.load() % kCommandQueueSize];
           if (!scope.inflight->samples && buffer.passes.empty())
             scope.inflight->samples = pool.Take(device_->GetMTLDevice(), false, Metal4);
@@ -2081,6 +2201,8 @@ public:
         case EncoderType::Compute:
         case EncoderType::ComputeParts:
         case EncoderType::Resolve:
+          if (Repeats(current))
+            break;
           if (!EncodePass(
                   cmdbuf, current, attachment, sparse_mappings, *scope.inflight, records, sync, open,
                   unresolved_.empty() ? following : std::span<const ListJoin>{}
@@ -2756,7 +2878,10 @@ public:
       for (auto i = bounds[k]; i < bounds[k + 1]; i++)
         if (passes[i].data->type == EncoderType::Settle)
           carried[k + 1] = carried[k + 1] || mapped;
-        else if (passes[i].data->type != EncoderType::Null && passes[i].data->type != EncoderType::ResolveTimestamps)
+        else if (
+            passes[i].data->type != EncoderType::Null && passes[i].data->type != EncoderType::ResolveTimestamps &&
+            !Repeats(passes[i].data)
+        )
           carried[k + 1] = false;
     }
     // a part's command buffer is the slot's after the one before, which commits it next
@@ -2782,6 +2907,8 @@ public:
       OpenPass render;
       for (auto i = bounds[k]; i < bounds[k + 1] && !lost; i++) {
         auto [pass, list] = passes[i];
+        if (Repeats(pass))
+          continue;
         if (diag::events && !render.encoder.handle)
           inflight.groups.Enter(inflight.cmdbuf, queue_events_ + (pass->event_path ? pass->event_path : ""));
         auto following = list < joins.size() ? joins.subspan(list) : std::span<const ListJoin>{};
@@ -3145,8 +3272,10 @@ public:
     state.layer_props.display_sync_enabled = after > 0;
     const bool defer = flags & DXGI_PRESENT_DO_NOT_WAIT;
     if ((defer || Holding()) &&
-        Hold([this, swapchain = Com(swapchain), presenter, backbuffer = Com(backbuffer), view, latency, after,
-              id, number, state, previous = Com(previous), copies, scaler = Rc(scaler),
+        Hold([this, swapchain = Com(swapchain), presenter,
+              backbuffer = Com<MTLD3D12Resource, false>(static_cast<MTLD3D12Resource *>(backbuffer)), view, latency, after,
+              id, number, state, previous = Com<MTLD3D12Resource, false>(static_cast<MTLD3D12Resource *>(previous)),
+              copies, scaler = Rc(scaler),
               upscaled = WMT::Reference<WMT::Texture>(upscaled), occluded, async_presenter = Rc(async_presenter)] {
           if (FAILED(Commit(
                   presenter, backbuffer.ptr(), view, state, latency, after, id, number, previous.ptr(), copies,

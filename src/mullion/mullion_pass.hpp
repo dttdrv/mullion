@@ -93,6 +93,9 @@ struct EncoderData {
   // fragments wait for that group, and its vertices for the one before ("a GPU can run the vertex stage of a pass
   // while the fragment stage waits until another pass updates a fence", MTLFence)
   bool late = false;
+  // how many barriers its list recorded before it that let a texture be written by what no pass names: aliasing ones,
+  // and those of a render target for unordered access (MTLD3D12CommandQueue's FindRepeats)
+  uint32_t unnamed_writes = 0;
 };
 
 // a task of a marshal: a vertex function that runs as the pass starts and makes indirect draws' arguments, and the
@@ -318,6 +321,8 @@ struct ResolveEncoderData : EncoderData {
   bool discards_src = false;
   // what the destination alone waits for: a render pass in it reads or writes the texture, so it cannot resolve into it
   FenceSet dst_wait;
+  // neither texture is written but by a pass that names it, or after a barrier (EncoderData::unnamed_writes)
+  enum class Reuse : uint8_t { Never, WithinCall, PrivatePair } reuse = Reuse::Never;
 };
 
 template <typename Command>
@@ -464,8 +469,9 @@ EncodePipelineStatisticsBinding(
     bind(WMTRenderCommandSetMeshBuffer, buffer, offset);
 }
 
+// returns the command that binds `restore` again
 template <typename Context>
-void
+wmtcmd_render_setpso &
 EncodePipelineStatisticsDraw(
     Context &ctx, WMT::RenderPipelineState count, WMT::RenderPipelineState restore, WMT::Buffer arguments,
     uint64_t offset, WMT::Buffer result, uint64_t result_offset, WMT::RenderPipelineState scan = {},
@@ -508,6 +514,7 @@ EncodePipelineStatisticsDraw(
   geometry.index = SM50_BINDING_INDEX_PIPELINE_STATISTICS;
   auto &previous = RecordCommand<wmtcmd_render_setpso>(ctx, WMTRenderCommandSetPSO);
   previous.pso = restore;
+  return previous;
 }
 
 } // namespace mullion

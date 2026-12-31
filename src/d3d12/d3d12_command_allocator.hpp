@@ -239,6 +239,8 @@ class MTLD3D12CommandAllocatorImpl : public MTLD3D12Pageable<MTLD3D12CommandAllo
   // ended in it, then their binary results, then their counts (HoldResolve)
   std::array<EncoderData *, 3> after_{};
   EncoderData *after_for_ = nullptr;
+  // of the list so far (EncoderData::unnamed_writes)
+  uint32_t unnamed_writes = 0;
   size_t encoder_count_;
 public:
   // the recording list's open events, which the passes it begins carry
@@ -421,6 +423,7 @@ public:
     settle_after_ = nullptr;
     after_ = {};
     after_for_ = nullptr;
+    unnamed_writes = 0;
     so_scratch_size_ = 0;
     event = nullptr;
     return S_OK;
@@ -461,6 +464,7 @@ public:
     auto p = new (AllocateCPUHeap(sizeof(EncoderData), alignof(EncoderData))) EncoderData();
     p->type = type;
     p->id = ++passes_;
+    p->unnamed_writes = unnamed_writes;
     p->event_path = event;
     encoder_last->next = p;
     encoder_last = p;
@@ -472,6 +476,7 @@ public:
   AllocatePass() {
     auto p = (new (AllocateCPUHeap(sizeof(T), alignof(T))) T());
     p->id = ++passes_;
+    p->unnamed_writes = unnamed_writes;
     p->event_path = event;
     encoder_current = p;
     return p;

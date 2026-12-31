@@ -2,12 +2,12 @@
 # family 9
 --- a/src/airconv/dxbc_converter.cpp
 +++ b/src/airconv/dxbc_converter.cpp
-@@ -799,7 +799,7 @@
-     phi->addIncoming(samples, from);
-     bounded = phi;
-   }
+@@ -1268,7 +1268,7 @@
+   llvm::Value *coverage_kept = kept;
+   if (forced)
+     kept = nullptr;
 -  resource_map.kept_samples = kept && bounded ? builder.CreateAnd(kept, bounded) : kept ? kept : bounded;
 +  resource_map.kept_samples = kept;
-   if (pso_sample_mask != 0xffffffff) {
-     air.CentroidCoverage = kept ? kept : function->getArg(input_coverage);
-     air.CentroidMask = builder.getInt32(pso_sample_mask);
+   if (air.Helper && resource_map.kept_samples) {
+     auto was_helper = builder.CreateLoad(builder.getInt1Ty(), air.Helper);
+     auto remaining = builder.CreateAnd(helper_cov, resource_map.kept_samples);

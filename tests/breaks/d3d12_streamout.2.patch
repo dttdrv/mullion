@@ -1,19 +1,32 @@
 # stream-output scratch retains only the last draw's reset in a pass
+--- a/src/mullion/mullion_pass.hpp
++++ b/src/mullion/mullion_pass.hpp
+@@ -171,6 +171,7 @@
+ struct RenderEncoderData : EncoderData {
+   EncoderData *previous;
+   RenderEncoderData *previous_write = nullptr;
++  wmtcmd_render_draw *last_reset = nullptr;
+   std::array<RenderEncoderColorAttachmentData, 8> colors;
+   RenderEncoderDepthAttachmentData depth;
+   RenderEncoderStencilAttachmentData stencil;
 --- a/src/d3d12/d3d12_command_list.cpp
 +++ b/src/d3d12/d3d12_command_list.cpp
-@@ -1156,13 +1156,14 @@
-     if (!Scratch)
-       return;
-     // the counting pass adds to these words on every execution, including replays of the same recording.
-+    memset(Scratch, 0, scratch_bytes);
-     auto pass = static_cast<RenderEncoderData *>(allocator_->encoder_current);
-     auto clear = allocator_->AllocateCommandData<wmtcmd_blit_fillbuffer>(1);
-     *clear = {WMTBlitCommandFillBuffer};
-     clear->buffer = allocator_->gpu_heap_buffer_;
-     clear->offset = ScratchOffset;
-     clear->length = scratch_bytes;
--    clear->next.set(pass->scratch_clear.next.get());
-+    clear->next.set(nullptr);
-     pass->scratch_clear.next.set(clear);
-     targets.scratch = allocator_->gpu_heap_buffer_address_ + ScratchOffset;
-     targets.warps = warps;
+@@ -2311,7 +2311,17 @@
+     if (allocator_->records_)
+       allocator_->RecordGPUHeap(Targets, sizeof(targets), "stream output targets");
+     memcpy(Targets, &targets, sizeof(targets));
+-    StreamOut(TargetsOffset, ScratchOffset, draw, [&] { DrawPoints(zeroed / sizeof(uint32_t)); }, single);
++    StreamOut(TargetsOffset, ScratchOffset, draw, [&] {
++      memset(Scratch, 0, zeroed);
++      auto &cmd = RecordCommand<wmtcmd_render_draw>(*allocator_.ptr(), WMTRenderCommandDraw);
++      cmd.vertex_start = cmd.base_instance = 0;
++      cmd.primitive_type = WMTPrimitiveTypePoint;
++      cmd.vertex_count = zeroed / sizeof(uint32_t);
++      cmd.instance_count = 1;
++      auto pass = static_cast<RenderEncoderData *>(allocator_->encoder_current);
++      if (auto previous = std::exchange(pass->last_reset, &cmd))
++        previous->vertex_count = 0;
++    }, single);
+   }
+
+   // stream output (SM50_STREAM_OUTPUT_TARGETS at `TargetsOffset`) runs a draw twice: once counting each geometry

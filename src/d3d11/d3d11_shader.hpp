@@ -179,6 +179,7 @@ struct ShaderVariantGeometryVertex {
   SM50_INDEX_BUFFER_FORMAT index_buffer_format;
   bool strip_topology;
   ShaderVariantStreamOutput stream_output;
+  bool conservative = false;
   bool operator==(const this_type &rhs) const = default;
 };
 
