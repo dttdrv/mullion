@@ -306,6 +306,10 @@ numbered targets need no GPU query.
 
 ## 9. Conformance, coverage and faults
 
+`tests/mullion-test` runs the build's tests and adds conformance or coverage when given their inputs.
+Use `--stage tests,conformance` to require both. The command rejects an unknown stage or a required
+stage with missing inputs. A failure during the coverage run also makes the command fail.
+
 **9.1 Known failures stay failures.** The [runner](../tests/run.py) compares ordinary runs with
 [`tests/known.txt`](../tests/known.txt). With `--validate` or `--validate-shaders` it looks for
 `tests/known-validated.txt`. A missing default list counts as empty, so every failure or skip is new. Use
@@ -325,7 +329,7 @@ different results.
 revisions, with any patches kept and explained: `tests/conformance.py` builds Wine's tests from a Wine source tree and
 its build (`--wine-source`, `--wine-build`) and vkd3d-proton's from a checkout (`--vkd3d-proton`), runs each test
 function in a process of its own, and prints every verdict that differs from the one `tests/conformance` records.
-`--update` records the run, and `--conformance-family` runs the suites as an older GPU family. Each upstream check keeps
+`--update` records the run, and `--conformance-family` selects `native` or `native-metal3`. Each upstream check keeps
 its own result, a test that ran only partly is reported as partial, and an absent or empty suite fails the run.
 Wine splits Direct3D 9 across several files. Include the entry point when selecting a function, for example
 `--only wine-d3d9:device/test_reset` or `--only wine-d3d9:d3d9ex/test_reset`. They exercise different devices.
