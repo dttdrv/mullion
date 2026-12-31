@@ -27,6 +27,9 @@ struct BlendCase {
       factor{0.25f, 0.5f, 0.75f, 0.125f};
   bool dual = false, null_factor = false, special = false;
 };
+// mullion.preciseReplaceBlend=False: ONE, ZERO may also give the source where
+// the destination is not finite, a denormal, and a zero of either sign
+inline bool fast_replace = false;
 inline constexpr D3D11_BLEND factors[] = {D3D11_BLEND_ZERO,
                                           D3D11_BLEND_ONE,
                                           D3D11_BLEND_SRC_COLOR,
@@ -170,6 +173,55 @@ inline std::vector<BlendCase> blend_cases() {
         D3D11_BLEND_ZERO;
     cases.push_back(c);
   }
+  // source * 1 + destination * 0 is not the source where the destination is
+  // not finite, or the source a zero (17.5). the alpha equation has no say
+  // over color
+  for (bool color : {false, true})
+    for (float d : {std::numeric_limits<float>::quiet_NaN(),
+                    std::numeric_limits<float>::infinity(),
+                    -std::numeric_limits<float>::infinity(), 0.75f, -0.75f,
+                    0.0f, -0.0f})
+      for (float s : {0.5f, 0.0f, -0.0f,
+                      -std::numeric_limits<float>::denorm_min(),
+                      std::numeric_limits<float>::quiet_NaN()}) {
+        auto c = baseline();
+        c.special = true;
+        c.source.fill(s);
+        c.destination.fill(d);
+        auto &r = c.state.RenderTarget[0];
+        r.SrcBlend = D3D11_BLEND_ONE;
+        r.DestBlend = D3D11_BLEND_ZERO;
+        if (color) {
+          r.RenderTargetWriteMask =
+              D3D11_COLOR_WRITE_ENABLE_ALL & ~D3D11_COLOR_WRITE_ENABLE_ALPHA;
+        } else {
+          r.SrcBlendAlpha = D3D11_BLEND_ONE;
+          r.DestBlendAlpha = D3D11_BLEND_ZERO;
+        }
+        cases.push_back(c);
+      }
+  // a channel or a target that does not replace keeps its NaNs beside one that
+  // does
+  for (bool alpha : {false, true}) {
+    auto c = baseline();
+    c.special = true;
+    c.source.fill(std::numeric_limits<float>::quiet_NaN());
+    c.destination.fill(-0.0f);
+    c.state.IndependentBlendEnable = TRUE;
+    auto replace = c.state.RenderTarget[0];
+    replace.SrcBlend = replace.SrcBlendAlpha = D3D11_BLEND_ONE;
+    replace.DestBlend = replace.DestBlendAlpha = D3D11_BLEND_ZERO;
+    auto keep = replace;
+    keep.SrcBlendAlpha = D3D11_BLEND_ZERO;
+    keep.DestBlendAlpha = D3D11_BLEND_ONE;
+    if (!alpha) {
+      keep.SrcBlend = D3D11_BLEND_ZERO;
+      keep.DestBlend = D3D11_BLEND_ONE;
+    }
+    for (UINT i = 0; i < std::size(c.state.RenderTarget); i++)
+      c.state.RenderTarget[i] = alpha || i % 2 ? keep : replace;
+    cases.push_back(c);
+  }
   return cases;
 }
 inline float weight(D3D11_BLEND f, UINT channel, const Color &s, const Color &d,
@@ -275,6 +327,9 @@ inline uint16_t half_bits(float value) {
       std::signbit(value) ? 1u << (fraction_bits + exponent_bits) : 0;
   if (value == 0)
     return sign;
+  if (!std::isfinite(value))
+    return uint16_t(sign | ((1u << exponent_bits) - 1) << fraction_bits |
+                    std::isnan(value));
   int exponent;
   float mantissa = std::frexp(std::abs(value), &exponent);
   return uint16_t(sign | ((exponent - 1 + bias) << fraction_bits) |
@@ -362,6 +417,12 @@ inline bool compare(Format f, const BlendCase &k, UINT slot,
       continue;
     }
     if (!f.normalized) {
+      const bool replaced =
+          fast_replace && k.special &&
+          (c == 3 ? r.SrcBlendAlpha : r.SrcBlend) == D3D11_BLEND_ONE &&
+          (c == 3 ? r.DestBlendAlpha : r.DestBlend) == D3D11_BLEND_ZERO;
+      if (replaced && !std::isnan(actual[c]))
+        want[c] = s[c];
       bool equal =
           std::isnan(want[c]) ? std::isnan(actual[c]) : actual[c] == want[c];
       // finite fused float16 arithmetic may keep extra precision (17.5); seed
@@ -375,7 +436,9 @@ inline bool compare(Format f, const BlendCase &k, UINT slot,
         equal = std::abs(actual[c] - want[c]) <=
                 3 * D3D10_FLOAT16_FUSED_TOLERANCE_IN_ULP * ulp;
       }
-      if (want[c] == 0 && actual[c] == 0)
+      if (replaced && std::abs(want[c]) < std::numeric_limits<float>::min())
+        equal = std::abs(actual[c]) < std::numeric_limits<float>::min();
+      else if (want[c] == 0 && actual[c] == 0)
         equal &= std::signbit(want[c]) == std::signbit(actual[c]);
       ok &= expect(equal, "slot %u channel %u got %.9g, want %.9g", slot, c,
                    actual[c], want[c]);

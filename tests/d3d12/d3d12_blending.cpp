@@ -5,6 +5,8 @@
 // https://learn.microsoft.com/en-us/windows/win32/api/d3d12/ns-d3d12-d3d12_render_target_blend_desc
 // https://learn.microsoft.com/en-us/windows/win32/api/d3d12/ne-d3d12-d3d12_blend
 // om_blend.hpp supplies the CPU equations. direct, bundle and ExecuteIndirect draws meet the same pixel oracle.
+// with a second argument, ONE, ZERO blends may lose the target's NaNs, as mullion.preciseReplaceBlend=False lets them
+// (the test's environment sets the option, MULLION_CONFIG).
 #include "d3d12_test.hpp"
 #include "../om_blend.hpp"
 
@@ -15,6 +17,7 @@ main(int argc, char **argv) {
     printf("skipped: dxcompiler.dll not found\n");
     return 77;
   }
+  om::fast_replace = argc > 2;
   const UINT targets = D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT;
   const std::vector<std::string> defines{"TARGETS=" + std::to_string(targets)};
   auto vs = compiler.compile(om::blend_hlsl, "vs", "vs", defines);
@@ -144,7 +147,7 @@ main(int argc, char **argv) {
       const decltype(cases)::value_type *factor_set = nullptr;
       for (UINT i = 0; i < cases.size(); i++) {
         const auto &k = cases[i];
-        if (k.special && (format.normalized || format.bits != 32))
+        if (k.special && format.normalized)
           continue;
         step("format %u, path %u, equation %u, dual %u", format.value, path, i, k.dual);
         D3D12_GRAPHICS_PIPELINE_STATE_DESC p{};
@@ -231,7 +234,7 @@ main(int argc, char **argv) {
           bool written = x && x <= cases.size();
           if (written) {
             const auto &k = cases[x - 1];
-            written = !(k.special && (format.normalized || format.bits != 32)) && (!k.dual || !slot);
+            written = !(k.special && format.normalized) && (!k.dual || !slot);
           }
           if (written) {
             step("format %u, path %u, slot %u, equation %u", format.value, path, slot, x - 1);

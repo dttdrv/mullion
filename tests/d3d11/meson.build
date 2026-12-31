@@ -16,6 +16,9 @@ foreach name : ['blending', 'block_values', 'clear_values', 'clear_coalesce', 'c
                   cpp_args : d3d11_test_args.get(name, [])),
        env : ['MULLION_SHADER_CACHE=0'], timeout : 600)
 endforeach
+# mullion.preciseReplaceBlend off
+test('d3d11_blending_fast_replace', executable('d3d11_blending_fast_replace', 'd3d11_blending.cpp', dependencies : d3d11_test_deps),
+     args : ['fast'], env : ['MULLION_SHADER_CACHE=0', 'MULLION_CONFIG=mullion.preciseReplaceBlend=False'], timeout : 600)
 # the bias d3d11.samplerLodBias adds: none, a positive and a negative one
 sampler_lod_bias = executable('d3d11_sampler_lod_bias', ['d3d11_sampler_lod_bias.cpp'], dependencies : d3d11_test_deps)
 foreach run : [['', '0'], ['_positive', '1.5'], ['_negative', '-2']]
