@@ -1,12 +1,12 @@
 # drop the pixel shader set by a D3D10 Effects pass
 --- a/src/d3d10/d3d10_device.cpp
 +++ b/src/d3d10/d3d10_device.cpp
-@@ -63,7 +63,7 @@
- 
- void STDMETHODCALLTYPE
- MTLD3D10Device::PSSetShader(ID3D10PixelShader *pPixelShader) {
--  d3d11_context_->PSSetShader(GetD3D11Interface<MTLD3D10PixelShader>(pPixelShader), nullptr, 0);
-+  d3d11_context_->PSSetShader(nullptr, nullptr, 0);
- }
- 
- void STDMETHODCALLTYPE
+@@ -66,7 +66,7 @@
+   )                                                                                                                    \
+   MULLION_D3D10_SLOTS(P, Samplers, D3D10SamplerState, ID3D11SamplerState, D3D10_COMMONSHADER_SAMPLER_SLOT_COUNT)       \
+   void STDMETHODCALLTYPE MTLD3D10Device::P##SetShader(ID3D10##Kind##Shader *shader) {                                \
+-    d3d11_context_->P##SetShader(GetD3D11Interface<MTLD3D10##Kind##Shader>(shader), nullptr, 0);                    \
++    d3d11_context_->P##SetShader(GetD3D11Interface<MTLD3D10##Kind##Shader>(std::is_same_v<MTLD3D10##Kind##Shader, MTLD3D10PixelShader> ? nullptr : shader), nullptr, 0);                    \
+   }                                                                                                                    \
+   void STDMETHODCALLTYPE MTLD3D10Device::P##GetShader(ID3D10##Kind##Shader **out) {                                 \
+     Com<ID3D11##Kind##Shader> shader;                                                                                \

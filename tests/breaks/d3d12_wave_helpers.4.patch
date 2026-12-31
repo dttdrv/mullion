@@ -1,15 +1,15 @@
 # a pixel shader's helper lanes skip WaveReadLaneFirst, and get zero
 diff --git a/src/airconv/dxil_converter.cpp b/src/airconv/dxil_converter.cpp
-index f93b9886..995da341 100644
+index 1ebe6808..1eb96f66 100644
 --- a/src/airconv/dxil_converter.cpp
 +++ b/src/airconv/dxil_converter.cpp
-@@ -2257,8 +2257,7 @@ convert_dxil(
-     // the operation, and get zero for its undefined result. WaveReadLaneFirst they take part in (below)
-     llvm::BasicBlock *skipped = nullptr;
-     if (ctx.shader_type == D3D10_SB_PIXEL_SHADER && !helper_waves &&
+@@ -2977,8 +2977,7 @@ convert_dxil(
+                        op == WaveMultiPrefixBitCount;
+     bool half_reduce = (op == WaveActiveOp || op == WavePrefixOp) && ty->isHalfTy();
+     if (ctx.shader_type == D3D10_SB_PIXEL_SHADER && !helper_waves && !uses_ballot && !half_reduce &&
 -        ((op >= WaveIsFirstLane && op <= WavePrefixOp && op != WaveGetLaneIndex && op != WaveGetLaneCount &&
 -          op != WaveReadLaneFirst) ||
 +        ((op >= WaveIsFirstLane && op <= WavePrefixOp && op != WaveGetLaneIndex && op != WaveGetLaneCount) ||
-          op == WaveAllBitCount || op == WavePrefixBitCount || (op >= WaveMatch && op <= WaveMultiPrefixBitCount))) {
+          (op >= WaveMatch && op <= WaveMultiPrefixBitCount))) {
        skipped = ir.GetInsertBlock();
        auto join = SplitBlock(skipped, call);

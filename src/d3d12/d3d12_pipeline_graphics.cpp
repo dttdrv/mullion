@@ -40,7 +40,6 @@
 #include <array>
 #include <map>
 #include <unordered_set>
-#include <deque>
 #include <variant>
 
 namespace mullion {
@@ -2204,9 +2203,8 @@ SamplerVariantKey(const Sha1Digest &pipeline, uint32_t left_out) {
 void
 Lean(MTLD3D12PipelineState &pso, const Sha1Digest &metal, MTLD3D12Device *device, const PipelineStateStream &stream,
      const MTLD3D12RootSignature &signature) {
-  // a sampler written after a draw is recorded is not seen by the draw's check (TakeFuller): such a pipeline keeps
-  // every emulation
-  pso.left_out = signature.LateSamplers ? 0 : device->UnusedSamplerEmulations();
+  pso.left_out = device->UnusedSamplerEmulations();
+  pso.late_samplers = signature.LateSamplers;
   pso.archive_key = metal;
   if (!pso.left_out && !pso.specialize_signature)
     return;
@@ -2215,7 +2213,7 @@ Lean(MTLD3D12PipelineState &pso, const Sha1Digest &metal, MTLD3D12Device *device
   if (replay::expected)
     return;
   struct Owned : PipelineStateStream {
-    std::deque<std::string> bytes;
+    std::string names; // every semantic name, each with its terminator
     std::vector<std::shared_ptr<const std::string>> shaders;
     std::vector<D3D12_SO_DECLARATION_ENTRY> outputs;
     std::vector<UINT> strides;
@@ -2225,7 +2223,6 @@ Lean(MTLD3D12PipelineState &pso, const Sha1Digest &metal, MTLD3D12Device *device
   };
   auto owned = std::make_shared<Owned>();
   static_cast<PipelineStateStream &>(*owned) = stream;
-  auto keep = [&](const void *data, size_t size) { return owned->bytes.emplace_back((const char *)data, size).data(); };
   auto &cs = owned->desc_cs;
   auto &graphics = owned->desc_graphics;
   for (auto code : {&cs.CS, &graphics.VS, &graphics.PS, &graphics.DS, &graphics.HS, &graphics.GS, &owned->desc_as,
@@ -2235,17 +2232,30 @@ Lean(MTLD3D12PipelineState &pso, const Sha1Digest &metal, MTLD3D12Device *device
   cs.CachedPSO = graphics.CachedPSO = {};
   owned->signature = static_cast<MTLD3D12RootSignature *>(cs.pRootSignature ? cs.pRootSignature : graphics.pRootSignature);
   auto &so = graphics.StreamOutput;
+  auto &layout = graphics.InputLayout;
+  // reserved whole, so that a name added does not move the ones before it
+  size_t names_size = 0;
+  for (UINT i = 0; i < so.NumEntries; i++)
+    if (so.pSODeclaration[i].SemanticName)
+      names_size += strlen(so.pSODeclaration[i].SemanticName) + 1;
+  for (UINT i = 0; i < layout.NumElements; i++)
+    names_size += strlen(layout.pInputElementDescs[i].SemanticName) + 1;
+  owned->names.reserve(names_size);
+  auto keep = [&](const char *name) {
+    auto offset = owned->names.size();
+    owned->names.append(name, strlen(name) + 1);
+    return owned->names.data() + offset;
+  };
   owned->outputs.assign(so.pSODeclaration, so.pSODeclaration + so.NumEntries);
   for (auto &output : owned->outputs)
     if (output.SemanticName)
-      output.SemanticName = keep(output.SemanticName, strlen(output.SemanticName) + 1);
+      output.SemanticName = keep(output.SemanticName);
   so.pSODeclaration = owned->outputs.data();
   owned->strides.assign(so.pBufferStrides, so.pBufferStrides + so.NumStrides);
   so.pBufferStrides = owned->strides.data();
-  auto &layout = graphics.InputLayout;
   owned->elements.assign(layout.pInputElementDescs, layout.pInputElementDescs + layout.NumElements);
   for (auto &element : owned->elements)
-    element.SemanticName = keep(element.SemanticName, strlen(element.SemanticName) + 1);
+    element.SemanticName = keep(element.SemanticName);
   layout.pInputElementDescs = owned->elements.data();
   auto &views = owned->views;
   owned->locations.assign(views.pViewInstanceLocations, views.pViewInstanceLocations + views.ViewInstanceCount);

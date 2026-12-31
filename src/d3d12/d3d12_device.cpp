@@ -31,6 +31,7 @@
 #include "com/com_object.hpp"
 #include "dxgi_interfaces.h"
 #include "dxgi_removal.hpp"
+#include "mullion_blend.hpp"
 #include "mullion_format.hpp"
 #include "util_env.hpp"
 #include "mullion_info.hpp"
@@ -887,6 +888,8 @@ public:
     h.update(key);
     h.update(uint32_t(shader_flags_));
     h.update(UsesMetal4());
+    if (!PreciseReplaceBlend())
+      h.update(PreciseReplaceBlend());
     return h.final();
   }
 

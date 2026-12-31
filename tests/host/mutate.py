@@ -712,6 +712,94 @@ void i() { if (use([](int x) { return x + 1; })) { restore(); } }
                 with self.assertRaises(faults.NoAnswer):
                     faults.wrong_answers(root, record, [], message)
 
+    def test_fault_selection(self):
+        import faults
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            builds = []
+            registered = [{"name": "draw_dxil", "cmd": ["draw", "dxil"]},
+                          {"name": "parts_dxbc", "cmd": ["parts", "creation"]}]
+            for name, tests in (("lib", []), ("tests", registered), ("later", [{"name": "shadow", "cmd": ["shadow"]}])):
+                build = root / name
+                (build / "meson-info").mkdir(parents=True)
+                (build / "meson-info/intro-tests.json").write_text(json.dumps(tests))
+                builds += ["--build", str(build)]
+            cases = [("draw.3", "# family native\n# family unknown\n", "no family unknown"),
+                     ("draw.4", "# family native\n# family native\n", "duplicate family in native,native"),
+                     ("shadow", "", "no such test: shadow"), ("parts", "", "no such test: parts")]
+            paths = []
+            for name, header, _ in cases:
+                path = root / (name + ".patch")
+                path.write_text(header + "--- a/value\n+++ b/value\n@@ -1 +1 @@\n-a\n+b\n")
+                paths.append(str(path))
+            command = AssertionError("started a command")
+            with patch.object(subprocess, "run", side_effect=command), redirect_stdout(StringIO()) as out:
+                self.assertEqual(faults.main([*builds, "--wine", str(root), *paths]), len(cases))
+            lines = out.getvalue().splitlines()
+            self.assertEqual(len(lines), len(cases))
+            for line, (name, _, reason) in zip(lines, cases):
+                self.assertTrue(line.startswith(f"{name}.patch: did not run: {reason}"), line)
+            self.assertFalse((root / "lib-fault-answers").exists())
+
+    def test_fault_catalog(self):
+        import faults
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            (root / "meson-info").mkdir()
+            catalog = root / "meson-info/intro-tests.json"
+            cases = [{"name": "draw_" + f, "cmd": [str(root / f), f]} for f in ("dxbc", "dxil")]
+            catalog.write_text(json.dumps(cases))
+            patches = [Path("draw.patch"), Path("draw.2.patch")]
+            with self.assertRaisesRegex(SystemExit, "no such test: draw_more"):
+                faults.check_catalog(root, patches + [Path("draw_more.patch")])
+            shutil.copyfile(sys.executable, root / "dxil")
+            with self.assertRaisesRegex(SystemExit, "not built: .*dxbc"):
+                faults.check_catalog(root, patches)
+            shutil.copyfile(sys.executable, root / "dxbc")
+            self.assertEqual(faults.check_catalog(root, patches), 2)
+            catalog.write_text(json.dumps(cases + cases[:1]))
+            with self.assertRaisesRegex(SystemExit, "duplicate"):
+                faults.check_catalog(root, patches)
+            cases[0]["cmd"][0] = sys.executable
+            catalog.write_text(json.dumps(cases))
+            with self.assertRaisesRegex(SystemExit, "outside"):
+                faults.check_catalog(root, patches)
+
+    def test_fault_hardware_modes(self):
+        import faults
+        with patch.object(faults, "apple_families", side_effect=AssertionError("queried GPU")):
+            self.assertEqual(faults.modes(""), "native")
+            with self.assertRaisesRegex(faults.NoAnswer, "duplicate family in 7,7"):
+                faults.modes("# family 7,7")
+            with self.assertRaisesRegex(faults.NoAnswer, "no family 8-unknown"):
+                faults.modes("# family 7,8-unknown")
+        # test the selector with overlapping capability sets. no test program runs here.
+        with patch.object(faults, "apple_families", return_value=subprocess.CompletedProcess([], 0, "7 8")):
+            self.assertEqual(faults.modes("# family 8"), "native")
+            with self.assertRaisesRegex(faults.NoAnswer, "requires Apple GPU family 7"):
+                faults.modes("# family 7")
+        with patch.object(faults, "apple_families", return_value=subprocess.CompletedProcess([], 0, "7")):
+            self.assertEqual(faults.modes("# family native\n# family 7-metal3"), "native,native-metal3")
+            self.assertEqual(faults.modes("# family native-metal3\n# family 7-metal3"), "native-metal3")
+        with patch.object(faults, "apple_families", return_value=subprocess.CompletedProcess([], 0, "7 8 9 10+")):
+            self.assertEqual(faults.modes("# family native\n# family 9"), "native")
+            with self.assertRaisesRegex(faults.NoAnswer, "found 10"):
+                faults.modes("# family 9")
+
+    def test_fault_device_failure(self):
+        import faults
+        self.addCleanup(faults.apple_families.cache_clear)
+        for status, reason in ((1, "compiler error"), (0, "")):
+            faults.apple_families.cache_clear()
+            probe = subprocess.CompletedProcess([], status, "", reason)
+            with patch.object(faults.run, "alone"), patch.object(faults.run, "release_turn") as release, \
+                    patch.object(subprocess, "run", return_value=probe) as command:
+                for generation in (7, 9):
+                    with self.assertRaisesRegex(faults.NoAnswer, reason or "no supported Apple GPU"):
+                        faults.modes(f"# family {generation}")
+            command.assert_called_once()
+            release.assert_called_once()
+
     def test_faults(self):
         # a fault is caught only when its test answers differently than on the unfaulted build, whatever known.txt holds:
         # a test that already fails, and fails the same with the fault, has not caught it. the fault is built from the
@@ -763,7 +851,8 @@ void i() { if (use([](int x) { return x + 1; })) { restore(); } }
                 self.assertIn(reason, line)
             self.assertEqual(lines[8:], ["u.patch: does not build", "v.patch: did not run: no such test: v"])
             ran = calls.read_text().splitlines()
-            self.assertEqual(len(ran), 10, ran)
+            self.assertEqual(len(ran), 9, ran)
+            self.assertFalse(any(call.endswith("--exact v") for call in ran), ran)
             self.assertTrue(all("--fresh" in call and "--validate-shaders" in call and "--record" in call for call in ran), ran)
             self.assertTrue(ran[0].startswith("--build " + str(root / "lib") + " ") and "--record" in ran[0], ran[0])
             self.assertTrue(ran[1].startswith("--build " + str(root / "lib-fault") + " "), ran[1])
@@ -771,6 +860,16 @@ void i() { if (use([](int x) { return x + 1; })) { restore(); } }
             self.assertIn("--family native-metal3", ran[1])
             self.assertTrue(ran[1].endswith("--exact t t_dxil"), ran[1])
             self.assertIn("--family native ", ran[2])
+            # a library-only build has no copy of the native code the test embeds
+            empty = root / "library-only"
+            (empty / "meson-info").mkdir(parents=True)
+            (empty / "meson-info/intro-tests.json").write_text("[]")
+            with patch.multiple(faults, SOURCE=source, RUN=root / "run.py"), redirect_stdout(StringIO()) as out:
+                missed = faults.main(["--build", str(empty), "--build", str(root / "lib"), "--wine", str(root),
+                                      str(breaks / "t.1.patch")])
+            self.assertEqual(missed, 0, out.getvalue())
+            self.assertIn("t.1.patch: caught", out.getvalue())
+            self.assertTrue(calls.read_text().splitlines()[-1].startswith("--build " + str(root / "lib-fault") + " "))
             with patch.object(faults, "SOURCE", source), self.assertRaisesRegex(SystemExit, "no such fault: typo"):
                 faults.patches(["t", "typo"])
             with self.assertRaises(SystemExit), redirect_stderr(StringIO()) as errors:

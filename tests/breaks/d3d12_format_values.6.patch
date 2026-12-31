@@ -1,12 +1,12 @@
 # RTV casts retain the storage format instead of interpreting the view format.
 --- a/src/d3d12/d3d12_texture.cpp
 +++ b/src/d3d12/d3d12_texture.cpp
-@@ -799,7 +799,7 @@
-     if (FAILED(hr) || (!this->texture->chroma && DXGIFormatType(ViewDesc.Format) != DXGIFormatType(desc_.Format)))
-       return FAILED(hr) ? hr : E_INVALIDARG;
- 
--    view_descriptor.format = metal_format.PixelFormat;
-+    view_descriptor.format = ViewDesc.Format == desc_.Format ? metal_format.PixelFormat : texture->pixelFormat();
- 
+@@ -1438,7 +1438,7 @@
+     TextureViewDescriptor view_descriptor;
+
+     // a swizzled view is read only: an attachment stores the channels as they are (RenderTargetChannels)
+-    view_descriptor.format = WMTPixelFormat(ORIGINAL_FORMAT(metal_format.PixelFormat));
++    view_descriptor.format = WMTPixelFormat(ORIGINAL_FORMAT(ViewDesc.Format == desc_.Format ? metal_format.PixelFormat : texture->pixelFormat()));
+
      MTL_RENDER_TARGET_DESC RenderTargetDesc;
      RenderTargetDesc.DepthPlane = 0;

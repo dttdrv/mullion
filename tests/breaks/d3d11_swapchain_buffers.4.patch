@@ -1,7 +1,12 @@
 --- a/src/d3d11/d3d11_device.cpp
 +++ b/src/d3d11/d3d11_device.cpp
-@@ -806,3 +806,2 @@
--    if (!pResource || !(GetResourceCommon(pResource)->bindFlags() & D3D11_BIND_UNORDERED_ACCESS) ||
+@@ -1251,8 +1251,7 @@
+   CreateUnorderedAccessViewOf(
+       ID3D11Resource *pResource, const D3D11_UNORDERED_ACCESS_VIEW_DESC1 *pDesc,
+       ID3D11UnorderedAccessView1 **ppUAView) {
+-    if (!(GetResourceCommon(pResource)->bindFlags() & D3D11_BIND_UNORDERED_ACCESS) ||
 -        (GetResourceCommon(pResource)->dxgi_usage_ & DXGI_USAGE_READ_ONLY))
-+    if (!pResource || !(GetResourceCommon(pResource)->bindFlags() & D3D11_BIND_UNORDERED_ACCESS))
++    if (!(GetResourceCommon(pResource)->bindFlags() & D3D11_BIND_UNORDERED_ACCESS))
        return E_INVALIDARG;
+
+     auto texture = GetTexture(pResource);

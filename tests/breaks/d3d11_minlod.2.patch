@@ -1,8 +1,8 @@
 # applies a recorded MinLOD change immediately instead of at command playback.
 --- a/src/d3d11/d3d11_context_impl.cpp
 +++ b/src/d3d11/d3d11_context_impl.cpp
-@@ -648,7 +648,7 @@
-       expected->SetMinLOD(MinLOD);
+@@ -523,7 +523,7 @@
+       *min_lod = MinLOD;
        // every stage that has a view of it bound samples it clamped from here on
        if (auto texture = GetTexture(pResource))
 -        EmitST([texture = std::move(texture), MinLOD](ArgumentEncodingContext &) { texture->minLOD = MinLOD; });

@@ -1,48 +1,56 @@
 # statistics re-read a simple indirect dispatch's arguments and count at resolve time
 --- a/src/d3d12/d3d12_command_list.cpp
 +++ b/src/d3d12/d3d12_command_list.cpp
-@@ -2830,7 +2830,8 @@
+@@ -634,7 +634,7 @@
+   std::vector<std::pair<obj_handle_t, StatisticsSum>> statistics_sums_;
+   // each indirect dispatch's threads, a word per command (IndirectInvocations)
+   struct IndirectInvocations {
+-    uint64_t counts, length;
++    uint64_t counts, length, arguments, count, threads;
+   };
+   std::vector<IndirectInvocations> indirect_dispatches_;
+   std::vector<PredicatedStatistics> predicated_statistics_;
+@@ -5161,7 +5161,10 @@
            if (allocator_->records_)
              allocator_->RecordGPUHeap(mapped, size, "indirect invocations", 0, size);
            cmd->statistics = allocator_->gpu_heap_buffer_address_ + offset;
 -          indirect_dispatches_.push_back({cmd->statistics, MaxCommandCount});
-+          indirect_dispatches_.push_back({allocator_->gpu_heap_buffer_address_ +
-+              (reinterpret_cast<char *>(cmd) - static_cast<char *>(allocator_->gpu_heap_)), MaxCommandCount});
++          const auto &group = pso_compute_->threadgroup_size;
++          const bool simple = !sig->UpdateRootArguments && MaxCommandCount == 1;
++          indirect_dispatches_.push_back({cmd->statistics, MaxCommandCount, simple ? ArgBufferAddress : 0,
++                                          CountBufferAddress, uint64_t(group.width) * group.height * group.depth});
          }
        }
        cmd->max_count_buffer = CountBufferAddress;
 --- a/src/mullion/mullion_command.metal
 +++ b/src/mullion/mullion_command.metal
-@@ -939,6 +939,15 @@
-   device const PipelineStatisticsResult *count;
+@@ -1082,6 +1082,9 @@
+ struct IndirectInvocations {
+   device const ulong *counts;
+   ulong length;
++  device const uint *arguments;
++  device const uint *count;
++  ulong threads;
  };
  
-+struct DeferredDispatch {
-+  ulong cmd_buf, max_count;
-+  device const uint *count;
-+  device const uint *arguments;
-+  ulong samplers, roots;
-+  uint root_stride;
-+  packed_uint3 threads;
-+};
-+
- [[kernel]] void sum_pipeline_statistics(constant PipelineStatisticsSum *sums [[buffer(0)]],
-                                         constant IndirectInvocations *dispatches [[buffer(1)]],
-                                         device ulong *results [[buffer(2)]],
-@@ -957,9 +966,13 @@
-     result[0] += draws[k].count->vertices;
-     result[2] += draws[k].count->vertices;
+ struct PredicatedStatistics {
+@@ -1115,9 +1118,16 @@
+     total[GSPrimitives] += count.gs_primitives;
+     total[Vertices] += count.vertices;
    }
 -  for (uint k = sum.first_dispatch; k < sum.first_dispatch + sum.dispatch_count; k++)
--    for (ulong c = 0; c < dispatches[k].length; c++)
--      result[10] += dispatches[k].counts[c];
+-    for (ulong c = t; c < dispatches[k].length; c += kStatisticsSumThreads)
+-      total[Threads] += dispatches[k].counts[c];
 +  for (uint k = sum.first_dispatch; k < sum.first_dispatch + sum.dispatch_count; k++) {
-+    device const DeferredDispatch &dispatch = *reinterpret_cast<device const DeferredDispatch *>(dispatches[k].counts);
-+    uint commands = dispatch.count ? min(ulong(*dispatch.count), dispatch.max_count) : dispatch.max_count;
-+    if (commands)
-+      result[10] += ulong(dispatch.arguments[0]) * dispatch.arguments[1] * dispatch.arguments[2] *
-+                    dispatch.threads.x * dispatch.threads.y * dispatch.threads.z;
++    constant IndirectInvocations &dispatch = dispatches[k];
++    if (dispatch.arguments) {
++      if (!t && (!dispatch.count || *dispatch.count))
++        total[Threads] += dispatch.threads * dispatch.arguments[0] * dispatch.arguments[1] * dispatch.arguments[2];
++    } else {
++      for (ulong c = t; c < dispatch.length; c += kStatisticsSumThreads)
++        total[Threads] += dispatch.counts[c];
++    }
 +  }
-   for (uint k = sum.first_predicated; k < sum.first_predicated + sum.predicated_count; k++) {
-     constant PredicatedStatistics &count = predicated[k];
-     if (*count.skips)
+   threadgroup ulong partial[Totals][kStatisticsSumThreads];
+   for (uint j = 0; j < Totals; j++)
+     partial[j][t] = total[j];

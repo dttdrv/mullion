@@ -2,7 +2,7 @@
 diff --git a/src/dxgi/dxgi_adapter.cpp b/src/dxgi/dxgi_adapter.cpp
 --- a/src/dxgi/dxgi_adapter.cpp
 +++ b/src/dxgi/dxgi_adapter.cpp
-@@ -233,7 +233,6 @@
+@@ -218,7 +218,6 @@
      HRESULT hr = DXGI_ERROR_UNSUPPORTED;
  
 -    if (guid == __uuidof(IDXGIDevice) || guid == __uuidof(ID3D10Device) ||
@@ -10,4 +10,4 @@ diff --git a/src/dxgi/dxgi_adapter.cpp b/src/dxgi/dxgi_adapter.cpp
 +    if (guid == __uuidof(IDXGIDevice) || guid == __uuidof(ID3D10Device))
        hr = S_OK;
  
-     // We can't really reconstruct the version numbers
+     // Metal has no Windows driver version; applications parse this one as a WDDM driver's, a.b.c.d of 16 bits each,

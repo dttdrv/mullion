@@ -1,12 +1,12 @@
 # the mesh stage clips depth whatever the pipeline does
---- a/src/d3d12/d3d12_command_list.cpp
-+++ b/src/d3d12/d3d12_command_list.cpp
-@@ -921,7 +921,7 @@
-       for (UINT i = 0; i < std::min<UINT>(num_viewports, std::size(data->viewports)); i++)
-         data->viewports[i][0] = viewports[i].TopLeftX, data->viewports[i][1] = viewports[i].TopLeftY,
-         data->viewports[i][2] = viewports[i].Width, data->viewports[i][3] = viewports[i].Height;
--      data->state[0] = pso_graphics_->depth_clip_mode == WMTDepthClipModeClip;
-+      data->state[0] = 1;
-       data->state[1] = pso_graphics_->winding == WMTWindingCounterClockwise;
-       if (allocator_->records_)
-         allocator_->RecordGPUHeap(mapped, sizeof(*data), "conservative viewports");
+--- a/src/mullion/mullion_viewport.hpp
++++ b/src/mullion/mullion_viewport.hpp
+@@ -93,7 +93,7 @@
+       std::ranges::copy(std::array{v.MinDepth, v.MaxDepth}, data.depths[i]);
+     }
+     static_assert(WMTCullModeNone == 0 && WMTCullModeFront == 1 && WMTCullModeBack == 2);
+-    data.state[0] = clips;
++    data.state[0] = 1;
+     data.state[1] = winding == WMTWindingCounterClockwise;
+     data.state[2] = cull;
+     std::ranges::copy(bias, data.bias);

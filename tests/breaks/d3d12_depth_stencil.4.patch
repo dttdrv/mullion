@@ -1,12 +1,12 @@
 # fast min/max drop NaN
 --- a/src/airconv/dxbc_signature.cpp
 +++ b/src/airconv/dxbc_signature.cpp
-@@ -541,7 +541,7 @@
-             );
-             using llvm::air::AIRBuilder;
-             depth = ctx.air.CreateFPBinOp(
--              AIRBuilder::fmin, range(1), ctx.air.CreateFPBinOp(AIRBuilder::fmax, range(0), depth, false), false
-+              AIRBuilder::fmin, range(1), ctx.air.CreateFPBinOp(AIRBuilder::fmax, range(0), depth, true), true
-             );
-             return ir.CreateInsertValue(v, depth, {assigned_index});
-           });
+@@ -655,7 +655,7 @@
+           );
+           using llvm::air::AIRBuilder;
+           depth = ctx.air.CreateFPBinOp(
+-            AIRBuilder::fmin, range(1), ctx.air.CreateFPBinOp(AIRBuilder::fmax, range(0), depth, false), false
++            AIRBuilder::fmin, range(1), ctx.air.CreateFPBinOp(AIRBuilder::fmax, range(0), depth, true), true
+           );
+           if (unorm24) {
+             // "+0.5 and truncate" (17.11) as the floor and a carry: x + 0.5 rounds to even past 2^23. the code over

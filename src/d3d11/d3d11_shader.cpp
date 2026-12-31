@@ -322,6 +322,7 @@ CreateVariantShader(MTLD3D11Device *pDevice, ManagedShader shader,
     h.update(variant.geometry_shader_handle->sha1());
   h.update(variant.index_buffer_format);
   h.update(variant.strip_topology);
+  h.update(variant.conservative);
   hash_stream_output(h, variant.stream_output);
   if (variant.input_layout_handle)
     h.update(variant.input_layout_handle->digest);
@@ -338,7 +339,8 @@ CreateVariantShader(MTLD3D11Device *pDevice, ManagedShader shader,
     geometry.strip_topology = variant.strip_topology;
     geometry.input_primitive = variant.stream_output.input_primitive;
     geometry.pass_through = variant.stream_output.pass_through;
-    // which run one geometry shader invocation a mesh threadgroup, as many as the object stage starts
+    // The object stage must launch one mesh threadgroup per invocation when the mesh stage expands primitives.
+    geometry.conservative = variant.conservative;
     geometry.diamond_lines = variant.stream_output.diamond_lines;
     geometry.depth_bias = variant.stream_output.depth_bias;
 

@@ -1,7 +1,7 @@
 # the pixel shader takes every pixel of the grown triangle
 --- a/src/airconv/dxbc_converter.cpp
 +++ b/src/airconv/dxbc_converter.cpp
-@@ -400,7 +400,7 @@
+@@ -568,7 +568,7 @@
      outside = builder.CreateOr(outside, builder.CreateFCmpOLT(builder.CreateFAdd(value, reach), f(0)));
      inside = builder.CreateAnd(inside, builder.CreateFCmpOGE(builder.CreateFSub(value, reach), f(0)));
    }
@@ -9,4 +9,4 @@
 +  return {builder.getFalse(), inside};
  }
  
- llvm::Error convert_dxbc_pixel_shader(
+ // whether an aliased line covers the pixel at `position` (D3D11.3 3.4.3): it exits the pixel's diamond going from its

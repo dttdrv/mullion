@@ -1,0 +1,11 @@
+# a UMA adapter accepts write-back CPU pages in the unavailable L1 pool.
+--- a/src/d3d12/d3d12_resource_helper.cpp
++++ b/src/d3d12/d3d12_resource_helper.cpp
+@@ -256,5 +256,6 @@
+
+   // a UMA adapter has no pool L1
+-  if (pHeapProps->MemoryPoolPreference == D3D12_MEMORY_POOL_L1)
++  if (pHeapProps->MemoryPoolPreference == D3D12_MEMORY_POOL_L1 &&
++      pHeapProps->CPUPageProperty != D3D12_CPU_PAGE_PROPERTY_WRITE_BACK)
+     return FAIL(E_INVALIDARG);
+   bool gpu_upload = pHeapProps->Type == sdk::D3D12_HEAP_TYPE_GPU_UPLOAD;

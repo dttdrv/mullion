@@ -1,16 +1,16 @@
 # float maximum compares in the opposite direction in the lane walk
 --- a/src/airconv/dxil_converter.cpp
 +++ b/src/airconv/dxil_converter.cpp
-@@ -2569,7 +2569,7 @@ convert_dxil(
-     // Metal's half sums count the helper lanes a branch leaves out; given the identity, they add nothing
-     if (ctx.shader_type == D3D10_SB_PIXEL_SHADER && !helper_waves && v->getType()->isHalfTy())
-       v = ir.CreateSelect(simd("simd_is_helper_thread", ir.getInt1Ty(), {}), identity, v);
+@@ -2923,7 +2923,7 @@ convert_dxil(
+       Value *neutral = (name == "min" || name == "max") ? ConstantFP::getQNaN(v->getType()) : identity;
+       v = ir.CreateSelect(is_helper(), neutral, v);
+     }
 -    if (v->getType()->getPrimitiveSizeInBits() != 64 && !group)
 +    if (v->getType()->getPrimitiveSizeInBits() != 64 && !group && !v->getType()->isFloatingPointTy())
        return simd(prefix ? "simd_prefix_exclusive_" + name : "simd_" + name, v->getType(), {v}, v->getType(), sign);
      auto lane = prefix ? lane_index() : nullptr;
      return over_lanes(
-@@ -2820,7 +2820,7 @@ convert_dxil(
+@@ -3187,7 +3187,7 @@ convert_dxil(
            },
            [&](Value *x, Value *y) {
              return ir.CreateSelect(

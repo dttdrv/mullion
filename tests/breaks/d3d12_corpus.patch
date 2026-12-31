@@ -1,9 +1,9 @@
 # reversebits is not lowered
 --- a/src/airconv/dxil_converter.cpp
 +++ b/src/airconv/dxil_converter.cpp
-@@ -3135,7 +3135,7 @@
-       ret = ir.CreateFCmpOLT(fp_unary(llvm::air::AIRBuilder::fabs, a(1)), ConstantFP::getInfinity(a(1)->getType()));
+@@ -4637,7 +4637,7 @@
        break;
+     }
      case Bfrev:
 -      ret = air.CreateIntUnOp(llvm::air::AIRBuilder::reverse_bits, a(1));
 +      return make_error<UnsupportedFeature>("a fault put here: reversebits");

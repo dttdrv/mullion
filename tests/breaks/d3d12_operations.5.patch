@@ -1,12 +1,15 @@
 # half sincos uses fast float, whose infinity result is 0 instead of D3D11.3 22.10.20's NaN
 --- a/src/airconv/nt/dxbc_converter_base.cpp
 +++ b/src/airconv/nt/dxbc_converter_base.cpp
-@@ -1037,7 +1037,7 @@
-     auto Wide = Type->isVectorTy()
-                     ? llvm::VectorType::get(ir.getFloatTy(), llvm::cast<llvm::VectorType>(Type)->getElementCount())
-                     : ir.getFloatTy();
--    Result = ir.CreateFPTrunc(air.CreateFPUnOp(Op, ir.CreateFPExt(Value, Wide), false), Type);
+@@ -1072,7 +1072,10 @@
+   auto Sign = llvm::APInt::getSignMask(Width);
+   auto Inf = llvm::APFloat::getInf(Scalar->getFltSemantics()).bitcastToAPInt();
+   llvm::Value *Result;
+-  if (Op == AIRBuilder::tan) {
++  if (Scalar->isHalfTy() && Op != AIRBuilder::tan) {
++    auto Wide = Type->getWithNewType(ir.getFloatTy());
 +    Result = ir.CreateFPTrunc(air.CreateFPUnOp(Op, ir.CreateFPExt(Value, Wide), true), Type);
-   } else
-     Result = air.CreateFPUnOp(Op, Value, false);
-   if (Op == llvm::air::AIRBuilder::cos)
++  } else if (Op == AIRBuilder::tan) {
+     Result = compute(false);
+   } else {
+     // integer selection survives fast math's cancellation

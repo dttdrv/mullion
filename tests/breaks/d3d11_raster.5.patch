@@ -1,12 +1,12 @@
 # quadrilateral line draws keep the triangle state.
 --- a/src/d3d11/d3d11_context_impl.cpp
 +++ b/src/d3d11/d3d11_context_impl.cpp
-@@ -5825,7 +5825,7 @@
-         auto &cmd = enc.encodeRenderCommand<wmtcmd_render_setrasterizerstate>();
-         cmd.type = WMTRenderCommandSetRasterizerState;
-         state->SetupRasterizerState(cmd);
+@@ -6311,7 +6311,7 @@
+         cmd.depth_bias = bias.bias;
+         cmd.scole_scale = bias.slope;
+         cmd.depth_bias_clamp = bias.clamp;
 -        if (lines)
 +        if (false)
            RasterizeAsLines(cmd);
-       });
-     }
+         // a diamond line's or a conservative rasterizer's mesh stage clips depth itself, and its quadrilateral's or
+         // hull's depth goes past the line's ends or the polygon's

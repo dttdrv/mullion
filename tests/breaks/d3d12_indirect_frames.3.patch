@@ -1,32 +1,30 @@
 # submitting a frame releases its GPU recording storage before the held queue can read it
 diff --git a/src/d3d12/d3d12_command_allocator.hpp b/src/d3d12/d3d12_command_allocator.hpp
-index d8d5a6e..451bbef 100644
+index ed2a177..c7229e6 100644
 --- a/src/d3d12/d3d12_command_allocator.hpp
 +++ b/src/d3d12/d3d12_command_allocator.hpp
-@@ -117,6 +117,7 @@ constexpr unsigned kMostWords = 6;
- 
+@@ -182,2 +182,3 @@ constexpr unsigned kMostWords = 6;
  class MTLD3D12CommandAllocatorImpl : public MTLD3D12Pageable<MTLD3D12CommandAllocator> {
++  template <bool> friend class MTLD3D12CommandQueueImpl;
    friend class MTLD3D12GraphicsCommandListImpl;
-+  friend class MTLD3D12CommandQueueImpl;
-   friend struct SimpleCommandContext<MTLD3D12CommandAllocatorImpl>;
- 
-   D3D12_COMMAND_LIST_TYPE type_;
 diff --git a/src/d3d12/d3d12_command_queue.cpp b/src/d3d12/d3d12_command_queue.cpp
-index 6cb2ceb..9097206 100644
+index 1bbc869..27409a5 100644
 --- a/src/d3d12/d3d12_command_queue.cpp
 +++ b/src/d3d12/d3d12_command_queue.cpp
-@@ -521,8 +521,13 @@ public:
-     for (UINT i = 0; i < Count; i++) {
-       auto list = static_cast<MTLD3D12GraphicsCommandList *>(ppCommandLists[i]);
-       recorded[i] = list->entry;
--      if ((allocators[i] = list->recorded_on))
-+      if ((allocators[i] = list->recorded_on)) {
-         allocators[i]->pending++;
-+        auto allocator = static_cast<MTLD3D12CommandAllocatorImpl *>(allocators[i].ptr());
-+        for (auto &run : allocator->gpu_cursor_.runs)
-+          device_->recording.arguments.Release(run);
+@@ -1849,8 +1849,14 @@ public:
+     // what the lists recorded, which is theirs no longer: the application may record them again at once
+     RecordedLists recorded;
+     recorded.reserve(Count);
+-    for (UINT i = 0; i < Count; i++)
+-      recorded.emplace_back(static_cast<MTLD3D12GraphicsCommandList *>(ppCommandLists[i]));
++    for (UINT i = 0; i < Count; i++) {
++      recorded.emplace_back(static_cast<MTLD3D12GraphicsCommandList *>(ppCommandLists[i]));
++      if (auto allocator = static_cast<MTLD3D12CommandAllocatorImpl *>(recorded.back().allocator.ptr())) {
++        for (auto &kept : allocator->gpu_cursor_.runs)
++          device_->recording.arguments.Release(kept.run);
 +        allocator->gpu_cursor_ = {};
 +      }
-     }
++    }
      Trace("ExecuteCommandLists of ", Count);
-     auto work = [this, recorded = std::move(recorded), allocators = std::move(allocators)]() mutable {
+     FLIGHT_HEAVY(Sync, "queue %p: ExecuteCommandLists of %llu", this, uint64_t(Count));
+     // the queue's thread encodes the lists, so the application's thread goes on recording

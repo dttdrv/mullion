@@ -1,12 +1,12 @@
 # D3D11 binds no depth ranges
 --- a/src/d3d11/d3d11_context_impl.cpp
 +++ b/src/d3d11/d3d11_context_impl.cpp
-@@ -5919,7 +5919,7 @@ public:
-         cmd.type = WMTRenderCommandSetFragmentBytes;
+@@ -5919,7 +5919,7 @@
+         auto &cmd = RecordCommand<wmtcmd_render_setbytes>(enc, WMTRenderCommandSetFragmentBytes);
          cmd.bytes.set(ranges.data());
          cmd.length = ranges.size() * sizeof(float);
 -        cmd.index = SM50_BINDING_INDEX_DEPTH_RANGES;
 +        cmd.index = SM50_BINDING_INDEX_DEPTH_RANGES + 1;
        });
-     }
-     if (dirty_state.any(DirtyState::Viewport)) {
+
+       auto raster_scale = AllocateCommandData<float>(SM50_RASTER_SCALE_MESH_ORIGIN);

@@ -59,6 +59,10 @@ namespace mullion {
     { R"(\\helldivers2\.exe$)", {{
       { "d3d11.maxFeatureLevel",   "12_1" },
     }} },
+    /** Age of Empires IV: a full-screen HDR draw blends with ONE, ZERO on every frame */
+    { R"(\\RelicCardinal\.exe$)", {{
+      { "mullion.preciseReplaceBlend",   "False" },
+    }} },
   }};
 
   const Config* findProfile(const ProfileList& profiles, const std::string& appName) {

@@ -1,7 +1,7 @@
 # drops the UAV installed by OMSetRenderTargetsAndUnorderedAccessViews.
 --- a/src/d3d11/d3d11_context_impl.cpp
 +++ b/src/d3d11/d3d11_context_impl.cpp
-@@ -3258,7 +3258,7 @@
+@@ -2756,7 +2756,7 @@
          D3D11UnorderedAccessView *pUAV = nullptr;
          UINT InitialCount = ~0u;
          if (Slot >= UAVStartSlot && Slot < UAVStartSlot + NumUAVs) {
@@ -9,4 +9,4 @@
 +          pUAV = nullptr;
            InitialCount = pUAVInitialCounts ? pUAVInitialCounts[Slot - UAVStartSlot] : ~0u;
          }
-         if (pUAV) {
+         if (pUAV && NumRTVs == D3D11_KEEP_RENDER_TARGETS_AND_DEPTH_STENCIL)

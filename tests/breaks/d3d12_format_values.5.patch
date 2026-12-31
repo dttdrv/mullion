@@ -1,12 +1,12 @@
 # UAV casts retain the storage format instead of interpreting the view format.
 --- a/src/d3d12/d3d12_texture.cpp
 +++ b/src/d3d12/d3d12_texture.cpp
-@@ -703,7 +703,7 @@
-         (!this->texture->chroma && DXGIFormatType(ViewDesc.Format) != DXGIFormatType(desc_.Format)))
-       return FAILED(hr) ? hr : E_INVALIDARG;
- 
+@@ -1367,7 +1367,7 @@
+     UINT FirstWSlice = 0, WSize = 0; // the W range of a 3D view
+     TextureViewDescriptor view_descriptor;
+
 -    view_descriptor.format = metal_format.PixelFormat;
 +    view_descriptor.format = ViewDesc.Format == desc_.Format ? metal_format.PixelFormat : texture->pixelFormat();
- 
+
+     bool covered = false, planes = false;
      switch (ViewDesc.ViewDimension) {
-     case D3D12_UAV_DIMENSION_TEXTURE1D: {

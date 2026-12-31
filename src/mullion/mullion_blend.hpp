@@ -1,5 +1,6 @@
 #pragma once
 
+#include "config/config.hpp"
 #include "d3d12.h"
 #include "mullion_format.hpp"
 #include "mullion_state.hpp"
@@ -48,6 +49,24 @@ NormalizeBlendWeights(auto &target) {
   return true;
 }
 
+inline bool
+PreciseReplaceBlend() {
+  static const bool precise = Config::getInstance().getOption<bool>("mullion.preciseReplaceBlend", true);
+  return precise;
+}
+
+// source * 1 + destination * 0 in every channel written
+inline bool
+BlendReplaces(const WMTColorAttachmentBlendInfo &color) {
+  auto replaces = [](WMTBlendOperation operation, WMTBlendFactor source, WMTBlendFactor destination) {
+    return operation == WMTBlendOperationAdd && source == WMTBlendFactorOne && destination == WMTBlendFactorZero;
+  };
+  return (!(color.write_mask & ~WMTColorWriteMaskAlpha) ||
+          replaces(color.rgb_blend_operation, color.src_rgb_blend_factor, color.dst_rgb_blend_factor)) &&
+         (!(color.write_mask & WMTColorWriteMaskAlpha) ||
+          replaces(color.alpha_blend_operation, color.src_alpha_blend_factor, color.dst_alpha_blend_factor));
+}
+
 // logic ops exclude both independent and fixed-function blending (D3D11.3 17.7)
 template <typename Desc>
 inline void
@@ -90,6 +109,10 @@ SetRenderTargetBlend(WMTColorAttachmentBlendInfo &color, Desc desc, SM50_SHADER_
       else if (*factor == WMTBlendFactorSourceAlphaSaturated)
         *factor = saturated;
     }
+
+  // SM50_BLEND_PRECISE takes fast math from the whole shader, for a NaN this blend would keep from the target
+  if (!PreciseReplaceBlend() && BlendReplaces(color))
+    return;
 
   // Metal can drop zero-weight products even when the float attachment preserves NaNs.
   if (color.write_mask) {

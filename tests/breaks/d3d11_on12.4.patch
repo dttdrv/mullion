@@ -1,12 +1,13 @@
 # Direct3D 11 does not wait for the fences a returned resource was given
 --- a/src/d3d11/d3d11_on12.cpp
 +++ b/src/d3d11/d3d11_on12.cpp
-@@ -197,7 +197,7 @@
-     // the returned fences live until the command buffer completes: the last release of a fence ends its waits
-     auto returned = std::exchange(returned_, {});
-     for (auto &[fence, value] : returned)
--      queue_->Wait(fence.ptr(), value);
-+      ;
-     queue_->Signal(ordered_.ptr(), ++ordered_value_);
-     ordered_metal_->SignalMetalAt(ordered_value_, ordered_event_.handle);
-     chunk.wait_event = ordered_event_;
+@@ -389,8 +389,7 @@
+   }
+   return device_->GetImmediateContextPrivate()->ReturnResource(
+       pResource11, [waits = std::move(waits)](ArgumentEncodingContext &enc) mutable {
+-        for (auto &[fence, event] : waits)
+-          enc.queue().WaitSharedEvent(event, 1);
++
+         enc.queue().OnCompletion(enc.currentSeqId(), [waits = std::move(waits)]() mutable { waits.clear(); });
+       });
+ }

@@ -1,11 +1,13 @@
 # queue Signal changes the fence before the queue reaches the signal
 --- a/src/d3d12/d3d12_command_queue.cpp
 +++ b/src/d3d12/d3d12_command_queue.cpp
-@@ -1266,6 +1266,7 @@
+@@ -3047,7 +3047,8 @@
+   // patched by overlays, as ExecuteCommandLists is
+   MULLION_HOTPATCHABLE
    HRESULT STDMETHODCALLTYPE
-   Signal(ID3D12Fence *pFence, UINT64 Value) {
-     // from the CPU, once the work before has completed and what it left for the CPU is done
+-  Signal(ID3D12Fence *pFence, UINT64 Value) {
++  Signal(ID3D12Fence *pFence, UINT64 Value) {
 +    static_cast<MTLD3D12Fence *>(pFence)->completion->Reach(Value);
-     auto work = [this, fence = Com<MTLD3D12Fence, false>(static_cast<MTLD3D12Fence *>(pFence)), Value] {
-       // after a submission another thread is in the middle of
-       std::lock_guard<mullion::mutex> lock(mutex_commit_);
+     // from the CPU, once the work before has completed and what it left for the CPU is done
+     auto work = [this, fence = Com<MTLD3D12Fence, false>(static_cast<MTLD3D12Fence *>(pFence)), Value,
+                  targets = device_->TargetVersion()] {

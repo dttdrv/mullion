@@ -1,12 +1,12 @@
 # leaves alpha-to-coverage enabled when the shader writes coverage.
---- a/src/d3d12/d3d12_pipeline_graphics.cpp
-+++ b/src/d3d12/d3d12_pipeline_graphics.cpp
-@@ -820,7 +820,7 @@
-     info.support_indirect_command_buffers = std::is_same_v<RenderPipelineInfo, WMTRenderPipelineInfo> ||
-                                             device_->GetMTLDevice().supportsFamily(WMTGPUFamilyApple9);
- 
--    info.alpha_to_coverage_enabled = pDesc->BlendState.AlphaToCoverageEnable && !ref_ps.PixelShader.HasCoverageOutput;
-+    info.alpha_to_coverage_enabled = pDesc->BlendState.AlphaToCoverageEnable;
- 
-     return S_OK;
-   }
+--- a/src/mullion/mullion_shader_cache.hpp
++++ b/src/mullion/mullion_shader_cache.hpp
+@@ -92,7 +92,7 @@
+
+ inline AlphaToCoverage
+ ChooseAlphaToCoverage(bool asked, const MTL_PIXEL_SHADER_REFLECTION &shader, WMTPixelFormat target) {
+-  if (!asked || shader.HasCoverageOutput)
++  if (!asked)
+     return AlphaToCoverage::Off;
+   return IsIntegerFormat(WMTPixelFormat(ORIGINAL_FORMAT(target))) ? AlphaToCoverage::PixelShader : AlphaToCoverage::Metal;
+ }

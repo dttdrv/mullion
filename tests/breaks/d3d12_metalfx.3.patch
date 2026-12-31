@@ -1,12 +1,12 @@
 diff --git a/src/d3d12/d3d12_command_list.cpp b/src/d3d12/d3d12_command_list.cpp
 --- a/src/d3d12/d3d12_command_list.cpp
 +++ b/src/d3d12/d3d12_command_list.cpp
-@@ -5991,7 +5991,7 @@
-     pass->props = WMTFXTemporalScalerProps{
-         content_width,
+@@ -7688,7 +7688,7 @@
          content_height,
--        bool(pDesc->InReset),
-+        false,
+         // the flag is cleared whether or not the game asks for the reset too: read second, a first frame in reset left it
+         // set, and the frame after was reset again
+-        std::exchange(cache->fresh, false) || bool(pDesc->InReset),
++        std::exchange(cache->fresh, false),
          bool(pDesc->DepthReversed),
          motion_pass ? 1.0f : pDesc->MotionVectorScaleX,
          motion_pass ? 1.0f : pDesc->MotionVectorScaleY,

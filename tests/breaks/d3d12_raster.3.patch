@@ -1,12 +1,13 @@
+# the tier 1 fault below now applies to tier 3. the pipeline ignores conservative coverage.
 # advertises conservative tier1 while ordinary center-sample coverage still drops intersected pixels.
---- a/src/d3d12/d3d12_device.cpp
-+++ b/src/d3d12/d3d12_device.cpp
-@@ -538,7 +538,7 @@
-       out->PSSpecifiedStencilRefSupported = TRUE;
-       out->TypedUAVLoadAdditionalFormats = TRUE;
-       out->ROVsSupported = TRUE;
--      out->ConservativeRasterizationTier = D3D12_CONSERVATIVE_RASTERIZATION_TIER_NOT_SUPPORTED;
-+      out->ConservativeRasterizationTier = D3D12_CONSERVATIVE_RASTERIZATION_TIER_1;
-       out->MaxGPUVirtualAddressBitsPerResource = 48;
-       out->StandardSwizzle64KBSupported = FALSE;
-       out->CrossNodeSharingTier = D3D12_CROSS_NODE_SHARING_TIER_NOT_SUPPORTED;
+--- a/src/d3d12/d3d12_pipeline_graphics.cpp
++++ b/src/d3d12/d3d12_pipeline_graphics.cpp
+@@ -1423,7 +1423,7 @@
+     bool plain = !mesh_shader && !tessellation && !pDesc->GS.pShaderBytecode;
+     // conservative rasterization dilates a vertex shader's triangles in the mesh stage, which passes them on
+     // (D3D12_CONSERVATIVE_RASTERIZATION_TIER_1); it does not apply to points and lines (D3D11.3 15.17)
+-    bool requested = pDesc->RasterizerState.ConservativeRaster == D3D12_CONSERVATIVE_RASTERIZATION_MODE_ON;
++    bool requested = false;
+     // a target-independent rasterizer (TargetIndependent) is the conservative hull of one raster sample, whose pixels
+     // the pixel shader tests the forced samples of (SM50_SHADER_PSO_PIXEL_SHADER_DATA's forced_samples)
+     auto draw = RasterizedDraw(*pDesc, mesh_shader, ref_ps.PixelShader);

@@ -1,12 +1,13 @@
 # Metal 4: a pass that continues the compute encoder after a sampled pass writes its own start sample, which Metal drops
---- a/src/winemetal/unix/winemetal_unix.c
-+++ b/src/winemetal/unix/winemetal_unix.c
-@@ -4268,8 +4268,6 @@
-         start = *sample;
-       if (sample && sample->sample_buffer && sample->sample_buffer == owner->stamp_heap &&
-           sample->start_of_encoder_sample_index != MTLCounterDontSample) {
--        start.start_of_encoder_sample_index = MTLCounterDontSample;
--        sample->start_of_encoder_sample_index = owner->stamp_index;
-       }
-       owner->stamp_heap = 0;
-       metal4_begin_samples(state, sample ? &start : NULL);
+--- a/src/winemetal/unix/metal_encoders.c
++++ b/src/winemetal/unix/metal_encoders.c
+@@ -856,8 +856,7 @@
+     bool inside = owner->order_aliases && owner->aliases_inside && owner->compute_aliases && kind != WMTMetal4Render;
+     // so does a pass's first timestamp, which reads where its encoder begins (metal4_stamp_compute_end)
+     const struct WMTSampleBufferAttachmentInfo *sample = samples;
+-    if (kind == WMTMetal4Render || (owner->order_aliases && !inside) ||
+-        (sample && sample->sample_buffer && sample->start_of_encoder_sample_index != MTLCounterDontSample))
++    if (kind == WMTMetal4Render || (owner->order_aliases && !inside))
+       [owner closeCompute];
+     if (owner->feedback.error)
+       return 0;

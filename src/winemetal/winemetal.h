@@ -850,7 +850,9 @@ enum WMTBlitOption : uint16_t {
   WMTBlitOptionRowLinearPVRTC = 4,
 };
 
-struct wmtcmd_base {
+// every command is also read through this one: may_alias, as `type` is an enum in theirs, whose store a compiler may
+// otherwise move past a load of it here
+struct __attribute__((may_alias)) wmtcmd_base {
   uint16_t type;
   uint16_t reserved[3];
   struct WMTMemoryPointer next;
@@ -1027,6 +1029,12 @@ struct wmtcmd_compute_setpso {
   obj_handle_t pso;
   struct WMTSize threadgroup_size;
 };
+
+// a later submission can publish a sampler variant while this one encodes. keep and bind the same pipeline.
+static inline obj_handle_t
+WMTReadPipeline(const obj_handle_t *binding) {
+  return __atomic_load_n(binding, __ATOMIC_ACQUIRE);
+}
 
 struct wmtcmd_compute_setbuffer {
   enum WMTComputeCommandType type;

@@ -1,14 +1,13 @@
-# a hull shader's payload counts groups of workloads whether its pipelines have them or not
-diff --git a/src/airconv/dxbc_converter_ts.cpp b/src/airconv/dxbc_converter_ts.cpp
-index 62e059c..852ef90 100644
+# reserve room for the old workload groups in a payload that no longer contains them.
 --- a/src/airconv/dxbc_converter_ts.cpp
 +++ b/src/airconv/dxbc_converter_ts.cpp
-@@ -94,7 +94,7 @@ estimate_payload_size(SM50ShaderInternal *pHullStage, float factor, uint32_t pat
-   // workload and instance, and the groups of workloads (tessellation_payload_type)
+@@ -81,7 +81,8 @@
+   // the patches' control points and constants, the first patch's number, the workloads, and the grid's first workload
+   // and instance (tessellation_payload_type). the records of patches made in parts are smaller than their workloads
    return cp_size_per_group + pc_size_per_group + sizeof(uint32_t) +
-          max_workload_count * patch_per_group * size_workload_info + 2 * sizeof(uint32_t) +
--         (groups ? (max_workload_count + 1) * patch_per_group * sizeof(uint32_t) : 0);
-+         (groups || tessellation_groups() ? (max_workload_count + 1) * patch_per_group * sizeof(uint32_t) : 0);
+-         max_workload_count * patch_per_group * size_workload_info + 2 * sizeof(uint32_t);
++         max_workload_count * patch_per_group * size_workload_info + 2 * sizeof(uint32_t) +
++         (max_workload_count + 1) * patch_per_group * sizeof(uint32_t);
  };
  
- std::pair<uint32_t, uint32_t>
+ bool
