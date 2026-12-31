@@ -850,7 +850,9 @@ enum WMTBlitOption : uint16_t {
   WMTBlitOptionRowLinearPVRTC = 4,
 };
 
-struct wmtcmd_base {
+// every command is also read through this one: may_alias, as `type` is an enum in theirs, whose store a compiler may
+// otherwise move past a load of it here
+struct __attribute__((may_alias)) wmtcmd_base {
   uint16_t type;
   uint16_t reserved[3];
   struct WMTMemoryPointer next;
