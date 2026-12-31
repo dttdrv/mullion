@@ -464,8 +464,9 @@ EncodePipelineStatisticsBinding(
     bind(WMTRenderCommandSetMeshBuffer, buffer, offset);
 }
 
+// returns the command that binds `restore` again
 template <typename Context>
-void
+wmtcmd_render_setpso &
 EncodePipelineStatisticsDraw(
     Context &ctx, WMT::RenderPipelineState count, WMT::RenderPipelineState restore, WMT::Buffer arguments,
     uint64_t offset, WMT::Buffer result, uint64_t result_offset, WMT::RenderPipelineState scan = {},
@@ -508,6 +509,7 @@ EncodePipelineStatisticsDraw(
   geometry.index = SM50_BINDING_INDEX_PIPELINE_STATISTICS;
   auto &previous = RecordCommand<wmtcmd_render_setpso>(ctx, WMTRenderCommandSetPSO);
   previous.pso = restore;
+  return previous;
 }
 
 } // namespace mullion
