@@ -465,8 +465,6 @@ class MTLD3D12DeviceImpl : public MTLD3D12Object<ComObject<MTLD3D12Device, ID3DD
   mullion::thread archive_writer_;
   mullion::mutex depth_stencil_lock_;
   std::map<std::array<uint32_t, 16>, DepthStencilStates> depth_stencil_states_;
-  std::once_flag listening_;
-  std::unique_ptr<EventListener> event_listener_;
 
 public:
   // the device as it answers what feature levels it reaches (CheckFeatureSupport of D3D12_FEATURE_FEATURE_LEVELS and
@@ -508,12 +506,6 @@ public:
       if (m_refCount.compare_exchange_weak(count, count + 1))
         return true;
     return false;
-  }
-
-  EventListener &
-  GetEventListener() override {
-    std::call_once(listening_, [this] { event_listener_ = std::make_unique<EventListener>(); });
-    return *event_listener_;
   }
 
   HRESULT
@@ -3081,7 +3073,7 @@ public:
   }
 
   void
-  RegisterVA(BufferAllocation *allocation) {
+  RegisterVA(BufferAllocation *allocation) override {
     SparseMappingTable retired;
     std::unique_lock lock(va_lock_);
     Relink(interval_map_.emplace(allocation->gpuAddress(), BufferRange{allocation}));

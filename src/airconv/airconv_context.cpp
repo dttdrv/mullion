@@ -364,7 +364,6 @@ runOptimizationPasses(llvm::Module &M, llvm::raw_ostream &Error) {
   });
   auto &MAM = Managers.MAM;
   auto &FAM = Managers.FAM;
-  auto &PB = Managers.PB;
 
   ModulePassManager MPM;
 

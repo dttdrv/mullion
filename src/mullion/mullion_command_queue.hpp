@@ -27,6 +27,7 @@
 #include "mullion_submission.hpp"
 #include "mullion_context.hpp"
 #include "mullion_diag.hpp"
+#include "mullion_fence.hpp"
 #include "mullion_counter.hpp"
 #include "mullion_query.hpp"
 #include "mullion_resource_initializer.hpp"
@@ -208,8 +209,7 @@ private:
   uint64_t timestamp_frequency_;
   std::array<WMT::Reference<WMT::Metal4CommandBuffer>, kCommandChunkCount> buffers_;
 
-  obj_handle_t shared_event_listener;
-  mullion::thread event_listener_thread;
+  EventListener listener_;
 
   friend class CommandChunk;
 
@@ -313,7 +313,7 @@ public:
   }
 
   obj_handle_t GetSharedEventListener() {
-    return shared_event_listener;
+    return listener_.Get();
   }
 
   /**

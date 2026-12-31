@@ -128,8 +128,6 @@ CommandQueue::ProfilePass(EncoderData *pass, diag::ProfileBuffer *&profiled) {
 
 CommandQueue::CommandQueue(WMT::Device device) :
     device(device),
-    shared_event_listener(SharedEventListener_create()),
-    event_listener_thread([this]() { SharedEventListener_start(this->shared_event_listener); }),
     staging_allocator(device),
     copy_temp_allocator({device, WMTResourceHazardTrackingModeUntracked | WMTResourceStorageModePrivate}),
     argbuf_allocator(device),
@@ -145,12 +143,23 @@ CommandQueue::CommandQueue(WMT::Device device) :
   };
   event = device.newSharedEvent();
   submit_fence_ = device.newFence();
+  if (!event || !submit_fence_)
+    throw std::bad_alloc();
   timestamp_frequency_ = MTLDevice_queryTimestampFrequency(device);
   // the two texture slots are for the presenter's own passes
   device_set_ = residency::Set(device);
   submit_.Create(device, submit_fence_, event, {kCustomBufferArgumentIndex0 + 1, 2, 0, WMTMetal4SeparateRaster});
+  if (!submit_.queue)
+    throw std::bad_alloc();
   encodeThread = mullion::thread([this] { EncodingThread(); });
-  finishThread = mullion::thread([this] { WaitForFinishThread(); });
+  try {
+    finishThread = mullion::thread([this] { WaitForFinishThread(); });
+  } catch (...) {
+    stopped.store(true);
+    ready_for_encode.advance();
+    encodeThread.join();
+    throw;
+  }
 }
 
 WMT::Metal4CommandBuffer
@@ -207,8 +216,6 @@ CommandQueue::Shutdown() {
   TRACE("Destructing command queue");
   ready_for_encode.advance();
   ready_for_commit.advance();
-  if (!exiting)
-    SharedEventListener_destroy(shared_event_listener);
   if (encodeThread.joinable())
     encodeThread.join();
   finishThread.join();
@@ -217,7 +224,6 @@ CommandQueue::Shutdown() {
     chunk.reset();
   };
   buffers_ = {};
-  event_listener_thread.join();
   TRACE("Destructed command queue");
 }
 

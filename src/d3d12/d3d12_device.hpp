@@ -1048,6 +1048,7 @@ public:
       const D3D12_RESOURCE_DESC *pDesc, const D3D12_HEAP_PROPERTIES *pHeapProps, const D3D12_CLEAR_VALUE *clear
   ) const;
   TimestampSamples timestamp_samples;
+  EventListener shared_events;
   struct {
     mullion::mutex mutex;
     std::unordered_set<std::shared_ptr<Reached>> values;
@@ -1299,8 +1300,6 @@ public:
   virtual HRESULT GetAdapter(REFIID riid, void **ppAdapter) = 0;
 
   virtual WMT::ResidencySet GetGlobalResidencySet() = 0;
-  // what shared fences need, made with the first: a D3DKMT device, and a listener for their events
-  virtual EventListener &GetEventListener() = 0;
   // commits the global residency set's changes; queues call it before committing a command buffer
   virtual WMT::ResidencySet CommitResidency() = 0;
   virtual bool RegisterTileHeap(WMT::Heap heap) = 0;

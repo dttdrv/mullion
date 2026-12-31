@@ -24,6 +24,7 @@
 #include "util_d3dkmt.h"
 #include <atomic>
 #include <cstdint>
+#include <mutex>
 
 namespace mullion {
 
@@ -61,16 +62,14 @@ private:
 
 class EventListener {
 public:
-  EventListener();
   ~EventListener();
-
-  // `event` is one of Mullion's own, which stays open until the notification has come
-  void setEventOnValue(Fence const *fence, HANDLE event, uint64_t value);
-  void setEventOnValue(WMT::SharedEvent shared, HANDLE event, uint64_t value);
+  obj_handle_t Get();
 
 private:
-  obj_handle_t shared_event_listener_;
-  mullion::thread event_listener_thread_;
+  std::once_flag start_;
+  std::atomic<bool> ready_{false};
+  obj_handle_t listener_ = NULL_OBJECT_HANDLE;
+  mullion::thread thread_;
 };
 
 #ifdef _WIN32

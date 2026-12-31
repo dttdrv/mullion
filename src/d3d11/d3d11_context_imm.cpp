@@ -475,10 +475,19 @@ public:
       Commit();
     }
     if (hEvent) {
+      const auto value = cmd_queue.GetCurrentEventSeqId();
+      if (cmd_queue.event.signaledValue() >= value) {
+        SetEvent(hEvent);
+        return;
+      }
       auto shared_event_listener = cmd_queue.GetSharedEventListener();
-      MTLSharedEvent_setWin32EventAtValue(
-          cmd_queue.event, shared_event_listener, hEvent, cmd_queue.GetCurrentEventSeqId(), true
-      );
+      if (!shared_event_listener) {
+        // a synchronous flush could wait on a fence the calling thread has yet to signal
+        if (cmd_queue.device_failed)
+          cmd_queue.device_failed();
+        return;
+      }
+      MTLSharedEvent_setWin32EventAtValue(cmd_queue.event, shared_event_listener, hEvent, value, true);
     }
   }
 

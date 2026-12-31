@@ -2413,7 +2413,6 @@ convert_pass_through_geometry_shader(
   // a patch reaches the rasterizer only through a tessellator or a geometry shader
   if (!own.count || primitive >= D3D11_SB_PRIMITIVE_1_CONTROL_POINT_PATCH)
     return llvm::make_error<UnsupportedFeature>("a primitive that only a geometry shader can take");
-  auto options = common_arguments(pArgs);
 
   air::AirType types(context);
   air::FunctionSignatureBuilder func_signature;

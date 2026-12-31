@@ -77,7 +77,7 @@ private:
 // a shared fence is not set back
 struct Completion : Reached, std::enable_shared_from_this<Completion> {
   WMT::Reference<WMT::SharedEvent> event;
-  EventListener *listener;
+  obj_handle_t listener = NULL_OBJECT_HANDLE;
   // the values Metal notifies the watcher of, of those the event did not have when last asked; under Reached's lock,
   // which CheckOrWatch runs under
   std::set<uint64_t> notified;
@@ -107,7 +107,8 @@ struct Completion : Reached, std::enable_shared_from_this<Completion> {
     auto &watcher = Watcher::Get();
     if (!watch)
       watch = watcher.Watch(weak_from_this());
-    listener->setEventOnValue(event, watcher.reached, expected);
+    // the watcher keeps its event open for the life of the process
+    MTLSharedEvent_setWin32EventAtValue(event.handle, listener, watcher.reached, expected, false);
     return false;
   }
 };
@@ -146,7 +147,6 @@ public:
     if (event || (flags & (D3D12_FENCE_FLAG_SHARED | D3D12_FENCE_FLAG_SHARED_CROSS_ADAPTER))) {
       auto shared = std::make_shared<Completion>();
       shared->event = std::move(event);
-      shared->listener = &device_->GetEventListener();
       shared_ = shared.get();
       completion = std::move(shared);
     } else {
@@ -162,6 +162,8 @@ public:
   // a removed device has reached every fence it has (LoseDevice)
   HRESULT
   Initialize(UINT64 InitialValue) {
+    if (shared_ && !(shared_->listener = device_->shared_events.Get()))
+      return E_OUTOFMEMORY;
     if (shared_ && !shared_->event) {
       auto &event = shared_->event;
       if (!(event = device_->GetMTLDevice().newSharedEvent()))

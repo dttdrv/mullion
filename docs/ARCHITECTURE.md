@@ -140,8 +140,9 @@ their own paths here. The immediate context appends operations to its current co
 ([`d3d11_context_imm.cpp`](../src/d3d11/d3d11_context_imm.cpp)). A deferred context records the same operations into a
 command list that the immediate context later executes ([`d3d11_context_def.cpp`](../src/d3d11/d3d11_context_def.cpp)).
 
-The [queue](../src/mullion/mullion_command_queue.cpp) selects its Metal version when it starts the two worker threads.
-One runs each chunk's operations against [`ArgumentEncodingContext`](../src/mullion/mullion_context.cpp).
+The [queue](../src/mullion/mullion_command_queue.cpp) creates its shared event, fence and Metal 4 queue before
+starting either worker. The encoder runs each chunk's operations against
+[`ArgumentEncodingContext`](../src/mullion/mullion_context.cpp).
 Metal 4 can split a chunk into several command buffers to put an event between them. A queue signal covers
 earlier GPU work. A buffer's feedback covers only its own commit. The [bridge](../src/winemetal/unix/metal_encoders.c)
 keeps one completion group per chunk. Every accepted segment enters before submission and leaves after writing
@@ -206,10 +207,14 @@ its lists recorded to the queues, which keep it until the work they were given h
 [list-reset]: https://learn.microsoft.com/en-us/windows/win32/api/d3d12/nf-d3d12-id3d12graphicscommandlist-reset
 [allocator-reset]: https://learn.microsoft.com/en-us/windows/win32/api/d3d12/nf-d3d12-id3d12commandallocator-reset
 
-**Threads.** Direct3D 11's queue owns an encoding thread, a completion thread and a thread that listens for shared
-events. Direct3D 12's queue owns a thread for held work, a completion thread and a watchdog that reports command
-buffers awaited too long. Direct3D 11 compiles shader variants on worker threads, while Direct3D 12 compiles in the
-thread that creates the pipeline ([section 5](#5-shader-conversion-and-caches)). The bridge attaches a layer to a
+**Threads.** Direct3D 11's queue owns an encoder and a completion thread. The first pending fence notification or
+`Flush1` event starts a [listener](../src/mullion/mullion_fence.cpp). A value the GPU has reached can signal the
+application's event immediately. Direct3D 12 uses the same listener implementation for shared fences. Ordinary
+Direct3D 12 fences need no listener. Its queues have a thread for held work, a completion thread and a watchdog.
+
+Both APIs use the [compile queue](../src/mullion/mullion_compile.hpp) for shader and pipeline jobs. A thread
+that needs the result can run a job that has yet to start ([section 5](#5-shader-conversion-and-caches)).
+The bridge attaches a layer to a
 window on the main queue, and drawing a frame through GDI runs after the GPU completes it
 ([section 7](#7-presentation)). [DEBUGGING.md](DEBUGGING.md) describes how to read these threads in a hang.
 
@@ -379,7 +384,7 @@ stay separate.
 
 Converted shaders are cached by each API, and in a persistent cache both share:
 
-- Direct3D 11 keeps the variants of each shader and compiles them through its task scheduler
+- Direct3D 11 keeps the variants of each shader and queues each new one for compilation
   ([`d3d11_pipeline_cache.cpp`](../src/d3d11/d3d11_pipeline_cache.cpp)).
 - Direct3D 12 keys each compilation on the shader, the converter's version, the device and the arguments
   ([`d3d12_pipeline_graphics.cpp`](../src/d3d12/d3d12_pipeline_graphics.cpp)). When the persistent cache is
