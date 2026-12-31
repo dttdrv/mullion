@@ -2452,7 +2452,7 @@ AIRCONV_API int SM50CompileRayDispatcher(
       ))
     return c.Fail(std::move(err));
   // Metal says of ill-formed IR only "Failed to materializeAll"
-  if (llvm::verifyModule(*c.module, &c.out))
+  if (mullion::shouldVerifyModule() && llvm::verifyModule(*c.module, &c.out))
     return c.Fail();
   return c.Write(ppBitcode);
 }
