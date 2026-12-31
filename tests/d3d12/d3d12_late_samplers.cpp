@@ -1,13 +1,12 @@
-// contract: a draw or dispatch reads the samplers its table holds when the list is submitted, also in a list closed
-// before they were written, and submitted before with others, or again before its last submission has run. a version
-// 1.0 table's descriptors are volatile: they may change until the list is submitted and between its submissions
-// (Microsoft Learn, Root Signature Version 1.1, DESCRIPTORS_VOLATILE). every list here is closed first, then run
-// three times: with samplers that ask nothing special, recorded again on the same allocator and run after a custom
-// border color is written (D3D11.3 7.18.9.1), and after a minimum filter is (D3D12_FILTER). the minimum's footprint
+// contract: a draw or dispatch reads the samplers its table holds at submission, even when they were written after
+// close. a version 1.0 table's descriptors are volatile and may change between completed executions (Microsoft Learn,
+// Root Signature Version 1.1, DESCRIPTORS_VOLATILE). each list runs alone and in a batch with ordinary samplers.
+// the same allocators then record the lists in reverse order. they run after the application writes a custom
+// border color (D3D11.3 7.18.9.1) and again after it copies a minimum filter (D3D12_FILTER). the minimum's footprint
 // is the shared edge of a 2x1 {0, 1} texture, which averages to 0.5 and reduces to 0. each list binds its pipeline in
 // another way: a list and a strip, with adjacency, through a geometry shader, tessellated, inside pipeline statistics
 // and occlusion queries, streaming out with and without a varying count, a dispatch, ExecuteIndirect of a draw and of
-// a dispatch, a draw in a bundle, and a mesh shader's groups, more than a Metal mesh grid has before Apple9 (1024). a
+// a dispatch, a bundle shared by two lists with different tables, and a mesh grid larger than 1024 groups. a
 // draw and a dispatch also read them in the two other ways that let samplers come late: a version 1.1 range that says
 // DESCRIPTORS_VOLATILE, and a sampler heap indexed directly (Shader Model 6.6). the border's sampler is written in
 // place, and the filter's copied from another heap
@@ -199,7 +198,8 @@ main(int argc, char **argv) {
   }
 
   step("create the resources");
-  D3D12_DESCRIPTOR_HEAP_DESC heap_desc{D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, 3, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE};
+  D3D12_DESCRIPTOR_HEAP_DESC heap_desc{D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, 5, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE};
+  const auto sampler_stride = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER);
   ComPtr<ID3D12DescriptorHeap> samplers, views, rtvs;
   CHECK(device->CreateDescriptorHeap(&heap_desc, IID_PPV_ARGS(&samplers)));
   heap_desc = {D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 1, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE};
@@ -287,6 +287,7 @@ main(int argc, char **argv) {
     Into into;
     std::function<void(ID3D12GraphicsCommandList *)> run;
     ID3D12RootSignature *signature = nullptr; // the version 1.0 one
+    UINT sampler_offset = 0;
   };
   auto indexed = [&](UINT64 offset, UINT count) {
     return [&, offset, count](ID3D12GraphicsCommandList *list) {
@@ -318,6 +319,7 @@ main(int argc, char **argv) {
   bundle->IASetPrimitiveTopology(list_topology);
   bundle->DrawInstanced(3, 1, 0, 0);
   CHECK(bundle->Close());
+  auto draw_bundle = [&](ID3D12GraphicsCommandList *list) { list->ExecuteBundle(bundle.Get()); };
   std::vector<Case> cases = {
       {"draw", plain.Get(), list_topology, Target, draw(3)},
       {"indexed strip with a cut value", cut.Get(), strip_topology, Target, strip},
@@ -344,8 +346,8 @@ main(int argc, char **argv) {
        [&](ID3D12GraphicsCommandList *list) {
          list->ExecuteIndirect(dispatch_signature.Get(), 1, upload.Get(), offsetof(Upload, dispatch), nullptr, 0);
        }},
-      {"draw in a bundle", nullptr, list_topology, Target,
-       [&](ID3D12GraphicsCommandList *list) { list->ExecuteBundle(bundle.Get()); }},
+      {"draw in a bundle", nullptr, list_topology, Target, draw_bundle},
+      {"same bundle with an unchanged table", nullptr, list_topology, Target, draw_bundle, nullptr, 2},
   };
   const auto group = [](ID3D12GraphicsCommandList *list) { list->Dispatch(1, 1, 1); };
   cases.push_back({"draw with a volatile range", volatile_draw.Get(), list_topology, Target, draw(3), volatile_rs.Get()});
@@ -386,8 +388,9 @@ main(int argc, char **argv) {
     list->SetDescriptorHeaps(2, heaps);
     if (c.pipeline)
       list->SetPipelineState(c.pipeline);
-    const auto view_table = views->GetGPUDescriptorHandleForHeapStart(),
-               sampler_table = samplers->GetGPUDescriptorHandleForHeapStart();
+    const auto view_table = views->GetGPUDescriptorHandleForHeapStart();
+    auto sampler_table = samplers->GetGPUDescriptorHandleForHeapStart();
+    sampler_table.ptr += c.sampler_offset * sampler_stride;
     const auto signature = c.signature ? c.signature : rs.Get();
     if (c.into == Unordered) {
       list->SetComputeRootSignature(signature);
@@ -440,7 +443,7 @@ main(int argc, char **argv) {
       std::copy_n(std::initializer_list<float>{red, 0.5f, 0.75f, 0.125f}.begin(), 4, sampler.BorderColor);
     sampler.MaxLOD = D3D12_FLOAT32_MAX;
     auto handle = samplers->GetCPUDescriptorHandleForHeapStart();
-    handle.ptr += slot * device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER);
+    handle.ptr += slot * sampler_stride;
     if (!slot)
       return device->CreateSampler(&sampler, handle);
     const auto from = staging->GetCPUDescriptorHandleForHeapStart();
@@ -455,28 +458,37 @@ main(int argc, char **argv) {
       CHECK(execute(device.Get(), queue.Get(), lists[i].Get()));
       float *got;
       CHECK(readback->Map(0, nullptr, (void **)&got));
-      expect(got[0] == outside && got[1] == filtered, "read border %g and filtered %g, expected %g and %g", got[0],
-             got[1], outside, filtered);
+      float x = cases[i].sampler_offset ? 0 : outside, y = cases[i].sampler_offset ? 0.5f : filtered;
+      expect(got[0] == x && got[1] == y, "read border %g and filtered %g, expected %g and %g", got[0], got[1], x, y);
       readback->Unmap(0, nullptr);
     }
     return 0;
   };
   write(0, D3D12_FILTER_MIN_MAG_MIP_POINT, border, 0);
   write(1, D3D12_FILTER_MIN_MAG_LINEAR_MIP_POINT, clamp, 0);
+  write(2, D3D12_FILTER_MIN_MAG_MIP_POINT, clamp, 0);
+  write(3, D3D12_FILTER_MIN_MAG_LINEAR_MIP_POINT, clamp, 0);
   if (run("ordinary samplers", 0, 0.5f))
     return 1;
-  // the lists again while they are pending: what a sampler no draw reads asks for comes between the submissions
-  step("submit the lists, write an unused sampler and submit them again");
+  step("submit the lists together and write an unused sampler");
+  ComPtr<ID3D12Fence> done;
+  CHECK(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&done)));
   std::vector<ID3D12CommandList *> all(count);
   std::ranges::transform(lists, all.begin(), [](auto &list) { return list.Get(); });
-  queue->ExecuteCommandLists(count, all.data());
   D3D12_SAMPLER_DESC unused{D3D12_FILTER_ANISOTROPIC, clamp, clamp, clamp, 1, 4};
   unused.MaxLOD = D3D12_FLOAT32_MAX;
   auto spare = samplers->GetCPUDescriptorHandleForHeapStart();
-  spare.ptr += 2 * device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER);
-  device->CreateSampler(&unused, spare);
-  queue->ExecuteCommandLists(count, all.data());
-  if (run("submitted again while pending", 0, 0.5f))
+  spare.ptr += 4 * sampler_stride;
+  // a bundle can be shared, but a direct list cannot be submitted again before it completes.
+  for (UINT64 round = 1; round <= 2; round++) {
+    if (round == 2)
+      device->CreateSampler(&unused, spare);
+    queue->ExecuteCommandLists(count, all.data());
+    CHECK(queue->Signal(done.Get(), round));
+    CHECK(done->SetEventOnCompletion(round, nullptr));
+    CHECK(device->GetDeviceRemovedReason());
+  }
+  if (run("submitted again after completion", 0, 0.5f))
     return 1;
   // each list becomes another's: where it bound its pipelines before, its allocator now holds other commands
   std::ranges::reverse(cases);

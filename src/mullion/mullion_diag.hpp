@@ -344,7 +344,7 @@ PipelineRuns(Head head, Name name) {
     if constexpr (std::is_same_v<Head, wmtcmd_render_nop>) {
       switch (WMTRenderCommandType(cmd->type)) {
       case WMTRenderCommandSetPSO:
-        set(reinterpret_cast<const wmtcmd_render_setpso *>(cmd)->pso);
+        set(WMTReadPipeline(&reinterpret_cast<const wmtcmd_render_setpso *>(cmd)->pso));
         break;
       case WMTRenderCommandDrawWithOffsets: {
         auto moves = reinterpret_cast<const wmtcmd_render_setbufferoffsets *>(cmd);
@@ -390,7 +390,7 @@ PipelineRuns(Head head, Name name) {
     } else {
       switch (WMTComputeCommandType(cmd->type)) {
       case WMTComputeCommandSetPSO:
-        set(reinterpret_cast<const wmtcmd_compute_setpso *>(cmd)->pso);
+        set(WMTReadPipeline(&reinterpret_cast<const wmtcmd_compute_setpso *>(cmd)->pso));
         break;
       case WMTComputeCommandDispatch:
       case WMTComputeCommandDispatchIndirect:

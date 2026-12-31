@@ -1206,7 +1206,7 @@ public:
           return S_OK;
         }
         // a queue may still be encoding an earlier submission of the list, which either pipeline draws right
-        std::atomic_ref(*late.binding).store(made, std::memory_order_release);
+        __atomic_store_n(late.binding, made, __ATOMIC_RELEASE);
         state = fuller;
         return S_OK;
       }, late.state);
