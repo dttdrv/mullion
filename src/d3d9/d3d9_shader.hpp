@@ -107,6 +107,7 @@ struct ShaderCode {
   // a vertex program only software vertex processing runs: a vs_2_sw or vs_3_sw, or one that names a constant past the
   // hardware's
   bool software = false;
+  bool indexes_constants = false;
 
   bool operator==(const ShaderCode &other) const {
     return pixel == other.pixel && major == other.major && minor == other.minor && tokens == other.tokens;
@@ -353,9 +354,6 @@ struct IMTLD3D9VertexShader {
   // survives a public Release that leaves it bound (Wine visual.c alphatest_test Releases then draws)
   virtual void incRef() = 0;
   virtual void decRef() = 0;
-  // the def instructions the program carries, in the constant register file binding it sets (wined3d applies a
-  // shader's def constants when it is bound, so a relative address reads them from the constant buffer it reads)
-  virtual void apply_def_constants(ShaderConstants &constants) = 0;
 };
 
 // and what it asks a pixel shader for: the D3D11 pixel shader its program is translated to, for the alpha test and fog
@@ -460,23 +458,11 @@ public:
   ) override;
   FogSource vertex_fog() override { return vertex_fog_; }
   bool software() override { return code_.software; }
-  // the def instructions the program carries, in the constant register file binding it sets (wined3d applies a
-  // shader's def constants when it is bound, so a relative address reads them from the constant buffer it reads)
-  void
-  apply_def_constants(ShaderConstants &constants) override {
-    // no instruction reads a boolean constant by a relative address, so a defb is the translated program's alone
-    each_instruction(code_, [&](UINT opcode, DWORD, const DWORD *params, UINT length) {
-      if (length < 5)
-        return true;
-      if (opcode == D3DSIO_DEF)
-        constants.floats.write(constant_register(params[0]), reinterpret_cast<const float *>(params + 1), 1);
-      else if (opcode == D3DSIO_DEFI)
-        constants.ints.write(constant_register(params[0]), reinterpret_cast<const int32_t *>(params + 1), 1);
-      return true;
-    });
-  }
+  std::span<const LocalConstant> float_defs() const { return float_defs_; }
+  std::span<const LocalConstant> int_defs() const { return int_defs_; }
 
 private:
+  std::vector<LocalConstant> float_defs_, int_defs_;
   // a refused variant is kept without a shader. a game draws it every frame, and translating it each time made the
   // frames slow as well as wrong
   std::unordered_map<VertexKey, VertexProgram, VertexHash, std::equal_to<>> variants_;

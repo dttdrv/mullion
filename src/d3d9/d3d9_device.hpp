@@ -887,10 +887,9 @@ private:
   IMTLD3D9VertexShader *drawn_vertex_ = nullptr;
   bool refused_vertex_ = false;
   void select_vertex_shader();
+  void bind_vertex_shader(IDirect3DVertexShader9 *shader);
   void clear_bound_shaders() {
-    vertex_shader_ = nullptr;
-    bound_vertex_ = nullptr;
-    select_vertex_shader();
+    bind_vertex_shader(nullptr);
     pixel_shader_ = nullptr;
     bound_pixel_ = nullptr;
   }

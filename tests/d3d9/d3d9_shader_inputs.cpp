@@ -271,6 +271,47 @@ main() {
     if (got != 0x00FF00)
       printf("  c[a0.y + 3]: 0x%06lx\n", (unsigned long)got);
     expect(got == 0x00FF00, "c[a0.y + 3] did not read c4");
+
+    // a second pass owns its def c4. it cannot replace the row the next indexed lookup needs.
+    const DWORD local_c4[] = {
+        0xFFFE0200,
+        0x0200001F, 0x80000000, 0x900F0000,                                     // dcl_position v0
+        0x05000051, 0xA00F0004, 0x3F800000, 0x00000000, 0x00000000, 0x3F800000, // def c4, 1, 0, 0, 1
+        0x02000001, 0xC00F0000, 0x90E40000,                                     // mov oPos, v0
+        0x02000001, 0xD00F0000, 0xA0E40004,                                     // mov oD0, c4
+        0x0000FFFF,
+    };
+    ComPtr<IDirect3DVertexShader9> local;
+    CHECK(device->CreateVertexShader(local_c4, &local));
+    CHECK(draw(with_colour.Get(), local.Get(), pass20.Get()));
+    expect(centre() == 0xFF0000, "a def did not set the local c4");
+    float global[4];
+    CHECK(device->GetVertexShaderConstantF(4, global, 1));
+    expect(!memcmp(global, table + 8, sizeof(global)), "a def replaced the application c4");
+    CHECK(draw(with_colour.Get(), relative.Get(), pass20.Get()));
+    expect(centre() == 0x00FF00, "the next shader read the previous shader's def through a0.y");
+
+    const DWORD indexed_c4[] = {
+        0xFFFE0200,
+        0x0200001F, 0x80000000, 0x900F0000,                                     // dcl_position v0
+        0x05000051, 0xA00F0004, 0x3F800000, 0x00000000, 0x00000000, 0x3F800000, // def c4, 1, 0, 0, 1
+        0x0200002E, 0xB0030000, 0xA0E40002,                                     // mova a0.xy, c2
+        0x03000001, 0xD00F0000, 0xA0E42003, 0xB0550000,                         // mov oD0, c3[a0.y]
+        0x02000001, 0xC00F0000, 0x90E40000,                                     // mov oPos, v0
+        0x0000FFFF,
+    };
+    ComPtr<IDirect3DVertexShader9> indexed;
+    CHECK(device->CreateVertexShader(indexed_c4, &indexed));
+    CHECK(draw(with_colour.Get(), indexed.Get(), pass20.Get()));
+    expect(centre() == 0xFF0000, "an indexed read missed the local c4");
+    const float blue[] = {0, 0, 1, 1};
+    CHECK(device->SetVertexShaderConstantF(4, blue, 1));
+    CHECK(draw(with_colour.Get(), indexed.Get(), pass20.Get()));
+    expect(centre() == 0xFF0000, "an API write replaced an indexed def");
+    CHECK(device->GetVertexShaderConstantF(4, global, 1));
+    expect(!memcmp(global, blue, sizeof(global)), "the local c4 hid the API write from Get");
+    CHECK(draw(with_colour.Get(), relative.Get(), pass20.Get()));
+    expect(centre() == 0x0000FF, "the next shader missed the API write made while c4 was local");
   }
 
   // vPos: pixel (10, 20) reads (10, 20), which c0 scales to the colour 10/255, 20/255

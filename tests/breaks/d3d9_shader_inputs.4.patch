@@ -1,0 +1,10 @@
+# an indexed read sees only the application value
+--- a/src/d3d9/d3d9_constants.cpp
++++ b/src/d3d9/d3d9_constants.cpp
+@@ -22,5 +22,5 @@
+     const UINT stride = sizeof(constant.bits);
+     if (constant.row < used / stride)
+-      memcpy(static_cast<char *>(mapped.pData) + constant.row * stride, constant.bits, stride);
++      continue;
+   }
+   context->Unmap(buffer.Get(), 0);

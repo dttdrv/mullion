@@ -1,0 +1,10 @@
+# keep the previous shader's local rows when switching to an ordinary shader
+--- a/src/d3d9/d3d9_constants.hpp
++++ b/src/d3d9/d3d9_constants.hpp
+@@ -91,5 +91,5 @@
+   bind_local(std::span<const LocalConstant> definitions) {
+     if (current_ && !std::ranges::equal(local_, definitions)) {
+-      for (const auto rows : {local_, definitions})
++      for (const auto rows : {definitions})
+         for (const auto &def : rows)
+           if (def.row < current_ && memcmp(read(def.row), def.bits, sizeof(def.bits)))

@@ -103,6 +103,9 @@ constants_within_profile(ShaderCode &code) {
   auto check_reg = [&](DWORD token) -> bool {
     const UINT type = shader_register_type(token);
     const UINT num = constant_register(token);
+    if ((token & D3DSHADER_ADDRESSMODE_MASK) == D3DSHADER_ADDRMODE_RELATIVE &&
+        (type == D3DSPR_CONST || type == D3DSPR_CONSTINT || (type >= D3DSPR_CONST2 && type <= D3DSPR_CONST4)))
+      code.indexes_constants = true;
     const auto within = [&](UINT limit) {
       code.software |= !code.pixel && num >= limit;
       return !code.pixel || num < limit;
@@ -332,6 +335,15 @@ MTLD3D9VertexShader::MTLD3D9VertexShader(IDirect3DDevice9 *device, ShaderCode co
   // oFog is RASTOUT register 1 (Microsoft Learn, vs_1_1 / vs_2_0). Detect before the first draw so fog source
   // selection does not wait on a translated variant.
   vertex_fog_ = fog_of(code_);
+  if (code_.indexes_constants) {
+    each_instruction(code_, [&](UINT opcode, DWORD, const DWORD *params, UINT length) {
+      if (length >= 5 && (opcode == D3DSIO_DEF || opcode == D3DSIO_DEFI)) {
+        auto &defs = opcode == D3DSIO_DEF ? float_defs_ : int_defs_;
+        defs.push_back({constant_register(params[0]), {params[1], params[2], params[3], params[4]}});
+      }
+      return true;
+    });
+  }
 }
 
 size_t
@@ -564,20 +576,21 @@ MTLD3D9Device::select_vertex_shader() {
   drawn_vertex_ = refused_vertex_ ? nullptr : bound_vertex_.ptr();
 }
 
+void
+MTLD3D9Device::bind_vertex_shader(IDirect3DVertexShader9 *shader) {
+  auto *next = static_cast<MTLD3D9VertexShader *>(shader);
+  // the tables borrow the bound shader's rows. drop the old views before releasing it.
+  vertex_constants_.floats.bind_local(next ? next->float_defs() : std::span<const LocalConstant>{});
+  vertex_constants_.ints.bind_local(next ? next->int_defs() : std::span<const LocalConstant>{});
+  vertex_shader_ = shader;
+  bound_vertex_ = next;
+  select_vertex_shader();
+}
+
 HRESULT
 MTLD3D9Device::SetVertexShader(IDirect3DVertexShader9 *shader) {
-  if (shader != vertex_shader_) {
-    vertex_shader_ = shader;
-    bound_vertex_ = static_cast<MTLD3D9VertexShader *>(shader);
-    select_vertex_shader();
-    if (bound_vertex_) {
-      // the def instructions a program carries set the constant registers when it is bound, which an application
-      // can overwrite with a later SetVertexShaderConstantF (wined3d's shader_apply_def_constants). the translated
-      // program reads a def'd constant directly as the immediate, but a relative address reads the constant buffer,
-      // which only has the registers' contents (Wine visual.c test_mova's c[a0.x + 3] over the def'd c0 to c6)
-      bound_vertex_->apply_def_constants(vertex_constants_);
-    }
-  }
+  if (shader != vertex_shader_)
+    bind_vertex_shader(shader);
   if (recording_)
     record(StateKey{StateKey::VertexShader, 0, 0});
   return S_OK;
