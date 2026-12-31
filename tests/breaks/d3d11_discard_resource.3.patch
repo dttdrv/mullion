@@ -2,8 +2,10 @@
 # family native
 --- a/src/mullion/mullion_context.cpp
 +++ b/src/mullion/mullion_context.cpp
-@@ -1713,4 +1713,2 @@
+@@ -1550,6 +1550,4 @@
+     groups.Enter(cmdbuf, {});
    // a discard is of the chunk's passes: the next chunk's start is the same list head
 -  discarded_.clear();
 -  discard_last_ = nullptr;
-   encoder_count_ = 0;
+   discard_from_ = encoder_id_;
+ 

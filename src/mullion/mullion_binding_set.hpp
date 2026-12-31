@@ -172,6 +172,15 @@ public:
     return slots;
   }
 
+  // of `slots`, those bound to what `holds` accepts
+  void
+  set_dirty_where(Slots slots, auto &&holds) noexcept {
+    for (size_t i = 0; i < slots.size(); i++)
+      for (auto word = slots[i] & bound.words[i] & ~dirty.words[i]; word; word &= word - 1)
+        if (auto bit = std::countr_zero(word); holds(storage[i * 64 + bit]))
+          dirty.words[i] |= uint64_t(1) << bit;
+  }
+
   template <typename Fn>
   void
   each_bound(const Slots &slots, Fn &&fn) const {

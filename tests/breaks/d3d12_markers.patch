@@ -1,12 +1,11 @@
 # markers wait past a barrier, so a copy after it reads the buffer without them
 --- a/src/d3d12/d3d12_command_list.cpp
 +++ b/src/d3d12/d3d12_command_list.cpp
-@@ -3918,7 +3918,7 @@
+@@ -3760,7 +3760,6 @@
          continue;
        scope = pixel_only ? Scope::Pixels : Scope::All;
      }
 -    WriteMarkers();
-+
-     if (scope != Scope::None)
-       OrderingPoint(scope >= Scope::All);
-     barrier_serial_++;
+     allocator_->unnamed_writes += std::ranges::any_of(std::span(barriers, Count), [](auto &barrier) {
+       auto texture = [&] { return static_cast<MTLD3D12Resource *>(barrier.Transition.pResource)->texture.ptr(); };
+       return barrier.Type == D3D12_RESOURCE_BARRIER_TYPE_ALIASING ||

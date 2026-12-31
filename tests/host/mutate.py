@@ -454,14 +454,13 @@ void i() { if (use([](int x) { return x + 1; })) { restore(); } }
 
     def test_runner_verdict(self):
         self.assertEqual(tool.verdict("native passed test 0.1 s passed: 0 wrong\n", 0), "passed")
-        self.assertEqual(tool.verdict("native-metal3 passed test 0.1 s passed: 0 wrong\n", 0), "passed")
         self.assertEqual(tool.verdict("native skipped test 0.1 s skipped: unsupported\n", 0), "skipped")
         self.assertEqual(tool.verdict("native skipped test 0.1 s skipped: unsupported\n", 1), "skipped")
         self.assertEqual(tool.verdict("native failed test 0.1 s failed: wrong bytes\n", 1), "failed")
         for answer in ["failed: 5 checks, 2 wrong", "failed: 1 wrong results [face0001]", "failed: 4 wrong of 5 checks",
                        "failed: 2 mismatches over 12 triangles", "failed: 2 mismatching components of 16",
                        "failed: 2 of 12 checks wrong", "failed: 3 of 8 reads through pipelines are wrong"]:
-            self.assertEqual(tool.verdict(f"native-metal3 failed test 0.1 s {answer}\n", 1), "failed")
+            self.assertEqual(tool.verdict(f"native failed test 0.1 s {answer}\n", 1), "failed")
         for answer in ["failed: HLSL did not compile", "exit status -15 after: failed: 1 wrong results",
                        "failed: 0 wrong results", "still running after 12 s: wrong: 15", "failed: exception 00000005",
                        "failed: 0 mismatches", "failed: 1 of 3 shaders did not compile", "failed: 2 failure(s)",
@@ -695,7 +694,7 @@ void i() { if (use([](int x) { return x + 1; })) { restore(); } }
                 with patch.object(run, "finish", return_value=(status, 1.0)):
                     verdict, said, _ = run.run([], {}, 1, log)
                 self.assertEqual(verdict, "failed")
-                record.write_text(f"native-metal3 d3d12_rayquery_dxil {run.signature(said, log)} -- repro\n")
+                record.write_text(f"native(Apple M1) d3d12_rayquery_dxil {run.signature(said, log)} -- repro\n")
 
             reports = (message + "\n") * 134
             answer(reports + passed)
@@ -773,14 +772,17 @@ void i() { if (use([](int x) { return x + 1; })) { restore(); } }
                 faults.modes("# family 7,7")
             with self.assertRaisesRegex(faults.NoAnswer, "no family 8-unknown"):
                 faults.modes("# family 7,8-unknown")
+            for name in ("native-metal3", "7-metal3"):
+                with self.assertRaisesRegex(faults.NoAnswer, "no family " + name):
+                    faults.modes("# family " + name)
         # test the selector with overlapping capability sets. no test program runs here.
         with patch.object(faults, "apple_families", return_value=subprocess.CompletedProcess([], 0, "7 8")):
             self.assertEqual(faults.modes("# family 8"), "native")
             with self.assertRaisesRegex(faults.NoAnswer, "requires Apple GPU family 7"):
                 faults.modes("# family 7")
         with patch.object(faults, "apple_families", return_value=subprocess.CompletedProcess([], 0, "7")):
-            self.assertEqual(faults.modes("# family native\n# family 7-metal3"), "native,native-metal3")
-            self.assertEqual(faults.modes("# family native-metal3\n# family 7-metal3"), "native-metal3")
+            self.assertEqual(faults.modes("# family 7,8"), "native")
+            self.assertEqual(faults.modes("# family native\n# family 7"), "native")
         with patch.object(faults, "apple_families", return_value=subprocess.CompletedProcess([], 0, "7 8 9 10+")):
             self.assertEqual(faults.modes("# family native\n# family 9"), "native")
             with self.assertRaisesRegex(faults.NoAnswer, "found 10"):
@@ -815,7 +817,7 @@ void i() { if (use([](int x) { return x + 1; })) { restore(); } }
             (source / "value.c").write_text(f'#include <stdio.h>\n#include <signal.h>\n{original}\n')
             (source / "other.txt").write_text("a\n")
             value = lambda said: f'--- a/value.c\n+++ b/value.c\n@@ -3 +3 @@\n-{original}\n+{said}\n'
-            (breaks / "t.1.patch").write_text("# family native-metal3\n" + value(original.replace("value 1", "value 2")))
+            (breaks / "t.1.patch").write_text("# family native\n" + value(original.replace("value 1", "value 2")))
             (breaks / "t.2.patch").write_text("# a change the test does not see\n--- a/other.txt\n+++ b/other.txt\n@@ -1 +1 @@\n-a\n+b\n")
             (breaks / "t.3.patch").write_text("# made for another source\n" + value("x").replace("value 1", "value 3"))
             (breaks / "t.4.patch").write_text(value('int main(void) { puts("skipped: unsupported"); return 77; }'))
@@ -842,7 +844,7 @@ void i() { if (use([](int x) { return x + 1; })) { restore(); } }
                 missed = faults.main(["--build", str(root / "lib"), "--build", str(root / "tests"), "--wine", str(root),
                                       "--validate-shaders", "t", "u", "v"])
             lines = out.getvalue().splitlines()
-            self.assertRegex(lines[0], r"^t\.1\.patch: caught, native-metal3 t failed: 1 wrong results \[[0-9a-f]{8}\]")
+            self.assertRegex(lines[0], r"^t\.1\.patch: caught, native\(.*\) t failed: 1 wrong results \[[0-9a-f]{8}\]")
             self.assertEqual(lines[1:3], ["t.2.patch: NOT CAUGHT", "t.3.patch: does not apply"])
             self.assertEqual(missed, 9, lines)
             for line, reason in zip(lines[3:8], ["skipped: unsupported", "HLSL did not compile", "exit status 2",
@@ -851,15 +853,15 @@ void i() { if (use([](int x) { return x + 1; })) { restore(); } }
                 self.assertIn(reason, line)
             self.assertEqual(lines[8:], ["u.patch: does not build", "v.patch: did not run: no such test: v"])
             ran = calls.read_text().splitlines()
-            self.assertEqual(len(ran), 9, ran)
-            self.assertFalse(any(call.endswith("--exact v") for call in ran), ran)
+            # one native control, then each buildable t fault except the inapplicable third
+            records = [Path(call.split("--record ")[1].split(" --build ")[0]).name for call in ran]
+            self.assertEqual(records, ["t-native.txt", "0.txt", "1.txt", "3.txt", "4.txt", "5.txt", "6.txt", "7.txt"])
             self.assertTrue(all("--fresh" in call and "--validate-shaders" in call and "--record" in call for call in ran), ran)
-            self.assertTrue(ran[0].startswith("--build " + str(root / "lib") + " ") and "--record" in ran[0], ran[0])
-            self.assertTrue(ran[1].startswith("--build " + str(root / "lib-fault") + " "), ran[1])
-            self.assertIn("--build " + str(root / "tests"), ran[1])
-            self.assertIn("--family native-metal3", ran[1])
-            self.assertTrue(ran[1].endswith("--exact t t_dxil"), ran[1])
-            self.assertIn("--family native ", ran[2])
+            for i, call in enumerate(ran):
+                build = root / ("lib-fault" if i else "lib")
+                self.assertTrue(call.startswith("--build " + str(build) + " "), call)
+                self.assertIn("--build " + str(root / "tests"), call)
+                self.assertTrue(call.endswith("--family native --exact t t_dxil"), call)
             # a library-only build has no copy of the native code the test embeds
             empty = root / "library-only"
             (empty / "meson-info").mkdir(parents=True)

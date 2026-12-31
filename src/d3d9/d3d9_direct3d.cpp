@@ -351,8 +351,7 @@ public:
         return {};
       // the factory owns the DXGI adapter and its Metal device for the lifetime of the table.
       auto metal = dxgi->GetMTLDevice();
-      if (!info.formats.Inspect(metal))
-        return {};
+      info.formats = FormatCapabilities(metal);
       info.metal = metal;
     }
     return D3D11FormatQueries{info.metal, info.level, info.formats};

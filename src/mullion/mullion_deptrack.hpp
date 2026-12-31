@@ -76,14 +76,6 @@ public:
     storage_[PARITY(id)] &= (kAllLaneMask & ~(1ull << LANE(id)));
   }
 
-  constexpr void
-  fillGenerationBefore(int parity, int lane) {
-    const int idx = (parity + kParity + (kParity - 1)) * kLane + lane;
-    for (int offset = 0; offset < kLane; ++offset) {
-      set(idx - offset);
-    }
-  }
-
   constexpr bool
   test(EncoderId id) const {
     return storage_[PARITY(id)] & (1ull << LANE(id));
@@ -142,12 +134,16 @@ public:
     return *this;
   }
 
-  FenceSet &
-  mergeWithLaneMaskOff(const FenceSet &set, const LaneStorage &mask) {
-    for (int i = 0; i < kParity; i++) {
-      storage_[i] |= (set.storage_[i] & (kAllLaneMask & ~mask));
-    }
-    return *this;
+  // a direct wait already covers the older encoder on its lane. skip generations the queue never issued.
+  void
+  includeOlder(EncoderId id) {
+    if (id < kParityLane + kLane)
+      return;
+    auto lanes = kAllLaneMask & ~laneMask();
+    auto prefix = kAllLaneMask >> (kLaneMask - LANE(id));
+    storage_[PARITY(id - kLane)] |= lanes & prefix;
+    if (id >= kParityLane + 2 * kLane)
+      storage_[PARITY(id - 2 * kLane)] |= lanes & ~prefix;
   }
 
   LaneStorage
@@ -199,71 +195,57 @@ private:
   LaneStorage storage_[kParity];
 };
 
-template <size_t Sz = kLane, size_t Forward = 1> class TrackingSet {
+class Readers {
 public:
-  TrackingSet() {
-    cursor = 0;
-    clear();
-  };
-
-  bool
+  void
   add(EncoderId id) {
-    assert(storage_[cursor] <= id);
-    if (storage_[cursor] == id)
-      return false;
-    {
-      cursor++;
-      cursor = cursor % Sz;
-    }
-    storage_[cursor] = id;
-    return true;
-  };
+    assert(id > latest_);
+    const auto distance = id - latest_;
+    if (!latest_)
+      first_ = id;
+    previous_ = distance > kLane ? 0 : ((previous_ << 1) | 1) << (distance - 1);
+    latest_ = id;
+  }
 
   bool
-  isLastAccess(EncoderId id) {
-    return storage_[cursor] == id;
+  isLastAccess(EncoderId id) const {
+    return latest_ == id;
   }
 
   void
   clear() {
-    storage_[cursor] = 0;
-  };
+    *this = {};
+  }
 
   bool
   empty() const {
-    return !storage_[cursor];
+    return !latest_;
   }
 
-  // the one encoder in a set that is not empty, 0 for several
   EncoderId
   only() const {
-    return storage_[(cursor + Sz - 1) % Sz] ? 0 : storage_[cursor];
+    return first_ == latest_ ? latest_ : 0;
   }
 
-  template <typename Fn>
-  size_t
-  enumerate(EncoderId id_before, Fn &&fn) {
-    size_t count = 0;
-    assert(id_before > Sz);
-    for (size_t i = 0; i < Sz; i++) {
-      auto c = storage_[(cursor + Sz - i) % Sz];
-      if (c >= id_before) {
-        assert(c - id_before <= Forward);
-        continue;
-      }
-      if (c > (id_before - Sz)) {
-        fn(c);
-        count++;
-        continue;
-      }
-      break;
+  void
+  waitBefore(EncoderId before, FenceSet &waits) const {
+    if (latest_ <= before - kLane)
+      return;
+    if (latest_ < before)
+      waits.set(latest_);
+    for (auto bits = previous_; bits; bits &= bits - 1) {
+      auto id = latest_ - 1 - std::countr_zero(bits);
+      if (id <= before - kLane)
+        break;
+      if (id < before)
+        waits.set(id);
     }
-    return count;
   }
 
 private:
-  EncoderId storage_[Sz + Forward];
-  uint32_t cursor;
+  // a fragment read can precede a vertex write in the same pass, so keep all 64 distances before the latest.
+  EncoderId first_{}, latest_{};
+  LaneStorage previous_{};
 };
 
 constexpr auto kBarrierTypeRW = 1 << 0;
@@ -302,7 +284,7 @@ private:
   /**
    * Previous shared access
    */
-  TrackingSet<> shared_;
+  Readers shared_;
   /**
    * Last exclusive access
    */

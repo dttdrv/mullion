@@ -1,12 +1,12 @@
 # Metal clips the grown triangle's depth
---- a/src/d3d12/d3d12_command_list.cpp
-+++ b/src/d3d12/d3d12_command_list.cpp
-@@ -1843,7 +1843,7 @@ public:
-       auto [depth_bias, scole_scale, depth_bias_clamp, offset] = metal_depth_bias_;
-       PassRasterizerState rs{
-           pso_graphics_->cull_mode,
--          pso_graphics_->MetalDepthClipMode(),
-+          pso_graphics_->depth_clip_mode,
-           pso_graphics_->fill_mode,
-           depth_bias,
-           depth_bias_clamp,
+--- a/src/d3d12/d3d12_device.hpp
++++ b/src/d3d12/d3d12_device.hpp
+@@ -962,7 +962,7 @@
+   // polygon's, as a diamond line's quadrilateral's goes past its ends
+   WMTDepthClipMode
+   MetalDepthClipMode() const {
+-    return conservative || diamond_lines ? WMTDepthClipModeClamp : depth_clip_mode;
++    return diamond_lines ? WMTDepthClipModeClamp : depth_clip_mode;
+   }
+
+   // with the bias, clamp and slope scale of the description or of RSSetDepthBias

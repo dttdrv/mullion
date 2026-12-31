@@ -61,73 +61,49 @@ constexpr auto default_capabilities = [] {
   constexpr auto all = filtered | Resolve;
   constexpr auto depth = MSAA | Resolve | DepthStencil;
 
-  struct Caps {
-    FormatCapability apple;
-    FormatCapability mac = apple;
-  };
-  struct Tables {
-    std::array<FormatCapability, kPixelFormatCount> apple{}, mac{};
-  } tables;
-  auto set = [&](Caps caps, std::initializer_list<WMTPixelFormat> formats) {
-    for (auto format : formats) {
-      tables.apple[format] = caps.apple;
-      tables.mac[format] = caps.mac;
-    }
+  std::array<FormatCapability, kPixelFormatCount> table{};
+  auto set = [&](FormatCapability capability, std::initializer_list<WMTPixelFormat> formats) {
+    for (auto format : formats)
+      table[format] = capability;
   };
 
-  set({all | buffer}, {WMTPixelFormatA8Unorm, WMTPixelFormatR8Unorm, WMTPixelFormatR16Float, WMTPixelFormatRGBA8Unorm,
-                       WMTPixelFormatRGBA16Float});
-  set({all | read_write},
-      {WMTPixelFormatR8Snorm, WMTPixelFormatRG8Unorm, WMTPixelFormatRG8Snorm, WMTPixelFormatRG16Float,
-       WMTPixelFormatRGBA8Snorm, WMTPixelFormatRGB10A2Unorm, WMTPixelFormatRG11B10Float});
-  set({integer | buffer},
+  set(all | buffer, {WMTPixelFormatA8Unorm, WMTPixelFormatR8Unorm, WMTPixelFormatR16Float, WMTPixelFormatRGBA8Unorm,
+                     WMTPixelFormatRGBA16Float});
+  set(all | read_write, {WMTPixelFormatR8Snorm, WMTPixelFormatRG8Unorm, WMTPixelFormatRG8Snorm, WMTPixelFormatRG16Float,
+                         WMTPixelFormatRGBA8Snorm, WMTPixelFormatRGB10A2Unorm, WMTPixelFormatRG11B10Float});
+  set(integer | buffer,
       {WMTPixelFormatR8Uint, WMTPixelFormatR8Sint, WMTPixelFormatR16Uint, WMTPixelFormatR16Sint,
        WMTPixelFormatRGBA8Uint, WMTPixelFormatRGBA8Sint, WMTPixelFormatRGBA16Uint, WMTPixelFormatRGBA16Sint});
-  set({integer | read_write},
+  set(integer | read_write,
       {WMTPixelFormatRG8Uint, WMTPixelFormatRG8Sint, WMTPixelFormatRG16Uint, WMTPixelFormatRG16Sint,
        WMTPixelFormatRGB10A2Uint, WMTPixelFormatRG32Uint, WMTPixelFormatRG32Sint});
-  set({filtered | read_write, all | read_write},
-      {WMTPixelFormatR16Unorm, WMTPixelFormatR16Snorm, WMTPixelFormatRG16Unorm, WMTPixelFormatRG16Snorm,
-       WMTPixelFormatRGBA16Unorm, WMTPixelFormatRGBA16Snorm});
-  set({all, Filter | Color | MSAA | Resolve | Blend}, {WMTPixelFormatRGBA8Unorm_sRGB, WMTPixelFormatBGRA8Unorm_sRGB});
-  set({all | TextureBufferRead}, {WMTPixelFormatBGRA8Unorm});
-  set({all}, {WMTPixelFormatBGR10A2Unorm});
-  set({all, Filter}, {WMTPixelFormatRGB9E5Float});
-  set({atomic32}, {WMTPixelFormatR32Uint});
-  set({atomic32, None}, {WMTPixelFormatR32Sint});
-  set({blended | buffer, all | buffer}, {WMTPixelFormatR32Float, WMTPixelFormatRGBA32Float});
-  set({blended | read_write, all | read_write}, {WMTPixelFormatRG32Float});
-  set({Write | Color | buffer | Sparse, Write | Color | buffer | MSAA},
-      {WMTPixelFormatRGBA32Uint, WMTPixelFormatRGBA32Sint});
-  set({Filter}, {WMTPixelFormatGBGR422, WMTPixelFormatBGRG422});
-  set({MSAA | DepthStencil}, {WMTPixelFormatStencil8, WMTPixelFormatX32_Stencil8});
-  set({depth | Filter}, {WMTPixelFormatDepth16Unorm});
-  set({depth, depth | Filter}, {WMTPixelFormatDepth32Float});
-  set({depth}, {WMTPixelFormatDepth32Float_Stencil8});
-  set({all, None}, {WMTPixelFormatR8Unorm_sRGB, WMTPixelFormatRG8Unorm_sRGB, WMTPixelFormatBGRA10_XR,
-                    WMTPixelFormatBGRA10_XR_sRGB, WMTPixelFormatBGR10_XR, WMTPixelFormatBGR10_XR_sRGB});
-  set({filtered, None},
+  set(filtered | read_write, {WMTPixelFormatR16Unorm, WMTPixelFormatR16Snorm, WMTPixelFormatRG16Unorm,
+                              WMTPixelFormatRG16Snorm, WMTPixelFormatRGBA16Unorm, WMTPixelFormatRGBA16Snorm});
+  set(all, {WMTPixelFormatRGBA8Unorm_sRGB, WMTPixelFormatBGRA8Unorm_sRGB, WMTPixelFormatBGR10A2Unorm,
+            WMTPixelFormatRGB9E5Float, WMTPixelFormatR8Unorm_sRGB, WMTPixelFormatRG8Unorm_sRGB, WMTPixelFormatBGRA10_XR,
+            WMTPixelFormatBGRA10_XR_sRGB, WMTPixelFormatBGR10_XR, WMTPixelFormatBGR10_XR_sRGB});
+  set(all | TextureBufferRead, {WMTPixelFormatBGRA8Unorm});
+  set(atomic32, {WMTPixelFormatR32Uint, WMTPixelFormatR32Sint});
+  set(blended | buffer, {WMTPixelFormatR32Float, WMTPixelFormatRGBA32Float});
+  set(blended | read_write, {WMTPixelFormatRG32Float});
+  set(Write | Color | buffer | Sparse, {WMTPixelFormatRGBA32Uint, WMTPixelFormatRGBA32Sint});
+  set(Filter, {WMTPixelFormatGBGR422, WMTPixelFormatBGRG422});
+  set(MSAA | DepthStencil, {WMTPixelFormatStencil8, WMTPixelFormatX32_Stencil8});
+  set(depth | Filter, {WMTPixelFormatDepth16Unorm});
+  set(depth, {WMTPixelFormatDepth32Float, WMTPixelFormatDepth32Float_Stencil8});
+  set(filtered,
       {WMTPixelFormatB5G6R5Unorm, WMTPixelFormatA1BGR5Unorm, WMTPixelFormatABGR4Unorm, WMTPixelFormatBGR5A1Unorm});
-  return tables;
+  return table;
 }();
 
 } // namespace
 
-bool
-FormatCapabilities::Inspect(WMT::Device device) {
+FormatCapabilities::FormatCapabilities(WMT::Device device) : capabilities_(default_capabilities) {
   using enum FormatCapability;
-  const bool apple = device.supportsFamily(WMTGPUFamilyApple7);
-  if (!apple && !device.supportsFamily(WMTGPUFamilyMac2))
-    return false;
-  capabilities_ = apple ? default_capabilities.apple : default_capabilities.mac;
-  if (!apple || device.supportsBCTextureCompression()) {
+  if (device.supportsBCTextureCompression())
     for (uint32_t format = 0; format < capabilities_.size(); format++)
       if (BlockExtent(WMTPixelFormat(format)) > 1)
-        capabilities_[format] = apple ? Filter | Sparse : Filter;
-  }
-  if (!apple)
-    return true;
-
+        capabilities_[format] = Filter | Sparse;
   // Metal feature set tables, notes 5, 6 and 10
   if (device.supportsPlacementSparse())
     for (auto format : {WMTPixelFormatDepth16Unorm, WMTPixelFormatDepth32Float, WMTPixelFormatStencil8})
@@ -143,7 +119,6 @@ FormatCapabilities::Inspect(WMT::Device device) {
   if (filter32)
     for (auto format : {WMTPixelFormatR32Float, WMTPixelFormatRG32Float, WMTPixelFormatRGBA32Float})
       capabilities_[format] |= Filter | Resolve;
-  return true;
 }
 
 FormatCapability

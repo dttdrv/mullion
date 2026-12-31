@@ -209,7 +209,6 @@ DiscardPasses(MTLD3D12Device *device, EncoderData *Root) {
       reinterpret_cast<BlitEncoderData *>(pass)->~BlitEncoderData();
       break;
     case EncoderType::Compute:
-    case EncoderType::ComputeParts:
       reinterpret_cast<ComputeEncoderData *>(pass)->~ComputeEncoderData();
       break;
     case EncoderType::AccelerationStructure:
@@ -240,7 +239,7 @@ struct MTLD3D12CommandAllocatorImpl::Retired {
   std::vector<PooledICB> icbs;
   std::vector<Rc<Buffer>> sparse_clear_texels;
   BufferAliases buffer_aliases;
-  std::vector<VisibilityWindow> visibility;
+  std::vector<HostBuffer> visibility;
   std::vector<TempBuffer> depth_bounds_samples;
   std::vector<std::shared_ptr<AccelerationStructure>> acceleration_structures;
   std::vector<std::shared_ptr<const AccelerationStructureInputs>> acceleration_structure_inputs;
@@ -292,17 +291,13 @@ MTLD3D12CommandAllocatorImpl::Retire() {
 bool
 MTLD3D12CommandAllocatorImpl::NewArgumentsBuffer(size_t Length) {
   auto &recording = device_->recording;
-  WMTBufferInfo buffer_info;
-  buffer_info.memory.set(recording.arguments.base);
-  buffer_info.length = Length;
-  buffer_info.options = WMTResourceHazardTrackingModeUntracked;
-  WMT::Reference<WMT::Buffer> buffer = device_->GetMTLDevice().newBuffer(buffer_info);
+  WMTBufferInfo buffer_info{.length = Length, .options = WMTResourceHazardTrackingModeUntracked};
+  auto buffer = residency::WrapBuffer(device_->GetMTLDevice(), buffer_info, recording.arguments.base);
   if (!buffer) {
     ERR("CommandAllocator: failed to allocate gpu buffer");
     return false;
   }
   // resident with the device's, as a list may use addresses in any of them, not only the one it binds
-  device_->RegisterResidency(buffer);
   recording.buffers.push_back({std::move(buffer), buffer_info.gpu_address, Length});
   return true;
 }
@@ -335,7 +330,7 @@ MTLD3D12CommandAllocatorImpl::AllocateRun(RecordingArena &arena, Cursor &cursor,
         ERR("CommandAllocator: the recording arena has no room for ", Length, " bytes more; the list is cut off");
       spill_.emplace_back(Length + Alignment);
       auto at = (size_t)spill_.back().data();
-      return at + align_forward_adjustment((void *)at, Alignment) - (size_t)arena.base;
+      return at + align_forward_adjustment((void *)at, Alignment) - (size_t)arena.base.get();
     }
     kept = cursor.runs.insert(cursor.runs.end(), {*run, resets_});
   }
@@ -370,15 +365,6 @@ MTLD3D12CommandAllocatorImpl::ArgumentsViews(ArgumentsView (&views)[kArgumentsVi
   for (auto &buffer : device_->recording.buffers)
     views[count++] = {buffer.address, buffer.length};
   return count;
-}
-
-std::pair<obj_handle_t, uint64_t>
-MTLD3D12CommandAllocatorImpl::ArgumentsAt(uint64_t Address) {
-  std::lock_guard<mullion::mutex> lock(device_->recording.mutex);
-  for (auto &buffer : device_->recording.buffers)
-    if (Address - buffer.address < buffer.length)
-      return {buffer.buffer, Address - buffer.address};
-  return {gpu_heap_buffer_, Address - gpu_heap_buffer_address_};
 }
 
 void
@@ -444,7 +430,9 @@ MTLD3D12CommandAllocatorImpl::Initialize() {
   auto &recording = device_->recording;
   {
     std::lock_guard<mullion::mutex> lock(recording.mutex);
-    if (!recording.commands.Initialize() || !recording.arguments.Initialize(kFirstArguments))
+    if (!recording.arguments.base && !residency::AllocatePages([&] {
+          return recording.commands.Initialize() && recording.arguments.Initialize(kFirstArguments);
+        }))
       return FAIL(E_OUTOFMEMORY);
     if (recording.buffers.empty() && !NewArgumentsBuffer(recording.arguments.Usable()))
       return E_FAIL;
@@ -453,7 +441,7 @@ MTLD3D12CommandAllocatorImpl::Initialize() {
     auto &last = recording.buffers.back();
     gpu_heap_buffer_ = last.buffer, gpu_heap_buffer_address_ = last.address, gpu_heap_buffer_length_ = last.length;
   }
-  cpu_heap_ = recording.commands.base, gpu_heap_ = recording.arguments.base;
+  cpu_heap_ = recording.commands.base.get(), gpu_heap_ = recording.arguments.base.get();
   ReleaseRuns(kIdleResets);
   exhausted_ = false;
   spill_.clear();
@@ -462,18 +450,23 @@ MTLD3D12CommandAllocatorImpl::Initialize() {
   encoder_last = nullptr;
   encoder_count_ = 0;
 
-  // the pool keeps only what the last use made, so it grows with a use and never past it; what that use left unused
-  // goes to the device's, for another allocator
-  for (auto &[key, unused] : icb_pool_)
-    device_->indirect_command_buffers.Give(std::move(unused));
+  // in the absence of pressure keep the last recording's buffers for the next one
+  const bool pressure = (!icb_pool_.empty() || !icb_.empty() || !visibility_.empty() || !temp_buffers_.empty()) &&
+                        memory::Governing();
+  if (!pressure) {
+    for (auto &[key, unused] : icb_pool_)
+      device_->indirect_command_buffers.Give(std::move(unused));
+  }
   icb_pool_.clear();
-  for (auto &used : icb_)
-    icb_pool_.emplace(used.key, std::move(used));
+  if (!pressure) {
+    for (auto &used : icb_)
+      icb_pool_.emplace(used.key, std::move(used));
+  }
   icb_.clear();
   sparse_clear_texels_.clear();
   buffer_aliases_.clear();
   // the lists that counted in the windows have completed (Reset): Metal has stored their counts
-  std::erase_if(visibility_, [](auto &window) { return !window; });
+  std::erase_if(visibility_, [pressure](auto &window) { return pressure || !window; });
   visibility_kept_ = std::exchange(visibility_, {});
   visibility_used_ = kVisibilityWindow;
   depth_bounds_samples_.clear();
@@ -481,7 +474,7 @@ MTLD3D12CommandAllocatorImpl::Initialize() {
   acceleration_structure_inputs_.clear();
 
   // keep the last temporary buffer only if the previous recordings used at least half its size
-  if (!temp_buffers_.empty() && 2 * temp_used_ >= temp_buffers_.back().length && !memory::Governing())
+  if (!temp_buffers_.empty() && 2 * temp_used_ >= temp_buffers_.back().length && !pressure)
     temp_buffers_.erase(temp_buffers_.begin(), temp_buffers_.end() - 1);
   else
     temp_buffers_.clear();
@@ -551,7 +544,7 @@ MTLD3D12CommandAllocatorImpl::Reset() {
 
 // runs the signature's resolver over the commands; the caller fills in what it reads
 IndirectComputeCommandData *
-MTLD3D12CommandAllocatorImpl::EncodeComputeResolver(MTLD3D12CommandSignature *pCmdSig, size_t MaxCount) {
+MTLD3D12CommandAllocatorImpl::EncodeComputeResolver(MTLD3D12CommandSignature *pCmdSig, uint64_t MaxCount) {
   auto [Ptr, Offset] = AllocateGPUHeap(sizeof(IndirectComputeCommandData), 16);
   if (records_)
     RecordGPUHeap(Ptr, offsetof(IndirectComputeCommandData, execution_range), "indirect dispatch");
@@ -629,7 +622,7 @@ MTLD3D12CommandAllocatorImpl::AcquireICB(WMTIndirectCommandBufferInfo &info, uin
 }
 
 wmtcmd_compute_setpso *
-MTLD3D12CommandAllocatorImpl::EncodeIndirectComputeCommand(IndirectDispatch &dispatch, MTLD3D12ComputePipelineState *pPSO) {
+MTLD3D12CommandAllocatorImpl::EncodeIndirectComputeCommand(IndirectDispatch &dispatch) {
   auto &[pCmdSig, MaxCount, arguments] = dispatch;
   WMTIndirectCommandBufferInfo info{};
   info.inherit_buffers = !pCmdSig->UpdateRootArguments;
@@ -641,15 +634,8 @@ MTLD3D12CommandAllocatorImpl::EncodeIndirectComputeCommand(IndirectDispatch &dis
   if (!icb)
     return nullptr;
 
-  auto &cmd_use_icb = RecordCommand<wmtcmd_compute_useresource>(*this, WMTComputeCommandUseResource);
-  cmd_use_icb.usage = WMTResourceUsageRead | WMTResourceUsageWrite;
-  cmd_use_icb.resource = icb;
-
   auto data = EncodeComputeResolver(pCmdSig, MaxCount);
   data->cmd_buf = info.gpu_resource_id;
-  data->tgsize_x = pPSO->threadgroup_size.width;
-  data->tgsize_y = pPSO->threadgroup_size.height;
-  data->tgsize_z = pPSO->threadgroup_size.depth;
 
   // the generated commands inherit the application's pipeline after the resolver's barrier
   auto &binding = RecordCommand<wmtcmd_compute_setpso>(*this, WMTComputeCommandSetPSO);
@@ -665,9 +651,9 @@ MTLD3D12CommandAllocatorImpl::EncodeIndirectComputeCommand(IndirectDispatch &dis
   return &binding;
 }
 
-IndirectRenderCommandData *
+std::pair<IndirectRenderCommandData *, const IndirectMeshDraw *>
 MTLD3D12CommandAllocatorImpl::EncodeIndirectRenderCommand(
-    MTLD3D12CommandSignature *pCmdSig, MTLD3D12GraphicsPipelineState *pPSO, size_t MaxCount, bool mesh_draws,
+    MTLD3D12CommandSignature *pCmdSig, MTLD3D12GraphicsPipelineState *pPSO, uint64_t MaxCount, bool mesh_draws,
     bool statistics_cuts, bool counted, FragmentBindings fragment
 ) {
   // tessellation, geometry and mesh pipelines consume an IndirectMeshDraw per command.
@@ -694,7 +680,7 @@ MTLD3D12CommandAllocatorImpl::EncodeIndirectRenderCommand(
     }
     icb = AcquireICB(info, MaxCount, WMTResourceStorageModePrivate);
     if (!icb)
-      return nullptr;
+      return {};
   }
 
   auto [Ptr, Offset] = AllocateGPUHeap(sizeof(IndirectRenderCommandData), 16);
@@ -715,15 +701,17 @@ MTLD3D12CommandAllocatorImpl::EncodeIndirectRenderCommand(
       data->mesh_threads[i] = pPSO->mesh_threads[i];
     }
 
+  const IndirectMeshDraw *meshes = nullptr;
   if (mesh_draws) {
     auto [records, at] = AllocateGPUHeap(MaxCount * sizeof(IndirectMeshDraw), alignof(IndirectMeshDraw));
     memset(records, 0, MaxCount * sizeof(IndirectMeshDraw));
+    meshes = static_cast<const IndirectMeshDraw *>(records);
     data->draws = gpu_heap_buffer_address_ + at;
   }
 
   // a word for each command, which its resolver thread writes, for the queue to read when the pass completes
   auto omitted = [&](bool scratch) {
-    size_t words = std::max<size_t>(MaxCount, 1);
+    auto words = std::max<uint64_t>(MaxCount, 1);
     auto [word, offset] = AllocateGPUHeap(words * sizeof(uint32_t), alignof(uint32_t));
     memset(word, 0, words * sizeof(uint32_t));
     auto render = static_cast<RenderEncoderData *>(encoder_current);
@@ -754,13 +742,6 @@ MTLD3D12CommandAllocatorImpl::EncodeIndirectRenderCommand(
   cmd_argbuf_res.offset = Offset;
   cmd_argbuf_res.index = 30;
 
-  if (!mesh_draws) {
-    auto &cmd_write_icb = EncodeBeforeRender<wmtcmd_compute_useresource>();
-    cmd_write_icb.type = WMTComputeCommandUseResource;
-    cmd_write_icb.usage = WMTResourceUsageWrite;
-    cmd_write_icb.resource = icb;
-  }
-
   if (statistics_cuts) {
     auto pipeline = pCmdSig->StatisticsResolver();
     auto &set = EncodeBeforeRender<wmtcmd_compute_setpso>();
@@ -778,12 +759,7 @@ MTLD3D12CommandAllocatorImpl::EncodeIndirectRenderCommand(
   cmd_dispatch_res.size = {std::max<size_t>(MaxCount, 1), 1, 1};
 
   if (mesh_draws)
-    return data;
-
-  auto &cmd_use_icb = RecordCommand<wmtcmd_render_useresource>(*this, WMTRenderCommandUseResource);
-  cmd_use_icb.stages = WMTRenderStageVertex;
-  cmd_use_icb.usage = WMTResourceUsageRead;
-  cmd_use_icb.resource = icb;
+    return {data, meshes};
 
   // Metal 4's shader validation cannot follow a range the GPU writes (#165): one known now needs none
   if (counted) {
@@ -792,17 +768,17 @@ MTLD3D12CommandAllocatorImpl::EncodeIndirectRenderCommand(
     cmd.indirect_command_buffer = icb;
     cmd.indirect_buffer = gpu_heap_buffer_;
     cmd.indirect_buffer_offset = Offset + offsetof(IndirectRenderCommandData, execution_range);
-    return data;
+    return {data, nullptr};
   }
   auto &cmd = RecordCommand<wmtcmd_render_executecommands>(*this, WMTRenderCommandExecuteCommandsInBuffer);
   cmd.indirect_command_buffer = icb;
   cmd.location = 0;
   cmd.length = MaxCount;
-  return data;
+  return {data, nullptr};
 }
 
 template <>
-WMT::Reference<WMT::ComputePipelineState>
+WMT::ComputePipelineState
 PassRecorder<MTLD3D12CommandAllocatorImpl>::getComputePipeline(std::string name) {
   return ctx.device_->GetLib().ComputePipeline(name);
 }

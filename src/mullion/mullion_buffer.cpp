@@ -24,7 +24,11 @@
 #include "util_math.hpp"
 #include "wsi_platform.hpp"
 #include <cassert>
+#include <cstring>
 #include <mutex>
+#ifdef __i386__
+#include <windows.h>
+#endif
 
 namespace mullion {
 
@@ -41,16 +45,80 @@ AllocateBufferPages(WMTBufferInfo &info) {
   if (info.length > alignDown(SIZE_MAX - page - sizeof(void *), page))
     return {};
   info.length = align(info.length, page);
-  BufferPages pages(wsi::aligned_malloc(info.length, page));
-  info.memory.set(pages.get());
-  return pages;
+  return residency::AllocatePages([&] { return BufferPages(wsi::aligned_malloc(info.length, page)); });
 }
+
+HostBuffer::HostBuffer(
+    WMT::Device device, uint64_t length, WMTResourceOptions options, [[maybe_unused]] Initial initial
+) {
+  WMTBufferInfo info{.length = length, .options = options};
+#ifdef __i386__
+  if (!(options & WMTResourceStorageModePrivate)) {
+    auto pages = AllocateBufferPages(info);
+    if (!pages)
+      return;
+    if (initial == Initial::Zero)
+      std::memset(pages.get(), 0, info.length);
+    buffer = residency::WrapBuffer(device, info, std::move(pages));
+  } else
+#endif
+    buffer = device.newBuffer(info);
+  if (!buffer)
+    return;
+  memory = info.memory.get();
+  gpu_address = info.gpu_address;
+}
+
+#ifdef __i386__
+void *
+BufferAllocation::Map() {
+  if (mappedMemory_)
+    return mappedMemory_;
+  std::lock_guard<mullion::mutex> lock(view_mutex_);
+  if (!maps_) {
+    // a placed buffer's contents may start inside the first page of the mapping
+    static const uint64_t block = [] {
+      SYSTEM_INFO info;
+      GetSystemInfo(&info);
+      return info.dwAllocationGranularity;
+    }();
+    uint64_t size = align(hostAddress() % block + info_.length, block);
+    if (!hostAddress() || size > SIZE_MAX)
+      return nullptr;
+    void *view =
+        residency::AllocatePages([&] { return VirtualAlloc(nullptr, size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE); });
+    if (!view)
+      return nullptr;
+    uint64_t offset = obj_.mapContents(view, size);
+    if (offset == ~0ull) {
+      VirtualFree(view, 0, MEM_RELEASE);
+      return nullptr;
+    }
+    view_ = view;
+    view_offset_ = offset;
+  }
+  maps_++;
+  return static_cast<char *>(view_) + view_offset_;
+}
+
+void
+BufferAllocation::Unmap() {
+  std::lock_guard<mullion::mutex> lock(view_mutex_);
+  if (maps_ && !--maps_)
+    VirtualFree(std::exchange(view_, nullptr), 0, MEM_RELEASE);
+}
+
+// an application may leave a resource mapped
+BufferAllocation::~BufferAllocation() {
+  if (view_)
+    VirtualFree(view_, 0, MEM_RELEASE);
+}
+#endif
 
 BufferAllocation::BufferAllocation(
     WMT::Device device, const WMTBufferInfo &info, Flags<BufferAllocationFlag> flags, uint32_t names,
     std::shared_ptr<void> memory
 ) :
-    memory_(std::move(memory)),
     info_(info),
     flags_(flags) {
   // (sub)allocate a minimum of 256B buffer so that texture can be created, and whole rows, which a shader loads at once
@@ -61,16 +129,22 @@ BufferAllocation::BufferAllocation(
     info_.length = std::max<uint64_t>(MULLION_PAGE_SIZE, uint64_t(names) * suballocation_size_);
     suballocation_count_ = info_.length / suballocation_size_;
   }
-#ifdef __i386__
-  // Metal's own shared mappings can lie outside the guest. Keep existing application-owned mappings intact.
-  if (!memory_ && !flags.test(BufferAllocationFlag::CpuInvisible) && !flags.test(BufferAllocationFlag::GpuManaged)) {
-    pages_ = AllocateBufferPages(info_);
-    if (!pages_)
-      throw std::bad_alloc();
-  }
-#endif
   fenceTrackers.resize(suballocation_count_);
-  obj_ = device.newBuffer(info_);
+  if (memory) {
+    obj_ = residency::WrapBuffer(device, info_, std::move(memory));
+#ifdef __i386__
+  } else if (
+      !flags.test(BufferAllocationFlag::CpuInvisible) && !flags.test(BufferAllocationFlag::GpuManaged) &&
+      !flags.test(BufferAllocationFlag::MapOnRequest)
+  ) {
+    auto pages = AllocateBufferPages(info_);
+    if (!pages)
+      throw std::bad_alloc();
+    obj_ = residency::WrapBuffer(device, info_, std::move(pages));
+#endif
+  } else {
+    obj_ = device.newBuffer(info_);
+  }
   if (diag::profile && obj_)
     diag::Write(diag::Line("buffer", diag::Now(), obj_.handle, info_.length));
   gpuAddress_ = info_.gpu_address;
@@ -87,6 +161,7 @@ BufferAllocation::BufferAllocation(uint64_t length, WMT::Heap heap, uint64_t off
     diag::Write(diag::Line("buffer", diag::Now(), obj_.handle, info_.length));
   gpuAddress_ = info_.gpu_address;
   mappedMemory_ = info_.memory.get();
+  kept_.Keep(obj_);
 }
 
 BufferAllocation::BufferAllocation(
@@ -105,6 +180,7 @@ BufferAllocation::BufferAllocation(
   if (diag::profile && obj_)
     diag::Write(diag::Line("buffer", diag::Now(), obj_.handle, info_.length));
   mappedMemory_ = nullptr;
+  kept_.Keep(obj_);
 }
 
 BufferAllocation::BufferAllocation(
@@ -239,8 +315,7 @@ Buffer::allocate(Flags<BufferAllocationFlag> flags, uint32_t names, std::shared_
   if (flags.test(BufferAllocationFlag::GpuManaged)) {
     options |= WMTResourceStorageModeManaged;
   }
-  WMTBufferInfo info;
-  info.memory.set(memory.get());
+  WMTBufferInfo info{};
   info.length = length_;
   info.options = options;
   return new BufferAllocation(device_, info, flags, names, std::move(memory));

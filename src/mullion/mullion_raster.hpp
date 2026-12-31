@@ -54,12 +54,18 @@ ChooseMeshRaster(const RasterDraw &draw) {
 
 // the forced samples of a target-independent rasterizer, 0 for none: the mesh stage covers each candidate pixel once
 // and the pixel shader tests the samples (D3D11.3 3.5.6). without a target (`targets`) Metal's own samples do where it
-// rasterizes that many (`rasterizes`)
+// rasterizes that many (`rasterizes`). where it has not even pairs of them, a pipeline that can (`grows`) also grows
+// each triangle of a quadrilateral line, and each a geometry shader emits where they fit
 inline uint32_t
-TargetIndependentSamples(const RasterDraw &draw, bool targets, bool rasterizes) {
-  if (draw.forced_samples <= 1 || draw.samples > 1 || draw.wireframe || !draw.pixel ||
-      (draw.primitive != D3D_PRIMITIVE_TRIANGLE && draw.primitive != D3D_PRIMITIVE_POINT))
+TargetIndependentSamples(const RasterDraw &draw, bool targets, bool rasterizes, bool grows = false) {
+  if (draw.forced_samples <= 1 || draw.samples > 1 || draw.wireframe || !draw.pixel)
     return 0;
+  if (draw.primitive != D3D_PRIMITIVE_TRIANGLE && draw.primitive != D3D_PRIMITIVE_POINT) {
+    // a geometry shader folded into the vertex stage has no mesh to grow triangles in
+    const bool fits = draw.geometry ? draw.geometry->GSPassThrough == ~0u && draw.geometry->ConservativeFits
+                                    : ChooseMeshRaster(draw).quad_lines;
+    return grows && fits ? draw.forced_samples : 0;
+  }
   // past the guard band Metal clips a triangle into pieces. SV_Coverage needs their combined mask
   const bool coverage = draw.primitive == D3D_PRIMITIVE_TRIANGLE && draw.pixel->HasCoverageInput;
   return targets || coverage || !rasterizes ? draw.forced_samples : 0;

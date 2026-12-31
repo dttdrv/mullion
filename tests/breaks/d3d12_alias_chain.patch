@@ -2,13 +2,13 @@
 # family native
 --- a/src/winemetal/unix/metal_encoders.c
 +++ b/src/winemetal/unix/metal_encoders.c
-@@ -866,8 +866,7 @@
-       [(id<MTL4ComputeCommandEncoder>)state->encoder
-           barrierAfterEncoderStages:[(id<MTL4ComputeCommandEncoder>)state->encoder stages]
-                 beforeEncoderStages:MTLStageDispatch | MTLStageBlit | MTLStageAccelerationStructure
--                  visibilityOptions:inside ? MTL4VisibilityOptionDevice | MTL4VisibilityOptionResourceAlias
--                                           : MTL4VisibilityOptionDevice];
-+                  visibilityOptions:MTL4VisibilityOptionDevice];
-       if (inside)
-         owner->order_aliases = false;
-       metal4_begin_samples(state, sample);
+@@ -802,8 +802,7 @@
+     [(id<MTL4ComputeCommandEncoder>)state->encoder
+         barrierAfterEncoderStages:[(id<MTL4ComputeCommandEncoder>)state->encoder stages]
+               beforeEncoderStages:MTLStageDispatch | MTLStageBlit | MTLStageAccelerationStructure
+-                visibilityOptions:inside ? MTL4VisibilityOptionDevice | MTL4VisibilityOptionResourceAlias
+-                                         : MTL4VisibilityOptionDevice];
++                visibilityOptions:MTL4VisibilityOptionDevice];
+     if (inside)
+       owner->order_aliases = false;
+     metal4_begin_samples(state, samples);

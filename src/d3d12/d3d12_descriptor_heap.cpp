@@ -24,6 +24,7 @@
 #include "mullion_sampler.hpp"
 #include "log/log.hpp"
 #include "log/trace.hpp"
+#include "wsi_platform.hpp"
 #include <bit>
 #include <set>
 
@@ -45,6 +46,26 @@ TraceSampler(const D3D12_SAMPLER_DESC &d, bool custom) {
   if (seen.insert(line).second)
     TRACE_IN(Shader, line);
 }
+
+// a heap's descriptors where the CPU alone reads them. a 32-bit process's handles point into them, so there they share
+// no page with anything else (DescriptorHandles)
+#ifdef _WIN64
+template <typename T> using DescriptorVector = std::vector<T>;
+#else
+template <typename T> struct PageAllocator {
+  using value_type = T;
+  T *
+  allocate(size_t count) {
+    auto pages = wsi::aligned_malloc(align(count * sizeof(T), MULLION_PAGE_SIZE), MULLION_PAGE_SIZE);
+    if (!pages)
+      throw std::bad_alloc();
+    return static_cast<T *>(pages);
+  }
+  void deallocate(T *pages, size_t) { wsi::aligned_free(pages); }
+  bool operator==(const PageAllocator &) const = default;
+};
+template <typename T> using DescriptorVector = std::vector<T, PageAllocator<T>>;
+#endif
 
 struct SRVTextureGPUStorage {
   uint64_t resource_id;
@@ -113,7 +134,7 @@ struct ShaderVisibleDescriptorGPUStorage {
 };
 
 // a GPU handle is the descriptor's address, so both kinds of handle step by its size
-static_assert(sizeof(ShaderVisibleDescriptorGPUStorage) == 1 << EMBEDDED_DESCRIPTOR_HANDLE::kIncrementBits);
+static_assert(sizeof(ShaderVisibleDescriptorGPUStorage) == kDescriptorStep);
 
 // a multisample view's sample pattern, and a view of planes' sample count (SM50_TEXTURE_MULTISAMPLE_METADATA)
 static uint64_t
@@ -145,6 +166,19 @@ TextureType(D3D12_SRV_DIMENSION dimension) {
   default:
     return WMTTextureType2DArray;
   }
+}
+
+// the heap's destructor unregisters any buffer it owns, including after a failed Initialize
+static void *
+MapDescriptorBuffer(MTLD3D12Device *device, size_t bytes, Rc<Buffer> &buffer) {
+  Rc<Buffer> storage = new Buffer(bytes, device->GetMTLDevice());
+  storage->rename(storage->allocate(BufferAllocationFlag::MapOnRequest));
+  auto mapped = storage->current()->Map();
+  if (mapped) {
+    device->RegisterVA(storage->current());
+    buffer = std::move(storage);
+  }
+  return mapped;
 }
 
 class MTLD3D12DescriptorHeapImpl final : public MTLD3D12Pageable<MTLD3D12DescriptorHeap> {
@@ -182,14 +216,12 @@ public:
     }
 
     if (pDesc->Flags & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE) {
-      buffer_ = new Buffer(descriptors_.size() * sizeof(ShaderVisibleDescriptorGPUStorage), device_->GetMTLDevice());
-
-      Flags<BufferAllocationFlag> flags;
-      buffer_->rename(buffer_->allocate(flags));
+      auto bytes = descriptors_.size() * sizeof(ShaderVisibleDescriptorGPUStorage);
       mapped_argument_buffer_ =
-          reinterpret_cast<ShaderVisibleDescriptorGPUStorage *>(buffer_->current()->mappedMemory(0));
+          static_cast<ShaderVisibleDescriptorGPUStorage *>(MapDescriptorBuffer(device_, bytes, buffer_));
+      if (!mapped_argument_buffer_)
+        return FAIL(E_OUTOFMEMORY);
       argument_buffer_gpu_address_ = buffer_->current()->gpuAddress();
-      device_->RegisterResidencyAndVA(buffer_->current());
     } else if (!descriptors_.empty()) {
       // what CopyDescriptors takes to a heap shaders read: zeroed like that heap's own memory, so a descriptor nothing
       // has written is copied as the null descriptor it is there
@@ -200,20 +232,20 @@ public:
       if (!mapped_argument_buffer_)
         return FAIL(E_OUTOFMEMORY);
     }
+    NameHandles(mapped_argument_buffer_, descriptors_.size() * sizeof(ShaderVisibleDescriptorGPUStorage));
 
     return S_OK;
   };
 
   ~MTLD3D12DescriptorHeapImpl() {
+    ForgetHandles();
     if (!descriptors_.empty())
       VirtualFree(descriptors_.data(), 0, MEM_RELEASE);
     if (buffer_) {
       // shaders read the heap by its address, which no pass binds: its buffer stays for the work in flight, as a
       // buffer released in flight does (~MTLD3D12Buffer)
       device_->UnregisterVA(buffer_->current());
-      EndAfterWorkInFlight(device_, [device = device_, buffer = std::move(buffer_)] {
-        device->UnregisterResidency(buffer->current()->buffer());
-      });
+      ReleaseAfterWorkInFlight(device_, std::move(buffer_));
     } else if (mapped_argument_buffer_) {
       VirtualFree(mapped_argument_buffer_, 0, MEM_RELEASE);
     }
@@ -234,7 +266,7 @@ public:
 
   virtual D3D12_CPU_DESCRIPTOR_HANDLE *STDMETHODCALLTYPE
   GetCPUDescriptorHandleForHeapStart(D3D12_CPU_DESCRIPTOR_HANDLE *__ret) {
-    *__ret = GetShaderVisibleDescriptor(this, 0);
+    *__ret = FirstHandle();
     return __ret;
   }
 
@@ -487,11 +519,6 @@ public:
                   : MTLGetUnsignedIntegerFormat(pixel) == pixel ? SM50_SAMPLE_UINT
                                                                 : SM50_SAMPLE_INT;
     auto stand_in = device_->GetLib().UnboundTexture(type, sample, write);
-    if (stand_in.fresh) {
-      device_->RegisterResidency(stand_in.texture);
-      if (stand_in.backing)
-        device_->RegisterResidency(stand_in.backing);
-    }
     gpu_storage.SRVTexture.resource_id = stand_in.id;
     gpu_storage.SRVTexture.metadata = SM50_TEXTURE_METADATA_UNBOUND;
   }
@@ -534,11 +561,14 @@ class MTLD3D12RenderTargetDescriptorHeapImpl final : public MTLD3D12Pageable<MTL
 
   D3D12_DESCRIPTOR_HEAP_DESC desc_;
 
-  std::vector<MTL_RENDER_TARGET_DESC> render_targets_;
+  DescriptorVector<MTL_RENDER_TARGET_DESC> render_targets_;
+  static_assert(sizeof(MTL_RENDER_TARGET_DESC) >= kDescriptorStep);
 
 public:
   MTLD3D12RenderTargetDescriptorHeapImpl(MTLD3D12Device *pDevice) :
       MTLD3D12Pageable<MTLD3D12RenderTargetDescriptorHeap>(pDevice) {}
+
+  ~MTLD3D12RenderTargetDescriptorHeapImpl() { ForgetHandles(); }
 
   HRESULT
   Initialize(const D3D12_DESCRIPTOR_HEAP_DESC *pDesc) {
@@ -551,6 +581,7 @@ public:
       if (pDesc->Flags & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE)
         return FAIL(E_INVALIDARG);
       render_targets_.resize(pDesc->NumDescriptors);
+      NameHandles(render_targets_.data(), render_targets_.size() * kDescriptorStep);
       break;
     }
     default:
@@ -574,7 +605,7 @@ public:
 
   virtual D3D12_CPU_DESCRIPTOR_HANDLE *STDMETHODCALLTYPE
   GetCPUDescriptorHandleForHeapStart(D3D12_CPU_DESCRIPTOR_HANDLE *__ret) {
-    *__ret = GetRenderTargetDescriptor(this, 0);
+    *__ret = FirstHandle();
     return __ret;
   }
 
@@ -629,7 +660,10 @@ class MTLD3D12SamplerDescriptorHeapImpl final : public MTLD3D12Pageable<MTLD3D12
   D3D12_DESCRIPTOR_HEAP_DESC desc_;
 
   std::vector<Rc<Sampler>> samplers_;
+  std::vector<uint32_t> slot_emulations_;
 
+  // the descriptors of a heap no shader reads
+  DescriptorVector<SamplerGPUStorage> storage_;
   Rc<Buffer> buffer_;
   SamplerGPUStorage *mapped_argument_buffer_ = nullptr;
   uint64_t argument_buffer_gpu_address_ = 0;
@@ -654,6 +688,19 @@ public:
   MTLD3D12SamplerDescriptorHeapImpl(MTLD3D12Device *pDevice) :
       MTLD3D12Pageable<MTLD3D12SamplerDescriptorHeap>(pDevice) {}
 
+  unsigned
+  Emulations(uint64_t table, uint64_t slots) override {
+    const auto offset = table - argument_buffer_gpu_address_;
+    const auto first = offset / sizeof(SamplerGPUStorage);
+    if (!argument_buffer_gpu_address_ || table < argument_buffer_gpu_address_ || offset % sizeof(SamplerGPUStorage) ||
+        first >= slot_emulations_.size() || size_t(std::bit_width(slots)) > slot_emulations_.size() - first)
+      return ~0u;
+    unsigned used = 0;
+    for (; slots; slots &= slots - 1)
+      used |= std::atomic_ref(slot_emulations_[first + std::countr_zero(slots)]).load(std::memory_order_relaxed);
+    return used;
+  }
+
   HRESULT
   Initialize(const D3D12_DESCRIPTOR_HEAP_DESC *pDesc) {
     if (!pDesc)
@@ -667,22 +714,19 @@ public:
       return FAIL(E_INVALIDARG);
     }
     samplers_.resize(pDesc->NumDescriptors);
+    slot_emulations_.resize(pDesc->NumDescriptors);
 
     if (pDesc->Flags & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE) {
-      buffer_ = new Buffer(samplers_.size() * 2 * sizeof(SamplerGPUStorage), device_->GetMTLDevice());
-
-      Flags<BufferAllocationFlag> flags;
-      buffer_->rename(buffer_->allocate(flags));
-      mapped_argument_buffer_ = reinterpret_cast<SamplerGPUStorage *>(buffer_->current()->mappedMemory(0));
-      argument_buffer_gpu_address_ = buffer_->current()->gpuAddress();
-      // FIXME: is residency required for descriptor heap? Should be the case for Metal 4
-      device_->RegisterResidencyAndVA(buffer_->current());
-    } else {
-      mapped_argument_buffer_ =
-          reinterpret_cast<SamplerGPUStorage *>(calloc(samplers_.size(), 2 * sizeof(SamplerGPUStorage)));
+      auto bytes = samplers_.size() * 2 * sizeof(SamplerGPUStorage);
+      mapped_argument_buffer_ = static_cast<SamplerGPUStorage *>(MapDescriptorBuffer(device_, bytes, buffer_));
       if (!mapped_argument_buffer_)
         return FAIL(E_OUTOFMEMORY);
+      argument_buffer_gpu_address_ = buffer_->current()->gpuAddress();
+    } else {
+      storage_.resize(samplers_.size() * 2);
+      mapped_argument_buffer_ = storage_.data();
     }
+    NameHandles(mapped_argument_buffer_, samplers_.size() * sizeof(SamplerGPUStorage));
     borders_ = reinterpret_cast<SM50_SAMPLER_BORDER *>(mapped_argument_buffer_ + samplers_.size());
 
     // Direct3D leaves a descriptor nothing has written undefined. a sampler of no Metal sampler state is not one a
@@ -705,6 +749,7 @@ public:
       if (FAILED(hr))
         return hr;
       std::fill(samplers_.begin() + 1, samplers_.end(), samplers_[0]);
+      std::fill(slot_emulations_.begin() + 1, slot_emulations_.end(), slot_emulations_[0]);
       std::fill_n(mapped_argument_buffer_ + 1, samplers_.size() - 1, mapped_argument_buffer_[0]);
     }
 
@@ -712,14 +757,11 @@ public:
   };
 
   ~MTLD3D12SamplerDescriptorHeapImpl() {
+    ForgetHandles();
     if (buffer_) {
       // as the descriptor heap's (~MTLD3D12DescriptorHeapImpl)
       device_->UnregisterVA(buffer_->current());
-      EndAfterWorkInFlight(device_, [device = device_, buffer = std::move(buffer_)] {
-        device->UnregisterResidency(buffer->current()->buffer());
-      });
-    } else {
-      free(mapped_argument_buffer_);
+      ReleaseAfterWorkInFlight(device_, std::move(buffer_));
     }
   }
 
@@ -738,7 +780,7 @@ public:
 
   virtual D3D12_CPU_DESCRIPTOR_HANDLE *STDMETHODCALLTYPE
   GetCPUDescriptorHandleForHeapStart(D3D12_CPU_DESCRIPTOR_HANDLE *__ret) {
-    *__ret = GetSamplerDescriptor(this, 0);
+    *__ret = FirstHandle();
     return __ret;
   }
 
@@ -767,6 +809,7 @@ public:
         (cached.emulations || (D3D12_DECODE_IS_ANISOTROPIC_FILTER(pDesc->Filter) && pDesc->MipLODBias != 0)))
       TraceSampler(*pDesc, cached.emulations & SM50_SHADER_FLAG_NO_CUSTOM_BORDER);
     samplers_[Index] = sampler;
+    std::atomic_ref(slot_emulations_[Index]).store(cached.emulations, std::memory_order_relaxed);
     if (mapped_argument_buffer_) {
       auto &gpu_storage = mapped_argument_buffer_[Index];
       gpu_storage.sampler = sampler->sampler_state_handle;
@@ -792,6 +835,10 @@ public:
     if (uint64_t(From) + CopyCount > samplers_.size() || uint64_t(DescriptorTo) + CopyCount > pHeapTo->samplers_.size())
       return;
     std::copy_n(samplers_.begin() + From, CopyCount, pHeapTo->samplers_.begin() + DescriptorTo);
+    for (UINT i = 0; i < CopyCount; ++i) {
+      auto flags = std::atomic_ref(slot_emulations_[From + i]).load(std::memory_order_relaxed);
+      std::atomic_ref(pHeapTo->slot_emulations_[DescriptorTo + i]).store(flags, std::memory_order_relaxed);
+    }
     std::copy_n(mapped_argument_buffer_ + From, CopyCount, pHeapTo->mapped_argument_buffer_ + DescriptorTo);
     std::copy_n(borders_ + From, CopyCount, pHeapTo->borders_ + DescriptorTo);
     for (UINT i = DescriptorTo; i < DescriptorTo + CopyCount; i++)
@@ -813,9 +860,12 @@ CopyRuns(
     UINT src_size = SrcRangeSizes ? SrcRangeSizes[src_range] : 1;
     UINT count = std::min(dst_size - dst_done, src_size - src_done);
 
-    auto [dst_heap, dst_first] = Heap::Find(pDevice, DstRangeStarts[dst_range]);
-    auto [src_heap, src_first] = Heap::Find(pDevice, SrcRangeStarts[src_range]);
-    src_heap->CopyTo(src_first + src_done, dst_heap, dst_first + dst_done, count);
+    // a range of none may start at a heap's end, where a handle names no heap
+    if (count) {
+      auto [dst_heap, dst_first] = Heap::Find(pDevice, DstRangeStarts[dst_range]);
+      auto [src_heap, src_first] = Heap::Find(pDevice, SrcRangeStarts[src_range]);
+      src_heap->CopyTo(src_first + src_done, dst_heap, dst_first + dst_done, count);
+    }
 
     dst_done += count;
     src_done += count;
@@ -866,7 +916,7 @@ CreateDescriptorHeap(
   InitReturnPtr(ppDescriptorHeap);
   if (!pDesc)
     return FAIL(E_INVALIDARG);
-  if (pDesc->NumDescriptors >> EMBEDDED_DESCRIPTOR_HANDLE::kDescriptorBits) {
+  if (pDesc->NumDescriptors >> kDescriptorIndexBits) {
     ERR("CreateDescriptorHeap: ", pDesc->NumDescriptors, " descriptors of type ", pDesc->Type, " are too many");
     return E_INVALIDARG;
   }

@@ -1,5 +1,6 @@
 #include "mullion_heartbeat.hpp"
 #include "mullion_memory.hpp"
+#include "mullion_resident.hpp"
 #include "log/log.hpp"
 #include "log/trace.hpp"
 #include "thread.hpp"
@@ -8,95 +9,26 @@
 #include <atomic>
 #include <chrono>
 #include <functional>
-#include <algorithm>
 #include <map>
-#include <vector>
 #include <utility>
 
-namespace mullion {
-
-void
-ResidencyChanges::Add(WMT::Allocation allocation) {
-  WMT::Reference<WMT::Allocation> kept(allocation);
-  std::lock_guard lock(pending_mutex_);
-  pending_.push_back(std::move(kept));
-}
-
-void
-ResidencyChanges::Remove(WMT::Allocation allocation) {
-  {
-    WMT::Reference<WMT::Allocation> cancelled;
-    std::lock_guard lock(pending_mutex_);
-    auto found = std::find_if(pending_.begin(), pending_.end(), [&](auto &added) { return added == allocation; });
-    if (found != pending_.end()) {
-      cancelled = std::move(*found);
-      *found = std::move(pending_.back());
-      pending_.pop_back();
-      return;
-    }
-  }
-  std::lock_guard lock(mutex);
-  set.removeAllocations(&allocation, 1);
-  removed_ = true;
-}
-
-void
-ResidencyChanges::Apply() {
-  assert(applying_.empty());
-  {
-    std::lock_guard lock(pending_mutex_);
-    applying_.swap(pending_);
-  }
-  // the bridge reads an array of object handles. keep its owners through commit.
-  using Held = WMT::Reference<WMT::Allocation>;
-  static_assert(std::is_standard_layout_v<Held> && sizeof(Held) == sizeof(obj_handle_t));
-  if (!applying_.empty())
-    set.addAllocations(applying_.data(), applying_.size());
-}
-
-bool
-ResidencyChanges::Commit() {
-  if (!removed_ && applying_.empty())
-    return false;
-  set.commit();
-  removed_ = false;
-  applying_.clear();
-  return true;
-}
-
-namespace heartbeat {
+namespace mullion::heartbeat {
 
 namespace {
 
 using clock = std::chrono::steady_clock;
 
 constexpr auto kIdle = std::chrono::seconds(1);       // how long without a submission counts as idle
-constexpr auto kPeriod = std::chrono::seconds(1);     // how often an idle device's memory is asked to stay
 constexpr auto kGiveUp = std::chrono::minutes(3);     // how long an idle game keeps its memory wired
 
 std::atomic<int64_t> last_submission{0};
 
 struct State {
   mullion::mutex mutex;
-  mullion::condition_variable changed;
   std::map<uint64_t, std::function<void(bool)>> watched;
   uint64_t next = 0;
-  bool running = false;
   mullion::thread thread;
 };
-
-// the set is made once. Kept need not take its commit lock to know it exists.
-struct KeptSet {
-  ResidencyChanges residency;
-  std::atomic<int64_t> count = 0;
-  std::atomic<bool> ready = false;
-};
-
-KeptSet &
-kept_set() {
-  static KeptSet *instance = new KeptSet;
-  return *instance;
-}
 
 State &
 state() {
@@ -107,7 +39,7 @@ state() {
 void Beat();
 
 // the thread runs this module's code, and a program may unload the DLL once its devices are gone (FreeLibrary), while
-// the thread still runs: D3D11's set is watched for the process's life. from the first device on, the module stays
+// the thread still runs: the residency set is watched for the process's life. from the first device on, the module stays
 bool
 enabled() {
   static const bool on = [] {
@@ -125,59 +57,50 @@ void
 Beat() {
   env::setThreadName("mullion-residency-heartbeat");
   auto &s = state();
-  std::unique_lock lock(s.mutex);
   bool kept = false;
-  while (!s.watched.empty()) {
-    s.changed.wait_for(lock, kPeriod, [&] { return s.watched.empty(); });
-    if (s.watched.empty())
-      break;
+  for (;;) {
+    Sleep(1000);
     auto idle = clock::now() - clock::time_point(clock::duration(last_submission.load(std::memory_order_relaxed)));
-    // while macOS is short of memory (memory::Governing), an idle game's memory is left for it to take
-    bool governed = idle >= kIdle && memory::Governing();
-    // allocations taken out of the set are freed within a period, though nothing is submitted
-    Settle(idle >= kIdle && idle <= kGiveUp && !governed);
-    if (governed && idle <= kGiveUp) {
-      if (kept)
-        TRACE_IN(Memory, "residency heartbeat: macOS is short of memory, an idle game's memory is left to it");
-      kept = false;
-      for (auto &[id, keep] : s.watched)
-        keep(false);
-      continue;
+    bool watching = idle >= kIdle && idle <= kGiveUp;
+    bool keep = watching && !memory::Governing();
+    if (watching) {
+      // Forget waits for the owner's last call. free idle pools before committing their removals.
+      std::lock_guard lock(s.mutex);
+      for (auto &[id, idle_device] : s.watched)
+        idle_device(keep);
     }
-    if (idle < kIdle || idle > kGiveUp) {
-      if (kept && idle > kGiveUp)
-        TRACE_IN(Memory, "residency heartbeat: idle for over 3 minutes, memory left to macOS");
-      kept = false;
-      continue;
-    }
-    if (!kept)
-      TRACE_IN(Memory, "residency heartbeat: GPU idle, keeping ", s.watched.size(), " residency set(s) wired");
-    kept = true;
-    // under the state's lock, so Forget waits for a set's owner to be done with it
-    for (auto &[id, keep] : s.watched)
-      keep(true);
+    if (keep)
+      residency::Commit(true);
+    else
+      residency::CommitRemovals();
+    if (keep && !kept)
+      TRACE_IN(Memory, "residency heartbeat: GPU idle, keeping the residency set wired");
+    else if (kept && watching && !keep)
+      TRACE_IN(Memory, "residency heartbeat: macOS is short of memory, an idle game's memory is left to it");
+    else if (kept && idle > kGiveUp)
+      TRACE_IN(Memory, "residency heartbeat: idle for over 3 minutes, memory left to macOS");
+    kept = keep;
   }
-  s.running = false;
 }
 
 } // namespace
 
+void
+Start() {
+  if (!enabled())
+    return;
+  Submitted();
+  state().thread = mullion::thread(Beat);
+}
+
 uint64_t
-Watch(std::function<void(bool)> keep_resident) {
+Watch(std::function<void(bool)> idle) {
   if (!enabled())
     return 0;
   auto &s = state();
   std::lock_guard lock(s.mutex);
-  if (!last_submission.load(std::memory_order_relaxed))
-    Submitted();
   uint64_t id = ++s.next;
-  s.watched.emplace(id, std::move(keep_resident));
-  if (!s.running) {
-    s.running = true;
-    if (s.thread.joinable())
-      s.thread.join();
-    s.thread = mullion::thread(Beat);
-  }
+  s.watched.emplace(id, std::move(idle));
   return id;
 }
 
@@ -188,68 +111,6 @@ Forget(uint64_t id) {
   auto &s = state();
   std::lock_guard lock(s.mutex);
   s.watched.erase(id);
-  s.changed.notify_all();
-}
-
-void
-KeepAllocations(WMT::Device device) {
-  if (!enabled())
-    return;
-  auto &k = kept_set();
-  {
-    std::lock_guard lock(k.residency.mutex);
-    if (k.residency.set)
-      return;
-    WMT::Reference<WMT::Error> error;
-    k.residency.set = device.newResidencySet(0, error);
-    if (!k.residency.set) {
-      WARN("residency heartbeat: no residency set for D3D11 allocations");
-      return;
-    }
-    k.ready = true;
-  }
-  // the thread runs while a set is watched; this one's work is done in Settle
-  Watch([](bool) {});
-}
-
-void
-Kept::Keep(WMT::Allocation allocation) {
-  auto &k = kept_set();
-  if (!allocation || !k.ready)
-    return;
-  k.residency.Add(allocation);
-  k.count++;
-  allocation_ = allocation;
-}
-
-Kept::~Kept() {
-  if (!allocation_)
-    return;
-  auto &k = kept_set();
-  k.count--;
-  k.residency.Remove(allocation_);
-}
-
-WMT::ResidencySet
-Settle(bool idle) {
-  auto &k = kept_set();
-  std::lock_guard lock(k.residency.mutex);
-  if (!k.residency.set)
-    return {};
-  k.residency.Apply();
-  k.residency.Commit();
-  if (idle && k.count)
-    k.residency.set.requestResidency();
-  return k.residency.set;
-}
-
-bool
-CommitRemovals() {
-  if (!enabled())
-    return false;
-  auto &k = kept_set();
-  std::lock_guard lock(k.residency.mutex);
-  return k.residency.Commit();
 }
 
 void
@@ -257,5 +118,4 @@ Submitted() {
   last_submission.store(clock::now().time_since_epoch().count(), std::memory_order_relaxed);
 }
 
-} // namespace heartbeat
-} // namespace mullion
+} // namespace mullion::heartbeat

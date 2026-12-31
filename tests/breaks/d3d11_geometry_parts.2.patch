@@ -2,20 +2,17 @@
 # family 7
 --- a/src/winemetal/unix/metal_encoders.c
 +++ b/src/winemetal/unix/metal_encoders.c
-@@ -1436,13 +1436,15 @@
-                  height = whole ? instances : warps <= max ? max / warps : 1;
-   uint64_t instance = 0;
-   do {
--    uint64_t warp = 0;
-+    uint8_t warp = 0;
-     do {
-       const uint32_t origin[2] = {warp, pack_instances ? SM50_PACKED_INSTANCE_ORIGIN : (uint32_t)instance};
-       set_render_bytes(encoder, metal4, stage, origin, sizeof(origin), SM50_BINDING_INDEX_DRAW_ORIGIN);
-       [encoder drawMeshThreadgroups:MTLSizeMake(MIN(width, warps - warp), MIN(height, instances - instance), 1)
-           threadsPerObjectThreadgroup:object
-             threadsPerMeshThreadgroup:mesh];
-+      if ((uint8_t)(warp + width) <= warp)
-+        return;
-       warp += width;
-     } while (warp < warps);
-     instance += height;
+@@ -1310,10 +1310,12 @@
+   }
+   for (uint64_t z = 0; z < size.depth; z += step.depth)
+     for (uint64_t y = 0; y < size.height; y += step.height)
+-      for (uint64_t x = 0; x < size.width; x += step.width) {
++      for (uint8_t x = 0; x < size.width; x += step.width) {
+         const uint32_t origin[3] = {x, kind == PackedOrigin ? SM50_PACKED_INSTANCE_ORIGIN : (uint32_t)y, z};
+         set_render_bytes(state, stage, origin, (kind == TessellationOrigin ? 3 : 2) * sizeof(uint32_t), SM50_BINDING_INDEX_DRAW_ORIGIN);
+         MTLSize grid = MTLSizeMake(MIN(step.width, size.width - x), MIN(step.height, size.height - y), MIN(step.depth, size.depth - z));
+         [encoder drawMeshThreadgroups:grid threadsPerObjectThreadgroup:object threadsPerMeshThreadgroup:mesh];
++        if ((uint8_t)(x + step.width) <= x)
++          return;
+       }
+ }

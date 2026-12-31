@@ -7,8 +7,8 @@
        }
      }
 -    if (!InArchive(key))
--      DeferredPipeline::Queue(std::move(pipeline));
-+    DeferredPipeline::Queue(std::move(pipeline));
+-      CompileJob::Queue(std::move(pipeline));
++    CompileJob::Queue(std::move(pipeline));
    }
  
    bool

@@ -1,14 +1,12 @@
 # the last bound scissor is treated as absent.
-diff --git a/src/mullion/mullion_viewport.hpp b/src/mullion/mullion_viewport.hpp
-index f437d73..0818fd2 100644
 --- a/src/mullion/mullion_viewport.hpp
 +++ b/src/mullion/mullion_viewport.hpp
-@@ -72,7 +72,7 @@ template <typename Viewport> struct Viewports {
+@@ -88,7 +88,7 @@
+       return std::pair{uint32_t(first), uint32_t(std::clamp(std::min(high, edge(origin + size)), first, LONG(limit)) - first)};
      };
-     for (uint32_t i = 0; i < metal.size(); i++) {
-       metal[i] = {};
--      if (i >= set.size() || i >= scissors.size())
-+      if (i >= set.size() || i + 1 >= scissors.size())
-         continue;
+     std::ranges::fill(metal, WMTScissorRect{});
+-    for (uint32_t i = 0; i < std::min({metal.size(), set.size(), scissors.size()}); i++) {
++    for (uint32_t i = 0; i < std::min({metal.size(), set.size(), scissors.size() - !scissors.empty()}); i++) {
        auto &v = set[i];
        auto &s = scissors[i];
+       std::tie(metal[i].x, metal[i].width) = range(v.TopLeftX, v.Width, s.left, s.right, width);

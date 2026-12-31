@@ -1,6 +1,5 @@
 # the pixel shader tests the first cull distance alone
 # family native
-# family native-metal3
 --- a/src/airconv/dxbc_converter.cpp
 +++ b/src/airconv/dxbc_converter.cpp
 @@ -730,7 +730,7 @@ llvm::Error convert_dxbc_pixel_shader(

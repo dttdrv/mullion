@@ -1,5 +1,4 @@
 # the mip level is wrong: a point mip filter takes the mip below the LOD, not the nearest one
-# family native,native-metal3
 diff --git a/src/airconv/nt/dxbc_converter_base.cpp b/src/airconv/nt/dxbc_converter_base.cpp
 --- a/src/airconv/nt/dxbc_converter_base.cpp
 +++ b/src/airconv/nt/dxbc_converter_base.cpp

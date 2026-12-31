@@ -2,7 +2,7 @@
 # family 9
 --- a/src/airconv/nt/dxbc_converter_base.hpp
 +++ b/src/airconv/nt/dxbc_converter_base.hpp
-@@ -717,10 +717,7 @@
+@@ -719,10 +719,7 @@
        );
        // planes hold the resource's samples, unpaired
        Texture.Planes = DecodeTexturePlanes(Descriptor.Metadata);
@@ -13,4 +13,4 @@
 +      Texture.Paired = ir.getFalse();
      }
      Texture.Unbound = ir.CreateICmpNE(ir.CreateAnd(Descriptor.Metadata, SM50_TEXTURE_METADATA_UNBOUND), ir.getInt64(0));
-     return {
+     return {Texture, Descriptor.ResourceKindLogical, Descriptor.ResourceHandle, Descriptor.Metadata,

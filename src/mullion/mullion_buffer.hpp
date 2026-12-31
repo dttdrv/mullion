@@ -20,7 +20,7 @@
 
 #include "Metal.hpp"
 #include "mullion_deptrack.hpp"
-#include "mullion_heartbeat.hpp"
+#include "mullion_resident.hpp"
 #include "mullion_residency.hpp"
 #include "mullion_allocation.hpp"
 #include "rc/util_rc_ptr.hpp"
@@ -31,11 +31,33 @@
 
 namespace mullion {
 
-struct FreeBufferPages {
-  void operator()(void *pages) const;
-};
-using BufferPages = std::unique_ptr<void, FreeBufferPages>;
 BufferPages AllocateBufferPages(WMTBufferInfo &info);
+
+// a Metal buffer, zero at first, whose `memory` the CPU reads or writes unless it is private. a 32-bit process cannot
+// address Metal's own memory: there a shared one is over pages of the process's, which must outlast its GPU work too
+struct HostBuffer {
+  Resident<WMT::Buffer> buffer;
+  void *memory = nullptr;
+  uint64_t gpu_address = 0;
+
+  HostBuffer() = default;
+  enum class Initial { Zero, Overwrite };
+  // empty when there is no memory for it
+  HostBuffer(
+      WMT::Device device, uint64_t length, WMTResourceOptions options = WMTResourceStorageModeShared,
+      Initial initial = Initial::Zero
+  );
+  HostBuffer(HostBuffer &&other) noexcept { *this = std::move(other); }
+  HostBuffer &
+  operator=(HostBuffer &&other) noexcept {
+    buffer = std::move(other.buffer);
+    memory = std::exchange(other.memory, nullptr);
+    gpu_address = std::exchange(other.gpu_address, 0);
+    return *this;
+  }
+
+  explicit operator bool() const { return bool(buffer); }
+};
 
 enum class BufferAllocationFlag : uint32_t {
   GpuReadonly = 0,
@@ -47,6 +69,8 @@ enum class BufferAllocationFlag : uint32_t {
   GpuManaged = 4,
   /* will allocate at least one page of memory and try to suballocate from that */
   SuballocateFromOnePage = 5,
+  /* an application's resource, which a 32-bit process has an address for only from Map to Unmap (BufferAllocation::Map) */
+  MapOnRequest = 6,
 };
 
 struct BufferViewKey {
@@ -121,6 +145,23 @@ public:
     return reinterpret_cast<void *>(reinterpret_cast<std::uintptr_t>(mappedMemory_) + sub * suballocation_size_);
   }
 
+  // where Metal has the memory, for telling memory apart: not an address a 32-bit process can use
+  uint64_t
+  hostAddress() const noexcept {
+    return info_.memory.address();
+  }
+
+  // "The first call to Map allocates a CPU virtual address range for the resource. The last call to Unmap deallocates
+  // the CPU virtual address range" (ID3D12Resource::Map): so in a 32-bit process, whose addresses run out. null when
+  // it has none left
+#ifdef __i386__
+  void *Map();
+  void Unmap();
+#else
+  void *Map() noexcept { return mappedMemory_; }
+  void Unmap() noexcept {}
+#endif
+
   uint64_t
   gpuAddress() const noexcept {
     return gpuAddress_;
@@ -128,7 +169,6 @@ public:
 
   const WMTBufferInfo &info() const noexcept { return info_; }
 
-  // whether D3D11's residency set holds it (heartbeat::Kept)
   bool kept() const noexcept { return bool(kept_); }
 
   void
@@ -193,13 +233,18 @@ private:
       WMT::Reference<WMT::Buffer> &&buffer, const WMTBufferInfo &info, Flags<BufferAllocationFlag> flags
   );
   void free();
+#ifdef __i386__
+  ~BufferAllocation();
+#endif
 
   BufferAllocation(const BufferAllocation &) = delete;
   BufferAllocation(BufferAllocation &&) = delete;
 
-  std::shared_ptr<void> memory_;
 #ifdef __i386__
-  BufferPages pages_;
+  // Map's view of the buffer's memory, and how many times it is mapped
+  mullion::mutex view_mutex_;
+  void *view_ = nullptr;
+  uint32_t view_offset_ = 0, maps_ = 0;
 #endif
   WMT::Reference<WMT::Buffer> obj_;
   WMTBufferInfo info_;
@@ -213,7 +258,7 @@ private:
   uint32_t suballocation_count_ = 1;
   uint64_t held_by_chunk_ = 0; // the first chunk is 1
 
-  heartbeat::Kept kept_;
+  residency::Member kept_;
 };
 
 class Buffer : public RcObject<Buffer> {

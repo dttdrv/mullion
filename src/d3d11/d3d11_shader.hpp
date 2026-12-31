@@ -8,16 +8,9 @@
 #include "d3d11_state_object.hpp"
 #include "sha1/sha1_util.hpp"
 #include "log/log.hpp"
-#include "mullion_tasks.hpp"
+#include "mullion_compile.hpp"
 #include "mullion_shader_cache.hpp"
 #include <variant>
-
-struct MTL_COMPILED_SHADER {
-  /**
-  NOTE: it's not retained by design
-  */
-  WMT::Function Function;
-};
 
 namespace mullion {
 class Shader;
@@ -156,6 +149,7 @@ struct ShaderVariantTessellationVertexHull {
   uint32_t max_mesh_threadgroups;
   // stream output's layout and pass, which the geometry shader or its place has (dxbc::tessellation_geometry)
   ShaderVariantStreamOutput stream_output;
+  bool draw_origin;
   bool operator==(const this_type &rhs) const = default;
 };
 
@@ -179,6 +173,7 @@ struct ShaderVariantGeometryVertex {
   SM50_INDEX_BUFFER_FORMAT index_buffer_format;
   bool strip_topology;
   ShaderVariantStreamOutput stream_output;
+  bool conservative = false;
   bool operator==(const this_type &rhs) const = default;
 };
 
@@ -218,13 +213,22 @@ using ShaderVariant =
                  ShaderVariantTessellationDomain,
                  ShaderVariantGeometryVertex, ShaderVariantGeometry>;
 
-class CompiledShader : public ThreadpoolWork {
+// a variant of a shader. its cache owns it
+class CompiledShader {
+  WMT::Reference<WMT::Function> function_;
+
 public:
-  virtual ~CompiledShader() {};
-  /**
-  return false if it's not ready
-   */
-  virtual bool GetShader(MTL_COMPILED_SHADER *pShaderData) = 0;
+  const OwnedCompile compile;
+
+  explicit CompiledShader(std::function<WMT::Reference<WMT::Function>()> convert)
+      : compile{std::make_shared<CompileJob>([this, convert = std::move(convert)] { function_ = convert(); })} {}
+
+  // converts it here if no compile thread has begun to. null for an invalid shader
+  WMT::Function
+  Get() {
+    compile.job->Wait();
+    return function_;
+  }
 };
 
 // the converter handle stays 64 bits even in a 32-bit guest

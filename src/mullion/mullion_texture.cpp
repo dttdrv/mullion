@@ -75,11 +75,13 @@ TextureAllocation::TextureAllocation(
     flags_(flags) {
   WMTBufferInfo backing{.length = bytes_per_image, .options = info.options};
 #ifdef __i386__
-  pages_ = AllocateBufferPages(backing);
-  if (!pages_)
+  auto pages = AllocateBufferPages(backing);
+  if (!pages)
     throw std::bad_alloc();
-#endif
+  buffer_ = residency::WrapBuffer(device, backing, std::move(pages));
+#else
   buffer_ = device.newBuffer(backing);
+#endif
   if (!buffer_)
     throw std::bad_alloc();
   mappedMemory = backing.memory.get();

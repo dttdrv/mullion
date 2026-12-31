@@ -1,6 +1,5 @@
 # the lane that writes a texel for the SIMD group writes only its own bits
 # family native
-# family native-metal3
 --- a/src/airconv/dxil_converter.cpp
 +++ b/src/airconv/dxil_converter.cpp
 @@ -3314,7 +3314,7 @@

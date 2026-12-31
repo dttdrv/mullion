@@ -193,9 +193,9 @@ DeserializedInputs(
 // the Metal side of a Direct3D 12 acceleration structure, which the device keeps by GPU address
 struct AccelerationStructure {
   MTLD3D12Device *device;
-  WMT::Reference<WMT::AccelerationStructure> structure;
+  Resident<WMT::AccelerationStructure> structure;
   // a top-level structure's instances, as MTLIndirectAccelerationStructureInstanceDescriptor
-  WMT::Reference<WMT::Buffer> instances;
+  Resident<WMT::Buffer> instances;
   AccelerationStructureHeader header{};
   uint64_t size = 0;
   uint32_t instance_capacity = 0;

@@ -1,6 +1,5 @@
 # sine and cosine of an infinity or a NaN are Metal's fast ones of the clamped angle, not NaN
 # family native
-# family native-metal3
 diff --git a/src/airconv/nt/dxbc_converter_base.cpp b/src/airconv/nt/dxbc_converter_base.cpp
 index 388b8f8..aa5f34c 100644
 --- a/src/airconv/nt/dxbc_converter_base.cpp

@@ -21,9 +21,9 @@ index c1766b7..1ff593f 100644
 diff --git a/src/winemetal/unix/metal_encoders.c b/src/winemetal/unix/metal_encoders.c
 --- a/src/winemetal/unix/metal_encoders.c
 +++ b/src/winemetal/unix/metal_encoders.c
-@@ -1227,13 +1227,14 @@
-     MullionMetal4Buffer *state, const struct WMTAccelerationStructureInfo *info
- ) {
+@@ -1164,13 +1164,14 @@
+ static MTL4AccelerationStructureDescriptor *
+ metal4_structure_descriptor(MullionMetal4Buffer *state, const struct WMTAccelerationStructureInfo *info) {
    if (info->instances) {
 -    MTL4InstanceAccelerationStructureDescriptor *desc =
 -        [[[MTL4InstanceAccelerationStructureDescriptor alloc] init] autorelease];

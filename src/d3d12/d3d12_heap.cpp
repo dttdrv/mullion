@@ -86,9 +86,16 @@ public:
       size_aligned = align(size_aligned, system.dwAllocationGranularity);
       if (!size_aligned)
         return FAIL(E_INVALIDARG);
+      if (size_aligned > SIZE_MAX)
+        return FAIL(E_OUTOFMEMORY);
       memory = std::shared_ptr<void>(
-          VirtualAlloc(nullptr, size_aligned, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE),
-          [](void *address) { if (address) VirtualFree(address, 0, MEM_RELEASE); }
+          residency::AllocatePages([&] {
+            return VirtualAlloc(nullptr, size_aligned, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE);
+          }),
+          [](void *address) {
+            if (address)
+              VirtualFree(address, 0, MEM_RELEASE);
+          }
       );
       return memory ? S_OK : FAIL(E_OUTOFMEMORY);
     }
@@ -120,7 +127,9 @@ public:
 
   HRESULT
   Import(const void *Address, HANDLE Mapping, SIZE_T Size) {
-    void *address = Mapping ? MapViewOfFile(Mapping, FILE_MAP_ALL_ACCESS, 0, 0, 0) : const_cast<void *>(Address);
+    void *address = Mapping
+                        ? residency::AllocatePages([&] { return MapViewOfFile(Mapping, FILE_MAP_ALL_ACCESS, 0, 0, 0); })
+                        : const_cast<void *>(Address);
     memory = std::shared_ptr<void>(address, [Mapping](void *pointer) { if (Mapping && pointer) UnmapViewOfFile(pointer); });
     MEMORY_BASIC_INFORMATION region, next;
     if (Size) {

@@ -19,7 +19,7 @@
 #pragma once
 #include "Metal.hpp"
 #include "mullion_deptrack.hpp"
-#include "mullion_heartbeat.hpp"
+#include "mullion_resident.hpp"
 #include "mullion_residency.hpp"
 #include "mullion_allocation.hpp"
 #include "rc/util_rc_ptr.hpp"
@@ -157,8 +157,11 @@ public:
     return flags_;
   }
 
-  // whether D3D11's residency set holds it (heartbeat::Kept)
   bool kept() const { return bool(kept_); }
+  void keep() {
+    if (!kept_)
+      kept_.Keep(obj_);
+  }
 
   Texture *descriptor;
   void *mappedMemory;
@@ -186,9 +189,6 @@ private:
   TextureAllocation(const TextureAllocation &) = delete;
   TextureAllocation(TextureAllocation &&) = delete;
 
-#ifdef __i386__
-  BufferPages pages_;
-#endif
   WMT::Reference<WMT::Buffer> buffer_;
   WMT::Reference<WMT::Texture> obj_;
   Flags<TextureAllocationFlag> flags_;
@@ -203,7 +203,7 @@ private:
   std::vector<std::unique_ptr<TextureView *[]>> published_arrays_;
 
   void publishViews();
-  heartbeat::Kept kept_;
+  residency::Member kept_;
 
 public:
   // where the allocation goes when its last reference does, instead of being freed, with the description a texture
@@ -343,7 +343,13 @@ public:
   // each of its samples is two of the resource's (RasterSampleCount)
   bool paired = false;
   // a private color target has one subresource and no way to share or alias its storage
-  enum class Storage : uint8_t { Ordinary, Aliasable, PrivateColor, PrivateSampled } storage = Storage::Ordinary;
+  enum class Storage : uint8_t {
+    Ordinary,
+    Aliasable,
+    PrivateColor,
+    PrivateMSColor,
+    PrivateSampled
+  } storage = Storage::Ordinary;
 
   // `usage`: more than the texture's own
   Rc<TextureAllocation> allocate(Flags<TextureAllocationFlag> flags, WMTTextureUsage usage = WMTTextureUsageUnknown);

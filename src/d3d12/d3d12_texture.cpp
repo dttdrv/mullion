@@ -38,8 +38,10 @@ namespace mullion {
 static uint64_t
 SmallResourceEstimate(const D3D12_RESOURCE_DESC &Desc, const MTL_DXGI_FORMAT_DESC &Format) {
   uint32_t block = Format.Flag & MTL_DXGI_FORMAT_BC ? 4 : 1;
-  unsigned __int128 size = (unsigned __int128)Desc.Width * Desc.Height * Format.BytesPerTexel / (block * block);
-  return size > UINT64_MAX ? UINT64_MAX : uint64_t(size);
+  uint64_t size;
+  if (__builtin_mul_overflow(Desc.Width, uint64_t(Desc.Height) * Format.BytesPerTexel, &size))
+    return UINT64_MAX;
+  return size / (block * block);
 }
 
 // D3D12's format lists (VulkanOn12, Format List Casting): the formats a texture's views may take beside its own family's.
@@ -377,13 +379,6 @@ SharedDesc12(const D3D11_TEXTURE2D_DESC1 &desc) {
   return out;
 }
 
-D3D12BlockViews::~D3D12BlockViews() {
-  for (auto &copy : blocks)
-    device->UnregisterResidency(copy->current()->texture());
-  for (auto &twin : twins)
-    device->UnregisterResidency(twin.texture->current()->texture());
-}
-
 class MTLD3D12Texture : public MTLD3D12Pageable<MTLD3D12Resource> {
   D3D12_RESOURCE_DESC desc_;
   // the formats its views may be cast to beside its family's (CheckCastableFormats)
@@ -558,16 +553,17 @@ public:
         return FAIL(E_OUTOFMEMORY);
       if (pooled && !resident)
         TexturePool::describe(*storage->current(), texture_info);
-      if (!resident)
-        device_->RegisterResidency(storage->current()->texture());
+      storage->current()->keep();
       DescribeSamples(*storage, desc_.SampleDesc);
       if (pHeap || Reserved)
         storage->storage = Texture::Storage::Aliasable;
-      else if (private_committed && desc_.Flags == D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET &&
-               desc_.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && planes == 1 && desc_.DepthOrArraySize == 1 &&
-               desc_.MipLevels == 1 && desc_.SampleDesc.Count == 1 &&
-               !(HeapFlags & (D3D12_HEAP_FLAG_SHARED_CROSS_ADAPTER | D3D12_HEAP_FLAG_ALLOW_DISPLAY)))
-        storage->storage = Texture::Storage::PrivateColor;
+      else if (
+          private_committed && desc_.Flags == D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET &&
+          desc_.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && planes == 1 && desc_.DepthOrArraySize == 1 &&
+          desc_.MipLevels == 1 && !(HeapFlags & (D3D12_HEAP_FLAG_SHARED_CROSS_ADAPTER | D3D12_HEAP_FLAG_ALLOW_DISPLAY))
+      )
+        storage->storage =
+            desc_.SampleDesc.Count == 1 ? Texture::Storage::PrivateColor : Texture::Storage::PrivateMSColor;
       if (plane)
         texture->chroma = std::move(storage);
       else
@@ -630,7 +626,7 @@ public:
           "simultaneously accessed");
       return FAIL(E_INVALIDARG);
     }
-    auto views = std::make_unique<D3D12BlockViews>(device_, writes != 0, own);
+    auto views = std::make_unique<D3D12BlockViews>(writes != 0, own);
     auto make = [&](const D3D12_RESOURCE_DESC &desc, std::span<const DXGI_FORMAT> castable) -> Rc<Texture> {
       WMTTextureInfo info{};
       if (FAILED(PopulateWMTTextureInfo(device_, info, desc, ~0u, castable)) ||
@@ -640,8 +636,9 @@ public:
       Flags<TextureAllocationFlag> flags;
       flags.set(TextureAllocationFlag::CpuInvisible);
       twin->rename(twin->allocate(flags));
-      if (!twin->current()->texture() || FAILED(device_->RegisterResidency(twin->current()->texture())))
+      if (!twin->current()->texture())
         return nullptr;
+      twin->current()->keep();
       return twin;
     };
     if (!uncompressed.empty()) {
@@ -745,7 +742,7 @@ public:
     planes->rename(planes->allocate(flags));
     if (!planes->current()->texture())
       return FAIL(E_OUTOFMEMORY);
-    device_->RegisterResidency(planes->current()->texture());
+    planes->current()->keep();
     planes->plane_count = desc_.SampleDesc.Count;
     planes->centered = texture->centered;
     planes->paired = texture->paired;
@@ -776,7 +773,7 @@ public:
     Rc<Texture> storage = new Texture(texture_info, device_->GetMTLDevice());
     if (HRESULT hr = share_->import(*storage); FAILED(hr))
       return FAIL(hr);
-    device_->RegisterResidency(storage->current()->texture());
+    storage->current()->keep();
     DescribeSamples(*storage, desc_.SampleDesc);
     texture = std::move(storage);
 
@@ -808,13 +805,8 @@ public:
       if (clear)
         device->RetireTargetClear(clear);
       views.reset();
-      if (texture->planes)
-        device->UnregisterResidency(texture->planes->current()->texture());
-      if (auto allocation = texture->current(); pooled && allocation->recycle_size && device->texture_pool->recycle(allocation))
-        return;
-      for (auto storage = texture.ptr(); storage; storage = storage->chroma.ptr())
-        if (storage->current())
-          device->UnregisterResidency(storage->current()->texture());
+      if (auto allocation = texture->current(); pooled && allocation->recycle_size)
+        device->texture_pool->recycle(allocation);
     };
     // an allocation failure before publication must not allocate a deferred queue entry to clean up
     if (initialized_)
@@ -1491,20 +1483,22 @@ MTLD3D12Device::RetireTargetClear(uint64_t version) {
   pending_targets_.erase(version);
 }
 
-std::pair<WMT::SharedEvent, uint64_t>
+MTLD3D12Device::TargetClears
 MTLD3D12Device::ClearTargets(uint64_t through) {
   std::lock_guard lock(target_lock_);
   // an earlier submission on another queue may have already initialized this batch
   auto next = pending_targets_.upper_bound(through);
+  WMT::Reference<WMT::Metal4CommandBuffer> commands;
   if (next != pending_targets_.begin()) {
     // a separate queue keeps unrelated application fence waits out of initialization
-    if (!target_queue_)
-      target_queue_ = GetMTLDevice().newCommandQueue(kResourceInitializerChunks);
-    if (!target_event_)
+    if (!target_queue_.queue) {
+      target_fence_ = GetMTLDevice().newFence();
       target_event_ = GetMTLDevice().newSharedEvent();
-    if (!target_queue_ || !target_event_)
-      throw std::bad_alloc();
-    auto commands = target_queue_.commandBuffer();
+      target_queue_.Create(GetMTLDevice(), target_fence_, target_event_, {});
+      if (!target_queue_.queue)
+        throw std::bad_alloc();
+    }
+    commands = target_queue_.Begin(through);
     if (!commands)
       throw std::bad_alloc();
     for (auto item = pending_targets_.begin(); item != next; ++item) {
@@ -1533,22 +1527,17 @@ MTLD3D12Device::ClearTargets(uint64_t through) {
           attach(info.colors[0]);
           info.colors[0].clear_color = {0, 0, 0, 0};
         }
-        auto encoder = commands.renderCommandEncoder(info);
-        if (!encoder)
+        if (!MTL4CommandBuffer_encodeRenderPass(commands, &info, nullptr, nullptr, 0))
           throw std::bad_alloc();
-        encoder.endEncoding();
       }
     }
     if (FAILED(RemovedReason()))
       return {};
-    // a later batch must not signal past a failed one before its completion handler wakes the queues.
-    if (targets_submitted_)
-      commands.encodeWaitForEvent(target_event_, targets_submitted_);
-    commands.commitSignaling(target_event_, through);
+    MTL4CommandBuffer_commitAndSignal(commands);
     targets_submitted_ = through;
     pending_targets_.erase(pending_targets_.begin(), next);
   }
-  return {target_event_, targets_submitted_};
+  return {target_event_, targets_submitted_, std::move(commands)};
 }
 
 HRESULT

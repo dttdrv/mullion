@@ -22,6 +22,7 @@
 #include <memory>
 #include <variant>
 #include "d3d12_command_allocator.hpp"
+#include "d3d12_descriptor_heap.hpp"
 #include "d3d12_acceleration_structure.hpp"
 #include "airconv_ray.h"
 #include "com/com_pointer.hpp"
@@ -64,8 +65,6 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
 
   Flags<DirtyState> dirty_state_;
   D3D12_COMMAND_LIST_TYPE type_;
-  // Metal 4 has one argument table for the vertex and fragment stages, and takes an index buffer by its address
-  const bool metal4_;
   HRESULT recording_error_ = S_OK;
   bool in_render_pass_ = false;
   // the resolves the render pass runs when it ends
@@ -77,8 +76,6 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
 
   std::array<D3D12_VERTEX_BUFFER_VIEW, D3D12_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT> vertex_buffers_;
 
-  // none under Metal 4, where index_offset is the address
-  WMT::Buffer index_buffer;
   WMTIndexType index_type;
   uint64_t index_offset;
   D3D12_INDEX_BUFFER_VIEW index_view_{};
@@ -137,6 +134,25 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
     obj_handle_t *binding;
   };
   std::vector<PendingPipeline> pending_pipelines_;
+  // the state a draw's Metal pipeline is chosen by, besides its pipeline state
+  struct PipelineChoice {
+    D3D12_PRIMITIVE_TOPOLOGY topology;
+    bool cuts, indexed, counting, statistics, occluded, coarse;
+    uint32_t rtvs, planes;
+    WMTPixelFormat dsv_format;
+    MTLD3D12GraphicsPipelineState::ColorFormats colors;
+  };
+  // where the list binds pipelines that leave out what a sampler written before its submission may need
+  // (EmulateLateSamplers), and all that they leave out. `choice` is a graphics pipeline's
+  struct LatePipeline {
+    std::variant<Com<MTLD3D12GraphicsPipelineState, false>, Com<MTLD3D12ComputePipelineState, false>> state;
+    obj_handle_t *binding;
+    PipelineChoice choice;
+  };
+  std::vector<LatePipeline> late_pipelines_;
+  // two queues may take the closed list at once
+  mullion::mutex late_mutex_;
+  unsigned late_left_out_ = 0;
   // structure passes wait for their predecessors. all builds in this recording can share its largest scratch range.
   std::vector<wmtcmd_accelerationstructure_build *> pending_builds_;
   uint64_t build_scratch_size_ = 0;
@@ -157,6 +173,7 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
 
   // GPU addresses of the bound CBV/SRV/UAV and sampler heaps (SetDescriptorHeaps)
   uint64_t resource_heap_ = 0, sampler_heap_ = 0;
+  Com<MTLD3D12SamplerDescriptorHeap> sampler_descriptors_;
 
   // a bundle keeps its calls, and ExecuteBundle replays them on the calling list: they read the state the caller set and
   // leave theirs set, as bundles inherit and pass state
@@ -253,8 +270,9 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
   decltype(RenderEncoderData::sample_positions) sample_positions_;
   // RSSetDepthBias's bias, clamp and slope scale, until a pipeline state is set again
   std::optional<std::array<FLOAT, 3>> depth_bias_;
-  // what Metal was last given for it (ToMetalDepthBias)
-  MetalDepthBias metal_depth_bias_;
+  // the draws' rasterizer state, with that bias or the pipeline's, and the one the open pass has
+  MTLD3D12GraphicsPipelineState::RasterizerState rasterizer_{};
+  std::optional<MTLD3D12GraphicsPipelineState::RasterizerState> pass_rasterizer_;
   // SetViewInstanceMask's mask; the view a view instanced draw runs for now (EachView), and where its
   // SM50_VIEW_INSTANCE was put for the draw, which an indirect command binds where it binds its own buffers
   UINT view_mask_ = 0;
@@ -266,17 +284,7 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
   // state last encoded in the open render/compute pass, to skip redundant Metal calls
   obj_handle_t pass_dsso_ = 0;
   uint32_t pass_dsv_readonly_ = 0;
-  bool pass_rasterizer_set_ = false;
-  struct PassRasterizerState {
-    WMTCullMode cull_mode;
-    WMTDepthClipMode depth_clip_mode;
-    WMTTriangleFillMode fill_mode;
-    FLOAT depth_bias;
-    FLOAT depth_bias_clamp;
-    FLOAT scole_scale;
-    WMTWinding winding;
-  } pass_rasterizer_{};
-  obj_handle_t compute_root_buf_ = 0;
+  bool fixed_viewport_ = false;
   // the last render pass a draw of a pipeline that uses UAVs or stream output was in: a UAV barrier orders nothing
   // inside another
   EncoderData *uav_draw_pass_ = nullptr;
@@ -554,6 +562,33 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
   std::vector<VisibilityRun> visibility_runs_;
   // the list can outlive a heap released after EndQuery. Close only needs the binding.
   std::vector<std::pair<obj_handle_t, OcclusionSum>> occlusion_sums_;
+  // what the passes held after the open render pass (HoldResolve) use: the queries they sum or read, by their heap's
+  // results, and the memory they write. a neighbor of the last range extends it
+  struct HeldRange {
+    uint64_t space, begin, end;
+  };
+  std::vector<HeldRange> held_queries_, held_writes_;
+
+  static void
+  AddHeld(std::vector<HeldRange> &ranges, HeldRange range) {
+    if (!ranges.empty()) {
+      auto &last = ranges.back();
+      if (last.space == range.space && range.begin <= last.end && last.begin <= range.end) {
+        last.begin = std::min(last.begin, range.begin);
+        last.end = std::max(last.end, range.end);
+        return;
+      }
+    }
+    ranges.push_back(range);
+  }
+
+  bool
+  Held(const std::vector<HeldRange> &ranges, HeldRange range) const {
+    return allocator_->after_for_ && allocator_->after_for_ == allocator_->encoder_current &&
+           std::ranges::any_of(ranges, [&](auto &held) {
+             return held.space == range.space && range.begin < held.end && held.begin < range.end;
+           });
+  }
 
   // running and ended queries retain their GPU draw counts and indirect dispatches until summed into the heap
   struct StatisticsSum {
@@ -603,31 +638,31 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
       // draw only binds its own
       auto slot = allocator_->NextStatisticsSlot();
       draw_statistics_.push_back(slot.address | !pso_graphics_->clips);
-      // through EncodeBuffer, so a draw after the first moves the offset alone
       EncodePipelineStatisticsBinding(
-          *allocator_.ptr(),
-          [&](WMTRenderCommandType type, obj_handle_t buffer, uint64_t offset) {
-            EncodeBuffer(type, offset, SM50_BINDING_INDEX_PIPELINE_STATISTICS, buffer);
-          },
-          slot.buffer, slot.offset, slot.first_in_block,
+          *allocator_.ptr(), allocator_->encoder_current, slot.buffer, slot.address, slot.first_in_block,
           pso_graphics_->tessellation.threads_per_patch || Geometry(indices_) || pso_graphics_->mesh_shader);
     } else {
-      auto [result, result_offset] =
-          allocator_->AllocateGPUHeap(sizeof(PipelineStatisticsResult), alignof(PipelineStatisticsResult));
-      if (allocator_->records_)
-        allocator_->RecordGPUHeap(result, sizeof(PipelineStatisticsResult), "draw statistics", 0,
-                                  sizeof(PipelineStatisticsResult));
-      draw.result = allocator_->gpu_heap_buffer_address_ + result_offset;
+      struct Counters {
+        PipelineStatisticsResult result;
+        PipelineStatisticsDraw arguments;
+      };
+      auto [mapped, offset] = allocator_->AllocateGPUHeap(sizeof(Counters), alignof(Counters));
+      auto counters = static_cast<Counters *>(mapped);
+      draw.result = allocator_->gpu_heap_buffer_address_ + offset;
       draw_statistics_.push_back(draw.result | !pso_graphics_->clips);
-      auto [mapped, offset] = allocator_->AllocateGPUHeap(sizeof(draw), alignof(PipelineStatisticsDraw));
-      if (allocator_->records_)
-        allocator_->RecordGPUHeap(mapped, sizeof(draw), "statistics draw");
-      memcpy(mapped, &draw, sizeof(draw));
-      EncodePipelineStatisticsDraw(*allocator_.ptr(),
-                                   device_->GetLib().PipelineStatistics(), Pipeline(), allocator_->gpu_heap_buffer_,
-                                   offset, allocator_->gpu_heap_buffer_, result_offset,
-                                   draw.threads ? device_->GetLib().PipelineStatistics(true) : WMT::RenderPipelineState{},
-                                   draw.threads);
+      counters->arguments = draw;
+      if (allocator_->records_) {
+        allocator_->RecordGPUHeap(&counters->result, sizeof(counters->result), "draw statistics", 0,
+                                  sizeof(counters->result));
+        allocator_->RecordGPUHeap(&counters->arguments, sizeof(draw), "statistics draw");
+      }
+      WMT::Buffer buffer = allocator_->gpu_heap_buffer_;
+      auto &restored = EncodePipelineStatisticsDraw(
+          *allocator_.ptr(), device_->GetLib().PipelineStatistics(), Pipeline(), buffer,
+          offset + offsetof(Counters, arguments), buffer, offset,
+          draw.threads ? device_->GetLib().PipelineStatistics(true) : WMT::RenderPipelineState{}, draw.threads
+      );
+      KeepLatePipeline(pso_graphics_, &restored.pso);
       // it binds a fragment buffer of its own
       ForgetBuffers();
     }
@@ -749,14 +784,9 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
 
   template <typename Arguments>
   uint64_t
-  UploadIndirectArguments(const Arguments &args) {
+  UploadPredicatedArguments(const Arguments &args) {
     auto [mapped, offset] = allocator_->AllocateGPUHeap(sizeof(args), 16);
     memcpy(mapped, &args, sizeof(args));
-    if (!predication_region_) {
-      if (allocator_->records_)
-        allocator_->RecordGPUHeap(mapped, sizeof(args), "draw arguments");
-      return offset;
-    }
     // a skip zeroes the instance count of a draw, or the X group count of a dispatch
     auto record = [&](size_t byte, UINT count) {
       if (allocator_->records_)
@@ -767,7 +797,7 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
       record(offsetof(Arguments, ThreadGroupCountX), args.ThreadGroupCountX);
     else
       record(offsetof(Arguments, InstanceCount), args.InstanceCount);
-    return offset;
+    return allocator_->gpu_heap_buffer_address_ + offset;
   }
 
   // an ExecuteIndirect's command count, when predicated: its resolver reads it through max_count_buffer, which a skip
@@ -789,11 +819,33 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
       predicated_.push_back({word + half, uint32_t(data->max_count_buffer >> 32 * half), uint32_t(skipped >> 32 * half)});
   }
 
+  // lists share the device's slots. the library serializes first use and owns the resident pipeline.
+  WMT::ComputePipelineState
+  Kernel(ComputeKernel &kernel) {
+    std::atomic_ref cached(kernel.pipeline);
+    if (auto pipeline = cached.load(std::memory_order_acquire))
+      return pipeline;
+    try {
+      if (auto pipeline = device_->GetLib().ComputePipeline(kernel.name)) {
+        cached.store(pipeline, std::memory_order_release);
+        return pipeline;
+      }
+      if (SUCCEEDED(recording_error_))
+        recording_error_ = E_FAIL;
+    } catch (const std::bad_alloc &) {
+      if (SUCCEEDED(recording_error_))
+        recording_error_ = E_OUTOFMEMORY;
+    }
+    return {};
+  }
+
+  // `held`: only the occlusion queries, in the current compute pass, which goes on
   void
-  SumQueries() {
-    if (occlusion_sums_.empty() && statistics_sums_.empty())
+  SumQueries(bool held = false) {
+    if (occlusion_sums_.empty() && (held || statistics_sums_.empty()))
       return;
-    StartComputePass();
+    if (!held)
+      StartComputePass();
     PassRecorder pass{*allocator_.ptr()};
     auto bind = [&](uint8_t index, obj_handle_t buffer, uint64_t offset) {
       pass.setComputeBuffer(index, WMT::Buffer{buffer}, offset);
@@ -840,21 +892,21 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
     };
     if (!occlusion_sums_.empty()) {
       upload(1, visibility_slots_, "occlusion slots");
-      for (auto &run : visibility_runs_) {
-        auto &cmd = RecordCommand<wmtcmd_compute_useresource>(*allocator_.ptr(), WMTComputeCommandUseResource);
-        cmd.usage = WMTResourceUsageRead;
-        cmd.resource = run.buffer;
-      }
       dispatch(occlusion_sums_, device_->occlusion_sum, 1, "occlusion sums");
       if (active_queries_.empty())
         visibility_slots_.clear();
     }
+    if (held)
+      return;
     if (!statistics_sums_.empty()) {
+      auto pipeline = Kernel(device_->pipeline_statistics_sum);
+      if (!pipeline)
+        return;
       upload(1, indirect_dispatches_, "statistics dispatches");
       upload(3, predicated_statistics_, "predicated statistics");
       upload(4, draw_statistics_, "draw statistics addresses");
       // one group per query, sharing the draws (kStatisticsSumThreads in mullion_command.metal)
-      dispatch(statistics_sums_, device_->pipeline_statistics_sum, 256, "statistics sums");
+      dispatch(statistics_sums_, pipeline, 256, "statistics sums");
       if (active_statistics_.empty()) {
         indirect_dispatches_.clear();
         predicated_statistics_.clear();
@@ -862,6 +914,98 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
       }
     }
     allocator_->InvalidateCurrentPass();
+  }
+
+  // an occlusion resolve to a buffer the CPU reads while a render pass is open: its passes follow that pass, which goes
+  // on, and the resolves after it share them. nothing on the GPU reads the buffer until a barrier takes it out of
+  // COPY_DEST (EndHeldBefore), and nothing at all on a READBACK heap, so only writes of the same bytes and new results
+  // of the same queries depend on where the resolve runs. a title that resolves each query as it ends would otherwise
+  // end the pass, and load and store its targets, for every query. false where the resolve takes its place in the list
+  bool
+  HoldResolve(
+      MTLD3D12QueryHeap *heap, bool binary, UINT start, UINT count, ID3D12Resource *readback, uint64_t offset
+  ) {
+    auto render = CurrentRenderPass();
+    D3D12_HEAP_PROPERTIES placed{};
+    if (!render || FAILED(readback->GetHeapProperties(&placed, nullptr)) || !ReadByCPU(placed))
+      return false;
+    auto allocation = static_cast<MTLD3D12Resource *>(readback)->buffer->current();
+    // by address: placed buffers may share memory
+    auto memory = allocation->hostAddress();
+    if (!memory)
+      return false;
+    HeldRange writes{0, memory + offset, memory + offset + uint64_t(count) * heap->result_size};
+    if (Held(held_writes_, writes))
+      return false;
+    if (allocator_->after_for_ != render) {
+      allocator_->after_for_ = render;
+      held_queries_.clear();
+      held_writes_.clear();
+    }
+    for (auto &[results, sum] : occlusion_sums_)
+      AddHeld(held_queries_, {results, sum.query, uint64_t(sum.query) + 1});
+    AddHeld(held_queries_, {heap->results.buffer, start, uint64_t(start) + count});
+    AddHeld(held_writes_, writes);
+    auto &[sums, bits, copies] = allocator_->after_;
+    auto resume = [&](EncoderData *&pass, auto &&begin) {
+      allocator_->encoder_current = pass;
+      if (!pass) {
+        begin();
+        pass = allocator_->encoder_current;
+      }
+    };
+    if (!occlusion_sums_.empty()) {
+      resume(sums, [&] { StartComputePass(); });
+      SumQueries(true);
+    }
+    auto dst = allocation->buffer();
+    if (binary) {
+      resume(bits, [&] { StartComputePass(); });
+      ResolveBinary(heap, start, count, dst, offset);
+    } else {
+      resume(copies, [&] { PreBlit(); });
+      auto src_offset = uint64_t(start) * heap->result_size, bytes = uint64_t(count) * heap->result_size;
+      if (!ExtendCopy(heap->results.buffer, src_offset, dst, offset, bytes))
+        RecordCopy(*allocator_.ptr(), BufferPlace{heap->results.buffer, src_offset}, BufferPlace{dst, offset}, bytes);
+    }
+    allocator_->encoder_current = render;
+    return true;
+  }
+
+  // READBACK, or the custom heap GetCustomHeapProperties gives for it
+  static bool
+  ReadByCPU(const D3D12_HEAP_PROPERTIES &heap) {
+    return heap.Type == D3D12_HEAP_TYPE_READBACK ||
+           (heap.Type == D3D12_HEAP_TYPE_CUSTOM && heap.CPUPageProperty == D3D12_CPU_PAGE_PROPERTY_WRITE_BACK);
+  }
+
+  // a barrier after which the GPU may read what a held resolve writes: the open pass ends, and the held passes follow
+  // it. no resource stands for any
+  void
+  EndHeldBefore(ID3D12Resource *resource) {
+    if (!allocator_->after_for_ || allocator_->after_for_ != allocator_->encoder_current)
+      return;
+    if (resource) {
+      auto &buffer = static_cast<MTLD3D12Resource *>(resource)->buffer;
+      auto memory = buffer ? buffer->current()->hostAddress() : 0;
+      if (!memory || !Held(held_writes_, {0, memory, memory + resource->GetDesc().Width}))
+        return;
+    }
+    allocator_->InvalidateCurrentPass();
+  }
+
+  // "Binary occlusion queries write 64-bits per query. The least significant bit is either 0 ... or 1 ... The rest
+  // of the bits are 0" (ID3D12GraphicsCommandList::ResolveQueryData), also of a query that counted its samples
+  void
+  ResolveBinary(MTLD3D12QueryHeap *heap, UINT start, UINT count, WMT::Buffer dst, uint64_t offset) {
+    auto pipeline = Kernel(device_->binary_occlusion_resolve);
+    if (!pipeline)
+      return;
+    PassRecorder pass{*allocator_.ptr()};
+    pass.setComputePSO(pipeline, {1, 1, 1});
+    pass.setComputeBuffer(0, WMT::Buffer{heap->results.buffer}, uint64_t(start) * heap->result_size);
+    pass.setComputeBuffer(1, dst, offset);
+    pass.dispatch({count, 1, 1}, WMTComputeCommandDispatch);
   }
 
   // the slots back to 0 after the sums have read them
@@ -883,8 +1027,7 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
 public:
   MTLD3D12GraphicsCommandListImpl(MTLD3D12Device *pDevice, D3D12_COMMAND_LIST_TYPE Type) :
       MTLD3D12DeviceChild<MTLD3D12GraphicsCommandList>(pDevice),
-      type_(Type),
-      metal4_(pDevice->UsesMetal4()) {}
+      type_(Type) {}
 
   // a list created closed, which records once Reset gives it an allocator (CreateCommandList1)
   void
@@ -943,8 +1086,8 @@ public:
     depth_bounds_stale_ = true;
     pass_dsso_ = 0;
     pass_dsv_readonly_ = 0;
-    pass_rasterizer_set_ = false;
-    compute_root_buf_ = 0;
+    pass_rasterizer_.reset();
+    sampler_descriptors_ = nullptr;
 
     rootsig_graphics_ = nullptr;
     memset(rootarg_graphics_staging_, 0, sizeof(rootarg_graphics_staging_));
@@ -958,7 +1101,6 @@ public:
     memset(vertex_buffers_.data(), 0, sizeof(vertex_buffers_));
     std::fill(std::begin(so_views_), std::end(so_views_), D3D12_STREAM_OUTPUT_BUFFER_VIEW{});
 
-    index_buffer = {};
     index_type = {};
     index_offset = 0;
     index_view_ = {};
@@ -999,6 +1141,8 @@ public:
     visibility_slots_.clear();
     visibility_runs_.clear();
     occlusion_sums_.clear();
+    held_queries_.clear();
+    held_writes_.clear();
     active_statistics_.clear();
     statistics_sums_.clear();
     indirect_dispatches_.clear();
@@ -1007,9 +1151,11 @@ public:
     predicated_.clear();
     predication_region_ = nullptr;
     left_for_later_ = false;
+    ForgetLatePipelines();
     events_.clear();
 
     encoder_count = std::numeric_limits<size_t>::max();
+    resolves = 0;
     // a failed StartRecord (another list records on the allocator) leaves the list closed and empty, as one
     // created closed is: marked recording, a queue would be given it as open and run what it recorded before
     auto hr = allocator_->StartRecord(&entry);
@@ -1123,10 +1269,81 @@ public:
       recording_error_ = hr;
     // a list whose recording failed is closed with nothing in it ("If an error was encountered during recording,
     // the error code is returned here", ID3D12GraphicsCommandList::Close)
-    if (FAILED(recording_error_))
+    if (FAILED(recording_error_)) {
       allocator_->Discard(entry);
+      ForgetLatePipelines();
+    }
     return recording_error_;
   };
+
+  HRESULT
+  EmulateLateSamplers(bool wait) try {
+    std::lock_guard lock(late_mutex_);
+    const unsigned needed = device_->sampler_emulations;
+    if (!(late_left_out_ & needed))
+      return S_OK;
+    auto emulating = [&](auto *&state) -> HRESULT {
+      while (state->left_out & needed) {
+        ID3D12PipelineState *variant;
+        if (HRESULT hr = state->Fuller(device_, variant); FAILED(hr))
+          return hr;
+        state = static_cast<std::remove_reference_t<decltype(state)>>(variant);
+      }
+      return S_OK;
+    };
+    if (!wait) {
+      for (auto &late : late_pipelines_) {
+        if (!late.binding)
+          continue;
+        HRESULT hr = std::visit([&](auto &state) {
+          auto fuller = state.ptr();
+          return emulating(fuller);
+        }, late.state);
+        if (FAILED(hr))
+          return hr;
+      }
+      return S_OK;
+    }
+    // what a draw's topology or targets vary of a pipeline is made here, one by one
+    late_left_out_ = 0;
+    for (auto &late : late_pipelines_) {
+      if (!late.binding)
+        continue;
+      HRESULT hr = std::visit([&](auto &state) -> HRESULT {
+        auto fuller = state.ptr();
+        HRESULT hr = emulating(fuller);
+        if (FAILED(hr) || fuller == state.ptr())
+          return hr;
+        obj_handle_t made = 0;
+        if constexpr (std::is_same_v<decltype(fuller), MTLD3D12GraphicsPipelineState *>) {
+          if (!fuller->failed)
+            made = Select(*fuller, late.choice, CompileJob::Use::Immediate, hr).value().handle;
+        } else {
+          hr = fuller->deferred ? fuller->deferred->Wait() : S_OK;
+          made = fuller->pso.handle;
+        }
+        if (FAILED(hr) || !made) {
+          if (!device_->ignore_failed_pipelines)
+            return FAILED(hr) ? hr : E_FAIL;
+          // the list is closed, so its draws cannot be left out any more: they keep the pipeline they have for good
+          late.binding = nullptr;
+          WARN("pipeline ", state->name, ": drawn without the emulation of its samplers (d3d12.ignoreFailedPipelines)");
+          return S_OK;
+        }
+        // a queue may still be encoding an earlier submission of the list, which either pipeline draws right
+        __atomic_store_n(late.binding, made, __ATOMIC_RELEASE);
+        state = fuller;
+        return S_OK;
+      }, late.state);
+      if (FAILED(hr))
+        return hr;
+      if (late.binding)
+        late_left_out_ |= std::visit([](auto &state) { return state->left_out; }, late.state);
+    }
+    return S_OK;
+  } catch (const std::bad_alloc &) {
+    return E_OUTOFMEMORY;
+  }
 
   HRESULT STDMETHODCALLTYPE
   Reset(ID3D12CommandAllocator *pAllocator, ID3D12PipelineState *pInitialState) {
@@ -1176,6 +1393,9 @@ public:
     auto type = dsv.Texture->textureType(dsv.View);
     uint32_t kind = (type == WMTTextureType2DArray || type == WMTTextureType2DMultisampleArray) +
                     2 * (type == WMTTextureType2DMultisample || type == WMTTextureType2DMultisampleArray);
+    auto pipeline = Kernel(device_->depth_bounds_samples[kind]);
+    if (!pipeline)
+      return false;
     // the kernel reads the depth before the pass, so a clear of it stays before the kernel
     UsedTexture(dsv.Texture);
     StartComputePass();
@@ -1184,7 +1404,7 @@ public:
     if (!depth_bounds_samples_)
       return false;
     PassRecorder pass{*allocator_.ptr()};
-    pass.setComputePSO(device_->depth_bounds_samples[kind], {8, 8, 1});
+    pass.setComputePSO(pipeline, {8, 8, 1});
     pass.setComputeTexture(0, depth);
     pass.setComputeBuffer(1, WMT::Buffer{depth_bounds_samples_}, 0);
     // DepthBounds, mullion_command.metal (float2 has 8-byte alignment in MSL, so sizeof(DepthBounds) == 16)
@@ -1280,8 +1500,7 @@ public:
           return false;
         for (auto between = clear->next; between; between = between->next)
           if (between->type != EncoderType::Clear && between->type != EncoderType::Render &&
-              between->type != EncoderType::Blit && between->type != EncoderType::Compute &&
-              between->type != EncoderType::ComputeParts)
+              between->type != EncoderType::Blit && between->type != EncoderType::Compute)
             return false;
         return true;
       };
@@ -1402,6 +1621,10 @@ public:
     const uint32_t dsv_readonly =
         dsv.Texture ? (dsv.Flags & (D3D12_DSV_FLAG_READ_ONLY_DEPTH | D3D12_DSV_FLAG_READ_ONLY_STENCIL)) : 0;
     const bool coarse = CoarseShading();
+    bool mesh = pso_graphics_->tessellation.threads_per_patch || Geometry(indices_) || pso_graphics_->mesh_shader;
+    bool fixed = !mesh && pso_graphics_->fixed_viewport;
+    if (std::exchange(fixed_viewport_, fixed) != fixed)
+      dirty_state_.set(DirtyState::Viewport, DirtyState::ScissorRect);
     // a later vertex can overwrite an earlier fragment's input. Apple GPUs need a pass boundary for that wait.
     const bool writes = pso_graphics_->uses_uav || pso_graphics_->stream_output;
     if (writes && dirty_state_.test(DirtyState::DrawWriteBarrier) && CurrentRenderPass())
@@ -1418,30 +1641,28 @@ public:
     // under tessellation the vertex and hull shaders run in the object stage, the domain shader in the mesh stage; with
     // a geometry shader the vertex shader runs in the object stage, the geometry shader in the mesh stage
     // a mesh shader pipeline has an object stage (its amplification shader, if any) and a mesh stage
-    bool mesh = pso_graphics_->tessellation.threads_per_patch || Geometry(indices_) || pso_graphics_->mesh_shader;
     bool vertex = !mesh;
     // the root arguments and static samplers reach the mesh stage where its function reads them
     // (mesh_reads_root_arguments): not the pass-through mesh stage of a pipeline without a geometry shader
     auto geometry_buffer = [&](uint64_t Offset, uint8_t Index) {
       if (mesh) {
-        EncodeBuffer(WMTRenderCommandSetObjectBuffer, Offset, Index);
+        EncodeBuffer(WMTRenderStageObject, Offset, Index);
         if (pso_graphics_->mesh_reads_root_arguments || Index == SM50_BINDING_INDEX_VIEW_INSTANCE)
-          EncodeBuffer(WMTRenderCommandSetMeshBuffer, Offset, Index);
-      } else if (!metal4_) {
-        EncodeBuffer(WMTRenderCommandSetVertexBuffer, Offset, Index);
+          EncodeBuffer(WMTRenderStageMesh, Offset, Index);
       }
-      EncodeBuffer(WMTRenderCommandSetFragmentBuffer, Offset, Index);
+      // the vertex stage has the fragment stage's argument table
+      EncodeBuffer(WMTRenderStageFragment, Offset, Index);
     };
     if (dirty_state_.test(DirtyState::VertexBuffer) && !SkipResourceBinding) {
       auto [Offset, Stride] = PopulateVertexBufferTable();
       // and the mesh stage, which runs the vertex shader where a list of triangles has it alone (MeshOnly)
       if (Stride && mesh) {
-        EncodeBuffer(WMTRenderCommandSetObjectBuffer, Offset, SM50_BINDING_INDEX_VERTEX_BUFFER);
+        EncodeBuffer(WMTRenderStageObject, Offset, SM50_BINDING_INDEX_VERTEX_BUFFER);
         if (pso_graphics_->mesh_only)
-          EncodeBuffer(WMTRenderCommandSetMeshBuffer, Offset, SM50_BINDING_INDEX_VERTEX_BUFFER);
+          EncodeBuffer(WMTRenderStageMesh, Offset, SM50_BINDING_INDEX_VERTEX_BUFFER);
       }
       if (Stride && vertex)
-        EncodeBuffer(WMTRenderCommandSetVertexBuffer, Offset, SM50_BINDING_INDEX_VERTEX_BUFFER);
+        EncodeBuffer(WMTRenderStageVertex, Offset, SM50_BINDING_INDEX_VERTEX_BUFFER);
       dirty_state_.clr(DirtyState::VertexBuffer);
     }
     // a view instanced draw's every stage reads its view (EachView), which a pass-through mesh stage adds to its layer
@@ -1452,10 +1673,15 @@ public:
       view_instance_ = allocator_->gpu_heap_buffer_address_ + view_offset;
       geometry_buffer(view_offset, SM50_BINDING_INDEX_VIEW_INSTANCE);
     }
-    // a tessellated draw's stages read the device's tessellation templates; EncodeBuffer binds them once a pass
-    if (pso_graphics_->tessellation.threads_per_patch)
-      for (auto stage : {WMTRenderCommandSetObjectBuffer, WMTRenderCommandSetMeshBuffer})
-        EncodeBuffer(stage, 0, SM50_BINDING_INDEX_TESSELLATION_TEMPLATES, device_->GetTessellationTemplates());
+    if (pso_graphics_->tessellation.threads_per_patch && !Bindings().templates) {
+      for (auto type : {WMTRenderCommandSetObjectBuffer, WMTRenderCommandSetMeshBuffer}) {
+        auto &cmd = RecordCommand<wmtcmd_render_setbuffer>(*allocator_.ptr(), type);
+        cmd.buffer = device_->GetTessellationTemplates();
+        cmd.offset = 0;
+        cmd.index = SM50_BINDING_INDEX_TESSELLATION_TEMPLATES;
+      }
+      bound_.templates = true;
+    }
 
     if (dirty_state_.test(DirtyState::GraphicsRootArguments) && !SkipResourceBinding) {
       if (rootsig_graphics_)
@@ -1507,12 +1733,11 @@ public:
     // room. the depth target's format, which sets the bias's unit, changes only with a new pass
     auto pass = CurrentRenderPass();
     if (dirty_state_.test(DirtyState::GraphicsPipelineState) || !pass) {
-      auto [bias, clamp, slope] = depth_bias_.value_or(std::array{
-          pso_graphics_->depth_bias, pso_graphics_->depth_bias_clamp, pso_graphics_->scole_scale
-      });
-      auto metal = ToMetalDepthBias(bias, slope, clamp, DepthBiasFormatOf(dsv.DepthFormat), !pso_graphics_->unbiased,
-                                    pso_graphics_->MetalDepthClipMode() == WMTDepthClipModeClamp);
-      if (std::exchange(metal_depth_bias_, metal).offset != metal.offset)
+      auto format = DepthBiasFormatOf(dsv.DepthFormat);
+      auto offset = rasterizer_.bias.offset;
+      rasterizer_ = depth_bias_ ? pso_graphics_->Rasterizer(*depth_bias_, format)
+                                : pso_graphics_->rasterizers[size_t(format)];
+      if (rasterizer_.bias.offset != offset)
         dirty_state_.set(DirtyState::Viewport);
     }
     // a draw whose rectangles or visibility slot the pass has no room for starts the next pass
@@ -1672,7 +1897,7 @@ public:
     dirty_state_.set(DirtyState::BlendFactor, DirtyState::StencilRef, DirtyState::DepthBounds);
     pass_dsso_ = 0;
     pass_dsv_readonly_ = render->dsv_readonly_flags;
-    pass_rasterizer_set_ = false;
+    pass_rasterizer_.reset();
     dirty_state_.set(DirtyState::GraphicsPipelineState);
   }
 
@@ -1681,7 +1906,7 @@ public:
     // the conservative rasterizer's viewports and state, bound again when they or the pipeline change
     bool conservative_dirty = dirty_state_.test(DirtyState::GraphicsPipelineState) || dirty_state_.test(DirtyState::Viewport);
     auto bind_dsso = [&] {
-      auto dsso = pso_graphics_->GetDepthStencilState(
+      auto dsso = pso_graphics_->depth_stencil->Get(
           static_cast<RenderEncoderData *>(allocator_->encoder_current)->dsv_planar_flags & pso_graphics_->dsv_mask,
           dsv_readonly
       );
@@ -1699,8 +1924,8 @@ public:
         stores_.clear();
       bool named = device_->NamesPasses();
       // ignoring a failed pipeline means omitting the draw while it is still possible.
-      auto pipeline = SelectPipeline(named || device_->ignore_failed_pipelines ? DeferredPipeline::Use::Immediate
-                                                                              : DeferredPipeline::Use::Recording);
+      auto pipeline = SelectPipeline(named || device_->ignore_failed_pipelines ? CompileJob::Use::Immediate
+                                                                              : CompileJob::Use::Recording);
       if ((pipeline && !*pipeline) || (pso_graphics_->stream_output && !SinglePass() && !Pipeline(true))) {
         if (!device_->ignore_failed_pipelines && SUCCEEDED(recording_error_))
           recording_error_ = E_FAIL;
@@ -1713,34 +1938,25 @@ public:
           device_->NamePass(allocator_->encoder_current, pso_graphics_->name, *pipeline);
       } else if (!RecordPendingPipeline({pso_graphics_, &cmd_setpso.pso}))
         return false;
+      if (!KeepLatePipeline(pso_graphics_, &cmd_setpso.pso))
+        return false;
       if (Logger::logLevel() == LogLevel::Trace)
         TRACE("pass ", allocator_->encoder_current->id, ": graphics pipeline ", pso_graphics_->name);
 
       // the planes the pipeline has: a pass may have more (SetPipelineState)
       bind_dsso();
 
-      auto [depth_bias, scole_scale, depth_bias_clamp, offset] = metal_depth_bias_;
-      PassRasterizerState rs{
-          pso_graphics_->cull_mode,
-          pso_graphics_->MetalDepthClipMode(),
-          pso_graphics_->fill_mode,
-          depth_bias,
-          depth_bias_clamp,
-          scole_scale,
-          pso_graphics_->winding,
-      };
-      if (!pass_rasterizer_set_ || memcmp(&pass_rasterizer_, &rs, sizeof(rs)) != 0) {
+      if (pass_rasterizer_ != rasterizer_) {
         auto &cmd_setrs =
             RecordCommand<wmtcmd_render_setrasterizerstate>(*allocator_.ptr(), WMTRenderCommandSetRasterizerState);
-        cmd_setrs.cull_mode = rs.cull_mode;
-        cmd_setrs.depth_clip_mode = rs.depth_clip_mode;
-        cmd_setrs.fill_mode = rs.fill_mode;
-        cmd_setrs.depth_bias = rs.depth_bias;
-        cmd_setrs.depth_bias_clamp = rs.depth_bias_clamp;
-        cmd_setrs.scole_scale = rs.scole_scale;
-        cmd_setrs.winding = rs.winding;
-        pass_rasterizer_ = rs;
-        pass_rasterizer_set_ = true;
+        cmd_setrs.cull_mode = rasterizer_.cull_mode;
+        cmd_setrs.depth_clip_mode = rasterizer_.depth_clip_mode;
+        cmd_setrs.fill_mode = rasterizer_.fill_mode;
+        cmd_setrs.depth_bias = rasterizer_.bias.bias;
+        cmd_setrs.depth_bias_clamp = rasterizer_.bias.clamp;
+        cmd_setrs.scole_scale = rasterizer_.bias.slope;
+        cmd_setrs.winding = rasterizer_.winding;
+        pass_rasterizer_ = rasterizer_;
       }
     } else if (dsv_readonly != pass_dsv_readonly_) {
       bind_dsso();
@@ -1761,7 +1977,7 @@ public:
       );
       if (allocator_->records_)
         allocator_->RecordGPUHeap(mapped, sizeof(*data), "conservative viewports");
-      EncodeBuffer(WMTRenderCommandSetMeshBuffer, offset, SM50_BINDING_INDEX_VIEWPORTS);
+      EncodeBuffer(WMTRenderStageMesh, offset, SM50_BINDING_INDEX_VIEWPORTS);
     }
     return true;
   }
@@ -1770,7 +1986,7 @@ public:
   Viewports<D3D12_VIEWPORT>
   PassViewports() {
     auto pass = static_cast<RenderEncoderData *>(allocator_->encoder_current);
-    return {{viewports, num_viewports}, pass->render_target_width, pass->render_target_height};
+    return {{viewports, num_viewports}, pass->render_target_width, pass->render_target_height, fixed_viewport_};
   }
 
   void
@@ -1791,25 +2007,22 @@ public:
           return uint8_t(p.y << 4 | (p.x & 15));
         });
       }
-      EncodeBuffer(WMTRenderCommandSetFragmentBuffer, ranges_offset, SM50_BINDING_INDEX_DEPTH_RANGES);
+      EncodeBuffer(WMTRenderStageFragment, ranges_offset, SM50_BINDING_INDEX_DEPTH_RANGES);
       depth_ranges_ = allocator_->gpu_heap_buffer_address_ + ranges_offset;
     }
     if (dirty_state_.test(DirtyState::Viewport)) {
       auto [scale, scale_offset] = allocator_->AllocateGPUHeap(SM50_RASTER_SCALE_WORDS * sizeof(float), alignof(float));
-      ViewportTransform transform{};
-      if (viewports.count() > 1) {
-        std::span metal{allocator_->AllocateCommandData<WMTViewport>(viewports.count()), viewports.count()};
-        transform = viewports.ToMetal(metal, metal_depth_bias_.offset, D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION);
-        auto &cmd = RecordCommand<wmtcmd_render_setviewports>(*allocator_.ptr(), WMTRenderCommandSetViewports);
-        cmd.viewports.set(metal.data());
-        cmd.viewport_count = metal.size();
-        pass->viewports += metal.size();
-      }
+      std::span metal{allocator_->AllocateCommandData<WMTViewport>(viewports.count()), viewports.count()};
+      auto transform = viewports.ToMetal(metal, rasterizer_.bias.offset, D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION);
+      auto &cmd = RecordCommand<wmtcmd_render_setviewports>(*allocator_.ptr(), WMTRenderCommandSetViewports);
+      cmd.viewports.set(metal.data());
+      cmd.viewport_count = metal.size();
+      pass->viewports += metal.size();
       viewports.WriteRasterScale(static_cast<float *>(scale), transform);
       // a mesh shader's groups from the first (DispatchMesh)
       std::fill_n((uint32_t *)scale + SM50_RASTER_SCALE_MESH_ORIGIN, 3, 0u);
-      EncodeBuffer(WMTRenderCommandSetVertexBuffer, scale_offset, SM50_BINDING_INDEX_RASTER_SCALE);
-      EncodeBuffer(WMTRenderCommandSetMeshBuffer, scale_offset, SM50_BINDING_INDEX_RASTER_SCALE);
+      EncodeBuffer(WMTRenderStageVertex, scale_offset, SM50_BINDING_INDEX_RASTER_SCALE);
+      EncodeBuffer(WMTRenderStageMesh, scale_offset, SM50_BINDING_INDEX_RASTER_SCALE);
       raster_scale_ = allocator_->gpu_heap_buffer_address_ + scale_offset;
       std::copy_n((const uint32_t *)scale, SM50_RASTER_SCALE_WORDS, raster_scale_words_);
     }
@@ -1840,10 +2053,9 @@ public:
       inputs->bounds[1] = dsv.Width;
       inputs->samples = bounds_tested ? depth_bounds_address_ : device_->GetNullBuffer();
       fragment_bindings_.count = SM50_BINDING_INDEX_DEPTH_BOUNDS_SAMPLES + 1;
-      EncodeBuffer(WMTRenderCommandSetFragmentBuffer, offset + offsetof(FragmentInputs, bounds),
+      EncodeBuffer(WMTRenderStageFragment, offset + offsetof(FragmentInputs, bounds),
                    SM50_BINDING_INDEX_DEPTH_BOUNDS);
-      EncodeBuffer(WMTRenderCommandSetFragmentBuffer, 0, SM50_BINDING_INDEX_DEPTH_BOUNDS_SAMPLES,
-                   bounds_tested ? depth_bounds_samples_.handle : device_->GetNullBufferHandle());
+      EncodeAddress(WMTRenderStageFragment, inputs->samples, SM50_BINDING_INDEX_DEPTH_BOUNDS_SAMPLES);
     }
     if (coarse) {
       D3D12_RESOURCE_DESC desc{};
@@ -1857,7 +2069,7 @@ public:
       };
       inputs->image = shading_rate_image_ ? shading_rate_address_ : device_->GetNullBuffer();
       fragment_bindings_.count = SM50_BINDING_INDEX_SHADING_RATE_IMAGE + 1;
-      EncodeBuffer(WMTRenderCommandSetFragmentBuffer, offset + offsetof(FragmentInputs, rate),
+      EncodeBuffer(WMTRenderStageFragment, offset + offsetof(FragmentInputs, rate),
                    SM50_BINDING_INDEX_SHADING_RATE);
       auto &buffer = RecordCommand<wmtcmd_render_setbuffer>(
           *allocator_.ptr(),
@@ -1870,52 +2082,44 @@ public:
     return true;
   }
 
-  // what EncodeBuffer bound in the render pass `pass`, by stage (vertex, fragment, mesh, object) and index: the same
-  // buffer again needs only its offset (Metal's set*BufferOffset), and the same offset nothing. an indirect command
-  // buffer may leave other bindings behind, so ExecuteIndirect forgets them (ForgetBuffers)
-  struct {
+  struct GraphicsBindings {
     const EncoderData *pass = nullptr;
     std::optional<uint32_t> vertex_base;
-    obj_handle_t buffer[4][SM50_BINDING_INDEX_VIEW_INSTANCE + 1];
-    uint64_t offset[4][SM50_BINDING_INDEX_VIEW_INSTANCE + 1];
+    bool templates = false;
+    using Table = std::array<std::optional<uint64_t>, SM50_BINDING_INDEX_VIEW_INSTANCE + 1>;
+    Table raster, object, mesh;
   } bound_;
 
+  // an indirect command can leave other bindings behind
   void
   ForgetBuffers() {
     bound_.pass = nullptr;
     fragment_bindings_ = {};
   }
 
-  // binds the list's buffer over the arguments at an offset, or the earlier one an address was made in (`Earlier`,
-  // ArgumentsAt)
+  GraphicsBindings &
+  Bindings() {
+    if (bound_.pass != allocator_->encoder_current)
+      bound_ = {.pass = allocator_->encoder_current};
+    return bound_;
+  }
+
   void
-  EncodeBuffer(WMTRenderCommandType Type, uint64_t Offset, uint8_t Index, obj_handle_t Earlier = 0) {
-    obj_handle_t buffer = Earlier ? Earlier : obj_handle_t(allocator_->gpu_heap_buffer_);
-    constexpr WMTRenderStages stages[] = {
-        WMTRenderStageVertex, WMTRenderStageFragment, WMTRenderStageMesh, WMTRenderStageObject
-    };
-    unsigned stage = Type - WMTRenderCommandSetVertexBuffer;
-    if (stage < std::size(stages) && Index < std::size(bound_.buffer[0])) {
-      if (bound_.pass != allocator_->encoder_current) {
-        bound_.pass = allocator_->encoder_current;
-        bound_.vertex_base.reset();
-        memset(bound_.buffer, 0, sizeof(bound_.buffer));
-      }
-      auto &buffer_bound = bound_.buffer[stage][Index], &offset_bound = bound_.offset[stage][Index];
-      if (buffer_bound == buffer && offset_bound == Offset)
-        return;
-      if (buffer_bound == buffer) {
-        AppendBufferOffset(*allocator_.ptr(), allocator_->encoder_current, stages[stage], Index, Offset);
-        offset_bound = Offset;
-        return;
-      }
-      buffer_bound = buffer;
-      offset_bound = Offset;
-    }
-    auto &cmd = RecordCommand<wmtcmd_render_setbuffer>(*allocator_.ptr(), Type);
-    cmd.buffer = buffer;
-    cmd.offset = Offset;
-    cmd.index = Index;
+  EncodeAddress(WMTRenderStages stage, uint64_t address, uint8_t index) {
+    auto &bindings = Bindings();
+    auto &table = stage == WMTRenderStageObject ? bindings.object
+                : stage == WMTRenderStageMesh   ? bindings.mesh
+                                                : bindings.raster;
+    assert(index < table.size());
+    if (table[index] == address)
+      return;
+    table[index] = address;
+    AppendAddress(*allocator_.ptr(), allocator_->encoder_current, stage, index, address);
+  }
+
+  void
+  EncodeBuffer(WMTRenderStages stage, uint64_t offset, uint8_t index) {
+    EncodeAddress(stage, allocator_->gpu_heap_buffer_address_ + offset, index);
   }
 
   // keep the start for hardware vertex fetch. SV_VertexID reads its bias once per change in a pass.
@@ -1929,7 +2133,7 @@ public:
     if (allocator_->records_)
       allocator_->RecordGPUHeap(mapped, sizeof(value), "vertex base");
     memcpy(mapped, &value, sizeof(value));
-    EncodeBuffer(WMTRenderCommandSetVertexBuffer, offset, SM50_BINDING_INDEX_DRAW_ARGUMENTS);
+    EncodeBuffer(WMTRenderStageVertex, offset, SM50_BINDING_INDEX_DRAW_ARGUMENTS);
     bound_.vertex_base = value;
   }
 
@@ -1937,8 +2141,6 @@ public:
   struct TessellationInputs {
     D3D12_INDEX_BUFFER_VIEW view;
     alignas(16) uint32_t control_points;
-    // the first instance of a draw's part, which the object stage adds to its grid's (EncodeTessellationDraw)
-    uint32_t instance_origin;
   };
 
   // an indexed draw's view: without an index buffer every index reads 0, as from an empty 16-bit one
@@ -1966,7 +2168,7 @@ public:
     memcpy(static_cast<char *>(mapped) + sizeof(inputs), &args, sizeof(args));
     if (predicate)
       predicated_.push_back({uint32_t((offset + sizeof(inputs)) / sizeof(UINT)), mesh_vertices, 0});
-    return offset;
+    return allocator_->gpu_heap_buffer_address_ + offset;
   }
 
   // a tessellated draw runs each group of patches in one object threadgroup of 32 threads (airconv's layout), which
@@ -1980,38 +2182,17 @@ public:
     if (!patches || !Args.InstanceCount)
       return;
     auto groups = tessellation.groups(patches);
-    // a draw of more than one runs in parts that each start their instances at `instance_origin`
-    auto step = tessellation.instances_per_draw(groups, Args.InstanceCount, device_->mesh_bytes_per_draw);
-    auto encode = [&](uint64_t Offset, uint32_t Instances) {
-      EncodeBuffer(WMTRenderCommandSetObjectBuffer, Offset, SM50_BINDING_INDEX_INDEX_BUFFER);
-      EncodeBuffer(
-          WMTRenderCommandSetObjectBuffer, Offset + offsetof(TessellationInputs, control_points),
-          SM50_BINDING_INDEX_PATCH_SIZE
-      );
-      EncodeBuffer(WMTRenderCommandSetObjectBuffer, Offset + sizeof(TessellationInputs), SM50_BINDING_INDEX_DRAW_ARGUMENTS);
-      AppendTessellationDraw<false>(
-          *allocator_.ptr(), tessellation, Offset + sizeof(TessellationInputs), groups, Instances
-      );
-    };
-    // the parts, kept only for stream output, which draws them twice
-    std::vector<std::pair<uint64_t, uint32_t>> parts;
-    // 64 bits: a 32-bit `first` wraps to 0 past 2^32 - step instances and the loop never ends
-    for (uint64_t first = 0; first < Args.InstanceCount; first += step) {
-      TessellationInputs inputs{View, ControlPoints, uint32_t(first)};
-      auto part = Args;
-      part.InstanceCount = uint32_t(std::min<uint64_t>(step, Args.InstanceCount - first));
-      auto Offset = UploadDrawInputs(inputs, part, "tessellation inputs", Count);
-      if (pso_graphics_->stream_output)
-        parts.emplace_back(Offset, part.InstanceCount);
-      else
-        encode(Offset, part.InstanceCount);
-    }
-    if (!pso_graphics_->stream_output)
-      return;
+    auto address = UploadDrawInputs(TessellationInputs{View, ControlPoints}, Args, "tessellation inputs", Count);
     auto draw = [&] {
-      for (auto [Offset, Instances] : parts)
-        encode(Offset, Instances);
+      EncodeAddress(WMTRenderStageObject, address, SM50_BINDING_INDEX_INDEX_BUFFER);
+      EncodeAddress(WMTRenderStageObject, address + offsetof(TessellationInputs, control_points),
+                    SM50_BINDING_INDEX_PATCH_SIZE);
+      AppendTessellationDraw<false>(
+          *allocator_.ptr(), tessellation, address + sizeof(TessellationInputs), groups, Args.InstanceCount
+      );
     };
+    if (!pso_graphics_->stream_output)
+      return draw();
     // stream output counts and writes the whole draw, its parts' instances numbered on from the parts' before. a geometry
     // shader whose emits vary keeps a count for every primitive the hull shader's largest factor can make, whatever
     // factors the draw uses
@@ -2026,7 +2207,16 @@ public:
   template <typename Pipeline>
   bool
   TakeFuller(auto &state, DirtyState dirty) {
-    while (state->left_out & device_->sampler_emulations) {
+    auto needed = device_->sampler_emulations.load();
+    if ((state->left_out & needed) && state->sampler_slots && sampler_descriptors_) {
+      auto root = state->IsComputePipelineState ? rootsig_compute_.ptr() : rootsig_graphics_.ptr();
+      if (root && root->sampler_table.slot < root->ParameterSlots) {
+        auto values = state->IsComputePipelineState ? rootarg_compute_staging_ : rootarg_graphics_staging_;
+        auto table = values[root->SlotQwordOffsets[root->sampler_table.slot]];
+        needed &= sampler_descriptors_->Emulations(table, state->sampler_slots);
+      }
+    }
+    while (state->left_out & needed) {
       ID3D12PipelineState *variant;
       if (HRESULT hr = state->Fuller(device_, variant); FAILED(hr)) {
         if (SUCCEEDED(recording_error_))
@@ -2144,51 +2334,84 @@ public:
     return false;
   }
 
-  MTLD3D12GraphicsPipelineState::Binding
-  RenderTargets(MTLD3D12GraphicsPipelineState::Binding Pipeline) {
+  // `binding` holds a pipeline of `state`, chosen by the list's current state
+  template <typename Pipeline>
+  bool
+  KeepLatePipeline(Pipeline *state, obj_handle_t *binding, bool counting = false) try {
+    if (!state->late_samplers || !state->left_out)
+      return true;
+    PipelineChoice choice{};
+    if constexpr (std::is_same_v<Pipeline, MTLD3D12GraphicsPipelineState>)
+      choice = Choice(counting);
+    late_pipelines_.push_back({Com<Pipeline, false>(state), binding, choice});
+    late_left_out_ |= state->left_out;
+    return true;
+  } catch (const std::bad_alloc &) {
+    if (SUCCEEDED(recording_error_))
+      recording_error_ = E_OUTOFMEMORY;
+    return false;
+  }
+
+  void
+  ForgetLatePipelines() {
+    late_pipelines_.clear();
+    late_left_out_ = 0;
+  }
+
+  PipelineChoice
+  Choice(bool counting) {
     auto pass = static_cast<RenderEncoderData *>(allocator_->encoder_current);
-    return pso_graphics_->RenderTargets(
-        Pipeline, pass_rtvs_, pass->dsv_planar_flags, !active_statistics_.empty(), !active_queries_.empty(),
-        CoarseShading(), indices_ == Indices::View, dsv.Format, pass_colors_, recording_error_
-    );
+    return {topology_, indices_ == Indices::Cuts, indices_ == Indices::View, counting, !active_statistics_.empty(),
+            !active_queries_.empty(), CoarseShading(), pass_rtvs_, pass->dsv_planar_flags, dsv.Format, pass_colors_};
   }
 
   // the pipeline's variant for the topology: a geometry pipeline has one for strips, and with stream output one
   // for each that only counts
   MTLD3D12GraphicsPipelineState::Binding
-  SelectPipeline(DeferredPipeline::Use use, bool counting = false) try {
-    if (PassesAdjacency() || pso_graphics_->patches || indices_ == Indices::Cuts)
-      return RenderTargets(pso_graphics_->TopologyPipeline(topology_, counting));
+  SelectPipeline(CompileJob::Use use, bool counting = false) {
+    return Select(*pso_graphics_, Choice(counting), use, recording_error_);
+  }
+
+  static MTLD3D12GraphicsPipelineState::Binding
+  Select(MTLD3D12GraphicsPipelineState &pso, const PipelineChoice &choice, CompileJob::Use use, HRESULT &error) try {
+    auto targets = [&](MTLD3D12GraphicsPipelineState::Binding pipeline) {
+      return pso.RenderTargets(
+          pipeline, choice.rtvs, choice.planes, choice.statistics, choice.occluded, choice.coarse, choice.indexed,
+          choice.dsv_format, choice.colors, error
+      );
+    };
+    if ((pso.adjacency && Adjacency(choice.topology)) || pso.patches || choice.cuts)
+      return targets(pso.TopologyPipeline(choice.topology, choice.counting));
     // a geometry strip uses neither of the deferred job's list pipelines
-    if (pso_graphics_->geometry_shader && Strip(topology_))
-      return RenderTargets(pso_graphics_->GeometryPipeline(true, counting));
-    if (pso_graphics_->deferred) {
+    if (pso.geometry_shader && Strip(choice.topology))
+      return targets(pso.GeometryPipeline(true, choice.counting));
+    if (pso.deferred) {
       // mesh dispatch needs the compiled grid limit. counting and statistics can rebind the pipeline here.
-      if (pso_graphics_->mesh_shader || pso_graphics_->stream_output || !active_statistics_.empty())
-        use = DeferredPipeline::Use::Immediate;
-      HRESULT hr = DeferredPipeline::Resolve(pso_graphics_->deferred, use);
+      if (pso.mesh_shader || pso.stream_output || choice.statistics)
+        use = CompileJob::Use::Immediate;
+      HRESULT hr = CompileJob::Resolve(pso.deferred, use);
       if (hr == S_FALSE)
-        return RenderTargets(std::nullopt);
+        return targets(std::nullopt);
       if (FAILED(hr)) {
-        if (SUCCEEDED(recording_error_))
-          recording_error_ = hr;
+        if (SUCCEEDED(error))
+          error = hr;
         return WMT::RenderPipelineState{};
       }
     }
-    if (counting && pso_graphics_->tessellation.threads_per_patch)
-      return RenderTargets(pso_graphics_->tessellation_counting);
-    if (pso_graphics_->geometry_shader && counting)
-      return RenderTargets(pso_graphics_->GeometryPipeline(false, true));
-    return RenderTargets(pso_graphics_->pso);
+    if (choice.counting && pso.tessellation.threads_per_patch)
+      return targets(pso.tessellation_counting);
+    if (pso.geometry_shader && choice.counting)
+      return targets(pso.GeometryPipeline(false, true));
+    return targets(pso.pso);
   } catch (const std::bad_alloc &) {
-    if (SUCCEEDED(recording_error_))
-      recording_error_ = E_OUTOFMEMORY;
+    if (SUCCEEDED(error))
+      error = E_OUTOFMEMORY;
     return WMT::RenderPipelineState{};
   }
 
   WMT::RenderPipelineState
   Pipeline(bool counting = false) {
-    return SelectPipeline(DeferredPipeline::Use::Immediate, counting).value();
+    return SelectPipeline(CompileJob::Use::Immediate, counting).value();
   }
 
   // whether the draw's pipeline is a mesh function alone, which runs the vertex shader in the mesh stage: a list of
@@ -2229,22 +2452,21 @@ public:
     auto parts = geometry_draw_parts(
         warps, dispatch_instances,
         get_gs_max_object_threadgroups(
-            topology_, pso_graphics_->vertex_registers, pso_graphics_->mesh_instances, -1ull, device_->mesh_bytes_per_draw,
+            topology_, pso_graphics_->vertex_registers, pso_graphics_->mesh_instances, device_->mesh_bytes_per_draw,
             pso_graphics_->gs_mesh_invocations
         )
     );
     if (!parts)
       return;
-    auto Offset = UploadDrawInputs(View, Args, "geometry inputs", Count);
+    auto address = UploadDrawInputs(View, Args, "geometry inputs", Count);
     bool mesh_only = MeshOnly();
-    auto stage = mesh_only ? WMTRenderCommandSetMeshBuffer : WMTRenderCommandSetObjectBuffer;
-    EncodeBuffer(stage, Offset, SM50_BINDING_INDEX_INDEX_BUFFER);
-    EncodeBuffer(stage, Offset + sizeof(View), SM50_BINDING_INDEX_DRAW_ARGUMENTS);
+    auto stage = mesh_only ? WMTRenderStageMesh : WMTRenderStageObject;
+    EncodeAddress(stage, address, SM50_BINDING_INDEX_INDEX_BUFFER);
     auto draw = [&] {
       auto &cmd = RecordCommand<wmtcmd_render_mullion_geometry_draw>(
           *allocator_.ptr(), mesh_only ? WMTRenderCommandMullionMeshDraw : WMTRenderCommandMullionGeometryDraw
       );
-      cmd.draw_arguments_offset = Offset + sizeof(View);
+      cmd.draw_arguments_address = address + sizeof(View);
       cmd.warp_count = warps;
       cmd.instance_count = dispatch_instances;
       cmd.vertex_per_warp = vertex_per_warp;
@@ -2311,10 +2533,11 @@ public:
     if (allocator_->records_)
       allocator_->RecordGPUHeap(Targets, sizeof(targets), "stream output targets");
     memcpy(Targets, &targets, sizeof(targets));
-    StreamOut(TargetsOffset, ScratchOffset, draw, [&] { DrawPoints(zeroed / sizeof(uint32_t)); }, single);
+    StreamOut(allocator_->gpu_heap_buffer_address_ + TargetsOffset, targets.scratch, draw,
+              [&] { DrawPoints(zeroed / sizeof(uint32_t)); }, single);
   }
 
-  // stream output (SM50_STREAM_OUTPUT_TARGETS at `TargetsOffset`) runs a draw twice: once counting each geometry
+  // stream output (SM50_STREAM_OUTPUT_TARGETS at `targets`) runs a draw twice: once counting each geometry
   // invocation's primitives, and after a barrier again, writing them and drawing. its scratch area holds the filled
   // sizes, a total per stream and object threadgroup, and a count per stream and invocation (at most a primitive per
   // vertex). the passes add to all but the counts, which `zero` zeroes first (zero_words), on every execution of the
@@ -2322,13 +2545,15 @@ public:
   // sizes are copied to its scratch (stream_output_snapshot), which is all the scratch holds
   template <typename Draw, typename Zero>
   void
-  StreamOut(uint64_t TargetsOffset, uint64_t ScratchOffset, Draw draw, Zero zero, bool single = false) {
-    EncodeBuffer(WMTRenderCommandSetObjectBuffer, TargetsOffset, SM50_BINDING_INDEX_STREAM_OUTPUT0);
-    EncodeBuffer(WMTRenderCommandSetMeshBuffer, TargetsOffset, SM50_BINDING_INDEX_STREAM_OUTPUT0);
-    EncodeBuffer(WMTRenderCommandSetVertexBuffer, single ? TargetsOffset : ScratchOffset, kCustomBufferArgumentIndex0);
+  StreamOut(uint64_t targets, uint64_t scratch, Draw draw, Zero zero, bool single = false) {
+    EncodeAddress(WMTRenderStageObject, targets, SM50_BINDING_INDEX_STREAM_OUTPUT0);
+    EncodeAddress(WMTRenderStageMesh, targets, SM50_BINDING_INDEX_STREAM_OUTPUT0);
+    AppendAddress(*allocator_.ptr(), allocator_->encoder_current, WMTRenderStageVertex, kCustomBufferArgumentIndex0,
+                  single ? targets : scratch);
     auto set_pso = [&](WMT::RenderPipelineState pso) {
       auto &cmd = RecordCommand<wmtcmd_render_setpso>(*allocator_.ptr(), WMTRenderCommandSetPSO);
       cmd.pso = pso;
+      return &cmd.pso;
     };
     auto barrier = [&](WMTRenderStages after, WMTRenderStages before) {
       auto &cmd = RecordCommand<wmtcmd_render_memory_barrier>(*allocator_.ptr(), WMTRenderCommandMemoryBarrier);
@@ -2340,7 +2565,7 @@ public:
       set_pso(device_->GetLib().StreamOutputSnapshot());
       DrawPoints(std::size(so_views_));
       barrier(WMTRenderStageVertex, WMTRenderStagePreRaster);
-      set_pso(Pipeline());
+      KeepLatePipeline(pso_graphics_, set_pso(Pipeline()));
       draw();
       barrier(WMTRenderStagePreRaster, WMTRenderStages(WMTRenderStagePreRaster | WMTRenderStageFragment));
       return;
@@ -2348,11 +2573,11 @@ public:
     set_pso(device_->GetLib().ZeroWords());
     zero();
     barrier(WMTRenderStageVertex, WMTRenderStagePreRaster);
-    set_pso(Pipeline(true));
+    KeepLatePipeline(pso_graphics_, set_pso(Pipeline(true)), true);
     draw();
     // without a geometry shader the object stage streams out
     barrier(WMTRenderStagePreRaster, WMTRenderStagePreRaster);
-    set_pso(Pipeline());
+    KeepLatePipeline(pso_graphics_, set_pso(Pipeline()));
     draw();
     // the next draw may read what this one wrote, as vertices or filled sizes
     barrier(WMTRenderStagePreRaster, WMTRenderStages(WMTRenderStagePreRaster | WMTRenderStageFragment));
@@ -2391,9 +2616,8 @@ public:
   void
   EmitDraw(WMTPrimitiveType primitive_type, const D3D12_DRAW_ARGUMENTS &args) {
     WMTDirectDraw draw{args.VertexCountPerInstance, args.InstanceCount, args.StartVertexLocation, args.StartInstanceLocation};
-    if (predication_region_ || (!metal4_ && NeedsIndirectDraw(draw))) {
-      auto offset = UploadIndirectArguments(args);
-      AppendIndirectDraw<false>(*allocator_.ptr(), primitive_type, allocator_->gpu_heap_buffer_, offset);
+    if (predication_region_) {
+      AppendIndirectDraw<false>(*allocator_.ptr(), primitive_type, UploadPredicatedArguments(args));
       return;
     }
 
@@ -2440,20 +2664,19 @@ public:
       return;
     }
     if (mode == Indices::View) {
-      auto offset = UploadDrawInputs(IndexedView(index_view_), args, "indexed draw");
-      EncodeBuffer(WMTRenderCommandSetVertexBuffer, offset, SM50_BINDING_INDEX_INDEX_BUFFER);
-      EncodeBuffer(WMTRenderCommandSetVertexBuffer, offset + sizeof(index_view_), SM50_BINDING_INDEX_DRAW_ARGUMENTS);
+      auto address = UploadDrawInputs(IndexedView(index_view_), args, "indexed draw");
+      EncodeAddress(WMTRenderStageVertex, address, SM50_BINDING_INDEX_INDEX_BUFFER);
+      EncodeAddress(WMTRenderStageVertex, address + sizeof(index_view_), SM50_BINDING_INDEX_DRAW_ARGUMENTS);
       bound_.vertex_base.reset();
       EmitDraw(primitive_type, {IndexCountPerInstance, InstanceCount, 0, StartInstanceLocation});
       return;
     }
     BindVertexBase(uint32_t(BaseVertexLocation));
-    if (predication_region_ || (!metal4_ && NeedsIndirectInstances(StartInstanceLocation, InstanceCount))) {
+    if (predication_region_) {
       args.StartIndexLocation = start / stride;
-      auto offset = UploadIndirectArguments(args);
-      auto &cmd = AppendIndirectDraw<true>(*allocator_.ptr(), primitive_type, allocator_->gpu_heap_buffer_, offset);
+      auto &cmd = AppendIndirectDraw<true>(*allocator_.ptr(), primitive_type, UploadPredicatedArguments(args));
       cmd.index_type = index_type;
-      cmd.index_buffer = index_buffer;
+      cmd.index_buffer = 0;
       cmd.index_buffer_offset = index_offset;
       cmd.index_buffer_length = size / stride * stride;
       return;
@@ -2462,7 +2685,7 @@ public:
     cmd.primitive_type = primitive_type;
     cmd.index_type = index_type;
     cmd.index_count = IndexCountPerInstance;
-    cmd.index_buffer = index_buffer;
+    cmd.index_buffer = 0;
     cmd.index_buffer_offset = index_offset + start;
     cmd.instance_count = InstanceCount;
     cmd.base_vertex = BaseVertexLocation;
@@ -2477,7 +2700,7 @@ public:
   // room for the root arguments of each of `Count` commands of an ExecuteIndirect whose signature changes some: its
   // resolver writes those of the commands it runs, on the GPU, so recording copies nothing for a command
   uint64_t
-  ReserveRootArguments(MTLD3D12RootSignature *pRootSig, UINT Count) {
+  ReserveRootArguments(MTLD3D12RootSignature *pRootSig, uint64_t Count) {
     return std::get<1>(allocator_->AllocateGPUHeap(sizeof(uint64_t) * pRootSig->UploadQwords * Count, 64));
   }
 
@@ -2489,15 +2712,13 @@ public:
   void
   InvalidateComputeBindings() {
     dirty_state_.set(DirtyState::ComputePipelineState, DirtyState::ComputeRootArguments, DirtyState::ComputeRootSignature);
-    compute_root_buf_ = 0;
   }
 
   // a new compute pass, where the next dispatch binds its state again
   ComputeEncoderData *
-  StartComputePass(bool Parts = false) {
+  StartComputePass() {
     allocator_->InvalidateCurrentPass();
-    ComputeEncoderData *compute = Parts ? allocator_->AllocatePass<ComputePartsEncoderData>()
-                                       : allocator_->AllocatePass<ComputeEncoderData>();
+    auto compute = allocator_->AllocatePass<ComputeEncoderData>();
     compute->type = EncoderType::Compute;
     compute->cmd_head.type = WMTComputeCommandNop;
     compute->cmd_head.next.set(0);
@@ -2516,9 +2737,9 @@ public:
 
     if (icb || dirty_state_.test(DirtyState::ComputePipelineState)) {
       bool named = device_->NamesPasses();
-      auto use = named || device_->ignore_failed_pipelines ? DeferredPipeline::Use::Immediate
-                                                           : DeferredPipeline::Use::Recording;
-      HRESULT hr = pso_compute_->deferred ? DeferredPipeline::Resolve(pso_compute_->deferred, use) : S_OK;
+      auto use = named || device_->ignore_failed_pipelines ? CompileJob::Use::Immediate
+                                                           : CompileJob::Use::Recording;
+      HRESULT hr = pso_compute_->deferred ? CompileJob::Resolve(pso_compute_->deferred, use) : S_OK;
       if (FAILED(hr)) {
         if (SUCCEEDED(recording_error_))
           recording_error_ = hr;
@@ -2530,14 +2751,9 @@ public:
           recording_error_ = E_FAIL;
         return false;
       }
-      // Metal 3 shader validation inherits the last setBuffer, even after a direct dispatch used setBufferOffset
-      if (icb && !metal4_ && !SkipResourceBinding) {
-        compute_root_buf_ = 0;
-        dirty_state_.set(DirtyState::ComputeRootArguments);
-      }
       if (icb)
         BindComputeRootArguments(SkipResourceBinding);
-      auto binding = icb ? allocator_->EncodeIndirectComputeCommand(*icb, pso_compute_.ptr())
+      auto binding = icb ? allocator_->EncodeIndirectComputeCommand(*icb)
                          : &RecordCommand<wmtcmd_compute_setpso>(*allocator_.ptr(), WMTComputeCommandSetPSO);
       if (!binding) {
         if (SUCCEEDED(recording_error_))
@@ -2547,6 +2763,8 @@ public:
       if (!pending)
         binding->pso = pso_compute_->pso;
       else if (!RecordPendingPipeline({pso_compute_, &binding->pso}))
+        return false;
+      if (!KeepLatePipeline(pso_compute_.ptr(), &binding->pso))
         return false;
       binding->threadgroup_size = pso_compute_->threadgroup_size;
       dirty_state_.clr(DirtyState::ComputePipelineState);
@@ -2566,30 +2784,15 @@ public:
     if (dirty_state_.test(DirtyState::ComputeRootArguments) && !SkipResourceBinding) {
       if (rootsig_compute_) {
         auto offset = EncodeRootArgument(rootsig_compute_.ptr(), rootarg_compute_staging_, compute_uploads_);
-        auto buffer = obj_handle_t(allocator_->gpu_heap_buffer_);
-        if (buffer == compute_root_buf_) {
-          auto &cmd_argbuf =
-              RecordCommand<wmtcmd_compute_setbufferoffset>(*allocator_.ptr(), WMTComputeCommandSetBufferOffset);
-          cmd_argbuf.offset = offset;
-          cmd_argbuf.index = SM50_BINDING_INDEX_ROOT_ARGUMENTS;
-        } else {
-          auto &cmd_argbuf = RecordCommand<wmtcmd_compute_setbuffer>(*allocator_.ptr(), WMTComputeCommandSetBuffer);
-          cmd_argbuf.buffer = buffer;
-          cmd_argbuf.offset = offset;
-          cmd_argbuf.index = SM50_BINDING_INDEX_ROOT_ARGUMENTS;
-          compute_root_buf_ = buffer;
-        }
+        BindComputeAddress(allocator_->gpu_heap_buffer_address_ + offset, SM50_BINDING_INDEX_ROOT_ARGUMENTS);
       }
       dirty_state_.clr(DirtyState::ComputeRootArguments);
     }
 
     if (dirty_state_.test(DirtyState::ComputeRootSignature) && !SkipResourceBinding) {
       if (rootsig_compute_ && !rootsig_compute_->EncodedStaticSamplers.empty()) {
-        auto Offset = EncodeStaticSamplers(rootsig_compute_.ptr(), compute_uploads_);
-        auto &cmd_argbuf = RecordCommand<wmtcmd_compute_setbuffer>(*allocator_.ptr(), WMTComputeCommandSetBuffer);
-        cmd_argbuf.buffer = allocator_->gpu_heap_buffer_;
-        cmd_argbuf.offset = Offset;
-        cmd_argbuf.index = SM50_BINDING_INDEX_STATIC_SAMPLERS;
+        auto offset = EncodeStaticSamplers(rootsig_compute_.ptr(), compute_uploads_);
+        BindComputeAddress(allocator_->gpu_heap_buffer_address_ + offset, SM50_BINDING_INDEX_STATIC_SAMPLERS);
       }
       dirty_state_.clr(DirtyState::ComputeRootSignature);
     }
@@ -2601,18 +2804,10 @@ public:
       return;
     if (Bundled() && Record([=](auto *l) { l->Dispatch(X, Y, Z); }))
       return;
-    if (pso_compute_ && pso_compute_->groups_work_together) {
-      PredicatedPasses predicated(this);
-      auto parts = static_cast<ComputePartsEncoderData *>(StartComputePass(true));
-      if (!PreDispatch())
-        return;
-      parts->at_once = pso_compute_->groups_at_once;
-      parts->size = {X, Y, Z};
-      parts->type = EncoderType::ComputeParts;
-      Isolate(X, Y, Z);
-      allocator_->InvalidateCurrentPass();
-      return;
-    }
+    // groups that wait for one another need the cores to themselves: their pass has no other dispatch
+    const bool together = pso_compute_ && pso_compute_->groups_work_together;
+    if (together)
+      StartComputePass();
     if (!PreDispatch())
       return;
     auto &group = pso_compute_->threadgroup_size;
@@ -2626,17 +2821,39 @@ public:
         sum.counts[10] += threads;
     }
 
-    if (predication_region_) {
-      auto offset = UploadIndirectArguments(D3D12_DISPATCH_ARGUMENTS{X, Y, Z});
-      auto &cmd = RecordCommand<wmtcmd_compute_dispatch_indirect>(*allocator_.ptr(), WMTComputeCommandDispatchIndirect);
-      cmd.indirect_args_buffer = allocator_->gpu_heap_buffer_;
-      cmd.indirect_args_offset = offset;
-      return;
+    D3D12_DISPATCH_ARGUMENTS size{X, Y, Z};
+    if (together) {
+      auto [mapped, offset] = allocator_->AllocateGPUHeap(sizeof(size), alignof(D3D12_DISPATCH_ARGUMENTS));
+      memcpy(mapped, &size, sizeof(size));
+      if (allocator_->records_)
+        allocator_->RecordGPUHeap(mapped, sizeof(size), "dispatch groups");
+      BindComputeAddress(allocator_->gpu_heap_buffer_address_ + offset, SM50_BINDING_INDEX_DISPATCH_GROUPS);
+      size = {UINT(std::min(uint64_t(X) * Y * Z, pso_compute_->groups_at_once)), 1, 1};
     }
-    auto &cmd_dispatch = RecordCommand<wmtcmd_compute_dispatch>(*allocator_.ptr(), WMTComputeCommandDispatch);
-    cmd_dispatch.size = {X, Y, Z};
-    Isolate(X, Y, Z);
+    if (predication_region_) {
+      DispatchIndirect(UploadPredicatedArguments(size));
+    } else {
+      auto &cmd_dispatch = RecordCommand<wmtcmd_compute_dispatch>(*allocator_.ptr(), WMTComputeCommandDispatch);
+      cmd_dispatch.size = {size.ThreadGroupCountX, size.ThreadGroupCountY, size.ThreadGroupCountZ};
+      Isolate(X, Y, Z);
+    }
+    if (together)
+      allocator_->InvalidateCurrentPass();
   };
+
+  void
+  BindComputeAddress(uint64_t address, uint8_t index) {
+    auto &binding = RecordCommand<wmtcmd_compute_setaddress>(*allocator_.ptr(), WMTComputeCommandSetAddress);
+    binding.address = address;
+    binding.index = index;
+  }
+
+  void
+  DispatchIndirect(uint64_t address) {
+    auto &dispatch =
+        RecordCommand<wmtcmd_compute_dispatch_indirect>(*allocator_.ptr(), WMTComputeCommandDispatchIndirect);
+    dispatch.indirect_args_address = address;
+  }
 
   // with MULLION_D3D12_ISOLATE set a dispatch is a pass of its own, which the queue then waits for and times
   void
@@ -2778,7 +2995,10 @@ public:
   ) {
     auto render = allocator_->encoder_current;
     D3D12_HEAP_PROPERTIES heap{};
-    if (!render || render->type != EncoderType::Render || render != targets_pass_ ||
+    // a held resolve may write the memory a copy does, and comes before it
+    const bool held = render && allocator_->after_for_ == render && SUCCEEDED(pDst->GetHeapProperties(&heap, nullptr)) &&
+                      ReadByCPU(heap);
+    if (!render || render->type != EncoderType::Render || render != targets_pass_ || held ||
         predication_region_ || !LeftBefore(pDst, DstSubresource, D3D12_RESOURCE_STATE_COPY_DEST) ||
         !((SUCCEEDED(pSrc->GetHeapProperties(&heap, nullptr)) && heap.Type == D3D12_HEAP_TYPE_UPLOAD) ||
           LeftBefore(pSrc, SrcSubresource, D3D12_RESOURCE_STATE_COPY_SOURCE)))
@@ -2835,6 +3055,20 @@ public:
     return true;
   }
 
+  // a copy that goes on where the open blit pass's last command, a copy between the same two buffers, ended in both is
+  // that copy made longer: Metal runs each copy as a blit of its own, and titles upload small blocks one after another
+  // (per-object constants). the buffers differ, so neither part reads what the other writes
+  bool
+  ExtendCopy(obj_handle_t src, uint64_t src_offset, obj_handle_t dst, uint64_t dst_offset, uint64_t bytes) {
+    auto tail = static_cast<BlitEncoderData *>(allocator_->encoder_current)->cmd_tail;
+    auto last = reinterpret_cast<wmtcmd_blit_copy_from_buffer_to_buffer *>(tail);
+    if (src == dst || tail->type != WMTBlitCommandCopyFromBufferToBuffer || last->src != src || last->dst != dst ||
+        last->src_offset + last->copy_length != src_offset || last->dst_offset + last->copy_length != dst_offset)
+      return false;
+    last->copy_length += bytes;
+    return true;
+  }
+
   void STDMETHODCALLTYPE
   CopyBufferRegion(
       ID3D12Resource *pDstBuffer, UINT64 DstOffset, ID3D12Resource *pSrcBuffer, UINT64 SrcOffset, UINT64 ByteCount
@@ -2853,17 +3087,8 @@ public:
 
     obj_handle_t src = from->buffer();
     obj_handle_t dst = to->buffer();
-    // a copy that goes on where the pass's last command, a copy between the same two buffers, ended in both is that
-    // copy made longer: Metal runs each copy as a blit of its own, and titles upload small blocks one after another
-    // (per-object constants). the buffers differ, so neither part reads what the other writes
-    auto last = reinterpret_cast<wmtcmd_blit_copy_from_buffer_to_buffer *>(
-        static_cast<BlitEncoderData *>(allocator_->encoder_current)->cmd_tail
-    );
-    if (src != dst && last->type == WMTBlitCommandCopyFromBufferToBuffer && last->src == src && last->dst == dst &&
-        last->src_offset + last->copy_length == SrcOffset && last->dst_offset + last->copy_length == DstOffset) {
-      last->copy_length += ByteCount;
+    if (ExtendCopy(src, SrcOffset, dst, DstOffset, ByteCount))
       return;
-    }
     RecordCopy(*allocator_.ptr(), BufferPlace{src, SrcOffset}, BufferPlace{dst, DstOffset}, ByteCount);
   };
 
@@ -3596,6 +3821,13 @@ public:
   }
 
   void STDMETHODCALLTYPE ResourceBarrier(UINT Count, const D3D12_RESOURCE_BARRIER *barriers) {
+    if (allocator_->after_for_)
+      for (auto &barrier : std::span(barriers, Count)) {
+        if (barrier.Type == D3D12_RESOURCE_BARRIER_TYPE_TRANSITION)
+          EndHeldBefore(barrier.Transition.pResource);
+        else if (barrier.Type == D3D12_RESOURCE_BARRIER_TYPE_ALIASING)
+          EndHeldBefore(nullptr);
+      }
     OrderBarriers(Count, barriers);
     // a writable multisample texture's contents move between its samples and its planes as it becomes a render target
     // and stops being one, once the work before is ordered; a split barrier's second half moves them
@@ -3650,6 +3882,13 @@ public:
       scope = pixel_only ? Scope::Pixels : Scope::All;
     }
     WriteMarkers();
+    allocator_->unnamed_writes += std::ranges::any_of(std::span(barriers, Count), [](auto &barrier) {
+      auto texture = [&] { return static_cast<MTLD3D12Resource *>(barrier.Transition.pResource)->texture.ptr(); };
+      return barrier.Type == D3D12_RESOURCE_BARRIER_TYPE_ALIASING ||
+             (barrier.Type == D3D12_RESOURCE_BARRIER_TYPE_TRANSITION && barrier.Transition.pResource &&
+              (barrier.Transition.StateAfter & D3D12_RESOURCE_STATE_UNORDERED_ACCESS) && texture() &&
+              (texture()->usage() & WMTTextureUsageRenderTarget));
+    });
     if (scope != Scope::None)
       OrderingPoint(scope >= Scope::All);
     barrier_serial_++;
@@ -3740,14 +3979,21 @@ public:
   void STDMETHODCALLTYPE SetDescriptorHeaps(UINT HeapCount, ID3D12DescriptorHeap *const *Heaps) {
     if (Bundled() && Record([heaps = std::vector<Com<ID3D12DescriptorHeap>>(Heaps, Heaps + HeapCount)](auto *l) { l->SetDescriptorHeaps(heaps.size(), reinterpret_cast<ID3D12DescriptorHeap *const *>(heaps.data())); }))
       return;
-    // tables carry their full address in their root argument; only directly indexed heaps need the heaps
+    // Tables carry their GPU address. Keep the sampler heap to check the filters at that address.
+    MTLD3D12SamplerDescriptorHeap *samplers = nullptr;
     for (unsigned i = 0; i < HeapCount; i++) {
       D3D12_DESCRIPTOR_HEAP_DESC desc;
       D3D12_GPU_DESCRIPTOR_HANDLE start;
       Heaps[i]->GetDesc(&desc);
       Heaps[i]->GetGPUDescriptorHandleForHeapStart(&start);
-      (desc.Type == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER ? sampler_heap_ : resource_heap_) = start.ptr;
+      if (desc.Type == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER) {
+        sampler_heap_ = start.ptr;
+        samplers = static_cast<MTLD3D12SamplerDescriptorHeap *>(Heaps[i]);
+      } else
+        resource_heap_ = start.ptr;
     }
+    if (sampler_descriptors_.ptr() != samplers)
+      sampler_descriptors_ = samplers;
     WriteHeapArguments(rootsig_graphics_.ptr(), rootarg_graphics_staging_, DirtyState::GraphicsRootArguments);
     WriteHeapArguments(rootsig_compute_.ptr(), rootarg_compute_staging_, DirtyState::ComputeRootArguments);
   };
@@ -3918,12 +4164,6 @@ public:
       return;
     index_view_ = pView && pView->BufferLocation ? *pView : D3D12_INDEX_BUFFER_VIEW{};
     index_offset = index_view_.BufferLocation;
-    if (!metal4_) {
-      auto allocation = LookupBuffer(index_view_.BufferLocation, &index_offset);
-      index_buffer = allocation ? allocation->buffer() : WMT::Buffer{};
-      if (!allocation)
-        index_view_ = {};
-    }
     index_type = index_view_.Format == DXGI_FORMAT_R32_UINT ? WMTIndexTypeUInt32 : WMTIndexTypeUInt16;
   };
 
@@ -4092,7 +4332,7 @@ public:
 
           // the clear installed its own states, even if the next draw keeps the same pipeline and view
           pass_dsso_ = cmd_ds.depth_stencil_state;
-          pass_rasterizer_set_ = false;
+          pass_rasterizer_.reset();
           dirty_state_.set(
               DirtyState::GraphicsPipelineState, DirtyState::Viewport, DirtyState::ScissorRect, DirtyState::StencilRef,
               DirtyState::DepthBounds
@@ -4277,7 +4517,7 @@ public:
       if (right <= left || bottom <= top)
         continue;
       const int64_t wide = right - left, rows = std::min(bottom - top, std::max<int64_t>(kBytes / (wide * 4), 1));
-      auto [mapped, offset] = allocator_->AllocateGPUHeap(wide * rows * sizeof(texel), alignof(uint32_t));
+      auto [mapped, offset] = allocator_->AllocateGPUHeap(uint64_t(wide) * rows * sizeof(texel), alignof(uint32_t));
       if (!mapped)
         return false;
       if (allocator_->records_)
@@ -4288,7 +4528,8 @@ public:
         for (int64_t y = top; y < bottom; y += rows) {
           RecordCopy(
               *allocator_.ptr(),
-              BufferTexels{allocator_->gpu_heap_buffer_, offset, wide * sizeof(texel), wide * rows * sizeof(texel)},
+              BufferTexels{allocator_->gpu_heap_buffer_, offset, uint64_t(wide) * sizeof(texel),
+                           uint64_t(wide) * rows * sizeof(texel)},
               TexturePlace{texture->current()->texture(), View.view.mip_start, volume ? 0 : slice,
                            {uint64_t(left), uint64_t(y), volume ? slice : 0}},
               {uint64_t(wide), uint64_t(std::min(rows, bottom - y)), 1}
@@ -4470,11 +4711,11 @@ public:
     if (Type >= D3D12_QUERY_TYPE_SO_STATISTICS_STREAM0 && Type <= D3D12_QUERY_TYPE_SO_STATISTICS_STREAM3) {
       PreBlit();
       auto &fill = RecordCommand<wmtcmd_blit_fillbuffer>(*allocator_.ptr(), WMTBlitCommandFillBuffer);
-      fill.buffer = heap->results;
+      fill.buffer = heap->results.buffer;
       fill.offset = uint64_t(Index) * heap->result_size;
       fill.length = heap->result_size;
       fill.value = 0;
-      so_statistics_[Type - D3D12_QUERY_TYPE_SO_STATISTICS_STREAM0] = heap->results_address + uint64_t(Index) * heap->result_size;
+      so_statistics_[Type - D3D12_QUERY_TYPE_SO_STATISTICS_STREAM0] = heap->results.gpu_address + uint64_t(Index) * heap->result_size;
       return;
     }
     active_queries_.push_back({heap, Index, (uint32_t)visibility_slots_.size()});
@@ -4492,7 +4733,7 @@ public:
     OrderingPoint();
     if (Type >= D3D12_QUERY_TYPE_SO_STATISTICS_STREAM0 && Type <= D3D12_QUERY_TYPE_SO_STATISTICS_STREAM3) {
       auto &active = so_statistics_[Type - D3D12_QUERY_TYPE_SO_STATISTICS_STREAM0];
-      if (active != heap->results_address + uint64_t(Index) * heap->result_size)
+      if (active != heap->results.gpu_address + uint64_t(Index) * heap->result_size)
         recording_error_ = E_INVALIDARG;
       active = 0;
       return;
@@ -4535,6 +4776,12 @@ public:
       if (auto open = allocator_->encoder_current;
           open && (open->type == EncoderType::Render || open->type == EncoderType::Compute ||
                    open->type == EncoderType::Blit)) {
+        // the resolves held after the open pass (HoldResolve) come before the query: the last of their passes samples it.
+        // the passes held later only follow that one, so a later query is never sampled before this one
+        if (allocator_->after_for_ == open)
+          for (auto pass : allocator_->after_)
+            if (pass)
+              open = pass;
         open->stamps = new (allocator_->AllocateCommandData<Stamp>(1)) Stamp{heap, Index, open->stamps};
         return;
       }
@@ -4561,8 +4808,11 @@ public:
       recording_error_ = E_INVALIDARG;
       return;
     }
+    // a held resolve reads the result this one replaces
+    if (Held(held_queries_, {heap->results.buffer, Index, uint64_t(Index) + 1}))
+      allocator_->InvalidateCurrentPass();
     auto count = (uint32_t)visibility_slots_.size() - query->first;
-    occlusion_sums_.push_back({heap->results, {Index, query->first, count, Type == D3D12_QUERY_TYPE_BINARY_OCCLUSION}});
+    occlusion_sums_.push_back({heap->results.buffer, {Index, query->first, count, Type == D3D12_QUERY_TYPE_BINARY_OCCLUSION}});
     active_queries_.erase(query);
     if (!active_queries_.empty())
       return;
@@ -4597,6 +4847,10 @@ public:
       return;
     OrderingPoint();
     auto dst = resource->buffer->current()->buffer();
+    const bool binary = Type == D3D12_QUERY_TYPE_BINARY_OCCLUSION;
+    if ((binary || Type == D3D12_QUERY_TYPE_OCCLUSION) &&
+        HoldResolve(heap, binary, StartIndex, QueryCount, pDstBuffer, AlignedDstBufferOffset))
+      return;
     SumQueries();
     if (!heap->timestamps.empty()) {
       // no query sampled: the destination keeps what it holds, and every interval read from it is zero
@@ -4613,7 +4867,7 @@ public:
           (placed.Type == D3D12_HEAP_TYPE_CUSTOM && placed.CPUPageProperty == D3D12_CPU_PAGE_PROPERTY_WRITE_BACK)) {
         if (placed.Type == D3D12_HEAP_TYPE_READBACK)
           resolve->readback = pDstBuffer;
-        resolve->memory = static_cast<MTLD3D12Resource *>(pDstBuffer)->buffer->current()->mappedMemory(0);
+        resolve->memory = static_cast<MTLD3D12Resource *>(pDstBuffer)->buffer->current();
       }
       resolve->start = StartIndex;
       resolve->count = QueryCount;
@@ -4622,15 +4876,9 @@ public:
       allocator_->InvalidateCurrentPass();
       return;
     }
-    // "Binary occlusion queries write 64-bits per query. The least significant bit is either 0 ... or 1 ... The rest
-    // of the bits are 0" (ID3D12GraphicsCommandList::ResolveQueryData), also of a query that counted its samples
-    if (Type == D3D12_QUERY_TYPE_BINARY_OCCLUSION) {
+    if (binary) {
       StartComputePass();
-      PassRecorder pass{*allocator_.ptr()};
-      pass.setComputePSO(device_->binary_occlusion_resolve, {1, 1, 1});
-      pass.setComputeBuffer(0, WMT::Buffer{heap->results}, uint64_t(StartIndex) * heap->result_size);
-      pass.setComputeBuffer(1, dst, AlignedDstBufferOffset);
-      pass.dispatch({QueryCount, 1, 1}, WMTComputeCommandDispatch);
+      ResolveBinary(heap, StartIndex, QueryCount, dst, AlignedDstBufferOffset);
       allocator_->InvalidateCurrentPass();
       return;
     }
@@ -4646,7 +4894,7 @@ public:
       if (FAILED(hr))
         recording_error_ = hr;
     } else {
-      copy(heap->results, uint64_t(StartIndex) * heap->result_size, uint64_t(QueryCount) * heap->result_size);
+      copy(heap->results.buffer, uint64_t(StartIndex) * heap->result_size, uint64_t(QueryCount) * heap->result_size);
     }
   };
 
@@ -4655,6 +4903,9 @@ public:
     OrderingPoint();
     EndPredication();
     if (!pBuffer)
+      return;
+    auto pipeline = Kernel(device_->predicate);
+    if (!pipeline)
       return;
     // the kernel of a region that begins in a render pass whose draws wrote nothing but its targets goes before the
     // pass, which keeps going: nothing in it can have written the predicate, and the pass is ordered after the kernel
@@ -4674,7 +4925,7 @@ public:
     predication_region_ = new (mapped) PredicationRegion{};
     predication_region_->skip_if_zero = Op == D3D12_PREDICATION_OP_EQUAL_ZERO;
     PassRecorder pass{*allocator_.ptr()};
-    pass.setComputePSO(device_->predicate, {1, 1, 1});
+    pass.setComputePSO(pipeline, {1, 1, 1});
     pass.setComputeBuffer(0, static_cast<MTLD3D12Resource *>(pBuffer)->buffer->current()->buffer(), AlignedBufferOffset);
     pass.setComputeBuffer(1, WMT::Buffer{allocator_->gpu_heap_buffer_}, offset);
     pass.dispatch({1, 1, 1}, WMTComputeCommandDispatch);
@@ -4716,7 +4967,7 @@ public:
   void STDMETHODCALLTYPE ExecuteIndirect(
       ID3D12CommandSignature *pCommandSignature, UINT MaxCommandCount, ID3D12Resource *pArgBuffer,
       UINT64 ArgBufferOffset, ID3D12Resource *pCountBuffer, UINT64 CountBufferOffset
-  ) {
+  ) try {
     if (Bundled() && Record([=, sig = Com<ID3D12CommandSignature>(pCommandSignature), args = Com<ID3D12Resource>(pArgBuffer), count = Com<ID3D12Resource>(pCountBuffer)](auto *l) { l->ExecuteIndirect(sig.ptr(), MaxCommandCount, args.ptr(), ArgBufferOffset, count.ptr(), CountBufferOffset); }))
       return;
     auto sig = static_cast<MTLD3D12CommandSignature *>(pCommandSignature);
@@ -4742,7 +4993,7 @@ public:
     }
     if (rays || sig->CommandType == D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH) {
       IndirectComputeCommandData *cmd;
-      bool parts = !rays && pso_compute_ && pso_compute_->groups_work_together;
+      const bool together = !rays && pso_compute_ && pso_compute_->groups_work_together;
       uint32_t ray_flags = 0;
       if (rays) {
         RayPipeline pipeline;
@@ -4759,25 +5010,27 @@ public:
       } else {
         // commands that only dispatch, all of them, are Metal's own indirect dispatches of the arguments where they
         // are: no resolver writing an indirect command buffer, and no barrier between the two
-        const bool in_place = !parts && !sig->UpdateRootArguments && !CountBufferAddress && !predication_region_ &&
+        const bool in_place = !together && !sig->UpdateRootArguments && !CountBufferAddress && !predication_region_ &&
                               active_statistics_.empty();
         MTLD3D12CommandAllocatorImpl::IndirectDispatch icb{sig, MaxCommandCount};
-        if (!PreDispatch(sig->UpdateRootArguments, parts || in_place ? nullptr : &icb))
+        // as Dispatch
+        if (together)
+          StartComputePass();
+        if (!PreDispatch(sig->UpdateRootArguments, together || in_place ? nullptr : &icb))
           return;
         if (in_place) {
-          for (UINT i = 0; i < MaxCommandCount; i++) {
-            auto &dispatch =
-                RecordCommand<wmtcmd_compute_dispatch_indirect>(*allocator_.ptr(), WMTComputeCommandDispatchIndirect);
-            dispatch.indirect_args_buffer = arg_buffer->buffer->current()->buffer();
-            dispatch.indirect_args_offset = ArgBufferOffset + uint64_t(i) * sig->ByteStride;
-          }
+          for (UINT i = 0; i < MaxCommandCount; i++)
+            DispatchIndirect(ArgBufferAddress + uint64_t(i) * sig->ByteStride);
           Isolate(0, 0, 0);
           return;
         }
-        cmd = parts ? allocator_->EncodeComputeResolver(sig, MaxCommandCount) : icb.arguments;
+        cmd = together ? allocator_->EncodeComputeResolver(sig, MaxCommandCount) : icb.arguments;
+        cmd->tgsize_x = pso_compute_->threadgroup_size.width;
+        cmd->tgsize_y = pso_compute_->threadgroup_size.height;
+        cmd->tgsize_z = pso_compute_->threadgroup_size.depth;
         if (!active_statistics_.empty()) {
           // the resolver's threads write a command each
-          size_t size = std::max<size_t>(MaxCommandCount, 1) * sizeof(uint64_t);
+          auto size = uint64_t(MaxCommandCount) * sizeof(uint64_t);
           auto [mapped, offset] = allocator_->AllocateGPUHeap(size, alignof(uint64_t));
           if (allocator_->records_)
             allocator_->RecordGPUHeap(mapped, size, "indirect invocations", 0, size);
@@ -4788,45 +5041,42 @@ public:
       cmd->max_count_buffer = CountBufferAddress;
       PredicateIndirect(cmd);
       cmd->argument_buffer = ArgBufferAddress;
-      uint64_t root_arguments = 0, static_samplers = 0;
-
       if (sig->UpdateRootArguments) {
         cmd->rootsig_base = EncodeRootArgument(rootsig_compute_.ptr(), rootarg_compute_staging_, compute_uploads_);
         cmd->rootsig_base += allocator_->gpu_heap_buffer_address_;
-        root_arguments = ReserveRootArguments(rootsig_compute_.ptr(), MaxCommandCount);
-        cmd->rootsig_qwords = root_arguments;
+        cmd->rootsig_qwords = ReserveRootArguments(rootsig_compute_.ptr(), MaxCommandCount);
         cmd->rootsig_qwords += allocator_->gpu_heap_buffer_address_;
         cmd->rootsig_qwords_stride = rootsig_compute_->UploadQwords;
-        static_samplers = EncodeStaticSamplers(rootsig_compute_.ptr(), compute_uploads_);
-        cmd->static_samplers = static_samplers + allocator_->gpu_heap_buffer_address_;
+        cmd->static_samplers = EncodeStaticSamplers(rootsig_compute_.ptr(), compute_uploads_);
+        cmd->static_samplers += allocator_->gpu_heap_buffer_address_;
         ResetIndirectState(sig, true);
       }
-      if (parts) {
-        auto [mapped, at] = allocator_->AllocateGPUHeap(MaxCommandCount * sizeof(D3D12_DISPATCH_ARGUMENTS),
-                                                       alignof(D3D12_DISPATCH_ARGUMENTS));
+      auto bind_root = [&](UINT i) {
+        if (sig->UpdateRootArguments)
+          BindComputeAddress(cmd->rootsig_qwords + uint64_t(i) * cmd->rootsig_qwords_stride * sizeof(uint64_t),
+                             SM50_BINDING_INDEX_ROOT_ARGUMENTS);
+      };
+      if (together) {
+        auto [_, at] = allocator_->AllocateGPUHeap(uint64_t(MaxCommandCount) * sizeof(IndirectGroups), alignof(IndirectGroups));
         cmd->dispatches = allocator_->gpu_heap_buffer_address_ + at;
+        cmd->groups_at_once = pso_compute_->groups_at_once;
+        // the resolver's pipeline took this one's place
+        dirty_state_.set(DirtyState::ComputePipelineState);
+        if (!PreDispatch(sig->UpdateRootArguments))
+          return;
+        if (sig->UpdateRootArguments)
+          BindComputeAddress(cmd->static_samplers, SM50_BINDING_INDEX_STATIC_SAMPLERS);
         for (UINT i = 0; i < MaxCommandCount; i++) {
-          auto pass = static_cast<ComputePartsEncoderData *>(StartComputePass(true));
-          PreDispatch(sig->UpdateRootArguments);
-          if (sig->UpdateRootArguments) {
-            const std::pair<uint64_t, uint8_t> bindings[] = {
-                {root_arguments + i * rootsig_compute_->UploadQwords * sizeof(uint64_t), SM50_BINDING_INDEX_ROOT_ARGUMENTS},
-                {static_samplers, SM50_BINDING_INDEX_STATIC_SAMPLERS}};
-            for (auto [offset, index] : bindings) {
-              auto &binding = RecordCommand<wmtcmd_compute_setbuffer>(*allocator_.ptr(), WMTComputeCommandSetBuffer);
-              binding.buffer = allocator_->gpu_heap_buffer_;
-              binding.offset = offset;
-              binding.index = index;
-            }
-          }
-          pass->at_once = pso_compute_->groups_at_once;
-          pass->indirect = static_cast<const D3D12_DISPATCH_ARGUMENTS *>(mapped) + i;
-          pass->type = EncoderType::ComputeParts;
+          bind_root(i);
+          auto address = cmd->dispatches + uint64_t(i) * sizeof(IndirectGroups);
+          BindComputeAddress(address + offsetof(IndirectGroups, groups), SM50_BINDING_INDEX_DISPATCH_GROUPS);
+          DispatchIndirect(address + offsetof(IndirectGroups, workers));
+          allocator_->OrderDispatches();
         }
         allocator_->InvalidateCurrentPass();
       } else if (rays) {
         // each command is a dispatch of the kernel, of the threadgroups the resolver counts for it
-        auto [records, at] = allocator_->AllocateGPUHeap(MaxCommandCount * sizeof(IndirectRays), alignof(IndirectRays));
+        auto [records, at] = allocator_->AllocateGPUHeap(uint64_t(MaxCommandCount) * sizeof(IndirectRays), alignof(IndirectRays));
         cmd->rays = allocator_->gpu_heap_buffer_address_ + at;
         // the resolver writes the rest of each command's dispatch
         for (UINT i = 0; i < MaxCommandCount; i++)
@@ -4834,18 +5084,11 @@ public:
             static_cast<IndirectRays *>(records)[i].dispatch.atomic_locks = device_->GetAtomicLocks();
         cmd->ray_flags = ray_flags;
         cmd->tgsize_x = device_->GetSIMDWidth();
-        for (UINT i = 0; i < MaxCommandCount; i++, at += sizeof(IndirectRays)) {
-          if (sig->UpdateRootArguments) {
-            auto &arguments = RecordCommand<wmtcmd_compute_setbuffer>(*allocator_.ptr(), WMTComputeCommandSetBuffer);
-            arguments.buffer = allocator_->gpu_heap_buffer_;
-            arguments.offset = root_arguments + i * rootsig_compute_->UploadQwords * sizeof(uint64_t);
-            arguments.index = SM50_BINDING_INDEX_ROOT_ARGUMENTS;
-          }
-          BindRays(at);
-          auto &threads =
-              RecordCommand<wmtcmd_compute_dispatch_indirect>(*allocator_.ptr(), WMTComputeCommandDispatchIndirect);
-          threads.indirect_args_buffer = allocator_->gpu_heap_buffer_;
-          threads.indirect_args_offset = at + offsetof(IndirectRays, threadgroups);
+        for (UINT i = 0; i < MaxCommandCount; i++) {
+          bind_root(i);
+          auto address = cmd->rays + uint64_t(i) * sizeof(IndirectRays);
+          BindComputeAddress(address, SM50_RAY_BINDING_DISPATCH);
+          DispatchIndirect(address + offsetof(IndirectRays, threadgroups));
         }
       }
       Isolate(0, 0, 0);
@@ -4868,9 +5111,6 @@ public:
                     MaxCommandCount <= kIndirectDrawsInPlace && !(ArgBufferOffset % sizeof(UINT));
     bool encode_binding =
         mesh_draws || sig->BindsBuffers() || (!in_place && pso_graphics_ && pso_graphics_->bind_vertex_base);
-    // Metal 3 validation loses offset-only bindings inherited by the first indirect draw.
-    if (!metal4_ && !in_place && !encode_binding)
-      bound_.pass = nullptr;
     if (!PreDraw(indices, encode_binding, sig->UpdateRootArguments))
       return;
 
@@ -4880,17 +5120,14 @@ public:
     // indexed command stays with the resolver, which keeps its indices inside the view (D3D11.3 8.19.2), and Metal
     // takes the arguments at a multiple of four bytes only
     if (in_place) {
-      auto args = arg_buffer->buffer->current()->buffer();
       for (UINT i = 0; i < MaxCommandCount; i++) {
-        auto offset = ArgBufferOffset + uint64_t(i) * sig->ByteStride;
+        auto address = ArgBufferAddress + uint64_t(i) * sig->ByteStride;
         if (pso_graphics_->bind_vertex_base) {
-          EncodeBuffer(
-              WMTRenderCommandSetVertexBuffer, offset + offsetof(D3D12_DRAW_ARGUMENTS, StartVertexLocation),
-              SM50_BINDING_INDEX_DRAW_ARGUMENTS, args.handle
-          );
+          EncodeAddress(WMTRenderStageVertex, address + offsetof(D3D12_DRAW_ARGUMENTS, StartVertexLocation),
+                        SM50_BINDING_INDEX_DRAW_ARGUMENTS);
           bound_.vertex_base.reset();
         }
-        AppendIndirectDraw<false>(*allocator_.ptr(), primitive_type, args, offset);
+        AppendIndirectDraw<false>(*allocator_.ptr(), primitive_type, address);
       }
       return;
     }
@@ -4905,17 +5142,17 @@ public:
       pixel_statistics = statistics + uint64_t(MaxCommandCount) * sizeof(PipelineStatisticsResult);
       for (uint64_t i = 0; i <= MaxCommandCount; i++)
         draw_statistics_.push_back((statistics + i * sizeof(PipelineStatisticsResult)) | !pso_graphics_->clips);
-      EncodeBuffer(WMTRenderCommandSetFragmentBuffer, pixel_statistics - allocator_->gpu_heap_buffer_address_,
-                   SM50_BINDING_INDEX_PIPELINE_STATISTICS);
+      EncodeAddress(WMTRenderStageFragment, pixel_statistics, SM50_BINDING_INDEX_PIPELINE_STATISTICS);
     }
     bool statistics_cuts = false;
     if (statistics && sig->CommandType == D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED) {
       auto [first, step] = get_primitive_vertex_count(topology_);
       statistics_cuts = step != first && pso_graphics_->strip_cut != D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_DISABLED;
     }
-    auto cmd = allocator_->EncodeIndirectRenderCommand(sig, pso_graphics_, MaxCommandCount, mesh_draws,
-                                                       statistics_cuts, CountBufferAddress || predication_region_,
-                                                       fragment_bindings_);
+    auto [cmd, meshes] = allocator_->EncodeIndirectRenderCommand(
+        sig, pso_graphics_, MaxCommandCount, mesh_draws, statistics_cuts, CountBufferAddress || predication_region_,
+        fragment_bindings_
+    );
     if (!cmd) {
       recording_error_ = E_OUTOFMEMORY;
       return;
@@ -4946,8 +5183,8 @@ public:
       std::tie(cmd->geometry_threads, cmd->geometry_increment) = GeometryWarp();
       cmd->geometry_max_warps = std::min<uint64_t>(
           get_gs_max_object_threadgroups(
-              topology_, pso_graphics_->vertex_registers, pso_graphics_->mesh_instances, -1ull,
-              device_->mesh_bytes_per_draw, pso_graphics_->gs_mesh_invocations
+              topology_, pso_graphics_->vertex_registers, pso_graphics_->mesh_instances, device_->mesh_bytes_per_draw,
+              pso_graphics_->gs_mesh_invocations
           ),
           UINT32_MAX
       );
@@ -4987,14 +5224,14 @@ public:
         // a list whose scratch no heap has room for fails when it is closed
         if (!Scratch)
           return;
-        allocator_->so_scratch_offset_ = ScratchOffset;
+        allocator_->so_scratch_address_ = allocator_->gpu_heap_buffer_address_ + ScratchOffset;
         allocator_->so_scratch_size_ = budget;
       }
-      auto [Targets, TargetsOffset] = allocator_->AllocateGPUHeap(MaxCommandCount * sizeof(SM50_STREAM_OUTPUT_TARGETS), 16);
+      auto [Targets, TargetsOffset] = allocator_->AllocateGPUHeap(uint64_t(MaxCommandCount) * sizeof(SM50_STREAM_OUTPUT_TARGETS), 16);
       if (!Targets)
         return;
       auto targets = StreamOutputTargets();
-      targets.scratch = allocator_->gpu_heap_buffer_address_ + allocator_->so_scratch_offset_;
+      targets.scratch = allocator_->so_scratch_address_;
       std::fill_n(static_cast<SM50_STREAM_OUTPUT_TARGETS *>(Targets), MaxCommandCount, targets);
       cmd->so_targets = allocator_->gpu_heap_buffer_address_ + TargetsOffset;
       cmd->so_scratch_size = allocator_->so_scratch_size_;
@@ -5004,15 +5241,10 @@ public:
     }
     // a GPU without mesh commands in indirect command buffers: every command is a draw of its own, which binds what
     // the command's stages read and has the threadgroups the resolver left for it (none past the count)
-    // each address where it is in the buffer over the arguments it was made in: a longer buffer may have followed
-    // since (GrowArguments), and what the resolver wrote is read through the buffer it wrote through
-    auto draws = allocator_->ArgumentsAt(cmd->draws), roots = allocator_->ArgumentsAt(cmd->rootsig_qwords),
-         samplers = allocator_->ArgumentsAt(cmd->static_samplers), vertices = allocator_->ArgumentsAt(cmd->vertex_buffer),
-         counts = allocator_->ArgumentsAt(cmd->statistics), targets = allocator_->ArgumentsAt(cmd->so_targets);
     WMTSize object{cmd->geometry_threads, 1, 1}, mesh{pso_graphics_->gs_mesh_invocations, 1, 1};
     // a mesh function alone takes the warps as mesh threadgroups, and what the object stage reads (MeshOnly)
     bool mesh_only = geometry && MeshOnly();
-    auto stage = mesh_only ? WMTRenderCommandSetMeshBuffer : WMTRenderCommandSetObjectBuffer;
+    auto stage = mesh_only ? WMTRenderStageMesh : WMTRenderStageObject;
     if (mesh_only)
       std::swap(object, mesh);
     if (dispatch_mesh) {
@@ -5022,41 +5254,41 @@ public:
       object = {cmd->threads_per_patch, 32 / cmd->threads_per_patch, 1};
       mesh = {32, 1, 1};
     }
-    // a geometry draw's object stage adds its origin (SM50_BINDING_INDEX_DRAW_ORIGIN), none here
+    // an indirect grid starts at zero, even when a split draw last used the same object shader.
     if (!dispatch_mesh && !cmd->threads_per_patch) {
-      auto [origin, origin_offset] = allocator_->AllocateGPUHeap(2 * sizeof(uint32_t), 8);
-      memset(origin, 0, 2 * sizeof(uint32_t));
+      auto bytes = 2 * sizeof(uint32_t);
+      auto [origin, origin_offset] = allocator_->AllocateGPUHeap(bytes, 16);
+      memset(origin, 0, bytes);
       EncodeBuffer(stage, origin_offset, SM50_BINDING_INDEX_DRAW_ORIGIN);
     }
     for (UINT i = 0; i < MaxCommandCount; i++) {
-      auto at = draws.second + i * sizeof(IndirectMeshDraw);
-      auto root = roots.second + i * cmd->rootsig_qwords_stride * sizeof(uint64_t);
-      for (auto stage : {WMTRenderCommandSetObjectBuffer, WMTRenderCommandSetMeshBuffer, WMTRenderCommandSetFragmentBuffer}) {
-        EncodeBuffer(stage, root, SM50_BINDING_INDEX_ROOT_ARGUMENTS, roots.first);
-        EncodeBuffer(stage, samplers.second, SM50_BINDING_INDEX_STATIC_SAMPLERS, samplers.first);
+      auto address = cmd->draws + uint64_t(i) * sizeof(IndirectMeshDraw);
+      auto root = cmd->rootsig_qwords + uint64_t(i) * cmd->rootsig_qwords_stride * sizeof(uint64_t);
+      for (auto target : {WMTRenderStageObject, WMTRenderStageMesh, WMTRenderStageFragment}) {
+        EncodeAddress(target, root, SM50_BINDING_INDEX_ROOT_ARGUMENTS);
+        EncodeAddress(target, cmd->static_samplers, SM50_BINDING_INDEX_STATIC_SAMPLERS);
       }
       if (!dispatch_mesh) {
-        EncodeBuffer(
-            stage, vertices.second + i * cmd->vertex_argbuf_stride, SM50_BINDING_INDEX_VERTEX_BUFFER, vertices.first
-        );
-        EncodeBuffer(stage, at + offsetof(IndirectMeshDraw, view), SM50_BINDING_INDEX_INDEX_BUFFER, draws.first);
+        EncodeAddress(stage, cmd->vertex_buffer + uint64_t(i) * cmd->vertex_argbuf_stride, SM50_BINDING_INDEX_VERTEX_BUFFER);
+        EncodeAddress(stage, address + offsetof(IndirectMeshDraw, view), SM50_BINDING_INDEX_INDEX_BUFFER);
         if (cmd->threads_per_patch)
-          EncodeBuffer(
-              WMTRenderCommandSetObjectBuffer, at + offsetof(IndirectMeshDraw, control_points),
-              SM50_BINDING_INDEX_PATCH_SIZE, draws.first
-          );
-        EncodeBuffer(stage, at + offsetof(IndirectMeshDraw, arguments), SM50_BINDING_INDEX_DRAW_ARGUMENTS, draws.first);
+          EncodeAddress(WMTRenderStageObject, address + offsetof(IndirectMeshDraw, control_points),
+                        SM50_BINDING_INDEX_PATCH_SIZE);
+        EncodeAddress(stage, address + offsetof(IndirectMeshDraw, arguments), SM50_BINDING_INDEX_DRAW_ARGUMENTS);
       }
-      // a geometry stage adds its counts to its command's, as a direct draw's does (CountDraw)
       if (cmd->statistics)
-        EncodeBuffer(WMTRenderCommandSetMeshBuffer, counts.second + i * sizeof(PipelineStatisticsResult),
-                     SM50_BINDING_INDEX_PIPELINE_STATISTICS, counts.first);
+        EncodeAddress(WMTRenderStageMesh, cmd->statistics + i * sizeof(PipelineStatisticsResult),
+                      SM50_BINDING_INDEX_PIPELINE_STATISTICS);
       auto draw = [&] {
+        if (pso_graphics_->tessellation.max_object_threadgroups)
+          return AppendResolvedTessellationDraw(
+              *allocator_.ptr(), *static_cast<RenderEncoderData *>(allocator_->encoder_current),
+              pso_graphics_->tessellation, meshes[i].threadgroups
+          );
         auto &draw = RecordCommand<wmtcmd_render_draw_meshthreadgroups_indirect>(
             *allocator_.ptr(), WMTRenderCommandDrawMeshThreadgroupsIndirect
         );
-        draw.indirect_args_buffer = draws.first;
-        draw.indirect_args_offset = at + offsetof(IndirectMeshDraw, threadgroups);
+        draw.indirect_args_address = address + offsetof(IndirectMeshDraw, threadgroups);
         draw.object_threadgroup_size = object;
         draw.mesh_threadgroup_size = mesh;
       };
@@ -5065,15 +5297,18 @@ public:
         continue;
       }
       StreamOut(
-          targets.second + i * sizeof(SM50_STREAM_OUTPUT_TARGETS), allocator_->so_scratch_offset_, draw,
+          cmd->so_targets + i * sizeof(SM50_STREAM_OUTPUT_TARGETS), allocator_->so_scratch_address_, draw,
           [&] {
             AppendIndirectDraw<false>(
-                *allocator_.ptr(), WMTPrimitiveTypePoint, draws.first, at + offsetof(IndirectMeshDraw, zero)
+                *allocator_.ptr(), WMTPrimitiveTypePoint, address + offsetof(IndirectMeshDraw, zero)
             );
           },
           SinglePass()
       );
     }
+  } catch (const std::bad_alloc &) {
+    // room for more commands than there is
+    recording_error_ = E_OUTOFMEMORY;
   };
 
   void ResetIndirectState(MTLD3D12CommandSignature *sig, bool compute) {
@@ -5343,6 +5578,20 @@ public:
       resolve->type = EncoderType::Resolve;
       resolve->src = source;
       resolve->dst = destination;
+      // a shared texture may be open as another resource too, whose writes name that one
+      auto alone = [](MTLD3D12Resource *resource) {
+        D3D12_HEAP_FLAGS heap = D3D12_HEAP_FLAG_NONE;
+        return !resource->texture->isSparse() &&
+               !(resource->GetDesc().Flags & D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS) &&
+               SUCCEEDED(resource->GetHeapProperties(nullptr, &heap)) && !(heap & D3D12_HEAP_FLAG_SHARED);
+      };
+      using Reuse = ResolveEncoderData::Reuse;
+      if (src->texture->storage == Texture::Storage::PrivateMSColor &&
+          dst->texture->storage == Texture::Storage::PrivateColor)
+        resolve->reuse = Reuse::PrivatePair;
+      else if (alone(src) && alone(dst))
+        resolve->reuse = Reuse::WithinCall;
+      ++resolves;
       allocator_->InvalidateCurrentPass();
       return;
     }
@@ -5921,6 +6170,9 @@ public:
     for (UINT i = 0; !top && !device_->row_major_transforms && i < inputs.NumDescs; i++)
       transforms += geometries[i].transform_buffer != 0;
     if (transforms) {
+      auto pipeline = Kernel(device_->acceleration_structure_transforms);
+      if (!pipeline)
+        return;
       auto [sources, sources_offset] = allocator_->AllocateGPUHeap(transforms * sizeof(uint64_t), sizeof(uint64_t));
       auto [transposed, transposed_offset] = allocator_->AllocateGPUHeap(
           transforms * 12 * sizeof(float), D3D12_RAYTRACING_TRANSFORM3X4_BYTE_ALIGNMENT
@@ -5938,7 +6190,7 @@ public:
         allocator_->RecordGPUHeap(sources, transforms * sizeof(uint64_t), "transform addresses");
       StructureCompute(joined);
       PassRecorder pass{*allocator_.ptr()};
-      pass.setComputePSO(device_->acceleration_structure_transforms, {device_->GetSIMDWidth(), 1, 1});
+      pass.setComputePSO(pipeline, {device_->GetSIMDWidth(), 1, 1});
       pass.setComputeBuffer(0, WMT::Buffer{allocator_->gpu_heap_buffer_}, sources_offset);
       pass.setComputeBuffer(1, WMT::Buffer{allocator_->gpu_heap_buffer_}, transposed_offset);
       pass.dispatch({transforms, 1, 1});
@@ -5962,10 +6214,13 @@ public:
     ComputeEncoderData *conversion_pass = nullptr;
 
     if (structure->instances) {
+      auto pipeline = Kernel(device_->acceleration_structure_instances);
+      if (!pipeline)
+        return;
       info.instance_buffer = structure->instances;
       conversion_pass = StructureCompute(joined);
       PassRecorder pass{*allocator_.ptr()};
-      pass.setComputePSO(device_->acceleration_structure_instances, {device_->GetSIMDWidth(), 1, 1});
+      pass.setComputePSO(pipeline, {device_->GetSIMDWidth(), 1, 1});
       pass.setComputeConstants(0, SM50_RAY_INSTANCE_CONVERSION{
           inputs.InstanceDescs, kept ? kept->data.address : 0,
           inputs.DescsLayout == D3D12_ELEMENTS_LAYOUT_ARRAY_OF_POINTERS, info.instance_count
@@ -6329,7 +6584,7 @@ public:
     if (allocator_->records_)
       allocator_->RecordGPUHeap(mapped, sizeof(dispatch), "ray dispatch");
     memcpy(mapped, &dispatch, sizeof(dispatch));
-    BindRays(offset);
+    BindComputeAddress(allocator_->gpu_heap_buffer_address_ + offset, SM50_RAY_BINDING_DISPATCH);
     auto &threads = RecordCommand<wmtcmd_compute_dispatch>(*allocator_.ptr(), WMTComputeCommandDispatchThreads);
     threads.size = {pDesc->Width, pDesc->Height, pDesc->Depth};
   }
@@ -6365,7 +6620,6 @@ public:
       BindComputeRootArguments();
     } else {
       bind_empty(SM50_BINDING_INDEX_ROOT_ARGUMENTS);
-      compute_root_buf_ = 0;
     }
     if (!rootsig_compute_ || rootsig_compute_->EncodedStaticSamplers.empty())
       bind_empty(SM50_BINDING_INDEX_STATIC_SAMPLERS);
@@ -6374,14 +6628,6 @@ public:
     );
     functions.table = Rays.table;
     functions.index = SM50_RAY_BINDING_FUNCTIONS;
-  }
-
-  // the kernel's SM50_RAY_DISPATCH, in the GPU heap
-  void
-  BindRays(uint64_t Offset) {
-    PassRecorder{*allocator_.ptr()}.setComputeBuffer(
-        SM50_RAY_BINDING_DISPATCH, WMT::Buffer{allocator_->gpu_heap_buffer_}, Offset
-    );
   }
 
   void STDMETHODCALLTYPE
@@ -6426,12 +6672,11 @@ public:
     // a predicated mesh draw is an indirect one, whose command's first word a skip zeroes, as a dispatch's is
     auto draw = [&](UINT x, UINT y, UINT z) {
       if (predication_region_) {
-        auto offset = UploadIndirectArguments(D3D12_DISPATCH_ARGUMENTS{x, y, z});
+        auto address = UploadPredicatedArguments(D3D12_DISPATCH_ARGUMENTS{x, y, z});
         auto &cmd = RecordCommand<wmtcmd_render_draw_meshthreadgroups_indirect>(
             *allocator_.ptr(), WMTRenderCommandDrawMeshThreadgroupsIndirect
         );
-        cmd.indirect_args_buffer = allocator_->gpu_heap_buffer_;
-        cmd.indirect_args_offset = offset;
+        cmd.indirect_args_address = address;
         cmd.object_threadgroup_size = size(pso_graphics_->object_threads);
         cmd.mesh_threadgroup_size = size(pso_graphics_->mesh_threads);
         return;
@@ -6463,7 +6708,7 @@ public:
           std::copy_n(raster_scale_words_, SM50_RASTER_SCALE_MESH_ORIGIN, (uint32_t *)part);
           auto origin = (uint32_t *)part + SM50_RASTER_SCALE_MESH_ORIGIN;
           origin[0] = i, origin[1] = j, origin[2] = k;
-          EncodeBuffer(WMTRenderCommandSetMeshBuffer, offset, SM50_BINDING_INDEX_RASTER_SCALE);
+          EncodeBuffer(WMTRenderStageMesh, offset, SM50_BINDING_INDEX_RASTER_SCALE);
           draw(std::min(width, x - i), std::min(rows, y - j), std::min(slices, z - k));
         }
     // the next draw binds the raster scale again, from the first group
@@ -6472,6 +6717,14 @@ public:
 
   void STDMETHODCALLTYPE
   Barrier(UINT32 NumBarrierGroups, const D3D12_BARRIER_GROUP *pBarrierGroups) {
+    if (allocator_->after_for_)
+      for (auto &group : std::span(pBarrierGroups, NumBarrierGroups)) {
+        if (group.Type == D3D12_BARRIER_TYPE_GLOBAL && group.NumBarriers)
+          EndHeldBefore(nullptr);
+        else if (group.Type == D3D12_BARRIER_TYPE_BUFFER)
+          for (auto &barrier : std::span(group.pBufferBarriers, group.NumBarriers))
+            EndHeldBefore(barrier.pResource);
+      }
     OrderEnhancedBarriers(NumBarrierGroups, pBarrierGroups);
     // as ResourceBarrier moves a writable multisample texture's contents; one that becomes a render target from
     // UNDEFINED, or discarded, has none (Enhanced Barriers, D3D12_TEXTURE_BARRIER_FLAG_DISCARD)
@@ -6583,11 +6836,16 @@ public:
     // Resource Aliasing), after which another may take the addresses. once a reserved buffer exists, an access from
     // NO_ACCESS, which makes a resource the one that uses the memory, is ordered as ResourceBarrier orders an ALIASING
     // barrier; the access to NO_ACCESS before it needs nothing of its own, as that orders all the work before it
-    bool aliasing = false, activates = false;
+    bool aliasing = false, activates = false, unordered = false;
     EachBarrier(groups, [&](const PlainBarrier &barrier) {
       aliasing |= barrier.aliases();
       activates |= barrier.before == D3D12_BARRIER_ACCESS_NO_ACCESS;
+      auto resource = static_cast<MTLD3D12Resource *>(barrier.resource);
+      // a global barrier does what a NULL/NULL aliasing barrier does (Enhanced Barriers, Global Barriers)
+      unordered |= !resource || (resource->texture && (barrier.after == D3D12_BARRIER_ACCESS_COMMON ||
+                                                       (barrier.after & D3D12_BARRIER_ACCESS_UNORDERED_ACCESS)));
     });
+    allocator_->unnamed_writes += aliasing || unordered;
     if (aliasing)
       clear_joinable_ = false, va_found_ = nullptr;
     if (activates && (device_->HasSparseBuffers() || device_->ImportedAliases())) {
@@ -6819,7 +7077,7 @@ public:
       info.hdr = color->pixelFormat() == WMTPixelFormatRGBA16Float ||
                  color->pixelFormat() == WMTPixelFormatRG11B10Float ||
                  color->pixelFormat() == WMTPixelFormatRGBA32Float;
-      cache->spatial = new SpatialScaler(device_->GetMTLDevice(), info, device_->UsesMetal4());
+      cache->spatial = new SpatialScaler(device_->GetMTLDevice(), info);
       cache->spatial_key = key;
     }
     // one MetalFX refused is kept, and not asked for again each frame
@@ -6915,7 +7173,7 @@ public:
     auto &[key, depth_format, motion_format] = *upscale;
     const bool motion_pass = key.pass_width, display_motion = key.display_motion, resize_depth = key.resize_depth,
                native_motion = key.inputs.output_motion;
-    WMT::Reference<WMT::ComputePipelineState> convert_depth, convert_motion;
+    WMT::ComputePipelineState convert_depth, convert_motion;
     if ((resize_depth && !(convert_depth = device_->GetLib().ComputePipeline(kUpscaleDepthKernel))) ||
         (motion_pass && !(convert_motion = device_->GetLib().ComputePipeline(kUpscaleMotionKernel))))
       return E_FAIL;
@@ -6986,12 +7244,12 @@ public:
         auto device = device_->GetMTLDevice();
         static const bool warm = env::getEnvVar("MULLION_METALFX_WARM") != "0";
         if (!warm) {
-          result = TemporalScaler::create(device, info, device_->UsesMetal4(), scaler);
+          result = TemporalScaler::create(device, info, scaler);
         } else {
           // MetalFX loads more pipelines on first encode. give the worker a frame of the game's active size.
           info.warm_content_width = std::min(content_width, info.input_width);
           info.warm_content_height = std::min(content_height, info.input_height);
-          active.warming = new TemporalScaler::Preparation(device, info, device_->UsesMetal4());
+          active.warming = new TemporalScaler::Preparation(device, info);
           Logger::info(str::format(
               "MetalFX: making the temporal scaler for ", info.input_width, "x", info.input_height, " to ",
               info.output_width, "x", info.output_height, " ready, frames are upscaled spatially until it is"
@@ -7030,16 +7288,17 @@ public:
         }
       }
       active.scaler = std::move(scaler);
-      Logger::info(str::format(
-          "MetalFX: temporal upscaling ", inputs.input_width, "x", inputs.input_height, " to ", inputs.output_width, "x",
-          inputs.output_height, device_->UsesMetal4() ? " (Metal 4)" : "",
-          display_motion ? ", motion vectors brought from the output resolution" : "",
-          native_motion ? ", motion vectors at the output resolution" : "",
-          MotionVectorFormat(motion->pixelFormat()) == WMTPixelFormatInvalid
-              ? str::format(", motion vectors read from format ", motion->pixelFormat())
-              : "",
-          reactive ? ", with a reactive mask" : ""
-      ));
+      Logger::info(
+          str::format(
+              "MetalFX: temporal upscaling ", inputs.input_width, "x", inputs.input_height, " to ", inputs.output_width,
+              "x", inputs.output_height, display_motion ? ", motion vectors brought from the output resolution" : "",
+              native_motion ? ", motion vectors at the output resolution" : "",
+              MotionVectorFormat(motion->pixelFormat()) == WMTPixelFormatInvalid
+                  ? str::format(", motion vectors read from format ", motion->pixelFormat())
+                  : "",
+              reactive ? ", with a reactive mask" : ""
+          )
+      );
       // MULLION_LOG_LEVEL=debug: what the game gives the scaler, for an image that comes out wrong
       if (Logger::logLevel() <= LogLevel::Debug)
         Logger::debug(str::format(
@@ -7238,7 +7497,7 @@ public:
       info.auto_exposure = pDesc->AutoExposure;
       // as the temporal scaler's (TemporalUpscale)
       info.requires_synchronous_initialization = false;
-      cache->denoised = new DenoisedScaler(device_->GetMTLDevice(), info, device_->UsesMetal4());
+      cache->denoised = new DenoisedScaler(device_->GetMTLDevice(), info);
       if (!cache->denoised->scaler().handle) {
         cache->denoised = nullptr;
         ERR("DenoisedUpscale: MetalFX has no denoised scaler for ", info.input_width, "x", info.input_height, " to ",
@@ -7246,10 +7505,12 @@ public:
         return E_FAIL;
       }
       cache->key = key;
-      Logger::info(str::format(
-          "MetalFX: denoised upscaling ", info.input_width, "x", info.input_height, " to ", info.output_width, "x",
-          info.output_height, device_->UsesMetal4() ? " (Metal 4)" : ""
-      ));
+      Logger::info(
+          str::format(
+              "MetalFX: denoised upscaling ", info.input_width, "x", info.input_height, " to ", info.output_width, "x",
+              info.output_height
+          )
+      );
     }
     auto pass = RecordUpscale();
     pass->denoised = cache->denoised;
@@ -7368,7 +7629,7 @@ public:
       info.input_height = depth->height();
       info.output_width = output->width();
       info.output_height = output->height();
-      cache->interpolator = new FrameInterpolator(device_->GetMTLDevice(), info, device_->UsesMetal4());
+      cache->interpolator = new FrameInterpolator(device_->GetMTLDevice(), info);
       if (!cache->interpolator->interpolator().handle) {
         cache->interpolator = nullptr;
         ERR("FrameInterpolate: MetalFX has no frame interpolator for ", info.input_width, "x", info.input_height,
@@ -7376,10 +7637,12 @@ public:
         return E_FAIL;
       }
       cache->key = key;
-      Logger::info(str::format(
-          "MetalFX: frame interpolation at ", info.output_width, "x", info.output_height, " from ", info.input_width,
-          "x", info.input_height, " depth and motion", ui ? ", with UI" : "", device_->UsesMetal4() ? " (Metal 4)" : ""
-      ));
+      Logger::info(
+          str::format(
+              "MetalFX: frame interpolation at ", info.output_width, "x", info.output_height, " from ",
+              info.input_width, "x", info.input_height, " depth and motion", ui ? ", with UI" : ""
+          )
+      );
       if (Logger::logLevel() <= LogLevel::Debug)
         Logger::debug(str::format(
             "MetalFX: color format ", color->pixelFormat(), " ", color->width(), "x", color->height(),
@@ -7458,7 +7721,7 @@ public:
     }
     BOOL STDMETHODCALLTYPE
     SupportsDenoisedUpscale() final {
-      return list_->device_->GetMTLDevice().supportsFXDenoisedScaler(list_->device_->UsesMetal4());
+      return list_->device_->GetMTLDevice().supportsFXDenoisedScaler();
     }
     HRESULT STDMETHODCALLTYPE
     TemporalUpscale(const MTL_TEMPORAL_UPSCALE_D3D12_DESC *pDesc, IMTLD3D12Upscaler **ppCache) final {

@@ -1,8 +1,8 @@
 # return the MTLDevice_newLibraryWithSource error without ownership
 --- a/src/winemetal/unix/metal_device.c
 +++ b/src/winemetal/unix/metal_device.c
-@@ -1467,7 +1467,7 @@
-       options.languageVersion = MTLLanguageVersion3_2;
+@@ -1438,7 +1438,7 @@
+     options.languageVersion = MTLLanguageVersion4_0;
      obj_handle_t ret = (obj_handle_t)[device newLibraryWithSource:source options:options error:&err];
      if (err_out)
 -      *err_out = (obj_handle_t)[err retain];

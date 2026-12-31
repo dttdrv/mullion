@@ -1,9 +1,8 @@
 # the resolvers of a pass that goes on in another's encoder do not run
 # family native
-# family 7-metal3
 --- a/src/d3d12/d3d12_command_queue.cpp
 +++ b/src/d3d12/d3d12_command_queue.cpp
-@@ -2369,12 +2369,6 @@
+@@ -2550,12 +2550,6 @@
        auto befores = [&](auto &&each) {
          auto pass = data;
          each(pass);
@@ -15,4 +14,4 @@
 -        }
        };
        bool before_any = false, omitted_any = false;
-       befores([&](auto pass) { before_any |= !!pass->before_head.next.get(), omitted_any |= !!pass->omitted; });
+       if (!data->resolve_tessellation) {

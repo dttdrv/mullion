@@ -2,8 +2,8 @@
 """whether each fault of tests/breaks makes its test give a new answer.
 
 a fault is tests/breaks/<test>[.<n>].patch: a change to the source that the test must notice. its `# family <f>` lines
-select native runs, the GPU's own by default. 7, 8 and 9 require that physical Apple GPU generation. a -metal3
-suffix selects the Metal 3 backend of D3D12. a `# validate` line runs it, faulted and not, under
+select native runs, the GPU's own by default. 7, 8 and 9 require that physical Apple GPU generation.
+a `# validate` line runs it, faulted and not, under
 Metal's validation. a diagnostic after `# validate` names the exact assertion or Metal usage error to provoke.
 the patched source is built beside the library build for Windows tests and beside the test build for host tests,
 with that build's options. run.py runs every front end. a fault is caught when the test reports a new wrong result or the
@@ -86,21 +86,20 @@ if let gpu = MTLCreateSystemDefaultDevice() {
 
 def modes(body):
     """numbered faults need that physical GPU generation, not a feature set also available on newer GPUs"""
-    requested = ",".join(re.findall(r"^# family (\S+)", body, re.M) or ["native"]).split(",")
-    targets = [mode for mode in requested if re.fullmatch(r"[789](-metal3)?", mode)]
-    if error := run.family_error(requested, (*run.FAMILIES, *targets)):
-        raise NoAnswer(error)
-    if not targets:
-        return ",".join(requested)
+    requested = ",".join(re.findall(r"^# family(?:[ \t]+(.*))?$", body, re.M) or ["native"]).split(",")
+    if len(set(requested)) != len(requested):
+        raise NoAnswer(f"duplicate family in {','.join(requested)}")
+    if unknown := [f for f in requested if f not in ("native", "7", "8", "9")]:
+        raise NoAnswer(f"no family {','.join(unknown)}")
+    if "native" in requested:
+        return "native"
     result = apple_families()
     if result.returncode or not result.stdout.strip():
         raise NoAnswer(result.stderr.strip() or "no supported Apple GPU")
     actual = result.stdout.split()[-1]
-    selected = [mode if mode in run.FAMILIES else "native" + mode.removeprefix(actual)
-                for mode in requested if mode in run.FAMILIES or mode.removesuffix("-metal3") == actual]
-    if not selected:
-        raise NoAnswer(f"requires Apple GPU family {','.join(targets)}, found {actual}")
-    return ",".join(dict.fromkeys(selected))
+    if actual not in requested:
+        raise NoAnswer(f"requires Apple GPU family {','.join(requested)}, found {actual}")
+    return "native"
 
 
 def wrong_answers(build, record, options, validation=None):
@@ -118,7 +117,7 @@ def wrong_answers(build, record, options, validation=None):
     answers = set()
     for line in record.read_text().splitlines():
         answer = line.rsplit(" -- ", 1)[0]
-        fields = re.fullmatch(r"(?:native\(.*?\)|native-metal3) \S+ (.+)", answer)
+        fields = re.fullmatch(r"native\(.*?\) \S+ (.+)", answer)
         said = fields[1] if fields else ""
         if validation:
             status = 0 if validation.startswith("Invalid Metal usage: ") else 3

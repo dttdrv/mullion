@@ -2,6 +2,7 @@
 #include "thread.hpp"
 #include <algorithm>
 #include <cstdint>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <vector>
@@ -23,15 +24,10 @@ public:
   struct Run {
     size_t offset, length;
   };
-  // a sixteenth of the process's address space at most
-  static constexpr size_t kSize = std::min<size_t>(size_t(1) << 30, SIZE_MAX / 16 + 1);
+  // a device has two. a 32-bit program needs its addresses itself: a sixty-fourth of them at most
+  static constexpr size_t kSize = std::min<size_t>(size_t(1) << 30, SIZE_MAX / 64 + 1);
 
-  void *base = nullptr;
-
-  ~RecordingArena() {
-    if (base)
-      VirtualFree(base, 0, MEM_RELEASE);
-  }
+  std::shared_ptr<void> base;
 
   // blocks are what the system gives address space in. the first `usable` bytes of it are handed out until Grow
   bool
@@ -43,7 +39,11 @@ public:
     block_ = system.dwAllocationGranularity;
     used_.assign(kSize / block_, false);
     limit_ = std::clamp<size_t>(usable / block_, 1, used_.size());
-    return (base = VirtualAlloc(nullptr, kSize, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    auto memory = VirtualAlloc(nullptr, kSize, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    if (!memory)
+      return false;
+    base.reset(memory, [](void *p) { VirtualFree(p, 0, MEM_RELEASE); });
+    return true;
   }
 
   // how much of it from its start is handed out

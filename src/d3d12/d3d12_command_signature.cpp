@@ -29,6 +29,11 @@ constexpr auto kSharedHeader = R"(
 
 using namespace metal;
 
+// IndirectGroups
+struct mullion_indirect_groups {
+  packed_uint3 workers, groups;
+};
+
 struct mullion_compute_command_data {
   command_buffer cmd_buf;
   ulong max_count;
@@ -40,9 +45,10 @@ struct mullion_compute_command_data {
   packed_uint3 tgsize;
   device char * rays;
   uint ray_flags;
+  uint groups_at_once;
   device ulong *statistics;
   packed_uint2 execution_range;
-  device packed_uint3 * dispatches;
+  device mullion_indirect_groups * dispatches;
   device ulong * rootsig_base;
 };
 
@@ -160,7 +166,7 @@ static_assert(sizeof(PipelineStatisticsResult) == (3 + 4) * sizeof(uint64_t));
 
 class MTLD3D12CommandSignatureImpl : public MTLD3D12Pageable<MTLD3D12CommandSignature> {
   WMT::Reference<WMT::Library> statistics_library_;
-  WMT::Reference<WMT::ComputePipelineState> statistics_resolver_;
+  Resident<WMT::ComputePipelineState> statistics_resolver_;
   mullion::mutex statistics_mutex_;
 
 public:
@@ -352,22 +358,21 @@ public:
       source << "device mullion_indirect_mesh_draw &draw = command_data.draws[i];\n";
       source << "draw.view = *(" << view << ");\n";
       source << "draw.control_points = command_data.control_points;\n";
-      // the word after the patch size is the object stage's first instance (TessellationInputs::instance_origin)
-      source << "draw.padding[0] = 0;\n";
       source << "for (uint word = 0; word < " << words << "; word++)\n";
       source << "draw.arguments[word] = reinterpret_cast<device uint *>(&arg." << args << ")[word];\n";
       source << "uint patches = command_data.threads_per_patch ? arg." << args << "." << count
              << " / command_data.control_points : 0, per_group = 32 / max(command_data.threads_per_patch, 1u);\n";
+      source << "uint3 grid = uint3(0);\n";
       source << "if (arg." << args << "." << count << " && arg." << args << ".instance_count)\n";
-      source << "draw.threadgroups = command_data.geometry_threads ? uint3((arg." << args << "." << count
+      source << "grid = command_data.geometry_threads ? uint3((arg." << args << "." << count
              << " - 1) / command_data.geometry_increment + 1, arg." << args << ".instance_count, 1) : "
-             << "uint3((patches + per_group - 1) / per_group, arg." << args
+             << "uint3(patches / per_group + (patches % per_group != 0), arg." << args
              << ".instance_count, patches ? command_data.tessellation_parts : 0);\n";
       // a geometry command over the mesh threadgroups a draw may start draws nothing
-      source << "ulong object_groups = ulong(draw.threadgroups.x) * draw.threadgroups.y;\n";
+      source << "ulong object_groups = ulong(grid.x) * grid.y;\n";
       source << "if (command_data.omitted && object_groups > command_data.geometry_max_warps) {\n";
       source << "command_data.omitted[i] = uint(min(object_groups, ulong(UINT_MAX)));\n";
-      source << "draw.threadgroups = uint3(0);\n";
+      source << "grid = uint3(0);\n";
       source << "}\n";
       // stream output's grid, when the command's scratch (SM50StreamOutputScratch) fits, and the words of it its
       // passes add to (SM50StreamOutputZeroed): the filled sizes, then per stream a word for each object threadgroup
@@ -377,22 +382,23 @@ public:
       uint64_t start = SM50StreamOutputZeroed(0), per_total = (SM50StreamOutputZeroed(block) - start) / (block + 1),
                per_count = SM50StreamOutputScratch(1, 1) - SM50StreamOutputScratch(1, 0);
       source << "if (command_data.so_targets) {\n";
-      source << "ulong groups = ulong(draw.threadgroups.x) * draw.threadgroups.y;\n";
+      source << "ulong groups = ulong(grid.x) * grid.y;\n";
       source << "ulong zeroed = groups ? " << start << " + " << per_total << " * (groups + ((groups + " << block - 1
              << ") >> " << SM50_STREAM_OUTPUT_BLOCK_SHIFT << ") + groups * command_data.so_workloads) : 0;\n";
       source << "ulong need = zeroed + " << per_count
              << " * groups * max(command_data.so_workloads, 1u) * command_data.so_invocations;\n";
       source << "if (need > command_data.so_scratch_size) {\n";
       source << "command_data.so_lacked[i] = uint(min(need, ulong(UINT_MAX)));\n";
-      source << "draw.threadgroups = uint3(0);\n";
+      source << "grid = uint3(0);\n";
       source << "zeroed = 0;\n";
       source << "}\n";
       source << "device uint *targets = command_data.so_targets + i * " << sizeof(SM50_STREAM_OUTPUT_TARGETS) / 4 << ";\n";
-      source << "targets[" << offsetof(SM50_STREAM_OUTPUT_TARGETS, warps) / 4 << "] = draw.threadgroups.x;\n";
-      source << "targets[" << offsetof(SM50_STREAM_OUTPUT_TARGETS, instances) / 4 << "] = draw.threadgroups.y;\n";
+      source << "targets[" << offsetof(SM50_STREAM_OUTPUT_TARGETS, warps) / 4 << "] = grid.x;\n";
+      source << "targets[" << offsetof(SM50_STREAM_OUTPUT_TARGETS, instances) / 4 << "] = grid.y;\n";
       source << "draw.zero[0] = uint(zeroed / 4);\n";
       source << "draw.zero[1] = 1;\n";
       source << "}\n";
+      source << "draw.threadgroups = grid.z > 1 ? grid.zxy : grid;\n";
       source << "} else\n";
     };
     // MULLION_D3D12_GPU_ERRORS: the largest numbers the commands ask for, which the report of a failed command buffer
@@ -439,7 +445,7 @@ public:
              << offsetof(IndirectRays, threadgroups) << ");\n";
       source << "threadgroups = uint3(0);\n";
     } else if (is_compute) {
-      source << "if (command_data.dispatches) command_data.dispatches[i] = uint3(0);\n"
+      source << "if (command_data.dispatches) command_data.dispatches[i].workers = uint3(0);\n"
                 "else { compute_command cmd(command_data.cmd_buf, i); cmd.reset(); }\n";
     } else {
       source << "render_command cmd(command_data.cmd_buf, i);\n"
@@ -562,8 +568,11 @@ public:
       case D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH: {
         source << "if (command_data.statistics) command_data.statistics[i] = ulong(arg.dispatch.x) * arg.dispatch.y * "
                   "arg.dispatch.z * command_data.tgsize.x * command_data.tgsize.y * command_data.tgsize.z;\n";
-        source << "if (command_data.dispatches) command_data.dispatches[i] = arg.dispatch;\n"
-                  "else {\n"
+        source << "if (command_data.dispatches) {\n"
+                  "ulong groups = ulong(arg.dispatch.x) * arg.dispatch.y * arg.dispatch.z;\n"
+                  "command_data.dispatches[i].workers = uint3(min(groups, ulong(command_data.groups_at_once)), 1, 1);\n"
+                  "command_data.dispatches[i].groups = arg.dispatch;\n"
+                  "} else {\n"
                   "compute_command cmd(command_data.cmd_buf, i);\n";
         if (UpdateRootArguments) {
           set("kernel", KernelBufferBindCount, "rootsig_qwords", SM50_BINDING_INDEX_ROOT_ARGUMENTS);
@@ -720,7 +729,10 @@ public:
     return S_OK;
   };
 
-  ~MTLD3D12CommandSignatureImpl() {}
+  ~MTLD3D12CommandSignatureImpl() {
+    if (resolver)
+      ReleaseAfterWorkInFlight(device_, std::pair(std::move(resolver), std::move(statistics_resolver_)));
+  }
 
   HRESULT STDMETHODCALLTYPE
   QueryInterface(REFIID riid, void **ppvObject) {

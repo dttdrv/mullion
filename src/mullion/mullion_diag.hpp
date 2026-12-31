@@ -45,7 +45,7 @@ FlightTrace(trace::Category category, const char *format, Args... args) {
 }
 
 struct TimestampSamples {
-  // Metal 4 counter heaps return device ticks. Metal 3 samples and profile records use nanoseconds.
+  // counter heaps return device ticks. profile records use nanoseconds.
   static uint64_t
   Nanoseconds(uint64_t sample, uint64_t frequency) {
     if (sample == UINT64_MAX || !frequency || frequency == 1'000'000'000)
@@ -60,12 +60,10 @@ struct TimestampSamples {
   // the most samples Metal lets a buffer hold
   uint32_t limit = 0;
 
-  // `metal4`: a Metal 4 counter heap in place of a counter sample buffer
   WMT::Reference<WMT::CounterSampleBuffer>
-  Take(WMT::Device metal, bool wait = true, bool metal4 = false) {
+  Take(WMT::Device metal, bool wait = true) {
     auto make = [&](uint64_t count) {
-      return metal4 ? WMT::Reference<WMT::CounterSampleBuffer>(MTL4CounterHeap_new(metal, count))
-                    : metal.newCounterSampleBuffer(count);
+      return WMT::Reference<WMT::CounterSampleBuffer>(MTL4CounterHeap_new(metal, count));
     };
     std::unique_lock<mullion::mutex> lock(mutex);
     // Metal's validation aborts on a counter heap of more ("entryCount must not be more than 4096") where Metal
@@ -343,11 +341,12 @@ PipelineRuns(Head head, Name name) {
   for (auto cmd = (wmtcmd_base *)head.next.get(); cmd; cmd = (wmtcmd_base *)cmd->next.get()) {
     if constexpr (std::is_same_v<Head, wmtcmd_render_nop>) {
       switch (WMTRenderCommandType(cmd->type)) {
+      case WMTRenderCommandSetLocalPSO:
       case WMTRenderCommandSetPSO:
-        set(reinterpret_cast<const wmtcmd_render_setpso *>(cmd)->pso);
+        set(WMTReadPipeline(&reinterpret_cast<const wmtcmd_render_setpso *>(cmd)->pso));
         break;
-      case WMTRenderCommandDrawWithOffsets: {
-        auto moves = reinterpret_cast<const wmtcmd_render_setbufferoffsets *>(cmd);
+      case WMTRenderCommandDrawWithAddresses: {
+        auto moves = reinterpret_cast<const wmtcmd_render_setaddresses *>(cmd);
         direct(reinterpret_cast<const WMTDirectDraw *>(moves + 1));
         break;
       }
@@ -367,7 +366,6 @@ PipelineRuns(Head head, Name name) {
         break;
       case WMTRenderCommandDrawIndirect:
       case WMTRenderCommandDrawIndexedIndirect:
-      case WMTRenderCommandDrawPatches:
       case WMTRenderCommandDrawMeshThreadgroups:
       case WMTRenderCommandDrawMeshThreadgroupsIndirect:
       case WMTRenderCommandMullionGeometryDraw:
@@ -379,6 +377,7 @@ PipelineRuns(Head head, Name name) {
       case WMTRenderCommandMullionTessellationMeshDrawIndexed:
       case WMTRenderCommandMullionTessellationMeshDrawIndirect:
       case WMTRenderCommandMullionTessellationMeshDrawIndexedIndirect:
+      case WMTRenderCommandMullionTessellationResolved:
       case WMTRenderCommandExecuteCommandsInBuffer:
       // ExecuteIndirect's commands, over the range its resolver writes (d3d12_command_allocator.cpp)
       case WMTRenderCommandExecuteCommandsInBufferIndirect:
@@ -389,13 +388,13 @@ PipelineRuns(Head head, Name name) {
       }
     } else {
       switch (WMTComputeCommandType(cmd->type)) {
+      case WMTComputeCommandSetLocalPSO:
       case WMTComputeCommandSetPSO:
-        set(reinterpret_cast<const wmtcmd_compute_setpso *>(cmd)->pso);
+        set(WMTReadPipeline(&reinterpret_cast<const wmtcmd_compute_setpso *>(cmd)->pso));
         break;
       case WMTComputeCommandDispatch:
       case WMTComputeCommandDispatchIndirect:
       case WMTComputeCommandDispatchThreads:
-      case WMTComputeCommandDispatchPart:
       case WMTComputeCommandExecuteCommandsInBuffer:
       case WMTComputeCommandExecuteCommandsInBufferIndirect:
         calls++;

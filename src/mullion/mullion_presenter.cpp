@@ -53,7 +53,12 @@ Presenter::changeLayerProperties(
   sample_count_ = sample_count;
   // a 32-bit GDI bitmap is BGRA
   layer_props_.pixel_format = layer_ ? Forget_sRGB(ConvertSwapChainFormat(format)) : WMTPixelFormatBGRA8Unorm;
-  size_matched_ = std::trunc(width) == shown.width && std::trunc(height) == shown.height;
+  if (width == shown.width && height == shown.height)
+    mapping_ = Mapping::Exact;
+  else if (std::trunc(width) == shown.width && std::trunc(height) == shown.height)
+    mapping_ = Mapping::Fractional;
+  else
+    mapping_ = Mapping::Scale;
   layer_props_.drawable_height = height;
   layer_props_.drawable_width = width;
   colorspace_ = colorspace;
@@ -129,11 +134,38 @@ Presenter::synchronizeLayerProperties(uint64_t present_id) {
 
   auto is_hdr = WMT_COLORSPACE_IS_HDR(final_colorspace);
   auto hdr_metadata = display_setting_version_ > 0 ? &display_hdr_metadata_ : nullptr;
-  if (unlikely(!pso_valid.test_and_set()))
-    buildRenderPipelineState(
-        final_colorspace == WMTColorSpaceHDR_PQ, is_hdr && hdr_metadata != nullptr, sample_count_ > 1,
-        !is_hdr && gamma_version_ != 0
-    );
+  if (unlikely(!pso_valid.test_and_set())) {
+    present_copy_ = nullptr;
+    present_blit_ = nullptr;
+    present_scale_ = nullptr;
+  }
+
+  const bool matched = mapping_ != Mapping::Scale && presentation_.plain();
+  // a linear source shown as sRGB needs the shader's encoding even when its dimensions match
+  const bool srgb = Is_sRGBVariant(ConvertSwapChainFormat(source_format_)) || linear_content_ ||
+                    (!layer_ && (colorspace_ & WMTColorSpaceSRGBLinear));
+  const bool xr = source_format_ == DXGI_FORMAT_R10G10B10_XR_BIAS_A2_UNORM;
+  const bool gamma = !is_hdr && gamma_version_ != 0;
+  if (matched && mapping_ == Mapping::Exact && !is_hdr && !srgb && !xr && !gamma && sample_count_ == 1) {
+    if (!present_copy_)
+      present_copy_ = newPresentPipeline(layer_props_.pixel_format);
+    return {present_id, layer_props_, final_colorspace, present_copy_, std::nullopt};
+  }
+
+  auto &pipeline = matched ? present_blit_ : present_scale_;
+  if (!pipeline) {
+    uint32_t on = true, off = false;
+    const WMTFunctionConstant constants[] = {
+        {{matched ? &on : &off}, WMTDataTypeBool, kPresentFCIndex_BackbufferSizeMatched},
+        {{final_colorspace == WMTColorSpaceHDR_PQ ? &on : &off}, WMTDataTypeBool, kPresentFCIndex_HDRPQ},
+        {{is_hdr && hdr_metadata ? &on : &off}, WMTDataTypeBool, kPresentFCIndex_WithHDRMetadata},
+        {{srgb ? &on : &off}, WMTDataTypeBool, kPresentFCIndex_BackbufferIsSRGB},
+        {{sample_count_ > 1 ? &on : &off}, WMTDataTypeBool, kPresentFCIndex_BackbufferIsMS},
+        {{gamma ? &on : &off}, WMTDataTypeBool, kPresentFCIndex_GammaEnabled},
+        {{xr ? &on : &off}, WMTDataTypeBool, kPresentFCIndex_BackbufferIsXRBias},
+    };
+    pipeline = newPresentPipeline(layer_props_.pixel_format, constants);
+  }
 
   MullionPresentMetadata metadata;
 
@@ -157,8 +189,10 @@ Presenter::synchronizeLayerProperties(uint64_t present_id) {
   if (final_colorspace == WMTColorSpaceHDR_scRGB)
     metadata.edr_scale *= 0.8;
 
-  auto &pipeline = size_matched_ && presentation_.plain() ? present_blit_ : present_scale_;
-  return {present_id, metadata, layer_props_, final_colorspace, gamma_lut_texture_, pipeline};
+  PresentConversion conversion{metadata, {}};
+  if (gamma)
+    conversion.gamma_lut = gamma_lut_texture_;
+  return {present_id, layer_props_, final_colorspace, pipeline, std::move(conversion)};
 }
 
 WMT::MetalDrawable
@@ -184,7 +218,7 @@ Presenter::dropWindow(const char *reason) {
 }
 
 WMT::Texture
-Presenter::renderTarget(WMT::MetalDrawable drawable, const PresentState &state, bool metal4) {
+Presenter::renderTarget(WMT::MetalDrawable drawable, const PresentState &state) {
   if (layer_) {
     if (!drawable)
       return {};
@@ -201,7 +235,7 @@ Presenter::renderTarget(WMT::MetalDrawable drawable, const PresentState &state, 
   const auto width = uint32_t(props.drawable_width), height = uint32_t(props.drawable_height);
   if (window_target_.texture && window_target_.width == width && window_target_.height == height)
     return window_target_.texture;
-  if (metal4 && !window_fence_ && !(window_fence_ = device_.newFence()))
+  if (!window_fence_ && !(window_fence_ = device_.newFence()))
     return dropWindow("out of memory for window readback fence");
   WMTTextureInfo info{
       .pixel_format = props.pixel_format,
@@ -221,24 +255,21 @@ Presenter::renderTarget(WMT::MetalDrawable drawable, const PresentState &state, 
   return window_target_.texture;
 }
 
-template <typename CommandBuffer>
 void
-Presenter::readToWindow(CommandBuffer cmdbuf, const PresentState &state, unsigned *encoder_count) {
-  WindowFrame frame{.width = window_target_.width, .height = window_target_.height, .number = state.present_id};
-  WMTBufferInfo buffer_info{
-      .length = uint64_t(frame.width) * frame.height * sizeof(uint32_t), .options = WMTResourceStorageModeShared
-  };
-  frame.pixels = AllocateBufferPages(buffer_info);
-  if (frame.pixels)
-    frame.buffer = device_.newBuffer(buffer_info);
-  if (!frame.buffer) {
+Presenter::readToWindow(WMT::Metal4CommandBuffer cmdbuf, const PresentState &state, unsigned *encoder_count) {
+  WindowFrame frame(window_target_.width, window_target_.height, state.present_id);
+  frame.pixels = HostBuffer(
+      device_, uint64_t(frame.width) * frame.height * sizeof(uint32_t), WMTResourceStorageModeShared,
+      HostBuffer::Initial::Overwrite
+  );
+  if (!frame.pixels) {
     Logger::err("out of memory for window readback");
   } else {
     wmtcmd_blit_copy_from_texture_to_buffer copy{.type = WMTBlitCommandCopyFromTextureToBuffer};
     copy.next.set(nullptr);
     copy.src = window_target_.texture.handle;
     copy.size = {frame.width, frame.height, 1};
-    copy.dst = frame.buffer.handle;
+    copy.dst = frame.pixels.buffer.handle;
     copy.bytes_per_row = frame.width * 4;
     copy.bytes_per_image = frame.width * frame.height * 4;
     auto blit = cmdbuf.blitCommandEncoder();
@@ -246,28 +277,21 @@ Presenter::readToWindow(CommandBuffer cmdbuf, const PresentState &state, unsigne
       dropWindow("could not create the window readback encoder");
       return;
     }
-    if constexpr (std::same_as<CommandBuffer, WMT::Metal4CommandBuffer>) {
-      if (cmdbuf.error()) {
-        blit.endEncoding();
-        dropWindow("could not encode the window readback");
-        return;
-      }
+    if (cmdbuf.error()) {
+      blit.endEncoding();
+      dropWindow("could not encode the window readback");
+      return;
     }
     if (encoder_count)
       (*encoder_count)++;
-    if constexpr (std::is_same_v<CommandBuffer, WMT::Metal4CommandBuffer>)
-      blit.waitForFence(window_fence_);
+    blit.waitForFence(window_fence_);
     blit.encodeCommands((const wmtcmd_blit_nop *)&copy);
-    if constexpr (std::is_same_v<CommandBuffer, WMT::Metal4CommandBuffer>)
-      blit.updateFence(window_fence_);
+    blit.updateFence(window_fence_);
     blit.endEncoding();
   }
   std::lock_guard lock(window_mutex_);
   window_frames_.push_back(std::move(frame));
 }
-
-template void Presenter::readToWindow(WMT::CommandBuffer, const PresentState &, unsigned *);
-template void Presenter::readToWindow(WMT::Metal4CommandBuffer, const PresentState &, unsigned *);
 
 WMT::String
 Presenter::presentLabel(uint64_t seq_id, unsigned index, WMT::Texture target) {
@@ -290,16 +314,14 @@ Presenter::drawToWindow(double after) {
       window_due_ + std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::duration<double>(after))
   );
   std::this_thread::sleep_until(window_due_);
-  WindowFrame frame;
-  {
-    std::lock_guard lock(window_mutex_);
-    // with no window nothing was encoded, and the sync interval is waited out all the same (IDXGISwapChain::Present)
-    if (window_frames_.empty())
-      return;
-    frame = std::move(window_frames_.front());
-    window_frames_.pop_front();
-  }
-  if (!frame.buffer)
+  std::unique_lock lock(window_mutex_);
+  // with no window nothing was encoded, and the sync interval is waited out all the same (IDXGISwapChain::Present)
+  if (window_frames_.empty())
+    return;
+  auto frame = std::move(window_frames_.front());
+  window_frames_.pop_front();
+  lock.unlock();
+  if (!frame.pixels)
     return;
   // a top-down bitmap: negative height
   BITMAPINFO bitmap{{sizeof(BITMAPINFOHEADER), (LONG)frame.width, -(LONG)frame.height, 1, 32, BI_RGB}};
@@ -310,8 +332,8 @@ Presenter::drawToWindow(double after) {
     return;
   SetStretchBltMode(dc, COLORONCOLOR);
   StretchDIBits(
-      dc, 0, 0, client.right, client.bottom, 0, 0, frame.width, frame.height, frame.pixels.get(), &bitmap, DIB_RGB_COLORS,
-      SRCCOPY
+      dc, 0, 0, client.right, client.bottom, 0, 0, frame.width, frame.height, frame.pixels.memory, &bitmap,
+      DIB_RGB_COLORS, SRCCOPY
   );
   ReleaseDC(window_, dc);
   WMT::MetalDrawable{}.countPresent(statistics_, frame.number);
@@ -334,47 +356,27 @@ Presenter::frameStatistics(DXGI_FRAME_STATISTICS *stats, double refresh_rate) {
   return S_OK;
 }
 
-void
-Presenter::buildRenderPipelineState(bool is_pq, bool with_hdr_metadata, bool is_ms, bool gamma_enable) {
+WMT::Reference<WMT::RenderPipelineState>
+Presenter::newPresentPipeline(WMTPixelFormat format, std::span<const WMTFunctionConstant> constants) {
   auto pool = WMT::MakeAutoreleasePool();
-
   auto library = lib_.getLibrary();
-
-  uint32_t true_data = true, false_data = false;
-  WMTFunctionConstant constants[] = {
-      {{&true_data}, WMTDataTypeBool, kPresentFCIndex_BackbufferSizeMatched},
-      {{is_pq ? &true_data : &false_data}, WMTDataTypeBool, kPresentFCIndex_HDRPQ},
-      {{with_hdr_metadata ? &true_data : &false_data}, WMTDataTypeBool, kPresentFCIndex_WithHDRMetadata},
-      // linear values the target takes as sRGB bytes: an sRGB back buffer's, one said to be linear, or a linear color
-      // space's in a GDI bitmap, where an sRGB target's own encoding misses D3D11.3 3.2.3.8 by up to 0.8 of a code
-      {{Is_sRGBVariant(ConvertSwapChainFormat(source_format_)) || linear_content_ ||
-                (!layer_ && colorspace_ & WMTColorSpaceSRGBLinear)
-            ? &true_data
-            : &false_data},
-       WMTDataTypeBool, kPresentFCIndex_BackbufferIsSRGB},
-      {{is_ms ? &true_data : &false_data}, WMTDataTypeBool, kPresentFCIndex_BackbufferIsMS},
-      {{gamma_enable ? &true_data : &false_data}, WMTDataTypeBool, kPresentFCIndex_GammaEnabled},
-      {{source_format_ == DXGI_FORMAT_R10G10B10_XR_BIAS_A2_UNORM ? &true_data : &false_data}, WMTDataTypeBool,
-       kPresentFCIndex_BackbufferIsXRBias},
-  };
-
   WMT::Reference<WMT::Error> error;
-  auto vs_present_quad = library.newFunction("vs_present_quad");
-  auto fs_present_quad = library.newFunctionWithConstants("fs_present_quad", constants, std::size(constants), error);
-
-  constants[0].data.set(&false_data);
-  auto fs_present_quad_scaled =
-      library.newFunctionWithConstants("fs_present_quad", constants, std::size(constants), error);
-  {
-    WMTRenderPipelineInfo present_pipeline;
-    WMT::InitializeRenderPipelineInfo(present_pipeline);
-    present_pipeline.colors[0].pixel_format = layer_props_.pixel_format;
-    present_pipeline.vertex_function = vs_present_quad;
-    present_pipeline.fragment_function = fs_present_quad;
-    present_blit_ = device_.newRenderPipelineState(present_pipeline, error);
-    present_pipeline.fragment_function = fs_present_quad_scaled;
-    present_scale_ = device_.newRenderPipelineState(present_pipeline, error);
+  auto vertex = library.newFunction("vs_present_quad");
+  auto fragment = constants.empty()
+                      ? library.newFunction("fs_present_copy")
+                      : library.newFunctionWithConstants("fs_present_quad", constants.data(), constants.size(), error);
+  WMT::Reference<WMT::RenderPipelineState> pipeline;
+  if (vertex && fragment) {
+    WMTRenderPipelineInfo info;
+    WMT::InitializeRenderPipelineInfo(info);
+    info.colors[0].pixel_format = format;
+    info.vertex_function = vertex;
+    info.fragment_function = fragment;
+    pipeline = device_.newRenderPipelineState(info, error);
   }
+  if (!pipeline)
+    WARN("present pipeline failed: ", error ? error.description().getUTF8String() : "no pipeline");
+  return pipeline;
 }
 
 } // namespace mullion

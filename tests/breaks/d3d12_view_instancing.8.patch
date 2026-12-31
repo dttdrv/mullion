@@ -1,18 +1,16 @@
 # a vertex shader's emulated mesh stage leaves out the view's slice and viewport
-diff --git a/src/airconv/dxbc_converter_gs.cpp b/src/airconv/dxbc_converter_gs.cpp
-index 71a0628..ba460ac 100644
 --- a/src/airconv/dxbc_converter_gs.cpp
 +++ b/src/airconv/dxbc_converter_gs.cpp
-@@ -2520,7 +2520,7 @@ convert_pass_through_geometry_shader(
+@@ -2504,7 +2504,7 @@
    llvm::raw_null_ostream nulldbg{};
    llvm::air::AIRBuilder air({}, builder, nulldbg);
    air.RasterScale = function->getArg(raster_scale);
 -  LoadViewInstance(air, function, view_idx, true);
 +  LoadViewInstance(air, function, view_idx, false);
-   setup_metal_version(module, options.metal_version);
+   setup_metal_version(module);
    auto payload = function->getArg(payload_idx);
    auto word = [&](uint32_t i) {
-@@ -3203,7 +3203,7 @@ convert_dxbc_vertex_for_geometry_shader(
+@@ -3205,7 +3205,7 @@
    auto payload = mesh_only ? nullptr : function->getArg(payload_idx);
    if (mesh_only)
      air.RasterScale = function->getArg(mesh_raster_scale);

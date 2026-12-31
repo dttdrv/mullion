@@ -1,6 +1,4 @@
 # a late pass's fragments wait for nothing of the group before it
-# family native-metal3
-# family 7-metal3
 --- a/src/d3d12/d3d12_command_queue.cpp
 +++ b/src/d3d12/d3d12_command_queue.cpp
 @@ -216,6 +216,6 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I

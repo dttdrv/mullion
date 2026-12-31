@@ -69,7 +69,7 @@ on_destruction(IUnknown *object, HANDLE gone) {
   ID3DDestructionNotifier *notifier;
   if (FAILED(object->QueryInterface(IID_PPV_ARGS(&notifier))))
     return false;
-  HRESULT hr = notifier->RegisterDestructionCallback([](void *gone) { SetEvent(gone); }, gone, nullptr);
+  HRESULT hr = notifier->RegisterDestructionCallback([](void *gone) CALLBACK { SetEvent(gone); }, gone, nullptr);
   notifier->Release();
   return SUCCEEDED(hr);
 }

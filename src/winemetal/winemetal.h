@@ -109,6 +109,16 @@ struct __attribute__((aligned(8))) WMTMemoryPointer {
 #endif
     return ptr;
   }
+
+  // also of memory a 32-bit process cannot address
+  uint64_t
+  address() const {
+#if UINTPTR_MAX < UINT64_MAX
+    return (uint64_t)high << 32 | (uintptr_t)ptr;
+#else
+    return (uintptr_t)ptr;
+#endif
+  }
 #endif
 };
 
@@ -156,6 +166,14 @@ struct WMTBufferInfo {
 };
 
 STATIC_ASSERT(sizeof(WMTBufferInfo) == 32);
+
+// the Metal buffer returns its pages to the guest allocator at final release
+struct WMTBufferBacking {
+  struct WMTMemoryPointer completed;
+  uint64_t next;
+};
+
+STATIC_ASSERT(sizeof(WMTBufferBacking) == 16);
 
 enum WMTSamplerBorderColor : uint8_t {
   WMTSamplerBorderColorTransparentBlack = 0,
@@ -658,20 +676,6 @@ struct WMTRenderPassInfo {
   uint8_t visibility_accumulate;
 };
 
-enum WMTTessellationPartitionMode : uint8_t {
-  WMTTessellationPartitionModePow2 = 0,
-  WMTTessellationPartitionModeInteger = 1,
-  WMTTessellationPartitionModeFractionalOdd = 2,
-  WMTTessellationPartitionModeFractionalEven = 3,
-};
-
-enum WMTTessellationFactorStepFunction : uint8_t {
-  WMTTessellationFactorStepFunctionConstant = 0,
-  WMTTessellationFactorStepFunctionPerPatch = 1,
-  WMTTessellationFactorStepFunctionPerInstance = 2,
-  WMTTessellationFactorStepFunctionPerPatchAndPerInstance = 3,
-};
-
 enum WMTWinding : uint8_t {
   WMTWindingClockwise = 0,
   WMTWindingCounterClockwise = 1,
@@ -775,10 +779,6 @@ struct WMTRenderPipelineInfo {
   uint32_t immutable_vertex_buffers;
   uint32_t immutable_fragment_buffers;
   enum WMTPrimitiveTopologyClass input_primitive_topology;
-  enum WMTTessellationPartitionMode tessellation_partition_mode;
-  uint8_t max_tessellation_factor;
-  enum WMTWinding tessellation_output_winding_order;
-  enum WMTTessellationFactorStepFunction tessellation_factor_step;
   // keeps what the pipeline is made of with it, for MTLBinaryArchive_add to add it to an archive later
   bool keep_for_binary_archive;
   struct WMTConstMemoryPointer binary_archives_for_lookup;
@@ -850,7 +850,9 @@ enum WMTBlitOption : uint16_t {
   WMTBlitOptionRowLinearPVRTC = 4,
 };
 
-struct wmtcmd_base {
+// every command is also read through this one: may_alias, as `type` is an enum in theirs, whose store a compiler may
+// otherwise move past a load of it here
+struct __attribute__((may_alias)) wmtcmd_base {
   uint16_t type;
   uint16_t reserved[3];
   struct WMTMemoryPointer next;
@@ -958,7 +960,7 @@ enum WMTComputeCommandType : uint16_t {
   WMTComputeCommandDispatchIndirect,
   WMTComputeCommandSetPSO,
   WMTComputeCommandSetBuffer,
-  WMTComputeCommandSetBufferOffset,
+  WMTComputeCommandSetAddress,
   WMTComputeCommandUseResource,
   WMTComputeCommandSetBytes,
   WMTComputeCommandSetTexture,
@@ -968,10 +970,10 @@ enum WMTComputeCommandType : uint16_t {
   WMTComputeCommandMemoryBarrier,
   WMTComputeCommandExecuteCommandsInBuffer,
   WMTComputeCommandSetVisibleFunctionTable,
-  WMTComputeCommandDispatchPart,
   WMTComputeCommandExecuteCommandsInBufferIndirect,
   WMTComputeCommandSetScratch,
   WMTComputeCommandSetLabel,
+  WMTComputeCommandSetLocalPSO,
 };
 
 struct wmtcmd_compute_setlabel {
@@ -1002,22 +1004,11 @@ struct wmtcmd_compute_dispatch {
   struct WMTSize size;
 };
 
-// some of a dispatch's threadgroups: the stage-in region's origin tells the kernel which
-struct wmtcmd_compute_dispatch_part {
-  enum WMTComputeCommandType type;
-  uint16_t reserved[3];
-  struct WMTMemoryPointer next;
-  struct WMTOrigin origin;
-  struct WMTSize size;
-  struct WMTSize threadgroup_size;
-};
-
 struct wmtcmd_compute_dispatch_indirect {
   enum WMTComputeCommandType type;
   uint16_t reserved[3];
   struct WMTMemoryPointer next;
-  obj_handle_t indirect_args_buffer;
-  uint64_t indirect_args_offset;
+  uint64_t indirect_args_address;
 };
 
 struct wmtcmd_compute_setpso {
@@ -1028,6 +1019,12 @@ struct wmtcmd_compute_setpso {
   struct WMTSize threadgroup_size;
 };
 
+// a later submission can publish a sampler variant while this one encodes. keep and bind the same pipeline.
+static inline obj_handle_t
+WMTReadPipeline(const obj_handle_t *binding) {
+  return __atomic_load_n(binding, __ATOMIC_ACQUIRE);
+}
+
 struct wmtcmd_compute_setbuffer {
   enum WMTComputeCommandType type;
   uint16_t reserved[3];
@@ -1037,11 +1034,11 @@ struct wmtcmd_compute_setbuffer {
   uint8_t index;
 };
 
-struct wmtcmd_compute_setbufferoffset {
+struct wmtcmd_compute_setaddress {
   enum WMTComputeCommandType type;
   uint16_t reserved[3];
   struct WMTMemoryPointer next;
-  uint64_t offset;
+  uint64_t address;
   uint8_t index;
 };
 
@@ -1087,8 +1084,8 @@ enum WMTBarrierScope : uint8_t {
   WMTBarrierScopeBuffers = 1,
   WMTBarrierScopeTextures = 2,
   WMTBarrierScopeRenderTargets = 4,
-  // Metal 4, a compute barrier: also what was written through another buffer over the same memory
-  // (MTL4VisibilityOptionResourceAlias). not a scope of Metal 3's, which is not given it
+  // a compute barrier: also what was written through another buffer over the same memory
+  // (MTL4VisibilityOptionResourceAlias)
   WMTBarrierScopeAliases = 8,
 };
 
@@ -1129,7 +1126,7 @@ enum WMTRenderCommandType : uint16_t {
   WMTRenderCommandSetFragmentBuffer,
   WMTRenderCommandSetMeshBuffer,
   WMTRenderCommandSetObjectBuffer,
-  WMTRenderCommandSetBufferOffsets,
+  WMTRenderCommandSetAddresses,
   WMTRenderCommandSetFragmentTexture,
   WMTRenderCommandSetFragmentBytes,
   WMTRenderCommandSetRasterizerState,
@@ -1142,7 +1139,7 @@ enum WMTRenderCommandType : uint16_t {
   WMTRenderCommandSetDSSO,
   WMTRenderCommandSetBlendFactorAndStencilRef,
   WMTRenderCommandSetVisibilityMode,
-  WMTRenderCommandDrawWithOffsets,
+  WMTRenderCommandDrawWithAddresses,
   WMTRenderCommandDraw,
   WMTRenderCommandDrawIndexed,
   WMTRenderCommandDrawIndirect,
@@ -1174,11 +1171,10 @@ enum WMTRenderCommandType : uint16_t {
   WMTRenderCommandExecuteCommandsInBufferIndirect,
   WMTRenderCommandSetVertexBytes,
   WMTRenderCommandSetMeshBytes,
-  /* a draw of patches through Metal's tessellator (wmtcmd_render_draw_patches), on Metal 3 encoders only: Metal 4's
-     have no tessellator */
-  WMTRenderCommandDrawPatches,
   WMTRenderCommandSetFragmentScratch,
   WMTRenderCommandSetLabel,
+  WMTRenderCommandSetLocalPSO,
+  WMTRenderCommandMullionTessellationResolved,
 };
 
 struct wmtcmd_render_nop {
@@ -1251,8 +1247,8 @@ struct WMTDirectDraw {
   uint32_t base_instance;
 };
 
-// DrawWithOffsets has a WMTDirectDraw immediately after the moves
-struct wmtcmd_render_setbufferoffsets {
+// DrawWithAddresses has a WMTDirectDraw immediately after the moves
+struct wmtcmd_render_setaddresses {
   enum WMTRenderCommandType type;
   uint8_t count;
   enum WMTPrimitiveType primitive_type;
@@ -1261,7 +1257,7 @@ struct wmtcmd_render_setbufferoffsets {
     uint8_t index;
   } slots[2];
   struct WMTMemoryPointer next;
-  uint64_t offsets[2];
+  uint64_t addresses[2];
 };
 
 enum WMTTriangleFillMode : uint8_t {
@@ -1330,25 +1326,12 @@ struct wmtcmd_render_draw {
   uint32_t base_instance;
 };
 
-struct wmtcmd_render_draw_patches {
-  enum WMTRenderCommandType type;
-  uint16_t reserved[3];
-  struct WMTMemoryPointer next;
-  obj_handle_t factor_buffer;
-  uint64_t factor_buffer_offset;
-  uint32_t factor_instance_stride;
-  uint32_t control_points;
-  uint32_t patch_count;
-  uint32_t instance_count;
-};
-
 struct wmtcmd_render_draw_indirect {
   enum WMTRenderCommandType type;
   uint16_t reserved[3];
   struct WMTMemoryPointer next;
   enum WMTPrimitiveType primitive_type;
-  obj_handle_t indirect_args_buffer;
-  uint64_t indirect_args_offset;
+  uint64_t indirect_args_address;
 };
 
 struct wmtcmd_render_draw_indexed {
@@ -1374,8 +1357,7 @@ struct wmtcmd_render_draw_indexed_indirect {
   obj_handle_t index_buffer; // none under Metal 4: index_buffer_offset is the GPU address
   uint64_t index_buffer_offset;
   uint64_t index_buffer_length; // of the bytes at a GPU address
-  obj_handle_t indirect_args_buffer;
-  uint64_t indirect_args_offset;
+  uint64_t indirect_args_address;
 };
 
 struct wmtcmd_render_draw_meshthreadgroups {
@@ -1390,8 +1372,7 @@ struct wmtcmd_render_draw_meshthreadgroups_indirect {
   enum WMTRenderCommandType type;
   uint16_t reserved[3];
   struct WMTMemoryPointer next;
-  obj_handle_t indirect_args_buffer;
-  uint64_t indirect_args_offset;
+  uint64_t indirect_args_address;
   struct WMTSize object_threadgroup_size;
   struct WMTSize mesh_threadgroup_size;
 };
@@ -1499,7 +1480,7 @@ struct wmtcmd_render_mullion_geometry_draw {
   enum WMTRenderCommandType type;
   uint16_t reserved[3];
   struct WMTMemoryPointer next;
-  uint64_t draw_arguments_offset;
+  uint64_t draw_arguments_address;
   uint32_t warp_count;
   uint32_t instance_count;
   uint32_t vertex_per_warp;
@@ -1515,7 +1496,7 @@ struct wmtcmd_render_mullion_geometry_draw_indexed {
   enum WMTRenderCommandType type;
   uint16_t reserved[3];
   struct WMTMemoryPointer next;
-  uint64_t draw_arguments_offset;
+  uint64_t draw_arguments_address;
   obj_handle_t index_buffer;
   uint64_t index_buffer_offset;
   uint32_t warp_count;
@@ -1533,9 +1514,7 @@ struct wmtcmd_render_mullion_geometry_draw_indirect {
   enum WMTRenderCommandType type;
   uint16_t reserved[3];
   struct WMTMemoryPointer next;
-  obj_handle_t imm_draw_arguments;
-  obj_handle_t indirect_args_buffer;
-  uint64_t indirect_args_offset;
+  uint64_t indirect_args_address;
   obj_handle_t dispatch_args_buffer;
   uint64_t dispatch_args_offset;
   uint32_t vertex_per_warp;
@@ -1553,9 +1532,7 @@ struct wmtcmd_render_mullion_geometry_draw_indexed_indirect {
   struct WMTMemoryPointer next;
   obj_handle_t index_buffer;
   uint64_t index_buffer_offset;
-  obj_handle_t imm_draw_arguments;
-  obj_handle_t indirect_args_buffer;
-  uint64_t indirect_args_offset;
+  uint64_t indirect_args_address;
   obj_handle_t dispatch_args_buffer;
   uint64_t dispatch_args_offset;
   uint32_t vertex_per_warp;
@@ -1579,19 +1556,20 @@ struct wmtcmd_render_mullion_tessellation_mesh_draw {
   enum WMTRenderCommandType type;
   uint16_t reserved[3];
   struct WMTMemoryPointer next;
-  uint64_t draw_arguments_offset;
+  uint64_t draw_arguments_address;
   uint32_t instance_count;
   uint32_t threads_per_patch;
   uint32_t patch_per_group;
   uint32_t patch_per_mesh_instance;
   uint32_t parts; /* the object threadgroups that share a patch group's mesh threadgroups */
+  uint32_t max_object_threadgroups;
 };
 
 struct wmtcmd_render_mullion_tessellation_mesh_draw_indexed {
   enum WMTRenderCommandType type;
   uint16_t reserved[3];
   struct WMTMemoryPointer next;
-  uint64_t draw_arguments_offset;
+  uint64_t draw_arguments_address;
   obj_handle_t index_buffer;
   uint64_t index_buffer_offset;
   uint32_t instance_count;
@@ -1599,15 +1577,24 @@ struct wmtcmd_render_mullion_tessellation_mesh_draw_indexed {
   uint32_t patch_per_group;
   uint32_t patch_per_mesh_instance;
   uint32_t parts; /* the object threadgroups that share a patch group's mesh threadgroups */
+  uint32_t max_object_threadgroups;
+};
+
+/* the producer pass has completed. its three grid words stay in the submission's argument storage. */
+struct wmtcmd_render_mullion_tessellation_resolved {
+  enum WMTRenderCommandType type;
+  uint16_t reserved[3];
+  struct WMTMemoryPointer next;
+  struct WMTConstMemoryPointer grid;
+  uint32_t threads_per_patch;
+  uint32_t max_object_threadgroups;
 };
 
 struct wmtcmd_render_mullion_tessellation_mesh_draw_indirect {
   enum WMTRenderCommandType type;
   uint16_t reserved[3];
   struct WMTMemoryPointer next;
-  obj_handle_t imm_draw_arguments;
-  obj_handle_t indirect_args_buffer;
-  uint64_t indirect_args_offset;
+  uint64_t indirect_args_address;
   obj_handle_t dispatch_args_buffer;
   uint64_t dispatch_args_offset;
   uint32_t threads_per_patch;
@@ -1618,9 +1605,7 @@ struct wmtcmd_render_mullion_tessellation_mesh_draw_indexed_indirect {
   enum WMTRenderCommandType type;
   uint16_t reserved[3];
   struct WMTMemoryPointer next;
-  obj_handle_t imm_draw_arguments;
-  obj_handle_t indirect_args_buffer;
-  uint64_t indirect_args_offset;
+  uint64_t indirect_args_address;
   obj_handle_t dispatch_args_buffer;
   uint64_t dispatch_args_offset;
   obj_handle_t index_buffer;
@@ -2024,13 +2009,6 @@ struct WMTHDRMetadata {
   uint16_t max_frame_average_light_level;
 };
 
-enum WMTMetalVersion : uint32_t {
-  WMTMetal310 = 310,
-  WMTMetal320 = 320,
-  WMTMetal400 = 400,
-  WMTMetalVersionMax = WMTMetal400,
-};
-
 // false when the call did not run to its end: a fault in Metal while it wrote the archive, which Wine returns as the
 // call's status. the archive's queue is then held for good, and no call on the archive returns
 WINEMETAL_API bool MTLBinaryArchive_serialize(obj_handle_t archive, const char *url, obj_handle_t *err_out);
@@ -2086,13 +2064,6 @@ struct WMTSampleBufferAttachmentInfo {
   obj_handle_t sample_buffer;
   uint64_t start_of_encoder_sample_index;
   uint64_t end_of_encoder_sample_index;
-};
-
-enum WMTCommandBufferProperty : uint32_t {
-  WMTCommandBufferPropertyKernelStartTime,
-  WMTCommandBufferPropertyKernelEndTime,
-  WMTCommandBufferPropertyGPUStartTime,
-  WMTCommandBufferPropertyGPUEndTime,
 };
 
 struct WMTTileRenderPipelineInfo {
@@ -2274,21 +2245,6 @@ struct WMTLinkedComputePipelineInfo {
 
 // Metal, Sampling GPU data into counter sample buffers: two bounds per stage, vertex then fragment for render
 enum { WMTTimestampSamplesPerStage = 2, WMTRenderTimestampSamples = 2 * WMTTimestampSamplesPerStage };
-enum WMTComputePassType : uint32_t { WMTSerialCompute, WMTConcurrentCompute, WMTBlitPass };
-
-// the command lists and samples are borrowed until the call returns.
-struct WMTComputePassInfo {
-  obj_handle_t buffer;
-  struct WMTMemoryPointer samples;
-  struct WMTConstMemoryPointer heads;
-  enum WMTComputePassType type;
-  uint32_t count;
-};
-STATIC_ASSERT(sizeof(struct WMTComputePassInfo) == 32);
-
-enum WMTSampledEncoder {
-  WMTSampledCompute, WMTSampledAccelerationStructure, WMTSampledRender, WMTSampledConcurrentCompute
-};
 // MULLION_DIAG=profile: each bridge call's count and time in QueryPerformanceCounter ticks, by code, since the last
 // totals were taken; the bridge times calls once WMTDiagTimeCalls was called
 struct WMTDiagCall {

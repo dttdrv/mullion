@@ -1,13 +1,13 @@
 # custom cached heaps defer their timestamp writes until after later GPU copies
 --- a/src/d3d12/d3d12_command_list.cpp
 +++ b/src/d3d12/d3d12_command_list.cpp
-@@ -2705,8 +2705,7 @@
+@@ -4739,8 +4739,7 @@
        // custom cached pages are CPU-writable, but only READBACK forbids later GPU reads (D3D12_HEAP_TYPE)
        if (placed.Type == D3D12_HEAP_TYPE_READBACK ||
            (placed.Type == D3D12_HEAP_TYPE_CUSTOM && placed.CPUPageProperty == D3D12_CPU_PAGE_PROPERTY_WRITE_BACK)) {
 -        if (placed.Type == D3D12_HEAP_TYPE_READBACK)
 -          resolve->readback = pDstBuffer;
 +        resolve->readback = pDstBuffer;
-         resolve->memory = static_cast<MTLD3D12Resource *>(pDstBuffer)->buffer->current()->mappedMemory(0);
+         resolve->memory = static_cast<MTLD3D12Resource *>(pDstBuffer)->buffer->current();
        }
        resolve->start = StartIndex;

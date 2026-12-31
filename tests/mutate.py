@@ -442,7 +442,7 @@ def route(funcs, made, index):
 
 
 def verdict(text, code):
-    rows = re.findall(r"^ *native(?:-metal3)? +(passed|failed|skipped) +\S+ +[\d.]+ +s +(.+)$", text, re.M)
+    rows = re.findall(r"^ *native +(passed|failed|skipped) +\S+ +[\d.]+ +s +(.+)$", text, re.M)
     if len(rows) != 1 or code not in (0, 1):
         return "error"
     word, said = rows[0]

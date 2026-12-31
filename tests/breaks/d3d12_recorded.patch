@@ -22,7 +22,7 @@
 +            fill.buffer = device_->recording.buffers.back().buffer;
 +          }
 +          fill.offset = reinterpret_cast<const char *>(data->most->call) -
-+                        static_cast<const char *>(device_->recording.arguments.base) +
++                        static_cast<const char *>(device_->recording.arguments.base.get()) +
 +                        offsetof(IndirectRenderCommandData, max_count);
 +          fill.length = sizeof(uint32_t);
 +          auto overwrite = cmdbuf.blitCommandEncoder();

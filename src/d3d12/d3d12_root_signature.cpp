@@ -463,7 +463,7 @@ class MTLD3D12RootSignatureImpl : public MTLD3D12DeviceChild<MTLD3D12RootSignatu
   Let's do it in the simple way
   */
   std::vector<uint64_t> static_samplers_encoded_;
-  WMT::Reference<WMT::Buffer> static_samplers_buffer_;
+  Resident<WMT::Buffer> static_samplers_buffer_;
 
 public:
   // of a container's root signature, or of the root signature subobject of that name in a library
@@ -479,9 +479,7 @@ public:
   ~MTLD3D12RootSignatureImpl() {
     // shaders read the static samplers by the buffer's address: it stays for the work in flight (~MTLD3D12Buffer)
     if (static_samplers_buffer_)
-      EndAfterWorkInFlight(device_, [device = device_, buffer = std::move(static_samplers_buffer_)] {
-        device->UnregisterResidency(buffer);
-      });
+      ReleaseAfterWorkInFlight(device_, std::move(static_samplers_buffer_));
   }
 
   HRESULT
@@ -598,7 +596,8 @@ public:
             case D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER:
               is_sampler_range = true;
               // a version 1.0 range is deserialized as volatile
-              LateSamplers |= bool(flags & D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE);
+              if (flags & D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE)
+                samplers = Samplers::AtSubmit;
               break;
             default:
               return FAIL(E_INVALIDARG);
@@ -606,6 +605,23 @@ public:
           }
           if (is_normal_range && is_sampler_range)
             return FAIL(E_INVALIDARG);
+          if (is_sampler_range) {
+            // Only one bounded, non-volatile range in space zero can be checked at recording time.
+            auto &range = parameter.DescriptorTable.pDescriptorRanges[0];
+            auto offset = range.OffsetInDescriptorsFromTableStart;
+            if (offset == D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND)
+              offset = 0;
+            if (samplers == Samplers::Fixed && !local && !desc.NumStaticSamplers &&
+                !(desc.Flags & D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED) &&
+                parameter.DescriptorTable.NumDescriptorRanges == 1 && !range.RegisterSpace &&
+                range.BaseShaderRegister < 64 && range.NumDescriptors <= 64 - range.BaseShaderRegister &&
+                offset < 64 && range.NumDescriptors <= 64 - offset)
+              sampler_table = {i, range.BaseShaderRegister, range.NumDescriptors, offset};
+            else
+              sampler_table = {};
+            if (samplers == Samplers::Fixed)
+              samplers = Samplers::AtRecord;
+          }
         }
       }
     }
@@ -689,9 +705,8 @@ public:
         static_samplers_buffer_ = device_->GetMTLDevice().newBuffer(info);
         if (!static_samplers_buffer_)
           return FAIL(E_OUTOFMEMORY);
-        memcpy(info.memory.get(), EncodedStaticSamplers.data(), info.length);
+        static_samplers_buffer_.updateContents(0, EncodedStaticSamplers.data(), info.length);
         StaticSamplersAddress = info.gpu_address;
-        device_->RegisterResidency(static_samplers_buffer_);
       }
     }
 
@@ -705,7 +720,7 @@ public:
       ResourceHeapQword = total_qwords++;
     if (desc.Flags & D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED) {
       SamplerHeapQword = total_qwords++;
-      LateSamplers = true;
+      samplers = Samplers::AtSubmit;
     }
     AtomicLocksQword = total_qwords++;
     UploadQwords = total_qwords;

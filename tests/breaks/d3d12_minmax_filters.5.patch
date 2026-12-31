@@ -1,5 +1,4 @@
 # a static sampler that reduces is taken for one that does not, so it averages
-# family native,native-metal3
 diff --git a/src/airconv/nt/dxbc_converter_base.cpp b/src/airconv/nt/dxbc_converter_base.cpp
 index 4e97447..25c751a 100644
 --- a/src/airconv/nt/dxbc_converter_base.cpp

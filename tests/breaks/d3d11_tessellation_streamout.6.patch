@@ -1,12 +1,10 @@
 # the counting pass writes primitives as the drawing pass does
 --- a/src/d3d11/d3d11_pipeline.cpp
 +++ b/src/d3d11/d3d11_pipeline.cpp
-@@ -191,7 +191,7 @@ MTLCompiledGraphicsPipeline::ChooseTessellation() {
-   for (bool counting : {false, true}) {
+@@ -190,5 +190,5 @@
      if (counting && !desc.SOLayout)
        break;
 -    ShaderVariantStreamOutput so{desc.SOLayout, counting};
 +    ShaderVariantStreamOutput so{desc.SOLayout, false};
      first_[counting] = desc.HullShader->get_shader(ShaderVariantTessellationVertexHull{
          desc.InputLayout, desc.VertexShader, desc.IndexBufferFormat, stages.max_potential_tess_factor,
-         stages.mesh_vertex_size, desc.GeometryShader, stages.max_mesh_threadgroups, so});

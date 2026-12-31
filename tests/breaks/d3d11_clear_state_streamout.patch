@@ -2,8 +2,8 @@
 # family native
 --- a/src/mullion/mullion_context.hpp
 +++ b/src/mullion/mullion_context.hpp
-@@ -729,7 +729,6 @@
-     resview_ = {{}};
+@@ -447,7 +447,6 @@ public:
+     sampler_ = {{}};
      om_uav_ = {{}};
      cs_uav_ = {{}};
 -    so_ = {{}};

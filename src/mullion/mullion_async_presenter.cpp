@@ -17,9 +17,7 @@ AsyncPresentEnabled() {
   return Config::getInstance().getOption<bool>("dxgi.asyncPresent", false);
 }
 
-AsyncPresenter::AsyncPresenter(Rc<Presenter> presenter, Residency residency) :
-    presenter_(std::move(presenter)),
-    residency_(std::move(residency)) {}
+AsyncPresenter::AsyncPresenter(Rc<Presenter> presenter) : presenter_(std::move(presenter)) {}
 
 AsyncPresenter::~AsyncPresenter() {
   syncBarrier();
@@ -49,50 +47,17 @@ AsyncPresenter::isAsyncEligible(double after, const Presenter::PresentState &sta
 WMT::RenderPipelineState
 AsyncPresenter::pipeline(WMTPixelFormat format) {
   auto &cached = pipelines_[format];
-  if (cached)
-    return cached;
-
-  auto pool = WMT::MakeAutoreleasePool();
   // the producer has already applied the swap chain transform, gamma, HDR and format conversions
-  uint32_t on = true, off = false;
-  WMTConstMemoryPointer enabled{}, disabled{};
-  enabled.set(&on);
-  disabled.set(&off);
-  const WMTFunctionConstant constants[] = {
-      {enabled, WMTDataTypeBool, kPresentFCIndex_BackbufferSizeMatched, 0},
-      {disabled, WMTDataTypeBool, kPresentFCIndex_HDRPQ, 0},
-      {disabled, WMTDataTypeBool, kPresentFCIndex_WithHDRMetadata, 0},
-      {disabled, WMTDataTypeBool, kPresentFCIndex_BackbufferIsSRGB, 0},
-      {disabled, WMTDataTypeBool, kPresentFCIndex_BackbufferIsMS, 0},
-      {disabled, WMTDataTypeBool, kPresentFCIndex_GammaEnabled, 0},
-      {disabled, WMTDataTypeBool, kPresentFCIndex_BackbufferIsXRBias, 0},
-  };
-  auto library = presenter_->library().getLibrary();
-  WMT::Reference<WMT::Error> error;
-  auto vertex = library.newFunction("vs_present_quad");
-  auto fragment = library.newFunctionWithConstants("fs_present_quad", constants, std::size(constants), error);
-  if (vertex && fragment) {
-    WMTRenderPipelineInfo info;
-    WMT::InitializeRenderPipelineInfo(info);
-    info.colors[0].pixel_format = format;
-    info.vertex_function = vertex;
-    info.fragment_function = fragment;
-    cached = presenter_->device().newRenderPipelineState(info, error);
-  }
   if (!cached)
-    WARN("async present pipeline failed: ", error ? error.description().getUTF8String() : "no pipeline");
+    cached = presenter_->newPresentPipeline(format);
   return cached;
 }
 
 void
 AsyncPresenter::releaseTextures() {
   info_ = {};
-  for (auto &frame : frames_) {
-    // after a timeout the GPU may still need the Metal 4 residency set to cover these textures
-    if (frame.texture && residency_ && !drain_timed_out_)
-      residency_(frame.texture, false);
+  for (auto &frame : frames_)
     frame.texture = nullptr;
-  }
 }
 
 bool
@@ -114,7 +79,7 @@ AsyncPresenter::rebuild(const WMTLayerProps &props, std::unique_lock<mutex> &lay
 
   releaseTextures();
   if (!worker_.joinable()) {
-    queue_ = device.newCommandQueue(64);
+    queue_ = device.newMTL4CommandQueue();
     ready_event_ = device.newSharedEvent();
     done_event_ = device.newSharedEvent();
     if (!queue_ || !ready_event_ || !done_event_) {
@@ -139,8 +104,6 @@ AsyncPresenter::rebuild(const WMTLayerProps &props, std::unique_lock<mutex> &lay
       releaseTextures();
       return false;
     }
-    if (residency_)
-      residency_(texture, true);
   }
   info_ = info;
   return true;
@@ -247,7 +210,6 @@ AsyncPresenter::drain(std::unique_lock<mutex> &layer, unsigned count) {
   if (!copied || !rendered) {
     ERR("async present timed out draining GPU work, disabling async presentation");
     disabled_ = true;
-    drain_timed_out_ = true;
   }
   last_ready_ = 0;
   barrier_ = false;
@@ -327,7 +289,8 @@ AsyncPresenter::present(AsyncPresentRing::Slot &slot, bool &logged_error) {
       return PresentStatus::Drop;
   }
   auto target = drawable.texture();
-  auto cmdbuf = queue_.commandBuffer();
+  // one pass a buffer, ordered by the two events: no fence. the copy binds only the frame
+  auto cmdbuf = queue_.newCommandBuffer({}, done_event_, slot.done_serial, {1, 1, 0, WMTMetal4SeparateRaster});
   if (!cmdbuf || !target) {
     if (!std::exchange(logged_error, true))
       ERR("async present could not obtain a render target or command buffer");
@@ -335,23 +298,22 @@ AsyncPresenter::present(AsyncPresentRing::Slot &slot, bool &logged_error) {
   }
   cmdbuf.encodeWaitForEvent(ready_event_, slot.ready_serial);
   RenderPassCommands<CommandModel::Implicit> batch({}, {});
-  MullionPresentMetadata metadata{1.0f, 0, 0, MullionPresentation{}};
   if (!EncodePresentPass(
-          cmdbuf, target, frames_[slot.index].texture, nullptr, metadata, copy_pipeline_, state.layer_props,
-          batch, [](auto) {}, [](auto) {}
+          cmdbuf, target, frames_[slot.index].texture, std::nullopt, copy_pipeline_, state.layer_props, batch,
+          [](auto) {}, [](auto) {}
       )) {
     if (!std::exchange(logged_error, true))
       ERR("async present could not create a render encoder");
     return PresentStatus::Retry;
   }
   presenter_->schedule(cmdbuf, drawable, slot.present_id, 0);
-  cmdbuf.encodeSignalEvent(done_event_, slot.done_serial);
-  cmdbuf.commit();
+  cmdbuf.commit({});
   if (!committed(cmdbuf.status())) {
     if (!std::exchange(logged_error, true))
       ERR("async present could not commit the drawable copy");
     return PresentStatus::Retry;
   }
+  queue_.signalEvent(done_event_, slot.done_serial);
   return PresentStatus::Committed;
 }
 

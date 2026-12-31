@@ -14,8 +14,12 @@
 // the other resource types." SysMemPitch likewise has no meaning for buffers.
 // Wine's test_create_rendertarget_view records the null-pSysMem HRESULT on Windows (d3d11.c and d3d10core.c).
 // sizes surround every power of two through two allocation pages, including byte, alignment and allocation
-// boundaries. there are no shaders.
+// boundaries. Metal already clears a fresh device buffer, so reading an empty output buffer needs no upload wait.
+// https://developer.apple.com/documentation/metal/mtldevice/makebuffer(length:options:)
+// the second device never uploads anything. only the submission queue can be needed.
 #include "d3d11_test.hpp"
+#include "../../src/winemetal/winemetal.h"
+#include <algorithm>
 #include <d3d10.h>
 #include <d3d11_1.h>
 #include <limits>
@@ -35,6 +39,24 @@ main() {
   CHECK(device.As(&device1));
   CHECK(device1->CreateDeviceContextState(0, &level, 1, D3D11_SDK_VERSION, __uuidof(ID3D10Device), nullptr, &state));
   CHECK(device.As(&device10));
+  decltype(&WMTDiagTakeCalls) take = nullptr;
+  if (auto bridge = GetModuleHandleA("winemetal.dll")) {
+    auto start = (decltype(&WMTDiagTimeCalls))GetProcAddress(bridge, "WMTDiagTimeCalls");
+    take = (decltype(take))GetProcAddress(bridge, "WMTDiagTakeCalls");
+    if (!expect(start && take, "missing bridge call counters"))
+      return verdict();
+    start();
+    step("a device released before its first upload");
+    ComPtr<ID3D11Device> idle;
+    CHECK(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, &level, 1, D3D11_SDK_VERSION, &idle, nullptr,
+                          nullptr));
+    idle.Reset();
+    WMTDiagCall calls[WMTUnixCallCount]{};
+    expect(take(calls, WMTUnixCallCount) == WMTUnixCallCount, "incomplete bridge call counters");
+    auto queues = calls[WMTUnix_MTLDevice_newMTL4CommandQueue].count;
+    printf("idle device queues %llu, fences %llu\n", queues, calls[WMTUnix_MTLDevice_newFence].count);
+    expect(queues <= 1, "an idle device created an upload queue");
+  }
   for (bool via10 : {false, true}) {
     step("Direct3D %u: null output with invalid description", via10 ? 10 : 11);
     D3D11_BUFFER_DESC zero{};
@@ -127,17 +149,34 @@ main() {
               context->Unmap(staging.Get(), 0);
               if (usage != D3D11_USAGE_IMMUTABLE) {
                 step("Direct3D %u, usage %u, %u bytes: no initial data", via10 ? 10 : 11, use, size);
+                ComPtr<ID3D11Buffer> empty;
                 if (via10) {
-                  ComPtr<ID3D10Buffer> empty;
-                  CHECK(device10->CreateBuffer(&desc10, nullptr, &empty));
-                  expect(!!empty, "omitted initial data returned no buffer");
+                  ComPtr<ID3D10Buffer> empty10;
+                  CHECK(device10->CreateBuffer(&desc10, nullptr, &empty10));
+                  CHECK(empty10.As(&empty));
                 } else {
-                  ComPtr<ID3D11Buffer> empty;
                   CHECK(device->CreateBuffer(&desc, nullptr, &empty));
-                  expect(!!empty, "omitted initial data returned no buffer");
+                }
+                if (!expect(!!empty, "omitted initial data returned no buffer"))
+                  return verdict();
+                if (take && usage == D3D11_USAGE_DEFAULT && !row_pitch && !slice_pitch) {
+                  context->CopyResource(staging.Get(), empty.Get());
+                  CHECK(context->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &mapped));
+                  auto first = static_cast<const uint8_t *>(mapped.pData);
+                  expect(std::all_of(first, first + size, [](auto byte) { return !byte; }), "fresh Metal buffer not zero");
+                  context->Unmap(staging.Get(), 0);
                 }
               }
             }
+    if (take) {
+      WMTDiagCall calls[WMTUnixCallCount]{};
+      expect(take(calls, WMTUnixCallCount) == WMTUnixCallCount, "incomplete bridge call counters");
+      auto commits = calls[WMTUnix_MTL4CommandBuffer_commitAndSignal].count;
+      auto waits = calls[WMTUnix_MTL4CommandQueue_event].count;
+      step("Direct3D %u: device buffers only", via10 ? 10 : 11);
+      printf("D%u buffer submissions %llu, upload waits %llu\n", via10 ? 10 : 11, commits, waits);
+      expect(commits && !waits, "reading fresh buffers required a separate upload");
+    }
   }
   return verdict();
 }

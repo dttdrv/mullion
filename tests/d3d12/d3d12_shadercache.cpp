@@ -1006,13 +1006,13 @@ processes(int argc, char **argv) {
   if (!expect(loader_path != nullptr, "the loader's Unix path is unavailable"))
     return verdict();
   std::string reference;
-  auto run = [&](const char *mode, bool disabled, const char *option = "MULLION_AIRCONV_SKIP=") {
+  auto run = [&](const char *mode, bool disabled, const char *option = "MULLION_SHADER_FLAGS=") {
     step("process %s, store %s", mode, directory);
     std::string output = std::string(directory) + "\\" + mode + ".bin";
     const char *args[] = {
         "env",
         "-u",
-        "MULLION_AIRCONV_SKIP",
+        "MULLION_SHADER_FLAGS",
         store.c_str(),
         disabled ? "MULLION_SHADER_CACHE=0" : "MULLION_SHADER_CACHE=1",
         option,
@@ -1056,8 +1056,8 @@ processes(int argc, char **argv) {
     // every stored reflection, in the store and in what of it is not yet written back: the byte after a record's
     // header, which is of the reflection itself
     static const char record[] = "SM50REFL";
-    // its sizes: the reflection's, the four stages' parts', an argument's; then the count of arguments
-    const size_t sizes = 6, header = std::size(record) - 1 + (sizes + 1) * sizeof(UINT);
+    // its sizes: the reflection's, the five stages' parts', an argument's; then the count of arguments
+    const size_t sizes = 7, header = std::size(record) - 1 + (sizes + 1) * sizeof(UINT);
     UINT damaged_records = 0;
     auto stores = FindFirstFileA((std::string(directory) + "\\shaders_*").c_str(), &found);
     if (stores != INVALID_HANDLE_VALUE) {
@@ -1118,8 +1118,12 @@ processes(int argc, char **argv) {
     run("warm", false);
     run("disabled", true);
     run("disabled", true);
-    const char *options[] = {
-        "MULLION_AIRCONV_SKIP=simdgroup-barrier", "MULLION_AIRCONV_SKIP=simdgroup-barrier,simdgroup-barrier"
+    // conversions of different flags are different entries of the store. neither set leaves out what an older GPU needs
+    constexpr unsigned flags = SM50_SHADER_FLAG_NO_ATOMIC_MINMAX64 | SM50_SHADER_FLAG_COLLAPSE_CULLED_LINES |
+                               SM50_SHADER_FLAG_COHERENT_GROUP_SYNC | SM50_SHADER_FLAG_TOUCH_INDIRECT_BUFFERS;
+    const std::string options[] = {
+        "MULLION_SHADER_FLAGS=" + std::to_string(flags),
+        "MULLION_SHADER_FLAGS=" + std::to_string(flags | SM50_SHADER_FLAG_SAMPLE_NAN_TO_ZERO)
     };
     LONG statuses[std::size(options)];
     std::thread writers[std::size(options)];
@@ -1128,8 +1132,8 @@ processes(int argc, char **argv) {
       writers[i] = std::thread([&, i] {
         std::string output = std::string(directory) + "\\writers_" + std::to_string(i) + ".bin";
         const char *args[] = {
-            "env", "-u", "MULLION_AIRCONV_SKIP", store.c_str(), "MULLION_SHADER_CACHE=1",
-            options[i], loader_path, exe, argc > 1 ? argv[1] : "dxil", "writers", output.c_str(), nullptr
+            "env", "-u", "MULLION_SHADER_FLAGS", store.c_str(), "MULLION_SHADER_CACHE=1",
+            options[i].c_str(), loader_path, exe, argc > 1 ? argv[1] : "dxil", "writers", output.c_str(), nullptr
         };
         statuses[i] = spawn(const_cast<char *const *>(args), TRUE);
       });
@@ -1140,7 +1144,7 @@ processes(int argc, char **argv) {
       std::ifstream file(std::string(directory) + "\\writers_" + std::to_string(i) + ".bin", std::ios::binary);
       std::string bytes{std::istreambuf_iterator<char>(file), {}};
       expect(bytes == reference, "writer %zu pixels or buffers differ", i);
-      run("warm", false, options[i]);
+      run("warm", false, options[i].c_str());
     }
   }
   HeapFree(GetProcessHeap(), 0, loader_path);

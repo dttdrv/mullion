@@ -1,12 +1,12 @@
 # the correction also fences shaders without loop access to globallycoherent memory
 --- a/src/airconv/dxbc_converter.hpp
 +++ b/src/airconv/dxbc_converter.hpp
-@@ -1055,6 +1055,7 @@
+@@ -1049,7 +1049,7 @@
+       .types = types,
        .shader_type = shader.shader_type,
-       .metal_version = options.metal_version,
        .simd_width = options.simd_width,
 -      .coherent_group_sync = shader.groups_work_together && (options.flags & SM50_SHADER_FLAG_COHERENT_GROUP_SYNC),
-+      .coherent_group_sync = (shader.groups_work_together || shader.shader_type == microsoft::D3D11_SB_COMPUTE_SHADER) &&
-+                             (options.flags & SM50_SHADER_FLAG_COHERENT_GROUP_SYNC),
++      .coherent_group_sync = (options.flags & SM50_SHADER_FLAG_COHERENT_GROUP_SYNC) != 0,
    };
  }
+ 

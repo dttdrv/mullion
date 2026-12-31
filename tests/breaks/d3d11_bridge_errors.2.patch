@@ -1,10 +1,7 @@
 # return the MTLDevice_newRenderPipelineState error without ownership
 --- a/src/winemetal/unix/metal_device.c
 +++ b/src/winemetal/unix/metal_device.c
-@@ -509,13 +509,15 @@
-
-   MTLPipelineOption options = look_up_in_archives(
-       descriptor, info->binary_archives_for_lookup, info->num_binary_archives_for_lookup, info->fail_on_binary_archive_miss
+@@ -501,6 +501,8 @@
    );
    NSError *err = nil;
    id pipeline = [(id<MTLDevice>)device newRenderPipelineStateWithDescriptor:descriptor options:options reflection:nil error:&err];
@@ -14,7 +11,3 @@
 +  return finish_pipeline(pipeline, descriptor, info->keep_for_binary_archive, err, NULL);
    }
  }
-
- // the device's Metal 4 compiler, made once
- id<MTL4Compiler>
- API_AVAILABLE(macos(26.0)) device_compiler(id<MTLDevice> device) {

@@ -136,14 +136,16 @@ static int child(const char *directory, ComPtr<ID3DBlob> vs_code, const ComPtr<I
   auto bridge = LoadLibraryA("winemetal.dll");
   auto devices = (UINT64 (*)())GetProcAddress(bridge, "WMTCopyAllDevices");
   auto object = (UINT64 (*)(UINT64, UINT64))GetProcAddress(bridge, "NSArray_object");
-  auto make = (UINT64 (*)(UINT64, UINT, bool))GetProcAddress(bridge, "MTLCounterSampleBuffer_newTimestampBuffer");
+  auto make = (obj_handle_t (*)(obj_handle_t, uint64_t))GetProcAddress(bridge, "MTL4CounterHeap_new");
   auto release = (void (*)(UINT64))GetProcAddress(bridge, "NSObject_release");
   if (!expect(devices && object && make && release, "counter buffer bridge unavailable"))
     return verdict();
   auto all = devices(), metal = object(all, 0);
+  // validation aborts on a heap of more entries, where Metal returns none
+  constexpr UINT most = 4096;
   UINT capacity = 1;
-  for (;;) {
-    auto samples = make(metal, capacity * 2, true);
+  while (capacity < most) {
+    auto samples = make(metal, capacity * 2);
     if (!samples)
       break;
     release(samples);
@@ -292,10 +294,8 @@ static int child(const char *directory, ComPtr<ID3DBlob> vs_code, const ComPtr<I
     if (!expect(waited == WAIT_OBJECT_0, "Flush1 after submission returned %#lx", waited))
       return verdict();
     take(calls, std::size(calls));
-    auto passes = calls[WMTUnix_MTLCommandBuffer_encodeRenderPass].count +
-                  calls[WMTUnix_MTL4CommandBuffer_encodeRenderPass].count;
-    auto fragments = calls[WMTUnix_MTLRenderCommandEncoder_encodeCommands].count +
-                     calls[WMTUnix_MTL4CommandEncoder_encodeCommands].count;
+    auto passes = calls[WMTUnix_MTL4CommandBuffer_encodeRenderPass].count;
+    auto fragments = calls[WMTUnix_MTL4CommandEncoder_encodeCommands].count;
     expect(passes == 1 && !fragments, "two draws made %llu whole and %llu partial render calls",
            (unsigned long long)passes, (unsigned long long)fragments);
     context->CopyResource(staging.Get(), targets[0].Get());
@@ -320,10 +320,7 @@ static int child(const char *directory, ComPtr<ID3DBlob> vs_code, const ComPtr<I
     auto result = read(device.Get(), context.Get(), output.Get());
     take(calls, std::size(calls));
     expect(result == std::vector<uint32_t>{3}, "dispatch or staging copy lost its result");
-    auto lists = calls[WMTUnix_MTLCommandBuffer_encodeComputePass].count +
-                 calls[WMTUnix_MTLComputeCommandEncoder_encodeCommands].count +
-                 calls[WMTUnix_MTLBlitCommandEncoder_encodeCommands].count +
-                 calls[WMTUnix_MTL4CommandBuffer_encodeComputePass].count +
+    auto lists = calls[WMTUnix_MTL4CommandBuffer_encodeComputePass].count +
                  calls[WMTUnix_MTL4CommandEncoder_encodeCommands].count;
     expect(lists == 2, "one dispatch and its staging copy made %llu command list calls", (unsigned long long)lists);
   }

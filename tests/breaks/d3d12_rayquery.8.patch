@@ -2,12 +2,12 @@
 # family 8
 --- a/src/d3d12/d3d12_device.cpp
 +++ b/src/d3d12/d3d12_device.cpp
-@@ -591,7 +591,7 @@ public:
-         command_library.getLibrary().newFunction("acceleration_structure_instances"), err
-     );
+@@ -569,7 +569,7 @@
+       return E_FAIL;
+     }
      // Metal feature set tables: "Acceleration structures containing row-major matrices", Apple9 and later
 -    row_major_transforms = GetMTLDevice().supportsFamily(WMTGPUFamilyApple9);
 +    row_major_transforms = true;
-     if (!row_major_transforms)
-       acceleration_structure_transforms = GetMTLDevice().newComputePipelineState(
-           command_library.getLibrary().newFunction("acceleration_structure_transforms"), err
+     {
+       auto name = GetMTLDevice().name().getUTF8String();
+       Sha1HashState hash;

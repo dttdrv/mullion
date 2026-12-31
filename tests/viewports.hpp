@@ -72,6 +72,9 @@ cases() {
       {{Parts{Whole}, Parts{Whole}, plain}},
       {{Parts{Whole}, Parts{Whole}, 0}},
       {{Parts{Right}, Parts{Lower}, plain}},
+      // only the pipeline changes. slot one stays empty, and slot zero retains its scissor
+      {{Parts{Left}, Parts{Whole, Whole}, plain}, {std::nullopt, std::nullopt, 1}},
+      {{Parts{Left}, Parts{Lower}, 1}, {std::nullopt, std::nullopt, plain}},
       // none of one kind
       {{Parts{}, Parts{Whole}, plain}},
       {{Parts{Whole}, Parts{}, plain}},

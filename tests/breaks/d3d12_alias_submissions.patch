@@ -2,10 +2,12 @@
 # family native
 --- a/src/d3d12/d3d12_command_queue.cpp
 +++ b/src/d3d12/d3d12_command_queue.cpp
-@@ -1426,5 +1426,5 @@
-         if (!inflight->cmdbuf)
-           queue->device_->LoseDevice();
--        else if (needs_alias_ordering)
-+        else if (false)
-           inflight->cmdbuf.orderAliases();
-       }
+@@ -1479,7 +1479,7 @@
+       inflight->cmdbuf = encoded ? std::move(encoded) : queue->submit_.Begin(seq);
+       if (!inflight->cmdbuf)
+         queue->device_->LoseDevice();
+-      else if (needs_alias_ordering)
++      else if (false)
+         inflight->cmdbuf.orderAliases();
+       if (queue->profile_) {
+         auto &buffer = queue->profile_->buffers[seq % kCommandQueueSize];

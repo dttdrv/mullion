@@ -1,12 +1,12 @@
 # a miss shader that traces runs, called through the table beside the miss shaders called directly
 --- a/src/d3d12/d3d12_state_object.cpp
 +++ b/src/d3d12/d3d12_state_object.cpp
-@@ -361,7 +361,7 @@ RayDispatchers(
+@@ -348,7 +348,7 @@
      SM50ShaderBitcode bitcode;
      SM50Error conversion_error;
      if (SM50CompileRayDispatcher(
--            SM50_RAY_DISPATCHER(dispatcher), direct.data(), direct.size(), table, device->GetMetalVersion(), &bitcode,
-+            SM50_RAY_DISPATCHER(dispatcher), direct.data(), direct.size(), false, device->GetMetalVersion(), &bitcode,
-             &conversion_error
+-            SM50_RAY_DISPATCHER(dispatcher), direct.data(), direct.size(), table, &bitcode, &conversion_error
++            SM50_RAY_DISPATCHER(dispatcher), direct.data(), direct.size(), false, &bitcode, &conversion_error
          )) {
        error = SM50GetErrorMessageString(conversion_error);
+       return false;

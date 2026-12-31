@@ -3,8 +3,6 @@
 
 #include "mullion_async_ring.hpp"
 #include "mullion_presenter.hpp"
-#include <concepts>
-#include <functional>
 #include <unordered_map>
 
 namespace mullion {
@@ -13,9 +11,7 @@ bool AsyncPresentEnabled();
 
 class AsyncPresenter final : public RcObject<AsyncPresenter> {
 public:
-  using Residency = std::function<void(WMT::Texture, bool)>;
-
-  explicit AsyncPresenter(Rc<Presenter> presenter, Residency residency = {});
+  explicit AsyncPresenter(Rc<Presenter> presenter);
   ~AsyncPresenter();
 
   bool isAsyncEligible(double after, const Presenter::PresentState &state, bool occluded) const;
@@ -35,11 +31,10 @@ public:
       if (owner_)
         owner_->abortSlot(*this);
     }
-    template <typename Queue>
+    // after the commit of the buffer that writes the texture
     void
-    publish(WMT::Reference<Queue> &queue) {
-      if constexpr (std::same_as<Queue, WMT::MTL4CommandQueue>)
-        queue.signalEvent(owner_->ready_event_, ready_serial);
+    publish(WMT::MTL4CommandQueue queue) {
+      queue.signalEvent(owner_->ready_event_, ready_serial);
       owner_->publishSlot(*this);
       owner_ = nullptr;
     }
@@ -52,12 +47,7 @@ public:
 
   using Write = std::optional<Slot>;
 
-  // Metal 3 signals ready_serial on the writing buffer, Metal 4 on the queue after its commit
   Write acquireSlot(const Presenter::PresentState &state);
-  WMT::SharedEvent
-  readyEvent() const {
-    return ready_event_;
-  }
   void syncBarrier();
 
 private:
@@ -73,12 +63,12 @@ private:
   PresentStatus present(AsyncPresentRing::Slot &slot, bool &logged_error);
 
   Rc<Presenter> presenter_;
-  Residency residency_;
-  WMT::Reference<WMT::CommandQueue> queue_;
+  WMT::Reference<WMT::MTL4CommandQueue> queue_;
   WMT::Reference<WMT::SharedEvent> ready_event_, done_event_;
   std::unordered_map<WMTPixelFormat, WMT::Reference<WMT::RenderPipelineState>> pipelines_;
   WMT::RenderPipelineState copy_pipeline_;
 
+  // both queues retain the frame in their command buffers through completion, even if drain times out
   struct Frame {
     WMT::Reference<WMT::Texture> texture;
     WMTLayerProps props{};
@@ -94,7 +84,6 @@ private:
   bool barrier_ = false;
   bool writing_ = false;
   bool disabled_ = false;
-  bool drain_timed_out_ = false;
   uint64_t last_ready_ = 0;
 
   mutex ring_mu_;

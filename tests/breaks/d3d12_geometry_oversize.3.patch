@@ -1,12 +1,12 @@
 # the CPU never collects what an indirect command left out
 --- a/src/d3d12/d3d12_command_queue.cpp
 +++ b/src/d3d12/d3d12_command_queue.cpp
-@@ -1358,7 +1358,7 @@
+@@ -1446,7 +1446,7 @@
        }
        sample(inflight.sampled.size());
        uint32_t omitted[2] = {};
 -      if (status != WMTCommandBufferStatusError)
 +      if (false)
-         for (auto &[buffer, words, scratch] : inflight.omitted)
+         for (auto &[words, scratch] : inflight.omitted)
            for (auto word : words)
              omitted[scratch] = std::max(omitted[scratch], word);

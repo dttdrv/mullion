@@ -33,6 +33,7 @@ NTSTATUS thunk32_SM50CompileTessellationPipelineDomain(void *obj);
 #endif
 
 extern bool encoder_errors;
+id<MTLLogState> shader_log_state(id<MTLDevice> device);
 
 static inline MTLPixelFormat
 to_metal_pixel_format(enum WMTPixelFormat format) {
@@ -42,15 +43,11 @@ to_metal_pixel_format(enum WMTPixelFormat format) {
 void execute_on_main(dispatch_block_t block);
 void fill_texture_descriptor(MTLTextureDescriptor *desc, struct WMTTextureInfo *info);
 void extract_texture_descriptor(id<MTLTexture> desc, struct WMTTextureInfo *info);
-id<MTL4Compiler> device_compiler(id<MTLDevice> device) API_AVAILABLE(macos(26.0));
+id<MTL4Compiler> device_compiler(id<MTLDevice> device);
 MTLAccelerationStructureDescriptor *acceleration_structure_descriptor(const struct WMTAccelerationStructureInfo *info);
 struct WMTRenderAttachments
 fill_render_pass(id descriptor, const struct WMTRenderPassInfo *info, struct WMTRenderAttachments old);
-bool SamplesVertexStage(const struct WMTSampleBufferAttachmentInfo *sample);
-obj_handle_t renderCommandEncoder(
-    obj_handle_t cmdbuf, const struct WMTRenderPassInfo *info, const struct WMTSampleBufferAttachmentInfo *sample
-);
-id scaling_commands(obj_handle_t cmdbuf, bool metal4, const obj_handle_t *textures, unsigned count);
+id<MTL4CommandBuffer> scaling_commands(obj_handle_t cmdbuf, const obj_handle_t *textures, unsigned count);
 bool get_vm_statistics(vm_statistics64_data_t *stats);
 NSString *resolve_cache_dir(NSString *path, bool path_is_file);
 

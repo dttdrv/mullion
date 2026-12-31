@@ -1,5 +1,5 @@
-# contract: a tile belongs to the middle frame only when its two neighbours agree and it differs from both,
-# by the requested per-channel tolerance and pixel share (the frame diagnostic's file and comparison contract).
+# contract: a tile belongs to a run only when its neighbours agree and the same pixels differ from both
+# throughout the run, by the requested per-channel tolerance and pixel share.
 # channel storage follows D3D11.3 19.1.3.1: "Channel ordering of R/G/B/A/D/S/X in format name, read from left to
 # right indicates order of placement of the channel storage from \"first\" (left) to \"last\" (right)."
 import struct
@@ -59,6 +59,36 @@ def main():
             header, dimensions, maximum, pixels = crop.read_bytes().split(b'\n', 3)
             assert (header, dimensions, maximum) == (b'P6', b'12 4', b'255')
             assert pixels == (bytes((0, 0, 0)) * 4 + bytes(red[:3]) * 4 + bytes((0, 0, 0)) * 4) * 4
+
+            # a layer can disappear for two presents. neither middle frame differs from both adjacent frames.
+            directory = root / f'lost-{fmt}'
+            for n in (12, 10, 9, 11):
+                write(directory, n, [rectangle] if n in (9, 12) else [], fmt, padding=n)
+            lines, errors = run(directory, '--crops', str(directory / 'crops'))
+            assert not errors and len(lines) == 1 and 'frames 10-11 rectangle 2 2 4 4 ' in lines[0], (lines, errors)
+            crop, = (directory / 'crops').glob('*.ppm')
+            assert crop.read_bytes() == b'P6\n16 4\n255\n' + (bytes(red[:3]) * 4 + bytes(8 * 3) + bytes(red[:3]) * 4) * 4
+
+        assert not run(root / 'lost-28', '--max-duration', '1')[0]
+        directory = root / 'longer'
+        for n in range(5):
+            write(directory, n, [rectangle] if n in (0, 4) else [])
+        assert not run(directory)[0]
+        lines, errors = run(directory, '--max-duration', '3')
+        assert not errors and len(lines) == 1 and 'frames 1-3 rectangle 2 2 4 4 ' in lines[0], (lines, errors)
+
+        # each change meets the share separately. the sets have no pixels in common.
+        directory = root / 'staggered'
+        for n in range(4):
+            write(directory, n, [(n - 1, 0, 1, 2, red)] if n in (1, 2) else [])
+        lines, errors = run(directory, '--share', '0.5')
+        assert not errors and len(lines) == 2 and all(f'frame {n} rectangle' in lines[n - 1] for n in (1, 2)), lines
+
+        # stagger the recovery within a tile. both intervals need their own crop.
+        write(directory, 1, [(0, 0, 2, 2, red)])
+        lines, errors = run(directory, '--share', '0.5', '--crops', str(directory / 'crops'))
+        assert not errors and len(lines) == 2 and 'frames 1-2 rectangle' in lines[1], lines
+        assert len(list((directory / 'crops').glob('*.ppm'))) == 2
 
         for name, middle, after in [('equal', [], []), ('stays', [rectangle], [rectangle])]:
             directory = root / name
@@ -128,10 +158,11 @@ def main():
         lines, errors = run(directory)
         assert not lines and 'swap_2.frame' in errors and 'size' in errors, (lines, errors)
 
-        directory = root / 'gap'
-        for number in (0, 2, 3):
-            write(directory, number, [rectangle] if number == 2 else [])
-        assert run(directory)[0] == []
+        for last in (3, 4):
+            directory = root / f'gap-{last}'
+            for number in (0, *range(2, last + 1)):
+                write(directory, number, [rectangle] if 2 <= number < last else [])
+            assert run(directory)[0] == []
 
         directory = root / 'bad'
         path = write(directory, 1)
@@ -139,9 +170,10 @@ def main():
         unknown = write(directory, 2, fmt=100)
         lines, errors = run(directory)
         assert not lines and path.name in errors and 'bytes' in errors and unknown.name in errors and 'format' in errors
-        result = subprocess.run([sys.executable, str(tool), str(root), '--tile', '0'], capture_output=True)
-        assert result.returncode != 0
-    print('passed: frame regions, formats, crops, thresholds, edges, gaps and invalid files')
+        for option in ('--tile', '--max-duration'):
+            result = subprocess.run([sys.executable, str(tool), str(root), option, '0'], capture_output=True)
+            assert result.returncode != 0
+    print('passed: frame intervals, regions, formats, crops, thresholds, edges, gaps and invalid files')
 
 
 if __name__ == '__main__':

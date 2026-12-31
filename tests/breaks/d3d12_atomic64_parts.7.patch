@@ -1,11 +1,12 @@
-# a dispatch past the count keeps the dimensions an earlier execution resolved
---- a/src/d3d12/d3d12_command_signature.cpp
-+++ b/src/d3d12/d3d12_command_signature.cpp
-@@ -439,6 +439,5 @@
-       source << "threadgroups = uint3(0);\n";
-     } else if (is_compute) {
--      source << "if (command_data.dispatches) command_data.dispatches[i] = uint3(0);\n"
--                "else { compute_command cmd(command_data.cmd_buf, i); cmd.reset(); }\n";
-+      source << "if (!command_data.dispatches) { compute_command cmd(command_data.cmd_buf, i); cmd.reset(); }\n";
-     } else {
-       source << "render_command cmd(command_data.cmd_buf, i);\n"
+# resident dispatches past the count still run
+--- a/src/d3d12/d3d12_command_list.cpp
++++ b/src/d3d12/d3d12_command_list.cpp
+@@ -4874,7 +4874,7 @@
+           indirect_dispatches_.push_back({cmd->statistics, MaxCommandCount});
+         }
+       }
+-      cmd->max_count_buffer = CountBufferAddress;
++      cmd->max_count_buffer = together ? 0 : CountBufferAddress;
+       PredicateIndirect(cmd);
+       cmd->argument_buffer = ArgBufferAddress;
+       if (sig->UpdateRootArguments) {

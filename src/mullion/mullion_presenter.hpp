@@ -1,6 +1,7 @@
 #pragma once
 #include <cstring>
 #include "Metal.hpp"
+#include "mullion_resident.hpp"
 #include "dxgi.h"
 #include "log/log.hpp"
 #include "mullion_buffer.hpp"
@@ -14,6 +15,7 @@
 #include <atomic>
 #include <deque>
 #include <memory>
+#include <optional>
 
 namespace mullion {
 
@@ -51,23 +53,28 @@ struct MullionPresentMetadata {
   MullionPresentation presentation;
 };
 
+struct PresentConversion {
+  MullionPresentMetadata metadata;
+  WMT::Reference<WMT::Texture> gamma_lut;
+};
+
 inline bool
 EncodePresentPass(
-    auto cmdbuf, WMT::Texture target, WMT::Texture frame, const WMT::Texture *gamma,
-    const MullionPresentMetadata &metadata, WMT::RenderPipelineState pipeline, const WMTLayerProps &layer,
+    WMT::Metal4CommandBuffer cmdbuf, WMT::Texture target, WMT::Texture frame,
+    const std::optional<PresentConversion> &conversion, WMT::RenderPipelineState pipeline, const WMTLayerProps &layer,
     RenderPassCommands<CommandModel::Implicit> &batch, auto waits, auto updates, WMT::Fence window_fence = {}
 ) {
+  if (!pipeline)
+    return false;
   WMTRenderPassInfo info;
   WMT::InitializeRenderPassInfo(info);
   info.colors[0].load_action = WMTLoadActionDontCare;
   info.colors[0].store_action = WMTStoreActionStore;
   info.colors[0].texture = target;
 
-  constexpr bool metal4 = std::same_as<decltype(cmdbuf), WMT::Metal4CommandBuffer>;
   waits([&](WMT::Fence fence) { batch.Wait(fence, WMTRenderStageFragment); });
-  if constexpr (metal4)
-    if (window_fence)
-      batch.Wait(window_fence, WMTRenderStageFragment);
+  if (window_fence)
+    batch.Wait(window_fence, WMTRenderStageFragment);
   wmtcmd_render_draw draw{
       .type = WMTRenderCommandDraw, .primitive_type = WMTPrimitiveTypeTriangle, .vertex_count = 3, .instance_count = 1
   };
@@ -75,21 +82,23 @@ EncodePresentPass(
       .type = WMTRenderCommandSetViewport, .next = {&draw},
       .viewport = {0, 0, layer.drawable_width, layer.drawable_height, 0, 1}
   };
-  wmtcmd_render_setpso pso{.type = WMTRenderCommandSetPSO, .next = {&viewport}, .pso = pipeline};
-  wmtcmd_render_setbytes data{
-      .type = WMTRenderCommandSetFragmentBytes, .next = {&pso}, .bytes = {&metadata}, .length = sizeof(metadata)
-  };
+  wmtcmd_render_setpso pso{.type = WMTRenderCommandSetLocalPSO, .next = {&viewport}, .pso = pipeline};
+  wmtcmd_render_settexture image{.type = WMTRenderCommandSetFragmentTexture, .next = {&pso}, .texture = frame};
+  wmtcmd_render_setbytes data{.type = WMTRenderCommandSetFragmentBytes, .next = {&pso}};
   wmtcmd_render_settexture lut{.type = WMTRenderCommandSetFragmentTexture, .next = {&data}, .index = 1};
-  wmtcmd_render_settexture image{.type = WMTRenderCommandSetFragmentTexture, .next = {&data}, .texture = frame};
-  if (gamma) {
-    lut.texture = *gamma;
-    image.next.set(&lut);
+  if (conversion) {
+    data.bytes.set(&conversion->metadata);
+    data.length = sizeof(conversion->metadata);
+    image.next.set(&data);
+    if (conversion->gamma_lut) {
+      lut.texture = conversion->gamma_lut;
+      image.next.set(&lut);
+    }
   }
   batch.SingleUse(image, draw.next);
   updates([&](WMT::Fence fence) { batch.Update(fence, WMTRenderStageFragment); });
-  if constexpr (metal4)
-    if (window_fence)
-      batch.Update(window_fence, WMTRenderStageFragment);
+  if (window_fence)
+    batch.Update(window_fence, WMTRenderStageFragment);
   WMTSampleBufferAttachmentInfo sample{};
   return batch.Encode(cmdbuf, info, sample);
 }
@@ -122,11 +131,10 @@ public:
   class PresentState {
   public:
     uint64_t present_id;
-    MullionPresentMetadata metadata;
     WMTLayerProps layer_props;
     WMTColorSpace colorspace;
-    WMT::Reference<WMT::Texture> gamma_lut;
     WMT::Reference<WMT::RenderPipelineState> pipeline;
+    std::optional<PresentConversion> conversion;
   };
 
   PresentState synchronizeLayerProperties(uint64_t present_id);
@@ -140,7 +148,7 @@ public:
   WMT::MetalDrawable acquireDrawable(const PresentState &state);
 
   void
-  schedule(auto &cmdbuf, WMT::MetalDrawable drawable, uint64_t number, double after) {
+  schedule(WMT::Metal4CommandBuffer cmdbuf, WMT::MetalDrawable drawable, uint64_t number, double after) {
     drawable.countPresent(statistics_, number);
     if (after > 0)
       cmdbuf.presentDrawableAfterMinimumDuration(drawable, after);
@@ -148,10 +156,8 @@ public:
       cmdbuf.presentDrawable(drawable);
   }
 
-  InternalCommandLibrary &
-  library() {
-    return lib_;
-  }
+  WMT::Reference<WMT::RenderPipelineState>
+  newPresentPipeline(WMTPixelFormat format, std::span<const WMTFunctionConstant> constants = {});
 
   WMT::Device
   device() const {
@@ -169,10 +175,10 @@ public:
     presentation_ = presentation;
   }
 
-  template <typename CommandBuffer, typename Surface>
+  template <typename Surface>
   bool
   encodeCommands(
-      CommandBuffer cmdbuf, WMT::Texture backbuffer, const PresentState &state,
+      WMT::Metal4CommandBuffer cmdbuf, WMT::Texture backbuffer, const PresentState &state,
       std::span<wmtcmd_render_fence_op> fences, auto waits, auto updates, uint64_t seq_id, unsigned *encoder_count,
       Surface surface, double after = 0
   ) {
@@ -181,7 +187,7 @@ public:
     if constexpr (slot)
       target = surface;
     else
-      target = renderTarget(surface, state, std::same_as<CommandBuffer, WMT::Metal4CommandBuffer>);
+      target = renderTarget(surface, state);
     if (!target)
       return false;
 
@@ -190,8 +196,8 @@ public:
       if (auto label = presentLabel(seq_id, *encoder_count, target))
         batch.Label(label);
     if (!EncodePresentPass(
-            cmdbuf, target, backbuffer, &state.gamma_lut, state.metadata, state.pipeline, state.layer_props,
-            batch, waits, updates, window_fence_
+            cmdbuf, target, backbuffer, state.conversion, state.pipeline, state.layer_props, batch, waits, updates,
+            window_fence_
         )) {
       if constexpr (!slot) {
         if (!surface)
@@ -224,11 +230,9 @@ public:
 
 private:
   WMT::Texture dropWindow(const char *reason);
-  WMT::Texture renderTarget(WMT::MetalDrawable drawable, const PresentState &state, bool metal4);
+  WMT::Texture renderTarget(WMT::MetalDrawable drawable, const PresentState &state);
   static WMT::String presentLabel(uint64_t seq_id, unsigned index, WMT::Texture target);
-  template <typename CommandBuffer>
-  void readToWindow(CommandBuffer cmdbuf, const PresentState &state, unsigned *encoder_count);
-  void buildRenderPipelineState(bool is_pq, bool with_hdr_metadata, bool is_ms, bool gamma_enable);
+  void readToWindow(WMT::Metal4CommandBuffer cmdbuf, const PresentState &state, unsigned *encoder_count);
 
   WMT::Device device_;
   WMT::MetalLayer layer_;
@@ -246,10 +250,11 @@ private:
   MullionPresentation presentation_;
   uint64_t gamma_version_ = 0;
   bool linear_content_ = false;
-  bool size_matched_ = false;
+  enum class Mapping { Scale, Fractional, Exact };
+  Mapping mapping_ = Mapping::Scale;
   std::array<float, MULLION_GAMMA_CP_COUNT * 4> gamma_lut_rgba_;
   WMT::Reference<WMT::Texture> gamma_lut_texture_;
-  WMT::Reference<WMT::RenderPipelineState> present_blit_;
+  WMT::Reference<WMT::RenderPipelineState> present_copy_, present_blit_;
   WMT::Reference<WMT::RenderPipelineState> present_scale_;
   std::atomic_flag pso_valid = 0;
   HWND window_;
@@ -259,11 +264,13 @@ private:
   } window_target_{};
   WMT::Reference<WMT::Fence> window_fence_;
   struct WindowFrame {
-    // placed here: a 32-bit process reads no memory Metal allocates
-    BufferPages pixels;
-    WMT::Reference<WMT::Buffer> buffer;
+    HostBuffer pixels;
     uint32_t width, height;
     uint64_t number;
+
+    WindowFrame() = default;
+    WindowFrame(WindowFrame &&) = default;
+    WindowFrame(uint32_t width, uint32_t height, uint64_t number) : width(width), height(height), number(number) {}
   };
   WMT::Reference<WMT::PresentStatistics> statistics_ = WMT::MakePresentStatistics();
   // the frames encoded

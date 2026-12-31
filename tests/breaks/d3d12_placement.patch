@@ -1,6 +1,5 @@
 # a resource that ends where its heap does is refused
 # family native
-# family native-metal3
 --- a/src/d3d12/d3d12_device.cpp
 +++ b/src/d3d12/d3d12_device.cpp
 @@ -1896,7 +1896,7 @@

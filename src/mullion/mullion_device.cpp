@@ -1,20 +1,13 @@
 #include "mullion_device.hpp"
-#include "mullion_heartbeat.hpp"
 #include "mullion_info.hpp"
 
 namespace mullion {
 
 Device::Device(WMT::Device device) :
     device_(device),
-    cmd_queue_((heartbeat::KeepAllocations(device), device_)) {
-  metal_version_ = ShaderMetalVersion(device_);
-  MaximizeConcurrentCompilation(device_);
-  if (!device_.supportsFamily(WMTGPUFamilyApple7)) {
-    WARN("Experimental non-Apple GPU support");
-    max_object_threadgroups_ = 1024;
-  } else {
-    max_object_threadgroups_ = -1ull;
-  }
+    cmd_queue_(device_),
+    mesh_bytes_per_draw_(MeshBytesPerDraw(device_)) {
+  device_.setShouldMaximizeConcurrentCompilation(true);
 }
 
 uint32_t

@@ -41,61 +41,32 @@ using LibraryData = WMT::Reference<WMT::DispatchData>;
 
 enum class Conversion { Variants, Compute };
 
-template <typename Proc, Conversion kind>
-class GeneralShaderCompileTask : public CompiledShader {
-public:
-  GeneralShaderCompileTask(MTLD3D11Device *pDevice, ManagedShader shader,
-                           Proc &&proc, std::string func_name, const Sha1Digest& variant_digest)
-      : CompiledShader(), proc(std::forward<Proc>(proc)), func_name(std::move(func_name)), device_(pDevice),
-        shader_(shader), variant_digest_(variant_digest) {
-    sm50_common.type = SM50_SHADER_COMMON;
-    sm50_common.metal_version = (SM50_SHADER_METAL_VERSION)pDevice->GetMullionDevice().metalVersion();
-    sm50_common.flags = getGlobalShaderFlag(pDevice);
-    sm50_common.simd_width = 0; // DXBC has no wave operations
-    sm50_common.next = nullptr;
-  }
-
-  bool GetShader(MTL_COMPILED_SHADER *pShaderData) final {
-    if (!GetIsDone())
-      return false;
-    *pShaderData = {function_};
-    return true;
-  }
-
-  ThreadpoolWork *
-  RunThreadpoolWork() {
-    auto pool = WMT::MakeAutoreleasePool();
-    auto &cache = ShaderCache::getInstance(device_->GetMullionDevice().metalVersion());
-    function_ = cache.getFunction(
-        device_->GetMTLDevice(), std::make_pair(shader_->sha1(), variant_digest_), func_name.c_str(),
-        [&] { return proc(func_name.c_str(), &sm50_common); }
-    ).function;
-    if (!function_)
-      shader_->dump();
-    // compute has one variant, already installed in the device cache before submission
-    if constexpr (kind == Conversion::Compute)
-      shader_->retire_compute_source();
-    return this;
-  }
-
-private:
-  SM50_SHADER_COMMON_DATA sm50_common;
-  Proc proc;
-  std::string func_name;
-  MTLD3D11Device *device_;
-  ManagedShader shader_;
-  Sha1Digest variant_digest_;
-  WMT::Reference<WMT::Function> function_;
-};
-
-// the task that compiles a variant of `shader`, which `h` has hashed: its function is named by the stage's prefix and
-// the two digests
+// a variant of `shader`, which `h` has hashed: its function is named by the stage's prefix and the two digests
 template <Conversion kind = Conversion::Variants, typename Proc>
 static std::unique_ptr<CompiledShader>
 compile_task(MTLD3D11Device *pDevice, ManagedShader shader, const char *prefix, Sha1HashState &h, Proc &&proc) {
   auto digest = h.final();
   auto name = prefix + shader->sha1().string().substr(0, 8) + "_" + digest.string();
-  return std::make_unique<GeneralShaderCompileTask<Proc, kind>>(pDevice, shader, std::move(proc), std::move(name), digest);
+  return std::make_unique<CompiledShader>([=, proc = std::forward<Proc>(proc)] {
+    auto pool = WMT::MakeAutoreleasePool();
+    auto function =
+        ShaderCache::getInstance()
+            .getFunction(
+                pDevice->GetMTLDevice(), std::make_pair(shader->sha1(), digest), name.c_str(),
+                [&] {
+                  // DXBC has no wave operations: no SIMD width
+                  SM50_SHADER_COMMON_DATA common{.type = SM50_SHADER_COMMON, .flags = getGlobalShaderFlag(pDevice)};
+                  return proc(name.c_str(), &common);
+                }
+            )
+            .function;
+    if (!function)
+      shader->dump();
+    // compute has one variant, already installed in the device cache before submission
+    if constexpr (kind == Conversion::Compute)
+      shader->retire_compute_source();
+    return function;
+  });
 }
 
 static SM50_SHADER_IA_INPUT_LAYOUT_DATA
@@ -122,7 +93,7 @@ CreateVariantShader(MTLD3D11Device *pDevice, ManagedShader shader,
     h.update(variant.input_layout_handle->digest);
 
   auto proc = [=](const char *func_name, SM50_SHADER_COMMON_DATA *common) -> LibraryData {
-    if (shader->reflection().VertexID)
+    if (shader->reflection().VertexShader.VertexID)
       common->flags |= SM50_SHADER_FLAG_BOUND_VERTEX_BASE;
     SM50_SHADER_IA_INPUT_LAYOUT_DATA data_ia_layout{};
     SM50_SHADER_GS_PASS_THROUGH_DATA data_gs_passthrough;
@@ -245,6 +216,7 @@ CreateVariantShader(MTLD3D11Device *pDevice, ManagedShader shader,
   if (variant.input_layout_handle)
     h.update(variant.input_layout_handle->digest);
   h.update(variant.max_mesh_threadgroups);
+  h.update(variant.draw_origin);
   if (variant.geometry_shader_handle)
     h.update(variant.geometry_shader_handle->sha1());
   hash_stream_output(h, variant.stream_output);
@@ -257,6 +229,7 @@ CreateVariantShader(MTLD3D11Device *pDevice, ManagedShader shader,
     pso_tess.max_potential_tess_factor = variant.max_potential_tess_factor;
     pso_tess.mesh_vertex_size = variant.mesh_vertex_size;
     pso_tess.max_mesh_threadgroups = variant.max_mesh_threadgroups;
+    pso_tess.draw_origin = variant.draw_origin;
     if (variant.geometry_shader_handle && !(pso_tess.geometry = variant.geometry_shader_handle->handle()))
       return {};
 
@@ -322,6 +295,7 @@ CreateVariantShader(MTLD3D11Device *pDevice, ManagedShader shader,
     h.update(variant.geometry_shader_handle->sha1());
   h.update(variant.index_buffer_format);
   h.update(variant.strip_topology);
+  h.update(variant.conservative);
   hash_stream_output(h, variant.stream_output);
   if (variant.input_layout_handle)
     h.update(variant.input_layout_handle->digest);
@@ -338,7 +312,8 @@ CreateVariantShader(MTLD3D11Device *pDevice, ManagedShader shader,
     geometry.strip_topology = variant.strip_topology;
     geometry.input_primitive = variant.stream_output.input_primitive;
     geometry.pass_through = variant.stream_output.pass_through;
-    // which run one geometry shader invocation a mesh threadgroup, as many as the object stage starts
+    // The object stage must launch one mesh threadgroup per invocation when the mesh stage expands primitives.
+    geometry.conservative = variant.conservative;
     geometry.diamond_lines = variant.stream_output.diamond_lines;
     geometry.depth_bias = variant.stream_output.depth_bias;
 

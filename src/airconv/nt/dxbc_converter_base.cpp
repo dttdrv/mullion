@@ -97,12 +97,7 @@ Converter::LoadConstantBuffer(const ConstantBufferDescriptor &Buffer, llvm::Valu
   // times the GPU time of a shader that reads hundreds of constant rows (tests/perf cbv_rows, dttdrv/mullion#32).
   // for ICB compute pipelines (SM50_SHADER_FLAG_GUARD_CBUFFER_LOADS), GuardOutOfBoundsPass lowers the zero-row select
   // to a guarded load so Metal shader validation does not report an invalid read of the shader-global zero row.
-  // MULLION_AIRCONV_SKIP=cbuffer-bounds leaves the check out, to measure what it costs (it is in the shader cache's key)
-  static const bool skip = [] {
-    auto names = getenv("MULLION_AIRCONV_SKIP") ?: getenv("DXMT_AIRCONV_SKIP");
-    return names && strstr(names, "cbuffer-bounds");
-  }();
-  if (Buffer.Metadata && Row != Buffer.ResidentRow && !skip) {
+  if (Buffer.Metadata && Row != Buffer.ResidentRow) {
     auto InBounds = ir.CreateICmpULT(Row, ir.CreateTrunc(ir.CreateLShr(Buffer.Metadata, 4), air.getIntTy()));
     RowPointer = ir.CreateSelect(InBounds, RowPointer, ZeroRow());
   }
@@ -886,28 +881,12 @@ Converter::Fraction(llvm::Value *Value) {
   // D3D's own definition, "dest = src0 - round_ni(src0)" (D3D11.3 22.10.7), as a subtraction that may not assume a
   // finite operand: an infinity less itself, and a NaN, are NaN, as TableFrc asks. On an Apple M4 it gives, bit for bit,
   // what Metal's fast fract with a NaN selected for a non-finite operand gives, for every 32-bit and 16-bit input,
-  // without the bit test and the select (4-7% of the perf probe's math shaders). MULLION_AIRCONV_SKIP=frac-floor (in
-  // the shader cache's key) takes the select instead
+  // without the bit test and the select (4-7% of the perf probe's math shaders)
   using llvm::air::AIRBuilder;
-  static const bool Select = [] {
-    auto Skip = getenv("MULLION_AIRCONV_SKIP") ?: getenv("DXMT_AIRCONV_SKIP");
-    return Skip && strstr(Skip, "frac-floor");
-  }();
-  auto Type = Value->getType();
-  if (!Select) {
-    auto Floor = air.CreateFPUnOp(AIRBuilder::floor, Value, false);
-    llvm::IRBuilder<>::FastMathFlagGuard Strict(ir);
-    ir.clearFastMathFlags();
-    return ir.CreateFSub(Value, Floor);
-  }
-  // integer selection survives fast math's cancellation
-  auto Scalar = Type->getScalarType();
-  auto Bits = ir.CreateBitCast(Value, Type->getWithNewType(ir.getIntNTy(Scalar->getScalarSizeInBits())));
-  auto Inf = llvm::APFloat::getInf(Scalar->getFltSemantics()).bitcastToAPInt();
-  auto NonFinite = ir.CreateICmpEQ(ir.CreateAnd(Bits, Inf), llvm::ConstantInt::get(Bits->getType(), Inf));
-  auto Fraction = ir.CreateBitCast(air.CreateFPUnOp(AIRBuilder::fract, Value), Bits->getType());
-  auto NaN = llvm::APFloat::getQNaN(Scalar->getFltSemantics()).bitcastToAPInt();
-  return ir.CreateBitCast(ir.CreateSelect(NonFinite, llvm::ConstantInt::get(Bits->getType(), NaN), Fraction), Type);
+  auto Floor = air.CreateFPUnOp(AIRBuilder::floor, Value, false);
+  llvm::IRBuilder<>::FastMathFlagGuard Strict(ir);
+  ir.clearFastMathFlags();
+  return ir.CreateFSub(Value, Floor);
 }
 
 llvm::Value *
@@ -2086,15 +2065,9 @@ Converter::SampleImplicit(
   // only 2D textures filter anisotropically (7.18.11), and only pixel shaders have derivatives
   bool Planar = Tex.Logical == Texture::texture2d || Tex.Logical == Texture::texture2d_array ||
                 Tex.Logical == Texture::depth2d || Tex.Logical == Texture::depth2d_array;
-  // MULLION_AIRCONV_SKIP=anisotropic-gradients: every sample reads Metal's own LOD, whose bias Metal drops once the
-  // footprint passes the sampler's anisotropy, to measure what the gradients below cost
-  static const bool Exact = [] {
-    auto Skip = getenv("MULLION_AIRCONV_SKIP") ?: getenv("DXMT_AIRCONV_SKIP");
-    return !Skip || !strstr(Skip, "anisotropic-gradients");
-  }();
   auto Own = SamplerBiases.find(Bias);
   bool OwnBiasOnly = Own != SamplerBiases.end() && Own->second == SamplerMetadata;
-  if (!Planar || ctx.shader_type != microsoft::D3D10_SB_PIXEL_SHADER || !Exact ||
+  if (!Planar || ctx.shader_type != microsoft::D3D10_SB_PIXEL_SHADER ||
       air.Has(SM50_SHADER_FLAG_NO_ANISO_BIAS) || (OwnBiasOnly && air.Has(SM50_SHADER_FLAG_NO_BIASED_ANISO)))
     return Biased();
   // a static sampler is known when the pipeline is made: one that is not anisotropic, or a sample whose only bias is
@@ -2113,11 +2086,6 @@ Converter::SampleImplicit(
   if (OwnBiasOnly)
     Isotropic =
         ir.CreateOr(Isotropic, ir.CreateICmpEQ(ir.CreateTrunc(SamplerMetadata, ir.getInt16Ty()), ir.getInt16(0)));
-  // MULLION_AIRCONV_SKIP=table-sampler-implicit: a sampler not known here always takes the gradients
-  static const bool Selects = [] {
-    auto Skip = getenv("MULLION_AIRCONV_SKIP") ?: getenv("DXMT_AIRCONV_SKIP");
-    return !Skip || !strstr(Skip, "table-sampler-implicit");
-  }();
   auto &Context = air.getContext();
   auto QuadAll = air.getModule()->getOrInsertFunction(
       "air.quad_all", FunctionType::get(ir.getInt1Ty(), {ir.getInt1Ty()}, false),
@@ -2167,8 +2135,6 @@ Converter::SampleImplicit(
       return air.CreateSampleGrad(Tex.Texture, Tex.Handle, Sampler, Coord, ArrayIndex, Reference, Offset,
                                   BiasGradient(DDX, Bias), BiasGradient(DDY, Bias), MinLOD);
     };
-    if (!Selects)
-      return Gradients();
     auto Float = air.getFloatTy();
     auto Size = [&](Texture::Query Axis) {
       return ir.CreateUIToFP(air.CreateTextureQuery(Tex.Texture, Tex.Handle, Axis, ir.getInt32(0)), Float);
@@ -2198,7 +2164,7 @@ Converter::SampleImplicit(
     );
     return Choose(ir.CreateOr(Isotropic, Within), Gradients, false);
   };
-  if (!Selects || isa<Constant>(Isotropic))
+  if (isa<Constant>(Isotropic))
     return Footprint();
   // what a descriptor's sampler is is known only when the shader runs, from its metadata: one that is not anisotropic,
   // or is unbiased as above, reads Metal's own LOD too, at several times the gradients' speed (#32: 2.23 against 8.29
@@ -2315,13 +2281,8 @@ Converter::MinMaxFilter(
   auto &[Tex, Sampler, SamplerMetadata, SamplerBias, Border, Coord, ArrayIndex, Offset] = S;
   using namespace llvm;
   using namespace llvm::air;
-  // MULLION_AIRCONV_SKIP=minmax-filters: every sampler averages, as Metal's do
-  static const bool Emulates = [] {
-    auto Skip = getenv("MULLION_AIRCONV_SKIP") ?: getenv("DXMT_AIRCONV_SKIP");
-    return !Skip || !strstr(Skip, "minmax-filters");
-  }();
   auto &Info = AIRBuilder::getTextureInfo(Tex.Logical);
-  if (!Emulates || !Filtered.first || Tex.Logical == Texture::texture_buffer || Info.is_ms)
+  if (!Filtered.first || Tex.Logical == Texture::texture_buffer || Info.is_ms)
     return Filtered;
   // a static sampler is known when the pipeline is made. one that reduces still asks its metadata, which says whether
   // Metal's sampler reduces for it (mullion::Sampler). a descriptor's emulates only once a sampler of the device
@@ -3879,16 +3840,6 @@ Converter::UseFastMath(bool OptOut) {
   FMF.setNoSignedZeros();
   ir.setFastMathFlags(FMF);
   return Guard;
-}
-
-bool
-Converter::SupportsMemoryCoherency() const {
-  return ctx.metal_version >= SM50_SHADER_METAL_320;
-}
-
-bool
-Converter::SupportsNonExecutionBarrier() const {
-  return ctx.metal_version >= SM50_SHADER_METAL_320;
 }
 
 bool

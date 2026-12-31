@@ -13,9 +13,12 @@
 #include <algorithm>
 #include <atomic>
 #include <cstring>
+#include <functional>
 #include <map>
 #include <mutex>
 #include <new>
+#include <string_view>
+#include <type_traits>
 #include <variant>
 #include <vector>
 #include "log/log.hpp"
@@ -32,6 +35,15 @@
 namespace mullion::d3d9 {
 
 using Microsoft::WRL::ComPtr;
+
+// the key of a fixed-function program or a state object is hashed by its bytes
+template <typename Key> struct FixedKeyHash {
+  static_assert(std::has_unique_object_representations_v<Key>);
+  size_t
+  operator()(const Key &key) const {
+    return std::hash<std::string_view>{}({reinterpret_cast<const char *>(&key), sizeof(key)});
+  }
+};
 
 // The count an object's interfaces share, freed with its last reference, as IUnknown's Release frees it. A second,
 // private count is the library's own: a child of the D3D9 device holds one on the device, so a resource that the

@@ -1,24 +1,12 @@
-# Metal 4: the parts of a dispatch run side by side, with no barrier between them
---- a/src/winemetal/unix/metal_encoders.c
-+++ b/src/winemetal/unix/metal_encoders.c
-@@ -2109,13 +2109,13 @@
-     }
-     case WMTComputeCommandMemoryBarrier: {
-       const struct wmtcmd_compute_memory_barrier *body = (const void *)next;
--      if (metal4)
--        [(id<MTL4ComputeCommandEncoder>)encoder
--            barrierAfterEncoderStages:MTLStageDispatch
--                  beforeEncoderStages:MTLStageDispatch
--                    visibilityOptions:body->scope & WMTBarrierScopeAliases
--                                          ? MTL4VisibilityOptionDevice | MTL4VisibilityOptionResourceAlias
--                                          : MTL4VisibilityOptionDevice];
-+      if (metal4) {
-+        if (body->scope & WMTBarrierScopeAliases)
-+          [(id<MTL4ComputeCommandEncoder>)encoder
-+              barrierAfterEncoderStages:MTLStageDispatch
-+                    beforeEncoderStages:MTLStageDispatch
-+                      visibilityOptions:MTL4VisibilityOptionDevice | MTL4VisibilityOptionResourceAlias];
-+      }
-       else
-         [encoder memoryBarrierWithScope:(MTLBarrierScope)(body->scope & ~WMTBarrierScopeAliases)];
-       break;
+# groups that wait on coherent memory run all at once instead of in resident rounds
+--- a/src/d3d12/d3d12_pipeline_compute.cpp
++++ b/src/d3d12/d3d12_pipeline_compute.cpp
+@@ -80,7 +80,7 @@
+     threadgroup_size = {ref_cs.ThreadgroupSize[0], ref_cs.ThreadgroupSize[1], ref_cs.ThreadgroupSize[2]};
+     bool locks = ref_cs.DeviceAtomics64 &&
+                  (!ref_cs.DeviceAtomics64Native || (device_->GetShaderFlags() & SM50_SHADER_FLAG_NO_ATOMIC_MINMAX64));
+-    groups_work_together = ref_cs.GroupsWorkTogether || locks;
++    groups_work_together = locks;
+     if (groups_work_together) {
+       Logger::info(str::format("compute pipeline ", name, ": its threadgroups work together"));
+       common.flags = SM50_SHADER_FLAG(common.flags | SM50_SHADER_FLAG_RESIDENT_GROUPS);

@@ -4,6 +4,7 @@
 #include <bit>
 #include <bitset>
 #include <limits>
+#include <unordered_map>
 
 namespace mullion::d3d9 {
 
@@ -173,7 +174,6 @@ public:
   void set_depth_bias_scale(float scale) {
     if (depth_bias_scale_ != scale) {
       depth_bias_scale_ = scale;
-      rasterizer_.Reset();
       invalidate(Binding::Rasterizer);
     }
   }
@@ -181,14 +181,12 @@ public:
   void set_multisampled(bool multisampled) {
     if (multisampled_ != multisampled) {
       multisampled_ = multisampled;
-      blend_.Reset();
       invalidate(Binding::Blend);
     }
   }
   void set_depth_clip(bool enabled) {
     if (depth_clip_ != enabled) {
       depth_clip_ = enabled;
-      rasterizer_.Reset();
       invalidate(Binding::Rasterizer);
     }
   }
@@ -217,9 +215,14 @@ private:
   bool depth_clip_ = true;
   bool multisampled_ = false;
   float depth_bias_scale_ = 16777216.0f;
-  ComPtr<ID3D11RasterizerState> rasterizer_;
-  ComPtr<ID3D11DepthStencilState> depth_stencil_;
-  ComPtr<ID3D11BlendState> blend_;
+  // the D3D11 object of each combination of values drawn with, so a draw that returns to one only binds it. the D3D11
+  // device keeps each state it made but fails past D3D11_REQ_RASTERIZER_OBJECT_COUNT_PER_DEVICE referenced ones, which
+  // an animated depth bias reaches: these are not references
+  template <typename Object, size_t Values>
+  using Objects = std::unordered_map<std::array<DWORD, Values>, Object *, FixedKeyHash<std::array<DWORD, Values>>>;
+  Objects<ID3D11RasterizerState, 6> rasterizers_;
+  Objects<ID3D11DepthStencilState, 15> depth_stencils_;
+  Objects<ID3D11BlendState, 14> blends_;
 };
 
 } // namespace mullion::d3d9

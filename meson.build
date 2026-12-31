@@ -215,10 +215,10 @@ foreach lang : ['cpp', 'c']
   add_project_link_arguments(flags, language: lang)
 endforeach
 
-# the oldest macOS Mullion runs on: the Metal bridge uses its APIs without asking whether they are there (residency
-# sets, row-major matrices in acceleration structures) and asks for what is newer. a Metal library made for a newer
-# macOS does not load on it, and the SDK's own version is the metal compiler's default
-macos_min = '-mmacosx-version-min=15.0'
+# the oldest macOS Mullion runs on, the first with Metal 4: the Metal bridge uses its APIs without asking whether they
+# are there and asks for what is newer. a Metal library made for a newer macOS does not load on it, and the SDK's own
+# version is the metal compiler's default
+macos_min = '-mmacosx-version-min=26.0'
 if mullion_crossbuild
   add_project_arguments(['-arch', native_compiler_arch], language: 'c',  native: true)
   add_project_arguments(['-arch', native_compiler_arch], language: 'cpp',  native: true)

@@ -339,6 +339,10 @@ float3 to_srgb(float3 linear) {
   return select(1.055 * pow(linear, 1.0 / 2.4) - 0.055, linear * 12.92, linear < 0.0031308); 
 }
 
+[[fragment]] float4 fs_present_copy(float4 position [[position]], texture2d<float, access::read> source [[texture(0)]]) {
+  return source.read(uint2(position.xy));
+}
+
 [[fragment]] float4 fs_present_quad(
     present_data input [[stage_in]],
     texture2d<float, access::sample> source [[texture(0), function_constant(present_backbuffer_is_not_ms)]],
@@ -494,15 +498,19 @@ struct MullionMeshDispatchMarshal {
     uint width = x <= cap ? x : (uint)cap;
     uint height = x <= cap ? (uint)min(cap / max(x, 1u), (ulong)max(y, 1u)) : 1;
     ulong columns = width ? ((ulong)x + width - 1) / width : 0, rows = ((ulong)y + height - 1) / height;
-    bool runs = x && y && (task.control_points ? object_groups * task.parts <= task.max_object_threadgroups
-                                               : columns * rows <= task.parts);
+    // a tessellation resolver writes the whole grid regardless of how many physical draws will consume it.
+    bool runs = x && y && (task.control_points || columns * rows <= task.parts);
     if (x && y && !runs && !task.control_points)
       *task.omitted = max(*task.omitted, object_groups);
     if (task.control_points) {
       device MullionDispatchArguments& out = task.dispatch_arguments_out[0];
-      out.x = runs ? x : 0;
-      out.y = runs ? y : 0;
-      out.z = runs ? task.parts : 0;
+      // consecutive grids of the same patch group, then groups, then instances
+      uint3 grid = runs ? uint3(x, y, task.parts) : uint3(0);
+      if (task.parts > 1)
+        grid = grid.zxy;
+      out.x = grid.x;
+      out.y = grid.y;
+      out.z = grid.z;
     }
     for (uint part = 0; !task.control_points && part < task.parts; part++) {
       device MullionDispatchArguments& out = task.dispatch_arguments_out[part];

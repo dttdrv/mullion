@@ -1,8 +1,8 @@
 # no implicit viewport scissor
 --- a/src/mullion/mullion_viewport.hpp
 +++ b/src/mullion/mullion_viewport.hpp
-@@ -75,7 +75,7 @@
-         continue;
+@@ -91,7 +91,7 @@
+     for (uint32_t i = 0; i < std::min({metal.size(), set.size(), scissors.size()}); i++) {
        auto &v = set[i];
        auto &s = scissors[i];
 -      std::tie(metal[i].x, metal[i].width) = range(v.TopLeftX, v.Width, s.left, s.right, width);

@@ -9,8 +9,7 @@ namespace mullion {
 
 class SpatialScaler : public RcObject<SpatialScaler> {
 public:
-  // metal4: a scaler for Metal 4 command buffers (MTL4FXSpatialScaler)
-  SpatialScaler(WMT::Device device, const WMTFXSpatialScalerInfo &info, bool metal4 = false);
+  SpatialScaler(WMT::Device device, const WMTFXSpatialScalerInfo &info);
   const uint32_t output_width, output_height;
 
   WMT::FXSpatialScaler scaler() {
@@ -51,7 +50,7 @@ public:
     bool operator==(const Key &) const = default;
   };
 
-  static HRESULT create(WMT::Device, const WMTFXTemporalScalerInfo &, bool metal4, Rc<TemporalScaler> &);
+  static HRESULT create(WMT::Device, const WMTFXTemporalScalerInfo &, Rc<TemporalScaler> &);
 
   class Preparation : public RcObject<Preparation> {
     Rc<TemporalScaler> scaler_;
@@ -59,7 +58,7 @@ public:
     thread worker_;
 
   public:
-    Preparation(WMT::Device, const WMTFXTemporalScalerInfo &, bool metal4);
+    Preparation(WMT::Device, const WMTFXTemporalScalerInfo &);
     ~Preparation();
     HRESULT status() const { return status_.load(std::memory_order_acquire); }
     bool failed() const {
@@ -79,7 +78,7 @@ public:
   }
 
 private:
-  TemporalScaler(WMT::Device, const WMTFXTemporalScalerInfo &, bool metal4);
+  TemporalScaler(WMT::Device, const WMTFXTemporalScalerInfo &);
   WMT::Reference<WMT::FXTemporalScaler> scaler_;
   WMT::Reference<WMT::Fence> fence_;
 };
@@ -116,7 +115,7 @@ WMTTextureInfo UpscaleInputInfo(WMTPixelFormat format, uint32_t width, uint32_t 
 // MetalFX temporal denoised upscaling (MTLFXTemporalDenoisedScaler)
 class DenoisedScaler : public RcObject<DenoisedScaler> {
 public:
-  DenoisedScaler(WMT::Device device, const WMTFXDenoisedScalerInfo &info, bool metal4);
+  DenoisedScaler(WMT::Device device, const WMTFXDenoisedScalerInfo &info);
 
   WMT::FXDenoisedScaler scaler() {
     return scaler_;
@@ -134,7 +133,7 @@ private:
 // MetalFX frame interpolation (MTLFXFrameInterpolator)
 class FrameInterpolator : public RcObject<FrameInterpolator> {
 public:
-  FrameInterpolator(WMT::Device device, const WMTFXFrameInterpolatorInfo &info, bool metal4);
+  FrameInterpolator(WMT::Device device, const WMTFXFrameInterpolatorInfo &info);
 
   WMT::FXFrameInterpolator interpolator() {
     return interpolator_;

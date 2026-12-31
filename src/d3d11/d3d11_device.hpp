@@ -87,7 +87,7 @@ private:
   std::atomic<bool> format_view_pending_ = false;
 };
 
-D3D_FEATURE_LEVEL GetMaxFeatureLevel(WMT::Device device);
+D3D_FEATURE_LEVEL GetMaxFeatureLevel();
 
 Com<IMTLDXGIDevice> CreateD3D11Device(std::unique_ptr<Device> &&device,
                                       IMTLDXGIAdapter *pAdapter,

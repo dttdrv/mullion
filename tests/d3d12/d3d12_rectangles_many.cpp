@@ -6,7 +6,7 @@
 // whole-pixel edges and ONE/ONE ADD make each pixel's exact value the number of draws whose viewport and scissor
 // contain its centre. the scissor test is always enabled in Direct3D 12.
 // the measured Metal totals, 65,536 scissors and a little before 87,381 viewports, are not Direct3D limits on
-// state changes. the unrepaired path sends 16 rectangles per change; three crossings plus a target's worth of
+// state changes. the multiple-viewport case sends 16 rectangles per change. three crossings plus a target's worth of
 // draws exercise repeated pass splits, their preserved sums, and the rectangle restored at each split.
 #include "d3d12_test.hpp"
 #include <algorithm>
@@ -114,8 +114,8 @@ main(int argc, char **argv) {
   ComPtr<ID3D12Fence> fence;
   CHECK(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence)));
 
-  enum { Scissors, Viewports, Both, RenderPass, Cases };
-  const char *names[Cases] = {"scissors", "viewports", "both", "render pass scissors"};
+  enum { Scissors, Viewports, Both, Multiple, RenderPass, Cases };
+  const char *names[Cases] = {"scissors", "viewports", "both", "multiple viewports", "render pass scissors"};
   const D3D12_VIEWPORT whole_viewport{0, 0, float(width), float(height), 0, 1};
   const D3D12_RECT whole_scissor{0, 0, LONG(width), LONG(height)};
   for (UINT c = 0; c < (render_pass ? Cases : RenderPass); c++) {
@@ -141,7 +141,7 @@ main(int argc, char **argv) {
       list->ClearRenderTargetView(rtv, clear, 0, nullptr);
       list->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
     }
-    const bool change_viewport = c == Viewports || c == Both;
+    const bool change_viewport = c == Viewports || c == Both || c == Multiple;
     const bool change_scissor = c != Viewports;
     std::vector<UINT> want(width * height);
     for (UINT i = 0; i < draws; i++) {
@@ -151,7 +151,9 @@ main(int argc, char **argv) {
       if (change_viewport) {
         viewport = {float(left), float(top), float(1 + i / (width * height) % width),
                     float(1 + i / (width * height * width) % height), 0, 1};
-        list->RSSetViewports(1, &viewport);
+        // one viewport at either end. with two, the vertex shader still draws through the first.
+        const D3D12_VIEWPORT slots[] = {viewport, whole_viewport};
+        list->RSSetViewports(c == Multiple && i && i + 1 < draws ? std::size(slots) : 1, slots);
       }
       if (change_scissor) {
         scissor = {left, top, left + 1 + LONG(i / (width * height) % (width + 1)),

@@ -18,13 +18,11 @@ adds its name there, its row below, and a test that fails without it.
 
 ## In the shader converter
 
-The converter's workarounds change the shaders it writes, so they are named in `MULLION_AIRCONV_SKIP` (comma
-separated), which also names its other optional steps, and a shader cache made with one left out is a cache of other
-shaders: clear it, or use `MULLION_SHADER_CACHE=0`, when comparing. [`tests/fuzz.py`](../tests/fuzz.py) found these,
-and [`tools/metal-bench/integer_miscompiles.swift`](../tools/metal-bench/integer_miscompiles.swift) shows each in plain
+The converter's workarounds are always on. [`tests/fuzz.py`](../tests/fuzz.py) found these, and
+[`tools/metal-bench/integer_miscompiles.swift`](../tools/metal-bench/integer_miscompiles.swift) shows each in plain
 Metal, so a macOS release can be checked for it without Mullion.
 
-| `MULLION_AIRCONV_SKIP` | Fault | Where | What the converter does |
+| Name | Fault | Where | What the converter does |
 |---|---|---|---|
 | `sign-bit-counts` | Metal's compiler counts the leading zeros and the ones of a value it can tell is all ones or zero (a sign-extended bool) as if it were 16 bits wide: `clz(c == 0 ? ~0u : 0u)` is 16, `popcount` of it 16 | M6, macOS 27.3 | Every 32-bit `clz` is a `ctz` of the reversed bits, and every 32-bit `popcount` a `popcount` of them, which Metal does not fold back ([`airconv_context.cpp`](../src/airconv/airconv_context.cpp)) |
 | `constant-dividends` | Metal's compiler divides a constant by a variable wrongly for some divisors, how many depending on the program around it: `0xfffffffe / 3` gives `0x55555555`, and over a million divisors `0xfffffffe / y` was wrong for 12% in one kernel (a division of two variables is right) | M6, macOS 27.3 | A 32-bit constant dividend goes through `reverse_bits` twice, which Metal does not fold, so the division is of two values |

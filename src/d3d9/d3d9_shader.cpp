@@ -334,29 +334,6 @@ MTLD3D9VertexShader::MTLD3D9VertexShader(IDirect3DDevice9 *device, ShaderCode co
   vertex_fog_ = fog_of(code_);
 }
 
-namespace {
-
-// MULLION_D3D9_REFUSALS=1 logs every draw a shader is refused for, with its reason, where the default logs the first:
-// a game's shaders fail for more than one reason, and the first alone hides the rest
-bool
-log_every_refusal() {
-  static const bool every = [] {
-    const char *value = getenv("MULLION_D3D9_REFUSALS");
-    return value && *value && strcmp(value, "0") != 0;
-  }();
-  return every;
-}
-
-} // namespace
-
-#define D3D9_REFUSED(...)                                                                                              \
-  do {                                                                                                                 \
-    if (log_every_refusal())                                                                                           \
-      Logger::err(str::format(__VA_ARGS__));                                                                           \
-    else                                                                                                               \
-      ERR_ONCE(__VA_ARGS__);                                                                                           \
-  } while (0)
-
 size_t
 PixelVariant::Hash::operator()(const PixelVariant &variant) const {
   HashState state;
@@ -455,7 +432,7 @@ MTLD3D9VertexShader::translate(
           code_, &inputs, &slots, nullptr, nullptr, nullptr, variant.clip_planes, program, reason, false, 0, false,
           variant.software
       )) {
-    D3D9_REFUSED("D3D9: a draw with this vertex shader is refused: ", reason);
+    ERR_ONCE("D3D9: a draw with this vertex shader is refused: ", reason);
     return {};
   }
 
@@ -484,7 +461,7 @@ MTLD3D9VertexShader::translate(
         staged.data(), (UINT)staged.size(), program.dxbc.data(), program.dxbc.size() * sizeof(DWORD), &made.layout
     );
   if (FAILED(hr)) {
-    D3D9_REFUSED("D3D9: the D3D11 device did not take the translated vertex shader: 0x", std::hex, hr);
+    ERR_ONCE("D3D9: the D3D11 device did not take the translated vertex shader: 0x", std::hex, hr);
     return {};
   }
   return made;
@@ -515,7 +492,7 @@ MTLD3D9PixelShader::translate(ID3D11Device *device, const PixelVariant &variant)
           code_, nullptr, nullptr, &variant.alpha, &variant.fog, variant.stages ? &*variant.stages : nullptr, false,
           program, reason, variant.flat, variant.shadow, variant.srgb, false, variant.fetch4
       )) {
-    D3D9_REFUSED("D3D9: a draw with this pixel shader is refused: ", reason);
+    ERR_ONCE("D3D9: a draw with this pixel shader is refused: ", reason);
     return {};
   }
   sampled_ = program.bindings.samplers;
@@ -537,7 +514,7 @@ MTLD3D9PixelShader::translate(ID3D11Device *device, const PixelVariant &variant)
   const HRESULT hr =
       device->CreatePixelShader(program.dxbc.data(), program.dxbc.size() * sizeof(DWORD), nullptr, &made.shader);
   if (FAILED(hr)) {
-    D3D9_REFUSED("D3D9: the D3D11 device did not take the translated pixel shader: 0x", std::hex, hr);
+    ERR_ONCE("D3D9: the D3D11 device did not take the translated pixel shader: 0x", std::hex, hr);
     return {};
   }
   return made;

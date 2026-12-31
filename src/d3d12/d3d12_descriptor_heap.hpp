@@ -21,55 +21,92 @@
 #include "mullion_buffer.hpp"
 #include "mullion_clear_regions.hpp"
 #include "mullion_texture.hpp"
+#include "util_math.hpp"
+#include <algorithm>
 #include <bit>
 #include <cstdint>
 
 namespace mullion {
 
-struct EMBEDDED_DESCRIPTOR_HANDLE {
-  // a heap is aligned to a page and a user address has 47 bits, which leaves the heap's bits; consecutive
-  // descriptors' handles differ in the bits above the low ones, and the descriptor's index has the rest
-  static constexpr unsigned kIncrementBits = 5, kAddressBits = 47,
-                            kHeapBits = kAddressBits - std::countr_zero(size_t(MULLION_PAGE_SIZE)),
-                            kDescriptorBits = sizeof(SIZE_T) * 8 - kIncrementBits - kHeapBits;
-  SIZE_T Increment  : kIncrementBits;
-  SIZE_T Descriptor : kDescriptorBits;
-  SIZE_T Heap       : kHeapBits;
+// what a CPU descriptor handle says: the heap and the descriptor's index in it. a step of kDescriptorStep is the next one
+constexpr unsigned kDescriptorStepBits = 5;
+constexpr UINT kDescriptorStep = 1u << kDescriptorStepBits;
 
-  template <typename T>
-  T *
-  extract() {
-    return reinterpret_cast<T *>(Heap << (kAddressBits - kHeapBits));
+#ifdef _WIN64
+
+// a heap is aligned to a page and a user address has 47 bits, which leaves the heap's bits; consecutive descriptors'
+// handles differ in the bits above the low ones, and the descriptor's index has the rest
+constexpr unsigned kDescriptorAddressBits = 47,
+                   kDescriptorHeapBits = kDescriptorAddressBits - std::countr_zero(unsigned(MULLION_PAGE_SIZE)),
+                   kDescriptorIndexBits = 64 - kDescriptorStepBits - kDescriptorHeapBits;
+
+class alignas(MULLION_PAGE_SIZE) DescriptorHandles : public ID3D12DescriptorHeap {
+public:
+  D3D12_CPU_DESCRIPTOR_HANDLE
+  FirstHandle() const {
+    return {reinterpret_cast<SIZE_T>(this) >> (kDescriptorAddressBits - kDescriptorHeapBits)
+            << (kDescriptorStepBits + kDescriptorIndexBits)};
   }
 
-  EMBEDDED_DESCRIPTOR_HANDLE(const void *heap, SIZE_T index) {
-    Increment = 0;
-    Heap = (SIZE_T)heap >> (kAddressBits - kHeapBits);
-    Descriptor = index;
+  static std::pair<DescriptorHandles *, UINT>
+  Find(D3D12_CPU_DESCRIPTOR_HANDLE handle) {
+    auto heap = handle.ptr >> (kDescriptorStepBits + kDescriptorIndexBits)
+                                  << (kDescriptorAddressBits - kDescriptorHeapBits);
+    return {reinterpret_cast<DescriptorHandles *>(heap),
+            UINT(handle.ptr >> kDescriptorStepBits & ((SIZE_T(1) << kDescriptorIndexBits) - 1))};
   }
 
-  EMBEDDED_DESCRIPTOR_HANDLE(D3D12_CPU_DESCRIPTOR_HANDLE Handle) {
-    union {
-      D3D12_CPU_DESCRIPTOR_HANDLE d3d12;
-      EMBEDDED_DESCRIPTOR_HANDLE impl;
-    } _;
-    _.d3d12 = Handle;
-    *this = _.impl;
-  }
-
-  operator D3D12_CPU_DESCRIPTOR_HANDLE() const {
-    union {
-      D3D12_CPU_DESCRIPTOR_HANDLE d3d12;
-      EMBEDDED_DESCRIPTOR_HANDLE impl;
-    } _;
-    _.impl = *this;
-    return _.d3d12;
-  };
-
-  EMBEDDED_DESCRIPTOR_HANDLE() = default;
+protected:
+  void NameHandles(const void *, SIZE_T) {}
+  void ForgetHandles() {}
 };
 
-static_assert(sizeof(EMBEDDED_DESCRIPTOR_HANDLE) == sizeof(D3D12_CPU_DESCRIPTOR_HANDLE));
+#else
+
+// 32 bits do not hold an address and an index: a handle is an address in the heap's own storage, which has at least
+// kDescriptorStep bytes a descriptor and shares no page, and the page says whose it is. a program may hold a handle one
+// past a heap's end or into a heap that is gone, as long as it names no descriptor by it: only using one looks it up
+constexpr unsigned kDescriptorIndexBits = 24;
+
+class DescriptorHandles : public ID3D12DescriptorHeap {
+  static constexpr SIZE_T kPages = (UINT64(1) << 32) / MULLION_PAGE_SIZE;
+  static inline DescriptorHandles *owners_[kPages];
+  SIZE_T first_ = 0, bytes_ = 0;
+
+  void
+  Own(DescriptorHandles *owner) {
+    std::fill(
+        owners_ + first_ / MULLION_PAGE_SIZE, owners_ + align(uint64_t(first_) + bytes_, MULLION_PAGE_SIZE) / MULLION_PAGE_SIZE,
+        owner
+    );
+  }
+
+public:
+  D3D12_CPU_DESCRIPTOR_HANDLE
+  FirstHandle() const {
+    return {first_};
+  }
+
+  static std::pair<DescriptorHandles *, UINT>
+  Find(D3D12_CPU_DESCRIPTOR_HANDLE handle) {
+    auto heap = owners_[handle.ptr / MULLION_PAGE_SIZE];
+    return {heap, heap ? UINT(handle.ptr - heap->first_) >> kDescriptorStepBits : 0};
+  }
+
+protected:
+  // `storage` is the heap's until ForgetHandles
+  void
+  NameHandles(const void *storage, SIZE_T bytes) {
+    first_ = reinterpret_cast<SIZE_T>(storage);
+    bytes_ = bytes;
+    Own(this);
+  }
+
+  // before the storage is freed, which another heap may have at once
+  void ForgetHandles() { Own(nullptr); }
+};
+
+#endif
 
 enum class ShaderVisibleDescriptorType {
   Null,
@@ -119,7 +156,7 @@ struct ShaderVisibleDescriptorCPUStorage {
   ShaderVisibleDescriptorCPUStorage() : type(ShaderVisibleDescriptorType::Null) {}
 };
 
-class alignas(MULLION_PAGE_SIZE) MTLD3D12DescriptorHeap : public ID3D12DescriptorHeap {
+class MTLD3D12DescriptorHeap : public DescriptorHandles {
 public:
   virtual HRESULT AddShaderResourceView(
       UINT Index, Texture *Texture, TextureViewKey View, FLOAT ResourceMinLODClamp, std::array<float, 2> BorderRange,
@@ -154,10 +191,11 @@ public:
   virtual ShaderVisibleDescriptorCPUStorage const &GetDescriptor(UINT Index) = 0;
 };
 
-class alignas(MULLION_PAGE_SIZE) MTLD3D12SamplerDescriptorHeap : public ID3D12DescriptorHeap {
+class MTLD3D12SamplerDescriptorHeap : public DescriptorHandles {
 public:
   // `IntegerBorder`: as GetSampler takes it
   virtual HRESULT AddSampler(UINT Index, const D3D12_SAMPLER_DESC *Desc, bool IntegerBorder = false) = 0;
+  virtual unsigned Emulations(uint64_t table, uint64_t slots) = 0;
 };
 
 struct MTL_RENDER_TARGET_DESC {
@@ -174,7 +212,7 @@ struct MTL_RENDER_TARGET_DESC {
   bool operator==(const MTL_RENDER_TARGET_DESC &) const = default;
 };
 
-class alignas(MULLION_PAGE_SIZE) MTLD3D12RenderTargetDescriptorHeap : public ID3D12DescriptorHeap {
+class MTLD3D12RenderTargetDescriptorHeap : public DescriptorHandles {
 public:
   virtual HRESULT AddRenderTarget(UINT Index, MTL_RENDER_TARGET_DESC const *pDesc) = 0;
   virtual MTL_RENDER_TARGET_DESC GetRenderTarget(UINT Index) = 0;

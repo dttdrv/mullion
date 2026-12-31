@@ -1,5 +1,5 @@
 // contract: a pipeline the program's archive holds is made by its first draw, from the archive, and not ahead of it on
-// the compile threads (DeferredPipeline), so that one the application never draws makes no Metal pipeline. the
+// the compile threads (CompileJob), so that one the application never draws makes no Metal pipeline. the
 // archive is the one a first device wrote (MULLION_SHADER_CACHE_PATH); in a device after it:
 // - a pipeline it holds and one it lacks are created, and the second is drawn: its Metal pipeline is the
 //   compile, with no lookup of what no file is recorded to hold, and the first has none yet;

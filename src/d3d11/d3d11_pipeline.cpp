@@ -41,10 +41,10 @@ Conservative(const MTL_GRAPHICS_PIPELINE_DESC &desc) {
   if (!desc.ForcedSamples)
     return {};
   auto &ps = desc.PixelShader->reflection().PixelShader;
-  return {
-      true, desc.InputPrimitive == microsoft::D3D10_SB_PRIMITIVE_POINT || !ps.VertexValues, bool(ps.Barycentrics),
-      ps.FlatInputs, ps.NoPerspectiveInputs
-  };
+  // A geometry shader and a quadrilateral line grow their triangles separately, without a hull.
+  bool hull = !desc.GeometryShader && !desc.Mesh.quad_lines &&
+              (desc.InputPrimitive == microsoft::D3D10_SB_PRIMITIVE_POINT || !ps.VertexValues);
+  return {true, hull, bool(ps.Barycentrics), ps.FlatInputs, ps.NoPerspectiveInputs};
 }
 
 MTLCompiledGraphicsPipeline::MTLCompiledGraphicsPipeline(
@@ -138,7 +138,8 @@ MTLCompiledGraphicsPipeline::ChooseGeometry() {
       .mesh_instances = geometry ? instances : desc.PassThrough,
       // a geometry shader's invocations share mesh threadgroups where its pipeline rasterizes them as they are
       .mesh_invocations = geometry ? SM50GeometryMeshInvocations(
-                                         geometry->MeshInvocations, desc.Mesh.diamond_lines || desc.Mesh.biased_triangles, desc.SOLayout
+                                         geometry->MeshInvocations,
+                                         conservative.on || desc.Mesh.diamond_lines || desc.Mesh.biased_triangles, desc.SOLayout
                                      )
                           : conservative.hull ? SM50_CONSERVATIVE_HULL_POINTS
                                               : 1
@@ -157,13 +158,14 @@ MTLCompiledGraphicsPipeline::ChooseGeometry() {
         desc.Mesh.diamond_lines && !counting,
         desc.Mesh.biased_triangles && !counting
     };
+    auto raster = counting ? ShaderVariantConservative{} : conservative;
     first_[counting] = desc.VertexShader->get_shader(ShaderVariantGeometryVertex{
-        desc.InputLayout, desc.GeometryShader, desc.IndexBufferFormat, desc.GSStripTopology, so});
+        desc.InputLayout, desc.GeometryShader, desc.IndexBufferFormat, desc.GSStripTopology, so, raster.on});
     mesh_[counting] =
         (geometry ? desc.GeometryShader : desc.VertexShader)
             ->get_shader(ShaderVariantGeometry{
                 desc.VertexShader, desc.GSStripTopology, so, desc.PipelineStatistics, desc.ClipDistances != 0,
-                counting ? ShaderVariantConservative{} : conservative});
+                raster});
   }
 }
 
@@ -181,16 +183,18 @@ MTLCompiledGraphicsPipeline::ChooseTessellation() {
     stages.max_potential_tess_factor = configured;
   stages.mesh_vertex_size = desc.DomainShader->reflection().PostTessellator.MeshVertexSize;
   stages.max_mesh_threadgroups = device_->GetMullionDevice().maxMeshThreadgroups();
-  compiled_.primitives = CutTessellation(
-      hull, stages, desc.GeometryShader ? &desc.GeometryShader->reflection().GeometryShader : nullptr, desc.SOLayout
+  auto grid = CutTessellation(
+      hull, stages, desc.GeometryShader ? &desc.GeometryShader->reflection().GeometryShader : nullptr, desc.SOLayout,
+      device_->GetMullionDevice().meshBytesPerDraw()
   );
+  compiled_.primitives = grid;
   for (bool counting : {false, true}) {
     if (counting && !desc.SOLayout)
       break;
     ShaderVariantStreamOutput so{desc.SOLayout, counting};
     first_[counting] = desc.HullShader->get_shader(ShaderVariantTessellationVertexHull{
         desc.InputLayout, desc.VertexShader, desc.IndexBufferFormat, stages.max_potential_tess_factor,
-        stages.mesh_vertex_size, desc.GeometryShader, stages.max_mesh_threadgroups, so});
+        stages.mesh_vertex_size, desc.GeometryShader, stages.max_mesh_threadgroups, so, grid.max_object_threadgroups != 0});
     mesh_[counting] = desc.DomainShader->get_shader(ShaderVariantTessellationDomain{
         desc.HullShader, stages.max_potential_tess_factor, stages.mesh_vertex_size,
         counting || !desc.RasterizationEnabled, desc.GeometryShader, stages.max_mesh_threadgroups,
@@ -207,7 +211,7 @@ MTLCompiledGraphicsPipeline::Get(bool statistics) {
     desc.PipelineStatistics = true;
     return device_->GraphicsPipeline(desc)->Get(true);
   }
-  WaitDone();
+  compile.job->Wait();
   return compiled_;
 }
 
@@ -235,25 +239,20 @@ MTLCompiledGraphicsPipeline::Rasterize(Info &info, WMT::Function pixel) const {
   info.raster_sample_count = desc.SampleCount;
 }
 
-ThreadpoolWork *
-MTLCompiledGraphicsPipeline::RunThreadpoolWork() {
+void
+MTLCompiledGraphicsPipeline::Make() {
   auto tessellation = std::holds_alternative<Tessellation>(compiled_.primitives);
   if (tessellation && !device_->GetMullionDevice().queue().argument_encoding_ctx.prepareTessellationTemplates())
-    return this;
+    return;
 
-  std::array<MTL_COMPILED_SHADER, 5> functions{};
-  auto &[first, mesh, pixel, counting_first, counting_mesh] = functions;
   CompiledShader *shaders[] = {first_[0], mesh_[0], pixel_, first_[1], mesh_[1]};
-  for (unsigned i = 0; i < functions.size(); i++) {
-    if (!shaders[i])
-      continue;
-    if (!shaders[i]->GetShader(&functions[i]))
-      return shaders[i];
-    if (!functions[i].Function) {
+  std::array<WMT::Function, std::size(shaders)> functions{};
+  auto &[first, mesh, pixel, counting_first, counting_mesh] = functions;
+  for (unsigned i = 0; i < functions.size(); i++)
+    if (shaders[i] && !(functions[i] = shaders[i]->Get())) {
       ERR("Failed to create a graphics pipeline: a shader of it is invalid");
-      return this;
+      return;
     }
-  }
 
   auto make = [&](const auto &info) {
     WMT::Reference<WMT::Error> err;
@@ -266,18 +265,18 @@ MTLCompiledGraphicsPipeline::RunThreadpoolWork() {
   if (!mesh_[0]) {
     WMTRenderPipelineInfo info;
     WMT::InitializeRenderPipelineInfo(info);
-    info.vertex_function = first.Function;
+    info.vertex_function = first;
     info.input_primitive_topology = description.TopologyClass;
     info.immutable_vertex_buffers = kImmutableTables;
-    Rasterize(info, pixel.Function);
+    Rasterize(info, pixel);
     compiled_.state = make(info);
-    return this;
+    return;
   }
 
   WMTMeshRenderPipelineInfo info;
   WMT::InitializeMeshRenderPipelineInfo(info);
-  info.object_function = first.Function;
-  info.mesh_function = mesh.Function;
+  info.object_function = first;
+  info.mesh_function = mesh;
   info.immutable_object_buffers = kImmutableTables;
   info.immutable_mesh_buffers = kImmutableTables;
   if (tessellation) {
@@ -291,20 +290,19 @@ MTLCompiledGraphicsPipeline::RunThreadpoolWork() {
         description.GSStripTopology, description.VertexShader->reflection().NumOutputElement
     );
   }
-  Rasterize(info, pixel.Function);
+  Rasterize(info, pixel);
   auto state = make(info);
-  if (state && counting_first.Function) {
+  if (state && counting_first) {
     // stream output's counting pass draws nothing
-    info.object_function = counting_first.Function;
-    info.mesh_function = counting_mesh.Function;
+    info.object_function = counting_first;
+    info.mesh_function = counting_mesh;
     info.fragment_function = {};
     info.rasterization_enabled = false;
     // without it the pipeline cannot stream out: it fails as a whole, as D3D12's does
     if (!(compiled_.counting = make(info)))
-      return this;
+      return;
   }
   compiled_.state = std::move(state);
-  return this;
 }
 
 MTLCompiledComputePipeline::MTLCompiledComputePipeline(MTLD3D11Device *device, ManagedShader shader) :
@@ -316,26 +314,21 @@ MTLCompiledComputePipeline::MTLCompiledComputePipeline(MTLD3D11Device *device, M
 
 WMT::ComputePipelineState
 MTLCompiledComputePipeline::Get() {
-  WaitDone();
+  compile.job->Wait();
   return state_;
 }
 
-ThreadpoolWork *
-MTLCompiledComputePipeline::RunThreadpoolWork() {
-  MTL_COMPILED_SHADER shader;
-  if (!shader_->GetShader(&shader))
-    return shader_;
-
+void
+MTLCompiledComputePipeline::Make() {
   WMTComputePipelineInfo info;
   WMT::InitializeComputePipelineInfo(info);
-  info.compute_function = shader.Function;
+  info.compute_function = shader_->Get();
   info.tgsize_is_multiple_of_sgwidth = whole_simd_groups_;
   info.immutable_buffers = kImmutableTables;
   WMT::Reference<WMT::Error> err;
   state_ = device_->GetMTLDevice().newComputePipelineState(info, err);
   if (!state_)
     ERR("Failed to create a compute pipeline: ", err.description().getUTF8String());
-  return this;
 }
 
 } // namespace mullion

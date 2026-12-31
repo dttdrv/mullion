@@ -724,10 +724,6 @@ auto FunctionSignatureBuilder::CreateFunction(
           metadata_field.string("air.threadgroups_per_grid")->argument("uint3", "mtl_threadgroups_per_grid");
           return msl_uint3.get_llvm_type(context);
         },
-        [&](const InputStageInGridOrigin &) {
-          metadata_field.string("air.stage_in_grid_origin")->argument("uint3", "mtl_grid_origin");
-          return msl_uint3.get_llvm_type(context);
-        },
         [&](const InputVertexID &) {
           metadata_field.string("air.vertex_id")->argument("uint", "mtl_vertex_id");
           return msl_uint.get_llvm_type(context);

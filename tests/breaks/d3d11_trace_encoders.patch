@@ -1,13 +1,25 @@
 # number recorded slots instead of created encoders
-diff --git a/src/mullion/mullion_context.cpp b/src/mullion/mullion_context.cpp
 --- a/src/mullion/mullion_context.cpp
 +++ b/src/mullion/mullion_context.cpp
-@@ -1351,7 +1351,8 @@
-           bind(patches);
-         bind(mesh);
-       }
+@@ -1141,10 +1141,12 @@
+ ) {
+   assert(!encoder_current);
+
++  std::vector<EncoderData *> trace_slots;
+   EncoderData *ordered = nullptr;
+   while (encoder_last != &encoder_head) {
+     auto pass = encoder_last;
+     encoder_last = pass->next;
++    trace_slots.push_back(pass);
+     prependPass(pass, ordered);
+   }
+
+@@ -1318,7 +1320,8 @@
+           data->fence_wait_vertex, [&](auto id) { batch.Wait(fence_pool_[id], WMTRenderStagePreRaster); },
+           [&](auto id) { batch.Wait(fence_pool_[id], WMTRenderStageFragment); }
+       );
 -      auto index = metal_encoder_count++;
-+      auto index = encoder_count - encoder_index;
++      auto index = unsigned(std::find(trace_slots.rbegin(), trace_slots.rend(), current) - trace_slots.rbegin());
 +      metal_encoder_count++;
        if (diag::errors || diag::trace_encoders) {
          unsigned draws = 0, geometry = 0, tessellation = 0;

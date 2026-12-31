@@ -96,11 +96,6 @@ struct Input {
   Setting environment[4] = {Setting::Follow, Setting::Follow, Setting::Follow, Setting::Follow};
   Request request;
   bool process_is_32_bit = false;
-  // `router.d3d12.bitness = refuse`: this build does not render Direct3D 12 in a 32-bit process, and a title that
-  // is refused takes its next renderer. It is off by default only because the 283 Direct3D 12 tests each make their
-  // device with a CHECK, so refusing by default turns 283 results into unclear failures instead of the named skips
-  // docs/TESTING.md 6.2 requires; turning it on is the step after those tests ask for a device through a helper
-  // that skips. See docs/MULLION_REQUIREMENTS.md, "PE32 Direct3D 12".
   bool refuse_32_bit_d3d12 = false;
 };
 
@@ -133,15 +128,10 @@ decide(const Input &input) {
     return decision;
   }
 
-  // then what this build can do. Direct3D 12 in a 32-bit process is the one generation this build does not render
-  // with: the commands it records reach the GPU identical to the 64-bit ones and the readbacks come back as the clear
-  // (docs/MULLION_REQUIREMENTS.md, "PE32 Direct3D 12"). A refused title takes its next renderer; an offered one
-  // gets hundreds of suites of cleared frames and no way to notice.
   if (input.refuse_32_bit_d3d12 && input.request.api == Api::D3D12 && input.process_is_32_bit) {
     decision.offer = false;
     decision.source = Source::Derived;
-    decision.reason =
-        api + " is refused: this build does not render Direct3D 12 in a 32-bit process";
+    decision.reason = api + " is refused by the 32-bit process rule";
     return decision;
   }
 

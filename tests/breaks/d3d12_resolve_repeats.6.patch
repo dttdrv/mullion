@@ -1,0 +1,12 @@
+# a resolve that predication left out counts as done
+--- a/src/d3d12/d3d12_command_queue.cpp
++++ b/src/d3d12/d3d12_command_queue.cpp
+@@ -341,7 +341,7 @@
+       // where a predicated region ends, whose resolves may not have run
+       const EncoderData *end = nullptr;
+       for (auto pass = list.entry; pass; pass = pass->next) {
+-        if (std::exchange(unnamed_writes, pass->unnamed_writes) != pass->unnamed_writes || pass == end)
++        if (std::exchange(unnamed_writes, pass->unnamed_writes) != pass->unnamed_writes)
+           last = nullptr;
+         switch (pass->type) {
+         case EncoderType::Null:

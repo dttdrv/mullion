@@ -1,11 +1,11 @@
 # omits the SIMD lane inputs needed by isolated fine compute derivatives
 --- a/src/airconv/dxil_converter.cpp
 +++ b/src/airconv/dxil_converter.cpp
-@@ -1521,7 +1521,6 @@
+@@ -1511,7 +1511,6 @@
    if (shader->shader_type != D3D10_SB_VERTEX_SHADER &&
        (used({WaveIsFirstLane, WaveGetLaneIndex, WaveGetLaneCount, WavePrefixOp, WavePrefixBitCount,
               WaveMultiPrefixOp, WaveMultiPrefixBitCount}) ||
 -       (compute && used({DerivFineX, DerivFineY})) ||
-        (!feedback_merge_skipped() &&
-         used({WriteSamplerFeedback, WriteSamplerFeedbackBias, WriteSamplerFeedbackLevel, WriteSamplerFeedbackGrad})))) {
+        used({WriteSamplerFeedback, WriteSamplerFeedbackBias, WriteSamplerFeedbackLevel, WriteSamplerFeedbackGrad}))) {
      shader->func_signature.DefineInput(air::InputThreadIndexInSIMDGroup{});
+     shader->func_signature.DefineInput(air::InputThreadsPerSIMDGroup{});

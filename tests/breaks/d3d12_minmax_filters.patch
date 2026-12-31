@@ -1,5 +1,4 @@
 # the sampler's reduction is ignored: every sample averages, as Metal's sampler does
-# family native,native-metal3
 diff --git a/src/airconv/nt/dxbc_converter_base.cpp b/src/airconv/nt/dxbc_converter_base.cpp
 index c420b8e..a28cb16 100644
 --- a/src/airconv/nt/dxbc_converter_base.cpp

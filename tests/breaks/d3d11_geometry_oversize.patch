@@ -1,8 +1,10 @@
 # the CPU collects and clears the warning before its command buffer executes
 --- a/src/mullion/mullion_command_queue.cpp
 +++ b/src/mullion/mullion_command_queue.cpp
-@@ -294,2 +294,13 @@
-     backend.SetDeviceResidency(resident ? heartbeat::Settle(false) : WMT::ResidencySet{});
+@@ -289,6 +289,17 @@
+     }
+     if (resident)
+       residency::Commit();
 +    uint64_t omitted = 0;
 +    for (auto word : chunk.readback.omitted)
 +      omitted = std::max(omitted, *word);
@@ -15,7 +17,11 @@
 +    for (auto word : chunk.readback.omitted)
 +      *const_cast<uint64_t *>(word) = 0;
      committing_event_.store(chunk.chunk_event_id, std::memory_order_relaxed);
-@@ -400,11 +411,2 @@
+     FLIGHT_HEAVY(
+         Gpu, "context queue %p: chunk %llu of frame %llu commits as %#llx", this, seq, chunk.frame_, cmdbuf.handle
+@@ -380,15 +391,6 @@
+       buffer = {};
+     }
  
 -    uint64_t omitted = 0;
 -    for (auto word : chunk.readback.omitted)
@@ -27,3 +33,5 @@
 -           "); later indirect draws reserve parts for this many");
 -    }
      if (chunk.completed)
+       chunk.completed();
+     if (chunk.signal_frame_latency_fence_ != ~0ull)

@@ -29,7 +29,8 @@ inline constexpr auto kPixelFormatCount = WMTPixelFormatBGR10_XR_sRGB + 1;
 
 class FormatCapabilities {
 public:
-  [[nodiscard]] bool Inspect(WMT::Device device);
+  FormatCapabilities() = default;
+  explicit FormatCapabilities(WMT::Device device);
   FormatCapability operator[](WMTPixelFormat format) const;
 
 private:

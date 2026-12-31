@@ -27,15 +27,15 @@
 #include "log/log.hpp"
 #include "util_string.hpp"
 #include "mullion_capture.hpp"
+#include "mullion_info.hpp"
 #include <exception>
 
 namespace mullion {
 Logger Logger::s_instance("d3d11.log");
 
 D3D_FEATURE_LEVEL
-GetMaxFeatureLevel(WMT::Device device) {
-  D3D_FEATURE_LEVEL maxFeatureLevel =
-      device.supportsFamily(WMTGPUFamilyApple7) ? D3D_FEATURE_LEVEL_11_1 : D3D_FEATURE_LEVEL_11_0;
+GetMaxFeatureLevel() {
+  D3D_FEATURE_LEVEL maxFeatureLevel = D3D_FEATURE_LEVEL_11_1;
 
   if (auto fl_override = Config::getInstance().getOption<std::string>("d3d11.maxFeatureLevel", "");
       fl_override != "") {
@@ -75,7 +75,7 @@ SelectFeatureLevel(
     FeatureLevels = defaultFeatureLevels.size();
   }
 
-  D3D_FEATURE_LEVEL maxFeatureLevel = GetMaxFeatureLevel(device);
+  D3D_FEATURE_LEVEL maxFeatureLevel = GetMaxFeatureLevel();
   D3D_FEATURE_LEVEL minFeatureLevel = D3D_FEATURE_LEVEL();
   devFeatureLevel = D3D_FEATURE_LEVEL();
 
@@ -138,6 +138,8 @@ CreateCoreDevice(IDXGIAdapter *pAdapter, UINT Flags, const D3D_FEATURE_LEVEL *pF
     ERR("Not a Mullion adapter");
     return E_INVALIDARG;
   }
+  if (!HasMetal4(dxgi_adapter->GetMTLDevice()))
+    return DXGI_ERROR_UNSUPPORTED;
 
   if (HRESULT hr = SelectFeatureLevel(dxgi_adapter->GetMTLDevice(), pFeatureLevels, FeatureLevels, devFeatureLevel);
       FAILED(hr))
@@ -317,7 +319,7 @@ extern "C" HRESULT __stdcall D3D11On12CreateDevice(
     D3D12_FEATURE_DATA_FEATURE_LEVELS query = {std::size(levels), levels};
     if (FAILED(d3d12->CheckFeatureSupport(D3D12_FEATURE_FEATURE_LEVELS, &query, sizeof(query))))
       return E_INVALIDARG;
-    d3d12FeatureLevel[0] = std::min(query.MaxSupportedFeatureLevel, GetMaxFeatureLevel(source->GetMTLDevice()));
+    d3d12FeatureLevel[0] = std::min(query.MaxSupportedFeatureLevel, GetMaxFeatureLevel());
     pFeatureLevels = d3d12FeatureLevel;
     FeatureLevels = 1;
   }

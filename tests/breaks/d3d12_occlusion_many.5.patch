@@ -1,11 +1,12 @@
 # a partial query resolve truncates its starting index to eight bits
 --- a/src/d3d12/d3d12_command_list.cpp
 +++ b/src/d3d12/d3d12_command_list.cpp
-@@ -4673,6 +4673,6 @@
+@@ -4768,7 +4768,7 @@
        if (FAILED(hr))
          recording_error_ = hr;
      } else {
--      copy(heap->results, uint64_t(StartIndex) * heap->result_size, uint64_t(QueryCount) * heap->result_size);
-+      copy(heap->results, uint64_t(uint8_t(StartIndex)) * heap->result_size, uint64_t(QueryCount) * heap->result_size);
+-      copy(heap->results.buffer, uint64_t(StartIndex) * heap->result_size, uint64_t(QueryCount) * heap->result_size);
++      copy(heap->results.buffer, uint64_t(uint8_t(StartIndex)) * heap->result_size, uint64_t(QueryCount) * heap->result_size);
      }
    };
+

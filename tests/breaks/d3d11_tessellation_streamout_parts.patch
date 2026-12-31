@@ -1,0 +1,13 @@
+# restart SV_InstanceID in each Metal draw but leave the stream output cursor intact
+diff --git a/src/airconv/dxbc_converter_ts.cpp b/src/airconv/dxbc_converter_ts.cpp
+--- a/src/airconv/dxbc_converter_ts.cpp
++++ b/src/airconv/dxbc_converter_ts.cpp
+@@ -560,7 +560,7 @@
+     );
+     builder.SetInsertPoint(active);
+
+-    draw.set_vertex(resource_map, draw.index(control_point_index), instance_id);
++    draw.set_vertex(resource_map, draw.index(control_point_index), builder.CreateExtractElement(position, group_axis + 1));
+
+     for (auto &effect : prologue)
+       effect(ctx);

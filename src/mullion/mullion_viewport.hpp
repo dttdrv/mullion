@@ -17,11 +17,12 @@ namespace mullion {
 template <typename Viewport> struct Viewports {
   std::span<const Viewport> set;
   uint32_t width, height;
+  bool fixed_viewport;
 
   // Metal takes as many scissors as it has viewports
   uint32_t
   count() const {
-    return set.empty() ? 1 : SM50_VIEWPORTS;
+    return fixed_viewport && set.size() <= 1 ? 1 : SM50_VIEWPORTS;
   }
 
   Viewport
@@ -29,30 +30,48 @@ template <typename Viewport> struct Viewports {
     return set.empty() ? Viewport{0, 0, float(width), float(height), 0, 1} : set[i < set.size() ? i : 0];
   }
 
+  // those that differ: an index past the ones set takes the first
+  uint32_t
+  distinct() const {
+    return std::max<size_t>(set.size(), 1);
+  }
+
   // Metal's, with depth ranges moved by the `offset` that D24's constant bias takes (ToMetalDepthBias), and what the
   // stage before the rasterizer does to its positions for them. `largest` is the API's largest target
   ViewportTransform
   ToMetal(std::span<WMTViewport> metal, double offset, uint32_t largest) const {
-    for (uint32_t i = 0; i < metal.size(); i++) {
+    const auto converted = metal.first(distinct());
+    for (uint32_t i = 0; i < converted.size(); i++) {
       auto v = (*this)[i];
-      metal[i] = {v.TopLeftX, v.TopLeftY, v.Width, v.Height, v.MinDepth + offset, v.MaxDepth + offset};
+      converted[i] = {v.TopLeftX, v.TopLeftY, v.Width, v.Height, v.MinDepth + offset, v.MaxDepth + offset};
     }
-    return EnlargeViewports(metal, largest);
+    auto transform = set.empty() ? ViewportTransform{} : EnlargeViewports(converted, largest);
+    std::ranges::fill(metal.subspan(converted.size()), converted[0]);
+    return transform;
+  }
+
+  // two values of each viewport a primitive may choose
+  void
+  WritePairs(float *words, float Viewport::*x, float Viewport::*y) const {
+    const auto n = distinct();
+    for (uint32_t i = 0; i < n; i++)
+      words[2 * i] = (*this)[i].*x, words[2 * i + 1] = (*this)[i].*y;
+    const float first[] = {(*this)[0].*x, (*this)[0].*y};
+    for (uint32_t i = n; i < SM50_VIEWPORTS; i++)
+      words[2 * i] = first[0], words[2 * i + 1] = first[1];
   }
 
   // SM50_BINDING_INDEX_DEPTH_RANGES up to SM50_SAMPLE_PATTERN
   void
   WriteDepthRanges(float *words) const {
-    for (uint32_t i = 0; i < SM50_VIEWPORTS; i++)
-      words[2 * i] = (*this)[i].MinDepth, words[2 * i + 1] = (*this)[i].MaxDepth;
+    WritePairs(words, &Viewport::MinDepth, &Viewport::MaxDepth);
   }
 
   // SM50_BINDING_INDEX_RASTER_SCALE up to SM50_RASTER_SCALE_MESH_ORIGIN
   void
   WriteRasterScale(float *words, const ViewportTransform &transform) const {
     words[0] = transform.scale_x;
-    for (uint32_t i = 0; i < SM50_VIEWPORTS; i++)
-      words[1 + 2 * i] = (*this)[i].Width, words[2 + 2 * i] = (*this)[i].Height;
+    WritePairs(words + 1, &Viewport::Width, &Viewport::Height);
     std::ranges::copy(
         std::array{transform.scale_y, transform.bias_x, transform.bias_y}, words + SM50_RASTER_SCALE_TRANSFORM
     );
@@ -69,10 +88,8 @@ template <typename Viewport> struct Viewports {
       LONG first = std::clamp(std::max(low, edge(origin)), LONG(0), LONG(limit));
       return std::pair{uint32_t(first), uint32_t(std::clamp(std::min(high, edge(origin + size)), first, LONG(limit)) - first)};
     };
-    for (uint32_t i = 0; i < metal.size(); i++) {
-      metal[i] = {};
-      if (i >= set.size() || i >= scissors.size())
-        continue;
+    std::ranges::fill(metal, WMTScissorRect{});
+    for (uint32_t i = 0; i < std::min({metal.size(), set.size(), scissors.size()}); i++) {
       auto &v = set[i];
       auto &s = scissors[i];
       std::tie(metal[i].x, metal[i].width) = range(v.TopLeftX, v.Width, s.left, s.right, width);

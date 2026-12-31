@@ -1,0 +1,10 @@
+# an opaque attachment's read swizzle prevents its own clear from folding into the draw
+# family native
+--- a/src/d3d11/d3d11_context_impl.cpp
++++ b/src/d3d11/d3d11_context_impl.cpp
+@@ -5146,4 +5146,4 @@
+           color.store_action = WMTStoreActionStore;
+           // the clear and the tile pipeline see the attachment without the view's read swizzle
+-          info.tile_barrier_pso_key.color_formats[i] = WMTPixelFormat(ORIGINAL_FORMAT(rtv.PixelFormat));
++          info.tile_barrier_pso_key.color_formats[i] = rtv.PixelFormat;
+         }

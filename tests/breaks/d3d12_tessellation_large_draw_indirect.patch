@@ -1,0 +1,11 @@
+# ignore the count buffer when resolving tessellated draws and run the extra patch
+--- a/src/d3d12/d3d12_command_signature.cpp
++++ b/src/d3d12/d3d12_command_signature.cpp
+@@ -453,6 +453,7 @@
+                 "else cmd.reset();\n";
+       source << "if (command_data.omitted) command_data.omitted[i] = 0;\n";
+       source << "if (command_data.so_lacked) command_data.so_lacked[i] = 0;\n";
++      source << "if (command_data.threads_per_patch) count = uint(command_data.max_count);\n";
+     }
+     source << "if (i >= count) return;\n";
+     source << "device ulong * rootsig_qwords = command_data.rootsig_qwords + "

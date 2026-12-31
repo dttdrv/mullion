@@ -1,15 +1,13 @@
 # Metal 4: an aliasing barrier an encoding thread encodes orders nothing
 # family native
-diff --git a/src/d3d12/d3d12_command_queue.cpp b/src/d3d12/d3d12_command_queue.cpp
-index 1bbc869..196599a 100644
 --- a/src/d3d12/d3d12_command_queue.cpp
 +++ b/src/d3d12/d3d12_command_queue.cpp
-@@ -2730,7 +2730,7 @@ public:
+@@ -2624,8 +2624,6 @@
+       // the encoding threads' aliasing barriers (Parallel); the queue's are the scope's (OrderAliases). none while no
        // reserved buffer's tile was mapped (SparseTilesMapped) and no two buffers over the application's memory were
        // alive (ImportedAliases)
-       if constexpr (Metal4)
--        if (device_->SparseTilesMapped() || device_->ImportedAliases())
-+        if (false)
-           cmdbuf.orderAliases(true);
+-      if (device_->SparseTilesMapped() || device_->ImportedAliases())
+-        cmdbuf.orderAliases(true);
        break;
      default:
+       break;

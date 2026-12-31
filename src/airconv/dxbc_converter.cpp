@@ -327,46 +327,29 @@ void setup_temp_register(
   }
 }
 
-void setup_metal_version(llvm::Module &module, SM50_SHADER_METAL_VERSION metal_version) {
+void
+setup_metal_version(llvm::Module &module, bool coherent_texture) {
   using namespace llvm;
   auto &context = module.getContext();
-  auto createUnsignedInteger = [&](uint32_t s) {
-    return ConstantAsMetadata::get(ConstantInt::get(context, APInt{32, s, false}));
+  auto number = [&](uint32_t value) -> Metadata * {
+    return ConstantAsMetadata::get(ConstantInt::get(context, APInt{32, value, false}));
   };
-  auto createString = [&](auto s) { return MDString::get(context, s); };
-
-  auto airVersion = module.getOrInsertNamedMetadata("air.version");
-  auto airLangVersion = module.getOrInsertNamedMetadata("air.language_version");
-  switch (metal_version) {
-  case SM50_SHADER_METAL_320: {
-    airVersion->addOperand(
-        MDTuple::get(context, {createUnsignedInteger(2), createUnsignedInteger(7), createUnsignedInteger(0)})
-    );
-    airLangVersion->addOperand(MDTuple::get(
-        context, {createString("Metal"), createUnsignedInteger(3), createUnsignedInteger(2), createUnsignedInteger(0)}
-    ));
+  auto version = [&](uint32_t air_minor, uint32_t metal_major, uint32_t metal_minor) {
+    module.getOrInsertNamedMetadata("air.version")
+        ->addOperand(MDTuple::get(context, {number(2), number(air_minor), number(0)}));
+    module.getOrInsertNamedMetadata("air.language_version")
+        ->addOperand(
+            MDTuple::get(
+                context, {MDString::get(context, "Metal"), number(metal_major), number(metal_minor), number(0)}
+            )
+        );
+  };
+  if (coherent_texture) {
+    version(7, 3, 2);
     module.setTargetTriple(llvm::Triple("air64-apple-macosx15.0.0"));
-    break;
-  }
-  case SM50_SHADER_METAL_400: {
-    airVersion->addOperand(
-        MDTuple::get(context, {createUnsignedInteger(2), createUnsignedInteger(8), createUnsignedInteger(0)})
-    );
-    airLangVersion->addOperand(MDTuple::get(
-        context, {createString("Metal"), createUnsignedInteger(4), createUnsignedInteger(0), createUnsignedInteger(0)}
-    ));
+  } else {
+    version(8, 4, 0);
     module.setTargetTriple(llvm::Triple("air64_v28-apple-macosx26.0.0"));
-    break;
-  }
-  default: {
-    airVersion->addOperand(
-        MDTuple::get(context, {createUnsignedInteger(2), createUnsignedInteger(6), createUnsignedInteger(0)})
-    );
-    airLangVersion->addOperand(MDTuple::get(
-        context, {createString("Metal"), createUnsignedInteger(3), createUnsignedInteger(1), createUnsignedInteger(0)}
-    ));
-    break;
-  }
   }
 }
 
@@ -652,9 +635,6 @@ llvm::Error convert_dxbc_pixel_shader(
       func_signature.UseLateFragmentTests();
   }
   auto options = common_arguments(pArgs);
-  // barycentrics and inputs read at each vertex are Metal 4's
-  if (shader_info->use_barycentrics || shader_info->vertex_value_reg_mask)
-    options.metal_version = SM50_SHADER_METAL_400;
   auto rootsig = argument<SM50_SHADER_ROOT_SIGNATURE>(pArgs);
 
   std::vector<IREffect> prologue;
@@ -951,7 +931,7 @@ llvm::Error convert_dxbc_pixel_shader(
   llvm::air::AIRBuilder air(options.flags, builder, nulldbg);
   LoadViewInstance(air, function, view_idx, false);
 
-  setup_metal_version(module, options.metal_version);
+  setup_metal_version(module);
   if (pso_data && pso_data->blend.mode == SM50_BLEND_PRECISE)
     module.getOrInsertNamedMetadata("air.compile_options")
         ->addOperand(llvm::MDTuple::get(context, {llvm::MDString::get(context, "air.compile.fast_math_disable")}));
@@ -1410,6 +1390,115 @@ llvm::Error convert_dxbc_pixel_shader(
   return llvm::Error::success();
 };
 
+// the indices of what run_resident_groups reads or replaces
+struct ResidentGroupInputs {
+  uint32_t groups, worker, workers, local, thread;
+};
+
+static ResidentGroupInputs
+define_resident_groups(air::FunctionSignatureBuilder &signature) {
+  return {
+    .groups = signature.DefineInput(air::ArgumentBindingBuffer{
+      .buffer_size = 3 * sizeof(uint32_t),
+      .location_index = SM50_BINDING_INDEX_DISPATCH_GROUPS,
+      .array_size = 1,
+      .memory_access = air::MemoryAccess::read,
+      .address_space = air::AddressSpace::constant,
+      .type = air::msl_uint,
+      .arg_name = "dispatch_groups",
+    }),
+    .worker = signature.DefineInput(air::InputThreadgroupPositionInGrid{}),
+    .workers = signature.DefineInput(air::InputThreadgroupsPerGrid{}),
+    .local = signature.DefineInput(air::InputThreadPositionInThreadgroup{}),
+    .thread = signature.DefineInput(air::InputThreadPositionInGrid{}),
+  };
+}
+
+// the kernel of a dispatch whose groups wait for one another (SM50_SHADER_FLAG_RESIDENT_GROUPS): the dispatch goes in
+// rounds of `workers` groups, and each threadgroup runs `group` for one of every round. so a group may wait for any of
+// its own round and of those before it, and the GPU reads how many groups there are
+static void
+run_resident_groups(
+  llvm::Function *kernel, llvm::Function *group, const ResidentGroupInputs &inputs, const uint32_t (&group_size)[3]
+) {
+  auto &context = kernel->getContext();
+  auto entry_bb = llvm::BasicBlock::Create(context, "entry", kernel);
+  auto group_bb = llvm::BasicBlock::Create(context, "group", kernel);
+  auto next_bb = llvm::BasicBlock::Create(context, "next", kernel);
+  auto exit_bb = llvm::BasicBlock::Create(context, "exit", kernel);
+  llvm::IRBuilder<> builder(entry_bb);
+  llvm::raw_null_ostream nulldbg{};
+  llvm::air::AIRBuilder air(builder, nulldbg);
+  auto uint = builder.getInt32Ty();
+
+  std::array<llvm::Value *, 3> groups;
+  for (unsigned i = 0; i < 3; i++)
+    groups[i] = builder.CreateLoad(uint, builder.CreateConstGEP1_32(uint, kernel->getArg(inputs.groups), i));
+  auto worker = builder.CreateExtractElement(kernel->getArg(inputs.worker), uint64_t(0));
+  auto workers = builder.CreateExtractElement(kernel->getArg(inputs.workers), uint64_t(0));
+  // the group `step` after `at`, x first. a dispatch may have more groups than 32 bits count
+  auto after = [&](std::array<llvm::Value *, 3> at, llvm::Value *step) {
+    at[0] = builder.CreateAdd(at[0], step);
+    for (unsigned i = 0; i < 2; i++) {
+      at[i + 1] = builder.CreateAdd(at[i + 1], builder.CreateUDiv(at[i], groups[i]));
+      at[i] = builder.CreateURem(at[i], groups[i]);
+    }
+    return at;
+  };
+  // a worker's place in the round moves on by the golden section of a round (Weyl's sequence): in the same place each
+  // time it would have all of a costly column where a round is a whole number of the grid's rows. odd, so never zero
+  auto wide = builder.getInt64Ty();
+  auto turn = builder.CreateOr(
+    builder.CreateTrunc(
+      builder.CreateLShr(builder.CreateMul(builder.CreateZExt(workers, wide), builder.getInt64(0x9E3779B9)), 32), uint
+    ),
+    1
+  );
+  // there are no more workers than groups, so each has a first one
+  auto first = after({builder.getInt32(0), builder.getInt32(0), builder.getInt32(0)}, worker);
+  builder.CreateBr(group_bb);
+
+  builder.SetInsertPoint(group_bb);
+  std::array<llvm::PHINode *, 3> at;
+  for (unsigned i = 0; i < 3; i++) {
+    at[i] = builder.CreatePHI(uint, 2);
+    at[i]->addIncoming(first[i], entry_bb);
+  }
+  auto place = builder.CreatePHI(uint, 2);
+  place->addIncoming(worker, entry_bb);
+  llvm::Value *group_id = llvm::PoisonValue::get(llvm::FixedVectorType::get(uint, 3));
+  for (unsigned i = 0; i < 3; i++)
+    group_id = builder.CreateInsertElement(group_id, at[i], i);
+  llvm::SmallVector<llvm::Value *> arguments;
+  for (auto &argument : kernel->args())
+    arguments.push_back(&argument);
+  arguments[inputs.worker] = group_id;
+  arguments[inputs.thread] = builder.CreateAdd(
+    builder.CreateMul(group_id, llvm::ConstantDataVector::get(context, llvm::ArrayRef<uint32_t>(group_size))),
+    kernel->getArg(inputs.local)
+  );
+  builder.CreateCall(group, arguments);
+  auto turned = builder.CreateAdd(place, turn);
+  auto wraps = builder.CreateICmpUGE(turned, workers);
+  auto next_place = builder.CreateSelect(wraps, builder.CreateSub(turned, workers), turned);
+  auto next = after({at[0], at[1], at[2]}, builder.CreateSelect(wraps, turn, builder.CreateAdd(workers, turn)));
+  builder.CreateCondBr(builder.CreateICmpULT(next[2], groups[2]), next_bb, exit_bb);
+
+  builder.SetInsertPoint(next_bb);
+  // the threads of a group are done with its groupshared memory before the next group's use it
+  if (llvm::any_of(kernel->getParent()->globals(), [](auto &global) {
+        return global.getAddressSpace() == uint32_t(air::AddressSpace::threadgroup);
+      }))
+    air.CreateBarrier(llvm::air::MemFlags::Threadgroup);
+  builder.CreateBr(group_bb);
+  for (unsigned i = 0; i < 3; i++)
+    at[i]->addIncoming(next[i], next_bb);
+  place->addIncoming(next_place, next_bb);
+
+  builder.SetInsertPoint(exit_bb);
+  builder.CreateRetVoid();
+}
+
 llvm::Error convert_dxbc_compute_shader(
   SM50ShaderInternal *pShaderInternal, const char *name,
   llvm::LLVMContext &context, llvm::Module &module,
@@ -1424,11 +1513,10 @@ llvm::Error convert_dxbc_compute_shader(
   // Apple's compiler on the M5 Ultra (macOS 27.3) aborts on a device-coherent texture access in Metal 4's AIR, and
   // builds the same module as Metal 3.2's (#238): a kernel that reads or writes a globally coherent texture says
   // Metal 3.2. decided before any code is made, since code takes the forms of its module's version
-  if (options.metal_version == SM50_SHADER_METAL_400 && llvm::any_of(shader_info->uavMap, [](auto &uav) {
-        return uav.second.global_coherent && (uav.second.read || uav.second.written) &&
-               uav.second.resource_type != shader::common::ResourceType::NonApplicable;
-      }))
-    options.metal_version = SM50_SHADER_METAL_320;
+  const bool coherent_texture = llvm::any_of(shader_info->uavMap, [](auto &uav) {
+    return uav.second.global_coherent && (uav.second.read || uav.second.written) &&
+           uav.second.resource_type != shader::common::ResourceType::NonApplicable;
+  });
   auto rootsig = argument<SM50_SHADER_ROOT_SIGNATURE>(pArgs);
 
   std::vector<IREffect> prologue;
@@ -1449,8 +1537,17 @@ llvm::Error convert_dxbc_compute_shader(
     return llvm::make_error<UnsupportedFeature>("invalid root signature or missing resource binding");
   setup_tgsm(shader_info, resource_map, types, module);
 
-  auto [function, function_metadata] =
-    func_signature.CreateFunction(name, context, module, 0, false);
+  std::optional<ResidentGroupInputs> resident_groups;
+  if (options.flags & SM50_SHADER_FLAG_RESIDENT_GROUPS)
+    resident_groups = define_resident_groups(func_signature);
+  auto [kernel, function_metadata] = func_signature.CreateFunction(name, context, module, 0, false);
+  auto function = kernel;
+  if (resident_groups) {
+    function = llvm::Function::Create(
+      kernel->getFunctionType(), llvm::GlobalValue::InternalLinkage, kResidentGroup, module
+    );
+    function->setConvergent();
+  }
   if (options.flags & SM50_SHADER_FLAG_GUARD_CBUFFER_LOADS)
     function->addFnAttr("mullion.guard-cbuffer-loads");
 
@@ -1460,7 +1557,7 @@ llvm::Error convert_dxbc_compute_shader(
   llvm::raw_null_ostream nulldbg{};
   llvm::air::AIRBuilder air(options.flags, builder, nulldbg);
 
-  setup_metal_version(module, options.metal_version);
+  setup_metal_version(module, coherent_texture);
   setup_temp_register(shader_info, resource_map, types, module, builder);
   setup_immediate_constant_buffer(shader_info, resource_map, air);
 
@@ -1474,6 +1571,8 @@ llvm::Error convert_dxbc_compute_shader(
   run_epilogue(ctx, epilogue);
   builder.CreateRetVoid();
 
+  if (resident_groups)
+    run_resident_groups(kernel, function, *resident_groups, pShaderInternal->threadgroup_size);
   module.getOrInsertNamedMetadata("air.kernel")->addOperand(function_metadata);
 
   return llvm::Error::success();
@@ -1601,7 +1700,7 @@ llvm::Error convert_dxbc_vertex_shader(
   air.RasterScale = function->getArg(raster_scale);
   LoadViewInstance(air, function, view_idx, !rasterization_disabled);
 
-  setup_metal_version(module, options.metal_version);
+  setup_metal_version(module);
 
   resource_map.vertex_id_with_base = function->getArg(vertex_idx);
   if (draw) {
@@ -2154,8 +2253,6 @@ static int SM50InitializeUncached(
     binding_uav_mask |= range_id < 64 ? (1ULL << range_id) : (1ULL << 63);
   }
 
-  declare_dispatch_origin(sm50_shader);
-
   if (sm50_shader->shader_type == microsoft::D3D11_SB_HULL_SHADER &&
       !sm50_shader->shader_info.no_control_point_phase_passthrough) {
     assert(sm50_shader->max_output_register == 0);
@@ -2183,8 +2280,12 @@ static int SM50InitializeUncached(
     pRefl->UAVSlotMask = binding_uav_mask;
     pRefl->NumConstantBuffers = sm50_shader->args_reflection_cbuffer.size();
     pRefl->NumArguments = sm50_shader->args_reflection.size();
-    if (sm50_shader->shader_type == microsoft::D3D10_SB_VERTEX_SHADER)
-      pRefl->VertexID = sm50_shader->vertex_id;
+    if (sm50_shader->shader_type == microsoft::D3D10_SB_VERTEX_SHADER) {
+      pRefl->VertexShader.VertexID = sm50_shader->vertex_id;
+      pRefl->VertexShader.FixedViewport = std::ranges::none_of(sm50_shader->func_signature.Outputs(), [](auto &output) {
+        return std::holds_alternative<mullion::air::OutputViewportArrayIndex>(output);
+      });
+    }
     // a compute shader's threadgroup size, as a mesh or amplification shader's
     if (sm50_shader->shader_type == microsoft::D3D11_SB_COMPUTE_SHADER ||
         sm50_shader->shader_type == microsoft::D3D12_SB_MESH_SHADER ||
@@ -2438,9 +2539,10 @@ struct Compilation {
 };
 } // namespace
 
-AIRCONV_API int SM50CompileRayDispatcher(
-  enum SM50_RAY_DISPATCHER Dispatcher, const struct SM50_RAY_DISPATCHED_SHADER *pShaders, uint32_t ShaderCount,
-  uint32_t Table, enum SM50_SHADER_METAL_VERSION MetalVersion, sm50_bitcode_t *ppBitcode, sm50_error_t *ppError
+AIRCONV_API int
+SM50CompileRayDispatcher(
+    enum SM50_RAY_DISPATCHER Dispatcher, const struct SM50_RAY_DISPATCHED_SHADER *pShaders, uint32_t ShaderCount,
+    uint32_t Table, sm50_bitcode_t *ppBitcode, sm50_error_t *ppError
 ) {
   Compilation c(ppError);
   if (!ppBitcode || (ShaderCount && !pShaders)) {
@@ -2448,7 +2550,7 @@ AIRCONV_API int SM50CompileRayDispatcher(
     return c.Fail();
   }
   if (auto err = mullion::dxbc::convert_ray_dispatcher(
-          c.context, *c.module, Dispatcher, llvm::ArrayRef(pShaders, ShaderCount), Table, MetalVersion
+          c.context, *c.module, Dispatcher, llvm::ArrayRef(pShaders, ShaderCount), Table
       ))
     return c.Fail(std::move(err));
   // Metal says of ill-formed IR only "Failed to materializeAll"
@@ -2484,12 +2586,7 @@ AIRCONV_API int SM50Initialize(
   const void *pBytecode, size_t BytecodeSize, sm50_shader_t *ppShader,
   MTL_SHADER_REFLECTION *pRefl, sm50_error_t *ppError
 ) {
-  // MULLION_AIRCONV_SKIP=init-cache: every pipeline parses its shaders again
-  static const bool share = [] {
-    auto skip = getenv("MULLION_AIRCONV_SKIP") ?: getenv("DXMT_AIRCONV_SKIP");
-    return !skip || !strstr(skip, "init-cache");
-  }();
-  if (!share || !pBytecode || !BytecodeSize || !ppShader)
+  if (!pBytecode || !BytecodeSize || !ppShader)
     return SM50InitializeUncached(pBytecode, BytecodeSize, ppShader, pRefl, ppError);
   BytecodeKey key{BytecodeSize, llvm::xxh3_128bits(static_cast<const uint8_t *>(pBytecode), BytecodeSize)};
   {

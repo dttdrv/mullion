@@ -410,25 +410,10 @@ public:
       return FAIL(DXGI_ERROR_INVALID_CALL);
 
     auto devices = WMT::CopyAllDevices();
-    UINT adapter_count = devices.count();
-
-    if (Adapter >= adapter_count)
+    if (Adapter >= devices.count())
       return DXGI_ERROR_NOT_FOUND;
 
-    UINT adjusted_adapter = Adapter;
-    if (adapter_count > 1) {
-      UINT preferred_adapter = 0;
-      for (unsigned i = 0; i < adapter_count; i++) {
-        if (!devices.object(i).hasUnifiedMemory())
-          preferred_adapter = i;
-      }
-      if (Adapter == 0)
-        adjusted_adapter = preferred_adapter;
-      else
-        adjusted_adapter = Adapter <= preferred_adapter ? Adapter - 1 : Adapter;
-    }
-
-    auto device = devices.object(adjusted_adapter);
+    auto device = devices.object(Adapter);
 
     *ppAdapter = CreateAdapter(device, this, Config::getInstance());
     // devices->release(); // no you should not release it...
@@ -557,7 +542,6 @@ public:
     if (!ppvAdapter)
       return DXGI_ERROR_INVALID_CALL;
     // GpuPreference ignored, since Apple Silicon has only 1 GPU anyway
-    // FIXME: support Intel Mac with dedicated GPU
     Com<IDXGIAdapter1> adapter;
     HRESULT hr = this->EnumAdapters1(Adapter, &adapter);
 

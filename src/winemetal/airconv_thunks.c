@@ -170,7 +170,7 @@ SM50GetRayShader(
 AIRCONV_API int
 SM50CompileRayDispatcher(
     enum SM50_RAY_DISPATCHER Dispatcher, const struct SM50_RAY_DISPATCHED_SHADER *pShaders, uint32_t ShaderCount,
-    uint32_t Table, enum SM50_SHADER_METAL_VERSION MetalVersion, sm50_bitcode_t *ppBitcode, sm50_error_t *ppError
+    uint32_t Table, sm50_bitcode_t *ppBitcode, sm50_error_t *ppError
 ) {
   struct sm50_compile_ray_dispatcher_params params = {
       .shaders = SM50_PTR(pShaders),
@@ -179,7 +179,6 @@ SM50CompileRayDispatcher(
       .dispatcher = Dispatcher,
       .shader_count = ShaderCount,
       .table = Table,
-      .metal_version = MetalVersion,
   };
   return WINE_UNIX_CALL(WMTUnix_SM50CompileRayDispatcher, &params) ? -1 : params.ret;
 }

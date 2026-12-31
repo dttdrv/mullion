@@ -1,12 +1,12 @@
 # constant fetch omits the current storage offset
 --- a/src/mullion/mullion_context.cpp
 +++ b/src/mullion/mullion_context.cpp
-@@ -345,7 +345,7 @@
+@@ -328,7 +328,7 @@ ArgumentEncodingContext::encodeConstantBuffers(
      }
      auto bytes = std::min(row * count, buffer->length() - begin);
      auto [allocation, base] = access<stage>(buffer, begin, bytes, ResourceAccess::Read);
--    slot[0] = allocation->gpuAddress() + base + begin;
-+    slot[0] = allocation->gpuAddress() + begin;
-     slot[1] = bytes;
+-    entry[0] = allocation->gpuAddress() + base + begin;
++    entry[0] = allocation->gpuAddress() + begin;
+     entry[1] = bytes;
      makeResident<stage, kind>(buffer);
    }

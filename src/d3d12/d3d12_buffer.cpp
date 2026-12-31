@@ -72,18 +72,25 @@ public:
       SYSTEM_INFO system;
       GetSystemInfo(&system);
       length = align(length, system.dwAllocationGranularity);
+      if (length > SIZE_MAX)
+        return FAIL(E_OUTOFMEMORY);
       if (length > device_->max_buffer_length)
         return FAIL(E_INVALIDARG);
       memory = std::shared_ptr<void>(
-          VirtualAlloc(nullptr, length, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE),
-          [](void *address) { if (address) VirtualFree(address, 0, MEM_RELEASE); }
+          residency::AllocatePages([&] {
+            return VirtualAlloc(nullptr, length, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE);
+          }),
+          [](void *address) {
+            if (address)
+              VirtualFree(address, 0, MEM_RELEASE);
+          }
       );
       if (!memory)
         return FAIL(E_OUTOFMEMORY);
     }
     buffer = new Buffer(length, device_->GetMTLDevice());
 
-    Flags<BufferAllocationFlag> flags;
+    Flags<BufferAllocationFlag> flags(BufferAllocationFlag::MapOnRequest);
     if (Reserved)
       buffer->rename(buffer->allocate(flags, device_->GetSparsePageSize()));
     else if (memory)
@@ -94,7 +101,7 @@ public:
       buffer->rename(buffer->allocate(flags));
     if (!buffer->current()->buffer())
       return FAIL(E_OUTOFMEMORY);
-    device_->RegisterResidencyAndVA(buffer->current());
+    device_->RegisterVA(buffer->current());
     if ((imported_ = pHeap && pHeap->memory))
       device_->ImportedBuffer(true);
 
@@ -109,9 +116,7 @@ public:
     if (!buffer || !buffer->current()->buffer())
       return;
     device_->UnregisterVA(buffer->current());
-    EndAfterWorkInFlight(device_, [device = device_, buffer = std::move(buffer)] {
-      device->UnregisterResidency(buffer->current()->buffer());
-    });
+    ReleaseAfterWorkInFlight(device_, std::move(buffer));
   }
 
   HRESULT STDMETHODCALLTYPE
@@ -127,13 +132,17 @@ public:
       return FAIL(E_INVALIDARG);
     if (!IsCpuVisibleHeap(&heap_props_))
       return FAIL(E_INVALIDARG);
+    auto memory = buffer->current()->Map();
+    if (!memory)
+      return FAIL(E_OUTOFMEMORY);
     if (ppData)
-      *ppData = buffer->current()->mappedMemory(0);
+      *ppData = memory;
     return S_OK;
   };
 
   virtual void STDMETHODCALLTYPE Unmap(UINT Subresource, const D3D12_RANGE *pWrittenRange) {
-    // no-op
+    if (!Subresource && IsCpuVisibleHeap(&heap_props_))
+      buffer->current()->Unmap();
   };
 
   virtual D3D12_RESOURCE_DESC *STDMETHODCALLTYPE

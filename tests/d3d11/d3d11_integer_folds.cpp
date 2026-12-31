@@ -3,10 +3,8 @@
 // see:
 // - udiv by zero gives 0xffffffff for the quotient and the remainder (22.13.43), also where a firstbithigh reads the
 //   remainder: firstbithigh(c % c) is 31 for c = 0. (the converter's LLVM division by a zero divisor was undefined)
-// - firstbithigh and countbits of all ones that is a comparison's mask: 31 and 32 (Metal took it as 16 bits wide;
-//   MULLION_AIRCONV_SKIP=sign-bit-counts brings that back)
-// - a constant divided by a variable: 0xfffffffe / d and 0xffffffff % d for 4096 divisors (Metal got some wrong;
-//   MULLION_AIRCONV_SKIP=constant-dividends)
+// - firstbithigh and countbits of all ones that is a comparison's mask: 31 and 32 (Metal took it as 16 bits wide)
+// - a constant divided by a variable: 0xfffffffe / d and 0xffffffff % d for 4096 divisors (Metal got some wrong)
 #include "d3d11_test.hpp"
 
 static const char hlsl[] = R"hlsl(

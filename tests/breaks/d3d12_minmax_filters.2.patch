@@ -1,5 +1,4 @@
 # a texel the filter weights 0 is reduced too: each axis's second texel counts wherever the filter is linear
-# family native,native-metal3
 diff --git a/src/airconv/nt/dxbc_converter_base.cpp b/src/airconv/nt/dxbc_converter_base.cpp
 --- a/src/airconv/nt/dxbc_converter_base.cpp
 +++ b/src/airconv/nt/dxbc_converter_base.cpp

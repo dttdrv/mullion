@@ -139,7 +139,7 @@ Join(Diamond &First, const Diamond &Second) {
 
 PreservedAnalyses
 MergeSampleBranchesPass::run(Function &F, FunctionAnalysisManager &AM) {
-  return RunBranchMerge(F, SampleBranchMetadata, Merge, Match, Join, Unfold);
+  return RunBranchMerge(F, SampleBranchMetadata, Match, Join, Unfold);
 }
 
 } // namespace llvm::air

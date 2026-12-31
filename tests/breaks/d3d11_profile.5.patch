@@ -3,7 +3,7 @@
 +++ b/src/mullion/mullion_command_queue.cpp
 @@ -73,7 +73,7 @@
      if (!data->mesh_dispatch_marshals.empty())
-       run(commands.mesh_dispatch_marshal);
+       run(cmd_library.MeshDispatchArguments());
      auto drawn = diag::PipelineRuns(data->cmd_head, [](uint64_t pipeline) {
 -      return str::format("Render:", pipeline);
 +      return str::format("Render:", uint64_t(0));

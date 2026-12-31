@@ -1,7 +1,7 @@
 # stream-output scratch retains only the last draw's reset in a pass
 --- a/src/mullion/mullion_pass.hpp
 +++ b/src/mullion/mullion_pass.hpp
-@@ -171,6 +171,7 @@
+@@ -173,6 +173,7 @@
  struct RenderEncoderData : EncoderData {
    EncoderData *previous;
    RenderEncoderData *previous_write = nullptr;
@@ -11,12 +11,13 @@
    RenderEncoderStencilAttachmentData stencil;
 --- a/src/d3d12/d3d12_command_list.cpp
 +++ b/src/d3d12/d3d12_command_list.cpp
-@@ -2311,7 +2311,17 @@
+@@ -2376,8 +2376,17 @@
      if (allocator_->records_)
        allocator_->RecordGPUHeap(Targets, sizeof(targets), "stream output targets");
      memcpy(Targets, &targets, sizeof(targets));
--    StreamOut(TargetsOffset, ScratchOffset, draw, [&] { DrawPoints(zeroed / sizeof(uint32_t)); }, single);
-+    StreamOut(TargetsOffset, ScratchOffset, draw, [&] {
+-    StreamOut(allocator_->gpu_heap_buffer_address_ + TargetsOffset, targets.scratch, draw,
+-              [&] { DrawPoints(zeroed / sizeof(uint32_t)); }, single);
++    StreamOut(allocator_->gpu_heap_buffer_address_ + TargetsOffset, targets.scratch, draw, [&] {
 +      memset(Scratch, 0, zeroed);
 +      auto &cmd = RecordCommand<wmtcmd_render_draw>(*allocator_.ptr(), WMTRenderCommandDraw);
 +      cmd.vertex_start = cmd.base_instance = 0;
@@ -29,4 +30,4 @@
 +    }, single);
    }
 
-   // stream output (SM50_STREAM_OUTPUT_TARGETS at `TargetsOffset`) runs a draw twice: once counting each geometry
+   // stream output (SM50_STREAM_OUTPUT_TARGETS at `targets`) runs a draw twice: once counting each geometry

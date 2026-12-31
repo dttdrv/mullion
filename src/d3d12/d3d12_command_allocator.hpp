@@ -40,12 +40,19 @@ struct IndirectComputeCommandData {
   uint32_t tgsize_z;
   uint64_t rays;
   uint32_t ray_flags;
+  uint32_t groups_at_once;
   uint64_t statistics;
   WMTIndirectCommandBufferExecutionRange execution_range;
   uint64_t dispatches;
   // the list's root arguments, where the signature changes some: the resolver copies them to each command it runs
   // (rootsig_qwords) before the command's own, zero otherwise
   uint64_t rootsig_base;
+};
+
+// what the resolver makes of an indirect Dispatch command whose groups wait for one another: the threadgroups Metal
+// runs for it (SM50_SHADER_FLAG_RESIDENT_GROUPS), none for a command past the count, and the command's own
+struct IndirectGroups {
+  D3D12_DISPATCH_ARGUMENTS workers, groups;
 };
 
 // what a command signature's resolver makes of an indirect DispatchRays command: the arguments of the pipeline's
@@ -216,10 +223,6 @@ class MTLD3D12CommandAllocatorImpl : public MTLD3D12Pageable<MTLD3D12CommandAllo
     uint64_t address, length;
   };
   unsigned ArgumentsViews(ArgumentsView (&views)[kArgumentsViews]);
-  // the buffer over the arguments an address was made in, and where in it. the list records into the device's last,
-  // which a longer one follows in the middle of a command (GrowArguments): an address made before that stays the
-  // earlier buffer's, and is bound and read through that one
-  std::pair<obj_handle_t, uint64_t> ArgumentsAt(uint64_t Address);
   // a Metal buffer over the arguments arena's first `Length` bytes, the device's last (under its recording lock)
   bool NewArgumentsBuffer(size_t Length);
   // hands out twice what the arguments arena did when it had `Seen` bytes, with a buffer over it: false where it
@@ -229,12 +232,18 @@ class MTLD3D12CommandAllocatorImpl : public MTLD3D12Pageable<MTLD3D12CommandAllo
   void TakeLastArgumentsBuffer();
   // the scratch area the recording list's indirect stream output commands share, one after another, at an offset in
   // the GPU heap; no size until the first
-  uint64_t so_scratch_offset_ = 0, so_scratch_size_ = 0;
+  uint64_t so_scratch_address_ = 0, so_scratch_size_ = 0;
 
   EncoderData *encoder_last;
   EncoderData *encoder_current;
   // the open render pass that a Settle follows once it ends (SettleAround)
   EncoderData *settle_after_ = nullptr;
+  // of the list so far (EncoderData::unnamed_writes)
+  uint32_t unnamed_writes = 0;
+  // the passes that follow the open render pass once it ends, recorded while it goes on: the sums of the queries that
+  // ended in it, then their binary results, then their counts (HoldResolve)
+  std::array<EncoderData *, 3> after_{};
+  EncoderData *after_for_ = nullptr;
   size_t encoder_count_;
 public:
   // the recording list's open events, which the passes it begins carry
@@ -264,7 +273,7 @@ private:
   // and the inputs they kept, which a rebuilt structure replaces
   std::vector<std::shared_ptr<const AccelerationStructureInputs>> acceleration_structure_inputs_;
 
-  WMT::Reference<WMT::ComputePipelineState> d24_copy_pso_[2], copy_words_pso_;
+  WMT::ComputePipelineState d24_copy_pso_[2], copy_words_pso_;
   RGB32Copy<MTLD3D12CommandAllocatorImpl, WMTComputeCommandSetScratch> rgb32_copy_{*this};
   ClearUAV<MTLD3D12CommandAllocatorImpl> clear_uav_;
   // a UAV clear or a small copy joins the open compute pass, behind and before memory barriers, instead of a pass of
@@ -272,14 +281,14 @@ private:
   bool share_compute_ = false;
   std::vector<Rc<Buffer>> sparse_clear_texels_;
   BufferAliases buffer_aliases_;
-  WMT::Reference<WMT::ComputePipelineState> sparse_clear_pso_;
+  WMT::ComputePipelineState sparse_clear_pso_;
   TranscodeFeedback<MTLD3D12CommandAllocatorImpl> transcode_feedback_;
   ClearRTV<MTLD3D12CommandAllocatorImpl> clear_rtv_;
 
   // temporary storage for copies, conversions and structure builds. the next range starts at `temp_offset_`
   // in the last buffer. `temp_used_` counts the bytes taken since Reset
   struct TempBuffer {
-    WMT::Reference<WMT::Buffer> buffer;
+    Resident<WMT::Buffer> buffer;
     uint64_t length, address;
   };
   std::vector<TempBuffer> temp_buffers_;
@@ -379,6 +388,16 @@ public:
     encoder_last->next = encoder_current;
     encoder_last = encoder_current;
     encoder_count_++;
+    if (after_for_ == encoder_current) {
+      for (auto pass : after_)
+        if (pass) {
+          encoder_last->next = pass;
+          encoder_last = pass;
+          encoder_count_++;
+        }
+      after_ = {};
+      after_for_ = nullptr;
+    }
     if (std::exchange(settle_after_, nullptr) == encoder_current)
       Link(EncoderType::Settle);
     encoder_current = nullptr;
@@ -405,6 +424,9 @@ public:
     encoder_last->overlap = PassOverlap::Independent;
     large_icbs_.clear();
     settle_after_ = nullptr;
+    unnamed_writes = 0;
+    after_ = {};
+    after_for_ = nullptr;
     so_scratch_size_ = 0;
     event = nullptr;
     return S_OK;
@@ -445,6 +467,7 @@ public:
     auto p = new (AllocateCPUHeap(sizeof(EncoderData), alignof(EncoderData))) EncoderData();
     p->type = type;
     p->id = ++passes_;
+    p->unnamed_writes = unnamed_writes;
     p->event_path = event;
     encoder_last->next = p;
     encoder_last = p;
@@ -456,6 +479,7 @@ public:
   AllocatePass() {
     auto p = (new (AllocateCPUHeap(sizeof(T), alignof(T))) T());
     p->id = ++passes_;
+    p->unnamed_writes = unnamed_writes;
     p->event_path = event;
     encoder_current = p;
     return p;
@@ -503,9 +527,12 @@ public:
   const GPUListRecords *GPURecordsFor(EncoderData *Root);
 
   std::tuple<void *, size_t>
-  AllocateGPUHeap(size_t Length, size_t Alignment) {
+  AllocateGPUHeap(uint64_t Length, size_t Alignment) {
     if (!Length)
       return {nullptr, 0};
+    // more than the process can address, as AllocateRun does for more than it has
+    if (Length > SIZE_MAX)
+      throw std::bad_alloc();
     auto at = Allocate(device_->recording.arguments, gpu_cursor_, Length, Alignment);
     return {ptr_add(gpu_heap_, at), at};
   }
@@ -517,15 +544,11 @@ public:
   // its offset in the window. without a window the list fails when it is closed
   static constexpr size_t kVisibilitySegments = 4096;
   static constexpr size_t kVisibilityWindow = (1 + kVisibilitySegments) * sizeof(uint64_t);
-  struct VisibilityWindow : WMT::Reference<WMT::Buffer> {
-    uint64_t address = 0;
-    void *counts = nullptr;
-  };
-  std::vector<VisibilityWindow> visibility_;
+  std::vector<HostBuffer> visibility_;
   // the windows the lists before the last Reset counted in, which the next lists count in again: a title with
   // occlusion queries would otherwise have Metal make a buffer for each window of each allocator in every frame. no
   // more than the last lists took are kept
-  std::vector<VisibilityWindow> visibility_kept_;
+  std::vector<HostBuffer> visibility_kept_;
   // the depth bounds test of a GPU without one: buffers of the samples in the bounds, a byte for each pixel
   // (SM50_BINDING_INDEX_DEPTH_BOUNDS_SAMPLES), the last at least as large as asked for, which the lists' passes use one
   // after another
@@ -551,40 +574,34 @@ public:
         visibility_.push_back(std::move(visibility_kept_.back()));
         visibility_kept_.pop_back();
         // as a new buffer is: a pass that does not run (predication) stores no counts, and its queries count nothing
-        memset(visibility_.back().counts, 0, kVisibilityWindow);
+        memset(visibility_.back().memory, 0, kVisibilityWindow);
       } else {
-        WMTBufferInfo info;
-        info.memory.set(nullptr);
-        info.length = kVisibilityWindow;
-        info.options = WMTResourceHazardTrackingModeUntracked;
-        visibility_.push_back({device_->GetMTLDevice().newBuffer(info), info.gpu_address, info.memory.get()});
-        // the passes add to the slots (visibility_accumulate)
-        if (visibility_.back().counts)
-          memset(visibility_.back().counts, 0, kVisibilityWindow);
+        // zero, as the passes add to the slots (visibility_accumulate)
+        visibility_.emplace_back(device_->GetMTLDevice(), kVisibilityWindow, WMTResourceHazardTrackingModeUntracked);
       }
       exhausted_ |= !visibility_.back();
-      visibility_address_ = visibility_.back().address;
+      visibility_address_ = visibility_.back().gpu_address;
       // offset 0 is the one counting is turned off at, and a pass takes an offset once
       visibility_used_ = sizeof(uint64_t);
     }
     auto used = std::exchange(visibility_used_, visibility_used_ + sizeof(uint64_t));
-    return {visibility_.back(), visibility_address_ + used, used};
+    return {visibility_.back().buffer, visibility_address_ + used, used};
   }
 
   // a buffer without room is followed by one twice as large, or as large as asked: few for many copies
   std::tuple<WMT::Buffer, uint64_t> AllocateTempBuffer(uint64_t Size, size_t Alignment, uint64_t *address = nullptr);
 
-  IndirectComputeCommandData *EncodeComputeResolver(MTLD3D12CommandSignature *pCmdSig, size_t MaxCount);
+  IndirectComputeCommandData *EncodeComputeResolver(MTLD3D12CommandSignature *pCmdSig, uint64_t MaxCount);
   struct IndirectDispatch {
     MTLD3D12CommandSignature *signature;
     UINT count;
     IndirectComputeCommandData *arguments = nullptr;
   };
-  wmtcmd_compute_setpso *EncodeIndirectComputeCommand(IndirectDispatch &dispatch, MTLD3D12ComputePipelineState *pPSO);
+  wmtcmd_compute_setpso *EncodeIndirectComputeCommand(IndirectDispatch &dispatch);
 
   // indirect draws inherit the render encoder's pipeline, resolved by Close
-  IndirectRenderCommandData *EncodeIndirectRenderCommand(
-      MTLD3D12CommandSignature *pCmdSig, MTLD3D12GraphicsPipelineState *pPSO, size_t MaxCount, bool mesh_draws,
+  std::pair<IndirectRenderCommandData *, const IndirectMeshDraw *> EncodeIndirectRenderCommand(
+      MTLD3D12CommandSignature *pCmdSig, MTLD3D12GraphicsPipelineState *pPSO, uint64_t MaxCount, bool mesh_draws,
       bool statistics_cuts, bool counted, FragmentBindings fragment
   );
 };

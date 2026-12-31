@@ -1,11 +1,12 @@
 # ranges from the first viewport only
 --- a/src/mullion/mullion_viewport.hpp
 +++ b/src/mullion/mullion_viewport.hpp
-@@ -44,7 +44,7 @@
+@@ -63,7 +63,8 @@
+   // SM50_BINDING_INDEX_DEPTH_RANGES up to SM50_SAMPLE_PATTERN
    void
    WriteDepthRanges(float *words) const {
-     for (uint32_t i = 0; i < SM50_VIEWPORTS; i++)
--      words[2 * i] = (*this)[i].MinDepth, words[2 * i + 1] = (*this)[i].MaxDepth;
+-    WritePairs(words, &Viewport::MinDepth, &Viewport::MaxDepth);
++    for (uint32_t i = 0; i < SM50_VIEWPORTS; i++)
 +      words[2 * i] = (*this)[0].MinDepth, words[2 * i + 1] = (*this)[0].MaxDepth;
    }
 

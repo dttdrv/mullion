@@ -1,9 +1,9 @@
 # a device leaves the archive files other converter versions wrote
 --- a/src/d3d12/d3d12_device.cpp
 +++ b/src/d3d12/d3d12_device.cpp
-@@ -767,11 +767,6 @@
+@@ -766,11 +766,6 @@
        // did not of those before
-       auto pipelines = str::format(ShaderCacheDirectory(), "pipelines_", uint32_t(metal_version_), "_");
+       auto pipelines = ShaderCacheDirectory() + "pipelines_400_";
        archive_path_ = str::format(pipelines, "v", kMullionShaderCacheVersion, "1_");
 -      WMT::Reference<WMT::DispatchData> found(WMTRemoveOtherVersions(pipelines.c_str(), archive_path_.c_str()));
 -      std::vector<WMTArchiveFile> files(found.getBytes(nullptr, 0) / sizeof(WMTArchiveFile));

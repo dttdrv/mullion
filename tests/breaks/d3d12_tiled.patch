@@ -1,11 +1,10 @@
 # the bridge says a sparse read answers for residency by tile where the GPU answers by texel
-diff --git a/src/winemetal/unix/metal_device.c b/src/winemetal/unix/metal_device.c
 --- a/src/winemetal/unix/metal_device.c
 +++ b/src/winemetal/unix/metal_device.c
-@@ -1697,7 +1697,7 @@
-         [cmdbuf commit];
-         [cmdbuf waitUntilCompleted];
-         if (cmdbuf.status == MTLCommandBufferStatusCompleted)
+@@ -1666,7 +1666,7 @@
+               [encoder dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+               [encoder endEncoding];
+             }))
 -          ret = answers[0] == 0 && answers[1] == 1;
 +          ret = answers[0] == 1 && answers[1] == 0;
          if (answers[0] + answers[1] != 1)

@@ -107,7 +107,7 @@ NTSTATUS
 thunk_SM50CompileRayDispatcher(void *args) {
   struct sm50_compile_ray_dispatcher_params *params = args;
   params->ret = SM50CompileRayDispatcher(
-      params->dispatcher, UInt64ToPtr(params->shaders), params->shader_count, params->table, params->metal_version,
+      params->dispatcher, UInt64ToPtr(params->shaders), params->shader_count, params->table,
       UInt64ToPtr(params->bitcode), UInt64ToPtr(params->error)
   );
   return STATUS_SUCCESS;
@@ -132,7 +132,6 @@ UInt32ToPtr(uint32_t v) {
 struct SM50_SHADER_COMMON_DATA32 {
   uint32_t next;
   enum SM50_SHADER_COMPILATION_ARGUMENT_TYPE type;
-  enum SM50_SHADER_METAL_VERSION metal_version;
   enum SM50_SHADER_FLAG flags;
   uint32_t simd_width;
 };
@@ -214,6 +213,7 @@ struct SM50_SHADER_PSO_TESSELLATOR_DATA32 {
   uint32_t flat_inputs;
   uint32_t noperspective_inputs;
   bool barycentrics;
+  bool draw_origin;
 };
 
 struct SM50_SHADER_ROOT_SIGNATURE_DATA32 {
@@ -310,6 +310,7 @@ sm50_compilation_argument32_convert(
     data->flat_inputs = src->flat_inputs;
     data->noperspective_inputs = src->noperspective_inputs;
     data->barycentrics = src->barycentrics;
+    data->draw_origin = src->draw_origin;
     break;
   }
   case SM50_SHADER_STREAM_OUTPUT: {
@@ -409,7 +410,6 @@ sm50_argument_chain32_convert(struct sm50_arguments32 *out, uint32_t address) {
     case SM50_SHADER_COMMON: {
       SM50_ARGUMENT32(SM50_SHADER_COMMON_DATA, &out->common);
       data->type = type;
-      data->metal_version = src->metal_version;
       data->flags = src->flags;
       data->simd_width = src->simd_width;
       break;

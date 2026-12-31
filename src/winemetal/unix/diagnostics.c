@@ -27,26 +27,6 @@ unix_DispatchData_takeBitcode(uint64_t bitcode) {
   return (obj_handle_t)data;
 }
 
-
-uint64_t
-unix_MTLLogContainer_enumerate(obj_handle_t logs, uint64_t start, uint64_t buffer_size, obj_handle_t *buffer_out) {
-  uint64_t count = 0;
-  uint64_t read = 0;
-  id *buffer = (id *)buffer_out;
-  for (id _ in (id<MTLLogContainer>)logs) {
-    if (count >= start) {
-      if (count < start + buffer_size) {
-        buffer[count - start] = _;
-        read++;
-      } else {
-        break;
-      }
-    }
-    count++;
-  }
-  return read;
-}
-
 uint32_t
 unix_WMTDiagWrite(const char *directory, const char *lines, uint64_t length) {
   static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;

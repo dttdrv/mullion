@@ -5,13 +5,17 @@
 // the pipelines have drawn with it, each read by a draw, a tessellated draw and a dispatch. the minimum's footprint is
 // the shared edge of a 2x1 {0, 1} texture, which averages to 0.5 and reduces to 0; its mip filter is a point, which
 // Metal's own reduction never takes, so Mullion emulates it on every GPU
+// a minimum filter at s1 cannot affect shaders reading s0 and s2 or those using Load alone with the
+// same root signature. count Metal pipeline creations before and after copying it to s2.
 #include "d3d12_test.hpp"
+#include "../../src/winemetal/winemetal.h"
 #include <algorithm>
+#include <cstring>
 
 static const char hlsl[] = R"hlsl(
 Texture2D<float> t : register(t0);
 SamplerState border : register(s0);
-SamplerState reduce : register(s1);
+SamplerState reduce : register(s2);
 RWStructuredBuffer<float4> o : register(u0);
 float4 read() { return float4(t.SampleLevel(border, float2(-1, 0.5), 0), t.SampleLevel(reduce, float2(0.5, 0.5), 0), 0, 1); }
 float4 vs(float2 p : POSITION) : SV_Position { return float4(p, 0, 1); }
@@ -25,6 +29,8 @@ Factors factors() { Factors f; f.edges[0] = f.edges[1] = f.edges[2] = f.inside =
 }
 float4 ps() : SV_Target { return read(); }
 [numthreads(1, 1, 1)] void cs() { o[0] = read(); }
+float4 load_ps() : SV_Target { return float4(0.25, t.Load(int3(1, 0, 0)), 0, 1); }
+[numthreads(1, 1, 1)] void load_cs() { o[0] = load_ps(); }
 )hlsl";
 
 int
@@ -36,17 +42,22 @@ main(int argc, char **argv) {
   }
   auto vs = compiler.compile(hlsl, "vs", "vs"), ps = compiler.compile(hlsl, "ps", "ps"),
        cs = compiler.compile(hlsl, "cs", "cs"), hs = compiler.compile(hlsl, "hs", "hs"),
-       ds = compiler.compile(hlsl, "ds", "ds");
-  if (vs.empty() || ps.empty() || cs.empty() || hs.empty() || ds.empty()) {
+       ds = compiler.compile(hlsl, "ds", "ds"), load_ps = compiler.compile(hlsl, "load_ps", "ps"),
+       load_cs = compiler.compile(hlsl, "load_cs", "cs");
+  if (vs.empty() || ps.empty() || cs.empty() || hs.empty() || ds.empty() || load_ps.empty() || load_cs.empty()) {
     printf("failed: HLSL did not compile\n");
     return 1;
   }
+  // Count only the pipelines made for these draws, with no predictions from an earlier run.
+  SetEnvironmentVariableA("MULLION_SHADER_CACHE", "0");
+  SetEnvironmentVariableA("MULLION_D3D12_DEFER_PIPELINES", "0");
   ComPtr<ID3D12Device> device;
   CHECK(make_device(nullptr, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&device)));
 
   // the pipelines first, before any sampler exists
   // version 1.1: the samplers are written before each table is set
-  D3D12_DESCRIPTOR_RANGE1 ranges[2] = {{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1}, {D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER, 2}};
+  D3D12_DESCRIPTOR_RANGE1 ranges[2] = {{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1}, {D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER, 3}};
+  ranges[1].OffsetInDescriptorsFromTableStart = 1;
   D3D12_ROOT_PARAMETER1 params[3] = {
       {D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE},
       {D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE},
@@ -66,7 +77,7 @@ main(int argc, char **argv) {
   D3D12_GRAPHICS_PIPELINE_STATE_DESC desc{};
   desc.pRootSignature = rs.Get();
   desc.VS = bytecode(vs);
-  desc.PS = bytecode(ps);
+  desc.PS = bytecode(load_ps);
   desc.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
   desc.SampleMask = ~0u;
   desc.RasterizerState = {D3D12_FILL_MODE_SOLID, D3D12_CULL_MODE_NONE};
@@ -75,7 +86,9 @@ main(int argc, char **argv) {
   desc.NumRenderTargets = 1;
   desc.RTVFormats[0] = target_format;
   desc.SampleDesc = {1, 0};
-  ComPtr<ID3D12PipelineState> graphics, tessellated, compute;
+  ComPtr<ID3D12PipelineState> graphics, tessellated, compute, load_graphics, load_compute;
+  CHECK(device->CreateGraphicsPipelineState(&desc, IID_PPV_ARGS(&load_graphics)));
+  desc.PS = bytecode(ps);
   CHECK(device->CreateGraphicsPipelineState(&desc, IID_PPV_ARGS(&graphics)));
   desc.HS = bytecode(hs);
   desc.DS = bytecode(ds);
@@ -83,8 +96,10 @@ main(int argc, char **argv) {
   CHECK(device->CreateGraphicsPipelineState(&desc, IID_PPV_ARGS(&tessellated)));
   D3D12_COMPUTE_PIPELINE_STATE_DESC compute_desc{rs.Get(), bytecode(cs)};
   CHECK(device->CreateComputePipelineState(&compute_desc, IID_PPV_ARGS(&compute)));
+  compute_desc.CS = bytecode(load_cs);
+  CHECK(device->CreateComputePipelineState(&compute_desc, IID_PPV_ARGS(&load_compute)));
 
-  D3D12_DESCRIPTOR_HEAP_DESC sampler_desc{D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, 2, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE},
+  D3D12_DESCRIPTOR_HEAP_DESC sampler_desc{D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, 4, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE},
       view_desc{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 1, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE},
       rtv_desc{D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1};
   ComPtr<ID3D12DescriptorHeap> samplers, views, rtvs;
@@ -93,7 +108,7 @@ main(int argc, char **argv) {
   CHECK(device->CreateDescriptorHeap(&rtv_desc, IID_PPV_ARGS(&rtvs)));
   auto slot = [&](UINT i) {
     auto handle = samplers->GetCPUDescriptorHandleForHeapStart();
-    handle.ptr += i * device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER);
+    handle.ptr += (i + 1) * device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER);
     return handle;
   };
   const float color[4] = {0.25f, 0.5f, 0.75f, 0.125f};
@@ -105,6 +120,7 @@ main(int argc, char **argv) {
   D3D12_SAMPLER_DESC reduce{D3D12_FILTER_MIN_MAG_LINEAR_MIP_POINT, D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
                             D3D12_TEXTURE_ADDRESS_MODE_CLAMP, D3D12_TEXTURE_ADDRESS_MODE_CLAMP};
   reduce.MaxLOD = D3D12_FLOAT32_MAX;
+  device->CreateSampler(&reduce, slot(2));
   device->CreateSampler(&reduce, slot(1));
 
   D3D12_HEAP_PROPERTIES heap{D3D12_HEAP_TYPE_DEFAULT};
@@ -168,8 +184,8 @@ main(int argc, char **argv) {
   // the draw and the dispatch through both samplers, read back: the target's texel, then the dispatch's. the target
   // is cleared first, so a draw left out reads the clear
   const float seed[4] = {-1, -1, -1, -1};
-  auto run = [&](ID3D12PipelineState *pipeline, D3D_PRIMITIVE_TOPOLOGY topology, const char *drawn,
-                 float reduced) -> unsigned {
+  auto run = [&](ID3D12PipelineState *pipeline, ID3D12PipelineState *dispatch, D3D_PRIMITIVE_TOPOLOGY topology,
+                 const char *drawn, float reduced) -> unsigned {
     CHECK(forget(readback.Get()));
     CHECK(allocator->Reset());
     CHECK(list->Reset(allocator.Get(), pipeline));
@@ -188,7 +204,7 @@ main(int argc, char **argv) {
     list->RSSetScissorRects(1, &scissor);
     list->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
     list->DrawInstanced(3, 1, 0, 0);
-    list->SetPipelineState(compute.Get());
+    list->SetPipelineState(dispatch);
     list->SetComputeRootSignature(rs.Get());
     list->SetComputeRootDescriptorTable(0, views->GetGPUDescriptorHandleForHeapStart());
     list->SetComputeRootDescriptorTable(1, samplers->GetGPUDescriptorHandleForHeapStart());
@@ -219,14 +235,46 @@ main(int argc, char **argv) {
   };
 
   auto both = [&](float reduced) {
-    return run(graphics.Get(), D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, "draw", reduced) +
-           run(tessellated.Get(), D3D_PRIMITIVE_TOPOLOGY_3_CONTROL_POINT_PATCHLIST, "tessellated draw", reduced);
+    return run(graphics.Get(), compute.Get(), D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, "draw", reduced) +
+           run(tessellated.Get(), compute.Get(), D3D_PRIMITIVE_TOPOLOGY_3_CONTROL_POINT_PATCHLIST,
+               "tessellated draw", reduced);
+  };
+  auto load = [&] {
+    return run(load_graphics.Get(), load_compute.Get(), D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, "load", 1.0f);
   };
   unsigned failures = both(0.5f);
+  failures += load();
+  auto winemetal = GetModuleHandleA("winemetal.dll");
+  ((decltype(&WMTDiagTimeCalls))GetProcAddress(winemetal, "WMTDiagTimeCalls"))();
+  auto totals = (decltype(&WMTDiagTakeCalls))GetProcAddress(winemetal, "WMTDiagTakeCalls");
+  auto made = [&] {
+    static WMTDiagCall calls[WMTUnixCallCount];
+    totals(calls, WMTUnixCallCount);
+    unsigned count = 0;
+    for (auto &[number, ticks, name] : calls)
+      if (name && (!strcmp(name, "MTLDevice_newRenderPipelineState") ||
+                   !strcmp(name, "MTLDevice_newComputePipelineState")))
+        count += unsigned(number);
+    return count;
+  };
+  D3D12_DESCRIPTOR_HEAP_DESC cpu_desc{D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, 1};
+  ComPtr<ID3D12DescriptorHeap> cpu;
+  CHECK(device->CreateDescriptorHeap(&cpu_desc, IID_PPV_ARGS(&cpu)));
+  auto minimum = cpu->GetCPUDescriptorHandleForHeapStart();
+  made();
   reduce.Filter = D3D12_FILTER_MINIMUM_MIN_MAG_LINEAR_MIP_POINT;
-  device->CreateSampler(&reduce, slot(1));
+  device->CreateSampler(&reduce, minimum);
+  device->CopyDescriptorsSimple(1, slot(1), minimum, D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER);
+  failures += both(0.5f);
+  auto unused = made();
+  failures += load();
+  auto loads = made();
+  device->CopyDescriptorsSimple(1, slot(2), minimum, D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER);
   failures += both(0.0f);
-  printf("%s: %u of 8 reads through pipelines made before their samplers are wrong\n", failures ? "failed" : "passed",
-         failures);
-  return failures != 0;
+  auto used = made();
+  printf("new Metal pipelines for s1 %u, Load %u, s2 %u\n", unused, loads, used);
+  expect(!failures, "draws and dispatches read all 16 values");
+  expect(!unused && !loads, "no Metal pipeline for an unused sampler");
+  expect(used, "new Metal pipeline for the minimum filter at s2");
+  return verdict();
 }

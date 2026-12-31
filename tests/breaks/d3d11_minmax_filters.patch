@@ -1,5 +1,4 @@
 # a D3D11 sampler state's reduction is not passed on, so its minimum and maximum filters average
-# family native,native-metal3
 diff --git a/src/d3d11/d3d11_state_object.cpp b/src/d3d11/d3d11_state_object.cpp
 index 328ead8..f6677f9 100644
 --- a/src/d3d11/d3d11_state_object.cpp

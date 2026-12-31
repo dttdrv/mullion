@@ -1,6 +1,5 @@
 # let a tile's resolve overwrite history a later tile may still read
 # family native
-# family native-metal3
 --- a/src/d3d12/d3d12_command_list.cpp
 +++ b/src/d3d12/d3d12_command_list.cpp
 @@ -5708,7 +5708,7 @@

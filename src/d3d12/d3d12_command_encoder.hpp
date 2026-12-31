@@ -39,12 +39,6 @@ struct StatisticsBlock {
   StatisticsBlock *next;
 };
 
-// bindings recorded once; the queue submits each part before making the next
-struct ComputePartsEncoderData : ComputeEncoderData {
-  WMTSize size;
-  const D3D12_DISPATCH_ARGUMENTS *indirect = nullptr;
-  uint64_t at_once;
-};
 struct AccelerationStructure;
 struct AccelerationStructureInputs;
 
@@ -137,11 +131,12 @@ struct LaterEncoderData : EncoderData {
 };
 
 // timestamp queries' samples, copied to a buffer: Metal makes them readable only once their command buffer completes.
-// a readback heap's buffer is one the GPU never reads, so the CPU writes it then, through `readback` at its memory
+// a readback heap's buffer is one the GPU never reads, so the CPU writes it then
 struct ResolveTimestampsData : EncoderData {
   MTLD3D12QueryHeap *heap;
   ID3D12Resource *readback = nullptr;
-  void *memory = nullptr;
+  // the destination's memory, where the CPU may write it
+  BufferAllocation *memory = nullptr;
   uint32_t start;
   uint32_t count;
   WMT::Buffer dst;

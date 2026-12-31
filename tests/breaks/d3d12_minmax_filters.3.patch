@@ -1,5 +1,4 @@
 # no address mode is applied: every axis clamps, so a wrapped, mirrored or border texel is the edge's
-# family native,native-metal3
 diff --git a/src/airconv/nt/dxbc_converter_base.cpp b/src/airconv/nt/dxbc_converter_base.cpp
 --- a/src/airconv/nt/dxbc_converter_base.cpp
 +++ b/src/airconv/nt/dxbc_converter_base.cpp

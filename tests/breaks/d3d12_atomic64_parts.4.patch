@@ -1,12 +1,12 @@
-# predication bypasses the split dispatch path
+# a predicated dispatch gives the shader the worker count as its whole grid
 --- a/src/d3d12/d3d12_command_list.cpp
 +++ b/src/d3d12/d3d12_command_list.cpp
-@@ -2814,7 +2814,7 @@ public:
-       return;
-     if (Bundled() && Record([=](auto *l) { l->Dispatch(X, Y, Z); }))
-       return;
--    if (pso_compute_ && pso_compute_->groups_work_together) {
-+    if (pso_compute_ && pso_compute_->groups_work_together && !predication_region_) {
-       PredicatedPasses predicated(this);
-       auto parts = static_cast<ComputePartsEncoderData *>(StartComputePass(true));
-       if (!PreDispatch())
+@@ -2619,6 +2619,8 @@
+     D3D12_DISPATCH_ARGUMENTS size{X, Y, Z};
+     if (together) {
+       auto [mapped, offset] = allocator_->AllocateGPUHeap(sizeof(size), alignof(D3D12_DISPATCH_ARGUMENTS));
++      if (predication_region_)
++        size = {UINT(std::min(uint64_t(X) * Y * Z, pso_compute_->groups_at_once)), 1, 1};
+       memcpy(mapped, &size, sizeof(size));
+       if (allocator_->records_)
+         allocator_->RecordGPUHeap(mapped, sizeof(size), "dispatch groups");

@@ -1,11 +1,10 @@
-# a queue's commit of the residency set leaves out the allocations added since it was last committed: a tiled texture's heap is not resident when its tiles are first drawn from
+# the queue submits a draw before committing the newly mapped tile heap
 # family native
 --- a/src/d3d12/d3d12_device.cpp
 +++ b/src/d3d12/d3d12_device.cpp
-@@ -3018,6 +3018,5 @@
-     if (can_trim_archives_.load(std::memory_order_relaxed) && memory::Governing())
-       TrimIdleArchives();
-     std::unique_lock<mullion::mutex> lock(residency_.mutex);
--    ApplyResidencyChanges();
-     residency_.Commit();
+@@ -2989,5 +2989,4 @@
+     residency::Commit();
+     std::lock_guard lock(tile_lock_);
+-    CommitTiles();
      return tile_heap_count_ ? WMT::ResidencySet{tile_set_} : WMT::ResidencySet{};
+   }

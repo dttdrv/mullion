@@ -1,6 +1,5 @@
 # the mesh stage that passes adjacency draws on gives the pixel shader every vertex as behind each cull distance
 # family native
-# family native-metal3
 --- a/src/airconv/dxbc_converter_gs.cpp
 +++ b/src/airconv/dxbc_converter_gs.cpp
 @@ -2762,7 +2762,7 @@ convert_pass_through_geometry_shader(

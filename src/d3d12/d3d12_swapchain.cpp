@@ -61,7 +61,6 @@ class MTLD3D12SwapChain final : public SwapChain<MTLD3D12Device> {
   Com<ID3D12Fence> present_finished_;
   UINT64 presentation_sequence_ = 0;
 
-  InternalCommandLibrary lib;
   Rc<AsyncPresenter> async_presenter_;
 
 public:
@@ -70,27 +69,18 @@ public:
       const DXGI_SWAP_CHAIN_DESC1 *pDesc, const DXGI_SWAP_CHAIN_FULLSCREEN_DESC *pFullscreenDesc
   ) :
       SwapChain(pFactory, pDevice, pAdapter, hWnd, pDesc, pFullscreenDesc, "d3d12"),
-      queue_(pQueue),
-      lib(pDevice->GetMTLDevice()) {
+      queue_(pQueue) {
 
     if (!dump_frames.empty()) {
       static std::atomic_uint64_t next_id = 0;
       dump_id_ = ++next_id;
     }
 
-    presenter =
-        Rc(new Presenter(pDevice->GetMTLDevice(), layer_weak_, lib, scale_factor, desc_.SampleDesc.Count, hWnd));
-    if (AsyncPresentEnabled() && presenter->hasLayer()) {
-      auto residency = [dev = Com<MTLD3D12Device>(device_.ptr())](WMT::Texture texture, bool add) {
-        if (dev->UsesMetal4()) {
-          if (add)
-            dev->RegisterResidency(texture);
-          else
-            dev->UnregisterResidency(texture);
-        }
-      };
-      async_presenter_ = new AsyncPresenter(presenter, std::move(residency));
-    }
+    presenter = Rc(new Presenter(
+        pDevice->GetMTLDevice(), layer_weak_, pDevice->GetLib(), scale_factor, desc_.SampleDesc.Count, hWnd
+    ));
+    if (AsyncPresentEnabled() && presenter->hasLayer())
+      async_presenter_ = new AsyncPresenter(presenter);
 
     InitFrameLatency(true);
 
@@ -288,7 +278,7 @@ public:
         .output_height = height,
         .hdr = format == WMTPixelFormatRGBA16Float,
     };
-    scaler = upscaled ? new SpatialScaler(device_->GetMTLDevice(), scaler_info, device_->UsesMetal4()) : nullptr;
+    scaler = upscaled ? new SpatialScaler(device_->GetMTLDevice(), scaler_info) : nullptr;
     if (!upscaled || !scaler->scaler()) {
       WARN("MetalFX: no spatial scaler for ", desc.Width, "x", desc.Height, " to ", width, "x", height,
            "; presenting without it");
@@ -296,10 +286,7 @@ public:
       upscaled = {};
       return;
     }
-    Logger::info(str::format(
-        "MetalFX: spatial upscaling ", desc.Width, "x", desc.Height, " to ", width, "x", height,
-        device_->UsesMetal4() ? " (Metal 4)" : ""
-    ));
+    Logger::info(str::format("MetalFX: spatial upscaling ", desc.Width, "x", desc.Height, " to ", width, "x", height));
   }
 
   void

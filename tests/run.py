@@ -1,9 +1,8 @@
 #!/usr/bin/env python3
-"""runs the build's tests in a Wine, once as each GPU family, and prints what each made of them.
+"""runs the build's tests in a Wine and prints what each made of them.
 
 the tests are the build's own (meson's intro-tests.json: what tests/*/meson.build declares), run in a Wine the
-build's libraries are installed into. the bridge answers as the GPU it runs on, so the families are the GPU's own
-('native') and 'native-metal3', which keeps Direct3D 12 off Metal 4 (MULLION_D3D12_METAL4=0), as on macOS 15. a test passes when it says so on
+build's libraries are installed into. the bridge answers as the GPU it runs on ('native'). a test passes when it says so on
 every repeat: one that fails, ends without a result, outlives its time or answers differently on one repeat has failed.
 the run fails on a missing result, a failure or skip that tests/known.txt does not have, or a listed test that
 passes. a pass or skip is kept under the hash of what the test depends on (CACHE), and a test whose hash has one
@@ -120,17 +119,11 @@ def libraries(builds):
 MACHINES = {0x8664: "x86_64", 0xAA64: "aarch64", 0x14C: "i386"}
 
 
-def pe_machine(pe):
+def machine(pe):
     with open(pe, "rb") as file:
         file.seek(0x3C)
-        file.seek(int.from_bytes(file.read(4), "little"))
-        header = file.read(6)
-        if len(header) == 6 and header[:4] == b"PE\0\0":
-            return int.from_bytes(header[4:], "little")
-
-
-def machine(pe):
-    return MACHINES.get(pe_machine(pe))
+        file.seek(int.from_bytes(file.read(4), "little") + 4)
+        return MACHINES.get(int.from_bytes(file.read(2), "little"))
 
 
 def builtin(pe):
@@ -147,60 +140,24 @@ RUNTIMES = ("mullion", "dxmt")
 
 
 def install_files(files):
-    # stage all the directories before replacing a library. a PE DLL and its Unix half can live on different volumes.
+    # clone a directory's batch on APFS. a failed copy must not truncate an installed library.
     batches = {}
     for target, source in files.items():
         batches.setdefault(target.parent, {})[source] = target
-    stages, moves = set(), []
-    try:
-        for folder, batch in batches.items():
-            stage = Path(tempfile.mkdtemp(dir=folder))
-            stages.add(stage)
+    for folder, batch in batches.items():
+        with tempfile.TemporaryDirectory(dir=folder) as stage:
             subprocess.run(["/bin/cp", "-cp" if sys.platform == "darwin" else "-p", *batch, stage], check=True)
             for source, target in batch.items():
-                previous = None
-                if os.path.lexists(target):
-                    previous = stage / ("." + target.name)
-                    try:
-                        os.link(target, previous, follow_symlinks=False)
-                    except OSError:
-                        # some volumes do not support hard links
-                        shutil.copy2(target, previous, follow_symlinks=False)
-                moves.append((stage / source.name, target, previous))
-        try:
-            for new, target, _ in moves:
-                new.replace(target)
-        except BaseException:
-            for new, target, previous in reversed(moves):
-                # a signal can arrive after rename, before Python records success
-                if os.path.lexists(new):
-                    continue
-                try:
-                    if previous is None:
-                        target.unlink()
-                    else:
-                        previous.replace(target)
-                except OSError as error:
-                    stages.discard(new.parent)
-                    print(f"could not restore {target}: {error}. Kept {new.parent}", file=sys.stderr)
-            raise
-    finally:
-        for stage in stages:
-            shutil.rmtree(stage)
+                (Path(stage) / source.name).replace(target)
 
 
 def install(wine, prefix, unix, dlls):
     runtimes = [wine / "lib" / name for name in RUNTIMES if (wine / "lib" / name).is_dir()]
     copies = {}
     lib = wine / "lib" / "wine"
-    native = prefix_machine(prefix)
-    folders = {kind: system(prefix, kind) for kind in set(dlls.values())}
-    for kind, folder in folders.items():
-        if (native and kind not in (native, "i386")) or not folder.is_dir():
-            sys.exit(f"{prefix} has no system directory for {kind} libraries")
     for path, kind in dlls.items():
         directory = lib / f"{kind}-windows"
-        copies[folders[kind] / path.name] = path
+        copies[system(prefix, kind) / path.name] = path
         if builtin(path):
             copies[directory / path.name] = path
             for runtime in runtimes:
@@ -689,39 +646,13 @@ def arguments(parser):
 
 # Microsoft's shader compilers, which the tests compile their HLSL with (docs/TESTING.md, section 4), and what each is
 FRONT_ENDS = ("dxil", "dxbc")
-FAMILIES = ("native", "native-metal3")
 COMPILERS = {"d3dcompiler_47.dll": "DXBC compiler (d3dcompiler_47)", "dxcompiler.dll": "DXIL compiler (dxcompiler)"}
-
-
-def prefix_machine(prefix):
-    """wineboot uses the native ntdll. the other system directory may be missing or left over."""
-    for name in ("ntdll.dll", "kernel32.dll"):
-        dll = prefix / "drive_c/windows/system32" / name
-        if dll.is_file() and (code := pe_machine(dll)) is not None:
-            if code in (0xA641, 0xA64E):  # ARM64EC and ARM64X share the ARM64 system directory
-                return "aarch64"
-            if code not in MACHINES:
-                sys.exit(f"unknown architecture {code:#x} in {prefix}")
-            return MACHINES[code]
-    registry = prefix / "system.reg"
-    if registry.is_file():
-        with registry.open("rb") as file:
-            for line in file:
-                if line.rstrip() == b"#arch=win32":
-                    return "i386"
-                if line.startswith(b"["):
-                    break
 
 
 def system(prefix, kind):
     """the prefix's system directory of a machine's libraries: syswow64 for i386 in a 64-bit prefix"""
     windows = prefix / "drive_c" / "windows"
-    if kind == "i386" and prefix_machine(prefix) != "i386":
-        wow = windows / "syswow64"
-        if wow.is_symlink():
-            sys.exit(f"{wow} must be a directory in the prefix")
-        return wow
-    return windows / "system32"
+    return windows / "syswow64" if kind == "i386" and (windows / "syswow64").is_dir() else windows / "system32"
 
 
 @functools.cache
@@ -747,7 +678,8 @@ def install_compilers(source, wine, prefix, replace, programs=()):
     """Microsoft's compilers found under source (and DXC's dxil.dll) into the prefix's system directories, each by its
     machine. arm64 and emulated x64 programs share system32. without replace only what the prefix lacks"""
     windows = prefix / "drive_c" / "windows"
-    native = prefix_machine(prefix) or (
+    ntdll = windows / "system32" / "ntdll.dll"
+    native = machine(ntdll) if ntdll.is_file() else (
         "aarch64" if (wine / "lib" / "wine" / "aarch64-windows").is_dir() else "x86_64")
     primary = "x86_64" if native == "aarch64" and "x86_64" in programs and "aarch64" not in programs else native
     selected = {}
@@ -975,14 +907,6 @@ def session(args):
         yield builds, binary, base
 
 
-def as_family(base, family):
-    """the environment of a family as --family names one"""
-    env = dict(base)
-    if family.endswith("-metal3"):
-        env["MULLION_D3D12_METAL4"] = "0"
-    return env
-
-
 def environment(args):
     """the builds, the Wine's binary and the environment of a test in it, with the builds' libraries installed"""
     builds = [build.resolve() for build in args.build]
@@ -993,7 +917,6 @@ def environment(args):
     # the tests are of the complete implementation: the work mullion.conf leaves out by default is done
     base.setdefault("MULLION_CONFIG", COMPLETE)
     base.pop("NSZombieEnabled", None)
-    base.pop("MULLION_D3D12_METAL4", None)
     # the build's libraries in place of the Wine's own, Microsoft's shader compiler the prefix has (a test whose
     # compiler the prefix lacks is not run: own), and no installer or debugger that asks in a dialog
     own, native = [], []
@@ -1098,10 +1021,7 @@ def known(path=None):
 
 def options(parser):
     """what says which of the build's tests run, and how"""
-    # Metal 4 needs macOS 26; macOS 15 runs the M1 to M4 families on Metal 3
-    parser.add_argument("--family", default=",".join(FAMILIES),
-                        help="'native' for the GPU's own, 'native-metal3' for Direct3D 12 without Metal 4 "
-                             "(default: %(default)s)")
+    parser.add_argument("--family", default="native", choices=["native"], help="the GPU's own (default: %(default)s)")
     parser.add_argument("--repeat", type=int, default=1, help="how many times each test runs, giving the same answer each time")
     parser.add_argument("--fresh", action="store_true", help="run tests whose pass or skip is kept from an earlier run too")
     parser.add_argument("--jobs", type=int, default=1,
@@ -1112,13 +1032,6 @@ def options(parser):
     parser.add_argument("--record", type=Path, help="write this run's failures and skips there, in the form --known reads")
     parser.add_argument("--benchmark", action="store_true", help="run declared benchmarks instead of correctness tests")
     parser.add_argument("tests", nargs="*", help="test name prefixes, or whole names with --exact (a name without _dxil or _dxbc takes both)")
-
-
-def family_error(families, allowed=FAMILIES):
-    if len(set(families)) != len(families):
-        return f"duplicate family in {','.join(families)}"
-    if unknown := [f for f in families if f not in allowed]:
-        return f"no family {','.join(unknown)}: the bridge answers as the GPU it runs on ({', '.join(FAMILIES)})"
 
 
 def declared(args):
@@ -1170,8 +1083,6 @@ def own(args, tests, builds, binary, base):
     base = dict(base)
     base.setdefault("MULLION_DIAG_PATH", str(logs))
     families = args.family.split(",")
-    if error := family_error(families):
-        sys.exit(error)
     results = {}
     printing = threading.Lock()
     # a test program of an architecture the Wine does not run is not run, and said so: a run without a Wine that can
@@ -1207,7 +1118,7 @@ def own(args, tests, builds, binary, base):
 
     def one(family, test, again=False):
         key = test["name"], family
-        env = as_family(base, family)
+        env = dict(base)
         native = not test["cmd"][0].endswith(".exe")
         command = test["cmd"] if native else [binary] + test["cmd"]
         test_env = dict(env, **test["env"])
@@ -1252,14 +1163,8 @@ def own(args, tests, builds, binary, base):
             print("\n".join(lines), flush=True)
         return verdict
 
-    # a test of the host's own does not meet the GPU, and runs once. only Direct3D 12 reads a -metal3 family's switch
-    # (as_family): a test that loads no library of it runs once of the two paths. one meson declares not parallel, as
-    # one that compares the times its work takes, runs after the others, by itself
-    def d3d12(test):
-        return any(name.startswith("d3d12") for name in loaded(Path(test["cmd"][0]), pe, wine))
-    jobs = [(family, test) for family in families for test in tests
-            if (family == families[0] if not test["cmd"][0].endswith(".exe")
-                else not family.endswith("-metal3") or d3d12(test) or family.removesuffix("-metal3") not in families)]
+    # one meson declares not parallel, as one that compares the times its work takes, runs after the others, by itself
+    jobs = [(family, test) for family in families for test in tests]
     with concurrent.futures.ThreadPoolExecutor(args.jobs) as pool:
         for done in concurrent.futures.as_completed([pool.submit(one, *job) for job in jobs if job[1]["is_parallel"]]):
             done.result()

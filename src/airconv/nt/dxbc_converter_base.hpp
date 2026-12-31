@@ -291,17 +291,16 @@ public:
         sync.tgsm_execution_barrier && CoherentGroupSync() ? InstSync::UAVBoundary::global : sync.uav_boundary;
     if (uav_boundary != InstSync::UAVBoundary::none) {
       mem_flag |= MemFlags::Device | MemFlags::Texture;
-      if (SupportsNonExecutionBarrier())
-        air.CreateAtomicFence(
-            mem_flag,
-            // scopes are an enumeration: the device's contains the threadgroup's
-            uav_boundary == InstSync::UAVBoundary::global ? ThreadScope::Device : ThreadScope::Threadgroup
-        );
+      air.CreateAtomicFence(
+          mem_flag,
+          // scopes are an enumeration: the device's contains the threadgroup's
+          uav_boundary == InstSync::UAVBoundary::global ? ThreadScope::Device : ThreadScope::Threadgroup
+      );
       if (sync.tgsm_execution_barrier)
-        air.CreateBarrier(SupportsNonExecutionBarrier() ? MemFlags::None : mem_flag);
+        air.CreateBarrier(MemFlags::None);
     } else if (sync.tgsm_execution_barrier) {
       air.CreateBarrier(mem_flag);
-    } else if (sync.tgsm_memory_barrier && SupportsNonExecutionBarrier()) {
+    } else if (sync.tgsm_memory_barrier) {
       air.CreateAtomicFence(mem_flag, ThreadScope::Threadgroup);
     }
   }
@@ -699,8 +698,8 @@ public:
   BufferHandle
   MakeBufferHandle(const BufferDescriptor &Descriptor) {
     return {
-        Descriptor.Pointer, Descriptor.Metadata, Descriptor.StructureStride,
-        Descriptor.GlobalCoherent && SupportsMemoryCoherency(), Descriptor.Bounded
+        Descriptor.Pointer, Descriptor.Metadata, Descriptor.StructureStride, Descriptor.GlobalCoherent,
+        Descriptor.Bounded
     };
   }
   BufferResourceHandle
@@ -726,16 +725,8 @@ public:
       );
     }
     Texture.Unbound = ir.CreateICmpNE(ir.CreateAnd(Descriptor.Metadata, SM50_TEXTURE_METADATA_UNBOUND), ir.getInt64(0));
-    return {
-        Texture,
-        Descriptor.ResourceKindLogical,
-        Descriptor.ResourceHandle,
-        Descriptor.Metadata,
-        Swizzle,
-        Descriptor.GlobalCoherent && SupportsMemoryCoherency(),
-        Descriptor.Range,
-        Descriptor.IsUAV
-    };
+    return {Texture, Descriptor.ResourceKindLogical, Descriptor.ResourceHandle, Descriptor.Metadata,
+            Swizzle, Descriptor.GlobalCoherent,      Descriptor.Range,          Descriptor.IsUAV};
   }
 
   // a multisample texture's sample offset, of D3D's count and index: the pattern of no samples places every one at
@@ -923,8 +914,6 @@ public:
   [[nodiscard]]
   std::unique_ptr<llvm::IRBuilder<>::FastMathFlagGuard> UseFastMath(bool OptOut);
 
-  bool SupportsMemoryCoherency() const;
-  bool SupportsNonExecutionBarrier() const;
   // whether the shader's group syncs also make globallycoherent memory visible to the whole GPU
   bool CoherentGroupSync() const;
 

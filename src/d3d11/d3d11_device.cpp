@@ -401,10 +401,9 @@ public:
       depthstencil_states_(this),
       device_(device),
       d3dmt_(static_cast<ID3D11Device *>(this), mutex) {
-    if (!format_caps.Inspect(GetMTLDevice()))
-      throw MTLD3DError("Invalid MTLDevice");
+    format_caps = FormatCapabilities(GetMTLDevice());
     texture_pool = std::make_shared<TexturePool>(
-        container->GetMTLDevice(), [pAdapter](int64_t delta) { pAdapter->PooledMemory(delta); }, [](TextureAllocation &) {}
+        container->GetMTLDevice(), [pAdapter](int64_t delta) { pAdapter->PooledMemory(delta); }
     );
     commandlist_pool_ = InitializeCommandListPool(this);
     pipeline_cache_ = InitializePipelineCache(this);
@@ -1032,7 +1031,7 @@ public:
          EmulatedInterface != __uuidof(ID3D11Device) && EmulatedInterface != __uuidof(ID3D11Device1)))
       return E_INVALIDARG;
 
-    auto maximum = GetMaxFeatureLevel(GetMTLDevice());
+    auto maximum = GetMaxFeatureLevel();
     D3D_FEATURE_LEVEL chosen{};
     for (UINT i = 0; i < FeatureLevels; ++i) {
       switch (pFeatureLevels[i]) {

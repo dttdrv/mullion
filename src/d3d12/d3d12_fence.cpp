@@ -62,7 +62,7 @@ private:
 
   Watcher() {
     auto wait = CreateThreadpoolWait(
-        [](PTP_CALLBACK_INSTANCE, void *context, PTP_WAIT wait, TP_WAIT_RESULT) {
+        [](PTP_CALLBACK_INSTANCE, void *context, PTP_WAIT wait, TP_WAIT_RESULT) CALLBACK {
           static_cast<Watcher *>(context)->Look(wait);
         },
         this, nullptr

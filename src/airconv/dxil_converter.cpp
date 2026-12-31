@@ -468,17 +468,6 @@ ray_calls(const Function &F) {
   return calls;
 }
 
-// MULLION_AIRCONV_SKIP=feedback-merge: every lane writes each texel of its sample's footprint to a sampler feedback
-// map itself (WriteSamplerFeedback), as before lanes put their writes together. it is in the shader cache's key
-bool
-feedback_merge_skipped() {
-  static const bool skipped = [] {
-    auto names = getenv("MULLION_AIRCONV_SKIP") ?: getenv("DXMT_AIRCONV_SKIP");
-    return names && strstr(names, "feedback-merge");
-  }();
-  return skipped;
-}
-
 // SM 6.6 annotates every handle with its resource's properties, which the handle's range says already: what uses the
 // annotation uses the handle
 void
@@ -1523,8 +1512,7 @@ read_dxil(
       (used({WaveIsFirstLane, WaveGetLaneIndex, WaveGetLaneCount, WavePrefixOp, WavePrefixBitCount,
              WaveMultiPrefixOp, WaveMultiPrefixBitCount}) ||
        (compute && used({DerivFineX, DerivFineY})) ||
-       (!feedback_merge_skipped() &&
-        used({WriteSamplerFeedback, WriteSamplerFeedbackBias, WriteSamplerFeedbackLevel, WriteSamplerFeedbackGrad})))) {
+       used({WriteSamplerFeedback, WriteSamplerFeedbackBias, WriteSamplerFeedbackLevel, WriteSamplerFeedbackGrad}))) {
     shader->func_signature.DefineInput(air::InputThreadIndexInSIMDGroup{});
     shader->func_signature.DefineInput(air::InputThreadsPerSIMDGroup{});
   }
@@ -4003,10 +3991,8 @@ convert_dxil(
       // texel of every footprint contends on the map's few texels (tests/perf sampler_feedback: 8 atomics a thread
       // into a 32 by 32 map, 17 times the GPU time of the same pass sampling). so a sample leaves out the writes its
       // other writes make, and a SIMD group's lanes put together their writes to one texel of the map, which one lane
-      // makes. the map's texels get the same bits. MULLION_AIRCONV_SKIP=feedback-merge leaves this out
-      bool merge_skipped = feedback_merge_skipped();
-      if (!merge_skipped)
-        levels[1].second = ir.CreateAnd(mip_linear, ir.CreateICmpNE(levels[1].first, levels[0].first));
+      // makes. the map's texels get the same bits
+      levels[1].second = ir.CreateAnd(mip_linear, ir.CreateICmpNE(levels[1].first, levels[0].first));
       // lanes put their writes together only where they write one map: its handle is the same in every lane unless
       // it was made with a NonUniformResourceIndex. compute and pixel shaders have their lane's index. a pixel shader's
       // helper lanes write nothing ("Helper lanes" in the spec; Metal drops their atomics), so they take no part
@@ -4014,7 +4000,7 @@ convert_dxil(
       auto non_uniform = made && is_dx_op(made) && opcode(made) == CreateHandle
                              ? dyn_cast<ConstantInt>(made->getArgOperand(4))
                              : nullptr;
-      bool merge = !merge_skipped && non_uniform && non_uniform->isZero() &&
+      bool merge = non_uniform && non_uniform->isZero() &&
                    (ctx.shader_type == D3D11_SB_COMPUTE_SHADER || ctx.shader_type == D3D10_SB_PIXEL_SHADER) &&
                    simd_inputs;
       // a pixel shader's lane takes part only where it would write itself: not a helper, and where Mullion keeps the
@@ -4040,8 +4026,6 @@ convert_dxil(
           pos = ir.CreateInsertElement(ir.CreateInsertElement(pos, x, (uint64_t)0), y, 1);
           air.CreateAtomicRMW(map.Texture, map.Handle, AtomicRMWInst::Or, pos, ir.CreateVectorSplat(4, bits), slice);
         };
-        if (merge_skipped)
-          return write(x, y, slice, bits);
         auto wanted = ir.CreateICmpNE(bits, ir.getInt32(0));
         auto key = ir.CreateOr(x, ir.CreateShl(y, 16));
         auto first = ir.CreateAnd(wanted, writes);
@@ -4166,7 +4150,7 @@ convert_dxil(
               );
               region = ir.CreateShl(region, mip);
               // the second texel in the first's region adds nothing to it
-              if (k && !merge_skipped)
+              if (k)
                 kept = ir.CreateAnd(
                     kept, ir.CreateNot(ir.CreateAnd(regions[axis][0].second, ir.CreateICmpEQ(region, regions[axis][0].first)))
                 );
@@ -5412,7 +5396,7 @@ convert_dxil_mesh_stage(
   if (options.flags & SM50_SHADER_FLAG_TOUCH_INDIRECT_BUFFERS)
     binding_map->TouchIndirectBuffers(function, builder);
 
-  setup_metal_version(module, options.metal_version);
+  setup_metal_version(module);
   setup_temp_register(shader_info, resource_map, types, module, builder);
   setup_immediate_constant_buffer(shader_info, resource_map, air);
 
@@ -5526,7 +5510,7 @@ convert_dxil_ray_shader(
   llvm::IRBuilder<> builder(entry_bb);
   llvm::raw_null_ostream nulldbg{};
   llvm::air::AIRBuilder air(options.flags, builder, nulldbg);
-  setup_metal_version(module, options.metal_version);
+  setup_metal_version(module);
   setup_temp_register(shader_info, resource_map, types, module, builder);
   setup_immediate_constant_buffer(shader_info, resource_map, air);
 
@@ -5580,7 +5564,7 @@ convert_dxil_ray_shader(
 llvm::Error
 convert_ray_dispatcher(
     llvm::LLVMContext &context, llvm::Module &module, SM50_RAY_DISPATCHER dispatcher,
-    llvm::ArrayRef<SM50_RAY_DISPATCHED_SHADER> shaders, bool table, SM50_SHADER_METAL_VERSION metal_version
+    llvm::ArrayRef<SM50_RAY_DISPATCHED_SHADER> shaders, bool table
 ) {
   static const char *const names[SM50_RAY_DISPATCHER_COUNT] = {
       "mullion_ray_generation_shader", "mullion_ray_closest_shader",  "mullion_ray_any_hit_shader",
@@ -5588,7 +5572,7 @@ convert_ray_dispatcher(
   };
   if (dispatcher >= SM50_RAY_DISPATCHER_COUNT)
     return llvm::make_error<UnsupportedFeature>("a ray tracing pipeline has no such dispatcher");
-  setup_metal_version(module, metal_version);
+  setup_metal_version(module);
   auto context_ty = ray_context_type(context);
   llvm::Type *i8p = llvm::PointerType::get(context, 0), *i32 = llvm::Type::getInt32Ty(context);
   auto void_ty = llvm::Type::getVoidTy(context);

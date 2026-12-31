@@ -2,10 +2,12 @@
 # family native
 --- a/src/d3d12/d3d12_command_queue.cpp
 +++ b/src/d3d12/d3d12_command_queue.cpp
-@@ -2794,5 +2794,5 @@
-       if constexpr (Metal4) {
-         // each part's encoders run apart from the first part's, so each orders aliased memory itself
--        if (order_aliases_ || carried[k])
-+        if (order_aliases_)
-           buffer.orderAliases();
+@@ -2708,7 +2708,7 @@
+         return Parts::Lost;
        }
+       // each part's encoders run apart from the first part's, so each orders aliased memory itself
+-      if (order_aliases_ || carried[k])
++      if (order_aliases_)
+         buffer.orderAliases();
+     }
+     // the parts the encoding threads have yet to finish, under the lock

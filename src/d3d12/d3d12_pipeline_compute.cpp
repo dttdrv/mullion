@@ -21,17 +21,20 @@
 #include "d3d12_device.hpp"
 #include "d3d12_pipeline.hpp"
 #include "DXBCParser/d3d12tokenizedprogramformat.hpp"
-#include "d3d12_deferred_pipeline.hpp"
+#include "mullion_compile.hpp"
 #include "log/log.hpp"
 #include <array>
 #include <limits>
 #include <map>
+#include <span>
+#include <variant>
 
 namespace mullion {
 
 class MTLD3D12ComputePipelineStateImpl : public MTLD3D12PipelineObject<MTLD3D12ComputePipelineState> {
 
   MTL_SHADER_REFLECTION ref_cs;
+  std::shared_ptr<SharedPipeline<WMT::ComputePipelineState>> primary_;
 
 public:
   MTLD3D12ComputePipelineStateImpl(MTLD3D12Device *pDevice) :
@@ -44,20 +47,22 @@ public:
   ~MTLD3D12ComputePipelineStateImpl() {
     if (deferred)
       deferred->Cancel();
+    if (pso)
+      ReleaseAfterWorkInFlight(device_, std::move(pso));
   }
 
   HRESULT
-  Initialize(const D3D12_COMPUTE_PIPELINE_STATE_DESC *pDesc, const PipelineShader &cs) {
+  Initialize(const D3D12_COMPUTE_PIPELINE_STATE_DESC *pDesc, MTLD3D12RootSignature *rs, const ComputePipelineKey &ids) {
+    auto &cs = ids.cs;
     auto start = device_->NamesPasses() ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point();
     SM50_SHADER_ROOT_SIGNATURE_DATA rootsig{};
     rootsig.type = SM50_SHADER_ROOT_SIGNATURE;
-    rootsig.bytecode_length = static_cast<MTLD3D12RootSignature *>(pDesc->pRootSignature)->GetBlob(&rootsig.bytecode);
+    rootsig.bytecode_length = rs->GetBlob(&rootsig.bytecode);
     rootsig.next = nullptr;
 
     SM50_SHADER_COMMON_DATA common;
-    common.flags = SM50_SHADER_FLAG(device_->GetShaderFlags() | left_out);
+    common.flags = device_->GetShaderFlags();
     common.type = SM50_SHADER_COMMON;
-    common.metal_version = device_->GetMetalVersion();
     common.simd_width = device_->GetSIMDWidth();
     common.next = &rootsig;
 
@@ -74,20 +79,23 @@ public:
       }
     } cached_cs{device_, pDesc->CS};
     auto &shader_cs = cached_cs.shader;
-    if (HRESULT hr = InitializeShader(device_, cs, &shader_cs, &ref_cs); FAILED(hr))
+    if (HRESULT hr = InitializeShader(device_, *rs, cs, &shader_cs, &ref_cs); FAILED(hr))
       return hr;
 
     threadgroup_size = {ref_cs.ThreadgroupSize[0], ref_cs.ThreadgroupSize[1], ref_cs.ThreadgroupSize[2]};
     bool locks = ref_cs.DeviceAtomics64 &&
                  (!ref_cs.DeviceAtomics64Native || (device_->GetShaderFlags() & SM50_SHADER_FLAG_NO_ATOMIC_MINMAX64));
     groups_work_together = ref_cs.GroupsWorkTogether || locks;
-    if (groups_work_together)
-      Logger::info(str::format("compute pipeline ", name, ": its threadgroups work together, it is dispatched in parts"));
+    if (groups_work_together) {
+      Logger::info(str::format("compute pipeline ", name, ": its threadgroups work together"));
+      common.flags = SM50_SHADER_FLAG(common.flags | SM50_SHADER_FLAG_RESIDENT_GROUPS);
+    }
 
+    common.flags = SM50_SHADER_FLAG(common.flags | Lean(*this, ids.pipeline, device_, {.desc_cs = *pDesc}, *rs));
     auto args = (SM50_SHADER_COMPILATION_ARGUMENT_DATA *)&common;
     HRESULT status = E_FAIL;
     auto cs_func = CompileFunction(
-        device_, this, static_cast<MTLD3D12RootSignature *>(pDesc->pRootSignature), {cs}, args,
+        device_, this, rs, {cs}, args,
         "cs_main", [&](auto args, auto name, auto bitcode, auto error) {
           sm50_shader_t cs;
           int result = shader_cs.Get(pDesc->CS, cs, error) ? SM50Compile(cs, args, name, bitcode, error)
@@ -109,23 +117,24 @@ public:
       info.tgsize_is_multiple_of_sgwidth = total_threads > 0 && (total_threads % device_->GetSIMDWidth()) == 0;
       if (total_threads > 0 && total_threads <= 1024)
         info.max_total_threads_per_threadgroup = uint32_t(total_threads);
-      auto *rs = static_cast<MTLD3D12RootSignature *>(pDesc->pRootSignature);
       info.immutable_buffers = (1u << SM50_BINDING_INDEX_ROOT_ARGUMENTS) |
                                (!rs->EncodedStaticSamplers.empty() ? (1u << SM50_BINDING_INDEX_STATIC_SAMPLERS) : 0u);
 
       // a pipeline whose threadgroups work together is measured below (GroupsAtOnce), so it is made here
       HRESULT hr = Make(device_, "compute", {pDesc->CS}, [this, info, cs_func](auto &error) {
-        return bool(pso = device_->Archived(info, error, [&](auto &info, auto &error) {
-          return device_->GetMTLDevice().newComputePipelineState(info, error);
-        }, archive_key));
+        primary_ = device_->compute_pipelines.Keep(archive_key);
+        return bool(pso = primary_->Get([&] {
+          return device_->Archived(info, error, [&](auto &info, auto &error) {
+            return device_->GetMTLDevice().newComputePipelineState(info, error);
+          }, archive_key);
+        }));
       }, groups_work_together);
       if (FAILED(hr))
         return hr;
     }
     // a lock's holder waits behind the spinning SIMD groups that share its core (MTL_SHADER_REFLECTION::DeviceAtomics64):
-    // a part sized to what the cores keep resident (GroupsAtOnce) runs those at once together; sized to
-    // TotalLaneCount's threads instead, a lock dispatch paid a barrier per 4096 threads and spent almost half its
-    // GPU time in parts (dttdrv/mullion#437; MULLION_D3D12_THREADS_AT_ONCE still overrides the size)
+    // as many as the cores keep resident (GroupsAtOnce) run those at once together. TotalLaneCount's threads were too
+    // few: a lock dispatch took almost twice its GPU time (dttdrv/mullion#437)
     if (groups_work_together)
       groups_at_once = device_->GroupsAtOnce(
           pso, uint64_t(threadgroup_size.width) * threadgroup_size.height * threadgroup_size.depth,
@@ -156,18 +165,18 @@ CreateComputePipelineState(
     const PipelineShaderCache *cached
 ) try {
   InitReturnPtr(ppPipelineState);
-  auto desc = *pDesc;
+  auto root = pDesc->pRootSignature;
   Com<ID3D12RootSignature> embedded;
-  if (!desc.pRootSignature) {
-    if (!ShaderContainerHolds(desc.CS.pShaderBytecode, desc.CS.BytecodeLength))
+  if (!root) {
+    if (!ShaderContainerHolds(pDesc->CS.pShaderBytecode, pDesc->CS.BytecodeLength))
       return FAIL(E_INVALIDARG);
     HRESULT hr = CreateRootSignature(
-        pDevice, 0, desc.CS.pShaderBytecode, desc.CS.BytecodeLength, __uuidof(ID3D12RootSignature),
+        pDevice, 0, pDesc->CS.pShaderBytecode, pDesc->CS.BytecodeLength, __uuidof(ID3D12RootSignature),
         reinterpret_cast<void **>(&embedded)
     );
     if (FAILED(hr))
       return hr == E_FAIL ? FAIL(E_INVALIDARG) : hr;
-    desc.pRootSignature = embedded.ptr();
+    root = embedded.ptr();
   }
   auto pso = Com(new MTLD3D12ComputePipelineStateImpl(pDevice));
   ComputePipelineKey metal;
@@ -175,13 +184,9 @@ CreateComputePipelineState(
     return hr;
   if (HRESULT hr = CheckCachedPipeline(pDesc->CachedPSO, pso->library_key); FAILED(hr))
     return hr;
-  Lean(
-      *pso.ptr(), metal.pipeline, pDevice, {.desc_cs = *pDesc},
-      *static_cast<MTLD3D12RootSignature *>(desc.pRootSignature)
-  );
   if (cached)
     pso->cached_shaders = *cached;
-  HRESULT hr = pso->Initialize(&desc, metal.cs);
+  HRESULT hr = pso->Initialize(pDesc, static_cast<MTLD3D12RootSignature *>(root), metal);
   // with d3d12.ignoreFailedPipelines, a pipeline that could not be made is one of nothing, whose dispatches are dropped
   if (FAILED(hr) && hr != E_OUTOFMEMORY && pDevice->ignore_failed_pipelines) {
     WARN("CreateComputePipelineState: the pipeline could not be made; its dispatches are dropped (d3d12.ignoreFailedPipelines)");
@@ -204,19 +209,44 @@ class MTLD3D12PipelineLibrary : public MTLD3D12DeviceChild<ID3D12PipelineLibrary
     Com<MTLD3D12PipelineState, false> pipeline;
     std::vector<Sha1Digest> shaders;
   };
+  using Compiled = PipelineShaderCache::mapped_type;
+  struct Shader {
+    std::variant<const char *, Compiled> bytes;
+    uint64_t length;
+
+    uint64_t
+    Size() {
+      if (!length)
+        length = std::get<Compiled>(bytes).getBytes(nullptr, 0);
+      return length;
+    }
+
+    // a pipeline can outlive the caller's library blob
+    const Compiled *
+    Acquire() {
+      if (auto owned = std::get_if<Compiled>(&bytes))
+        return owned;
+      auto data = WMT::MakeDispatchData(uint64_t(std::get<const char *>(bytes)), length);
+      return data ? &bytes.emplace<Compiled>(std::move(data)) : nullptr;
+    }
+  };
   mullion::mutex mutex_;
   std::map<std::wstring, Entry, std::less<>> entries_;
-  PipelineShaderCache shaders_;
+  std::unordered_map<Sha1Digest, Shader> shaders_;
+  std::span<const char> original_;
+  SIZE_T serialized_size_ = 0;
 
   SIZE_T
-  SerializedSize() const {
+  SerializedSize() {
+    if (serialized_size_)
+      return serialized_size_;
     SIZE_T size = kHeaderSize + sizeof(uint64_t);
     for (auto &[key, data] : shaders_)
-      size += sizeof(key) + sizeof(uint64_t) + data.getBytes(nullptr, 0);
+      size += sizeof(key) + sizeof(uint64_t) + data.Size();
     for (auto &[name, entry] : entries_)
       size += 2 * sizeof(uint64_t) + sizeof(entry.key) + entry.shaders.size() * sizeof(Sha1Digest) +
               name.size() * sizeof(WCHAR);
-    return size;
+    return serialized_size_ = size;
   }
 
   HRESULT
@@ -234,8 +264,12 @@ class MTLD3D12PipelineLibrary : public MTLD3D12DeviceChild<ID3D12PipelineLibrary
       return E_INVALIDARG;
     if (!found->second.pipeline) {
       PipelineShaderCache cached;
-      for (auto shader : found->second.shaders)
-        cached.emplace(shader, shaders_.at(shader));
+      for (auto &shader : found->second.shaders) {
+        auto data = shaders_.at(shader).Acquire();
+        if (!data)
+          return FAIL(E_OUTOFMEMORY);
+        cached.emplace(shader, *data);
+      }
       lock.unlock();
       Com<ID3D12PipelineState> made;
       if (HRESULT hr = desc.Create(device_, __uuidof(ID3D12PipelineState), (void **)&made, &cached); FAILED(hr))
@@ -295,12 +329,9 @@ public:
     for (uint64_t i = 0; i < shaders; i++) {
       Sha1Digest key;
       uint64_t length;
-      if (!read(key) || !read(length) || !length || length > size - offset || shaders_.contains(key))
+      if (!read(key) || !read(length) || !length || length > size - offset ||
+          !shaders_.emplace(key, Shader{data + offset, length}).second)
         return FAIL(E_INVALIDARG);
-      auto compiled = WMT::MakeDispatchData(uint64_t(data + offset), length);
-      if (!compiled)
-        return FAIL(E_OUTOFMEMORY);
-      shaders_.emplace(key, std::move(compiled));
       offset += length;
     }
     while (offset < size) {
@@ -323,6 +354,8 @@ public:
       if (name.find(L'\0') != std::wstring::npos || !entries_.try_emplace(std::move(name), std::move(entry)).second)
         return FAIL(E_INVALIDARG);
     }
+    original_ = {data, size};
+    serialized_size_ = size;
     return S_OK;
   }
 
@@ -351,8 +384,11 @@ public:
         return FAIL(E_INVALIDARG);
       Entry entry{state->library_key, state, {}};
       std::lock_guard shader_lock(state->shader_mutex);
+      serialized_size_ = 0;
       for (auto &[key, data] : state->cached_shaders) {
-        data = shaders_.try_emplace(key, data).first->second;
+        auto &shader = shaders_.try_emplace(key, data, 0).first->second;
+        if (auto owned = std::get_if<Compiled>(&shader.bytes))
+          data = *owned;
         entry.shaders.push_back(key);
       }
       entries_.emplace(name ? name : L"", std::move(entry));
@@ -408,6 +444,21 @@ public:
     if (!blob || size < required)
       return FAIL(E_INVALIDARG);
     auto data_ptr = static_cast<char *>(blob);
+    if (!original_.empty()) {
+      if (original_.size() == required && data_ptr == original_.data())
+        return S_OK;
+      auto src = uintptr_t(original_.data()), dst = uintptr_t(data_ptr);
+      if (src <= dst ? dst - src < original_.size() : src - dst < required) {
+        // an overlapping destination would invalidate borrowed shaders
+        for (auto &[key, shader] : shaders_)
+          if (!shader.Acquire())
+            return FAIL(E_OUTOFMEMORY);
+        original_ = {};
+      } else if (original_.size() == required) {
+        memcpy(data_ptr, original_.data(), required);
+        return S_OK;
+      }
+    }
     SIZE_T offset = 0;
     auto write = [&](const void *value, SIZE_T bytes) {
       memcpy(data_ptr + offset, value, bytes);
@@ -420,10 +471,14 @@ public:
     uint64_t count = shaders_.size();
     write(&count, sizeof(count));
     for (auto &[key, data] : shaders_) {
-      uint64_t length = data.getBytes(nullptr, 0);
+      uint64_t length = data.Size();
       write(&key, sizeof(key)), write(&length, sizeof(length));
-      data.getBytes(data_ptr + offset, length);
-      offset += length;
+      if (auto borrowed = std::get_if<const char *>(&data.bytes))
+        write(*borrowed, length);
+      else {
+        std::get<Compiled>(data.bytes).getBytes(data_ptr + offset, length);
+        offset += length;
+      }
     }
     for (auto &[name, entry] : entries_) {
       uint64_t length = name.size();

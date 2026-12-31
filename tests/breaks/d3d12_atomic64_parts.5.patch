@@ -1,12 +1,12 @@
-# ExecuteIndirect bypasses the split dispatch path
---- a/src/d3d12/d3d12_command_list.cpp
-+++ b/src/d3d12/d3d12_command_list.cpp
-@@ -3838,7 +3838,7 @@ public:
-     }
-     if (rays || sig->CommandType == D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH) {
-       IndirectComputeCommandData *cmd;
--      bool parts = !rays && pso_compute_ && pso_compute_->groups_work_together;
-+      bool parts = false;
-       uint32_t ray_flags = 0;
-       if (rays) {
-         RayPipeline pipeline;
+# ExecuteIndirect gives resident groups the worker count as their whole grid
+--- a/src/d3d12/d3d12_command_signature.cpp
++++ b/src/d3d12/d3d12_command_signature.cpp
+@@ -571,7 +571,7 @@
+         source << "if (command_data.dispatches) {\n"
+                   "ulong groups = ulong(arg.dispatch.x) * arg.dispatch.y * arg.dispatch.z;\n"
+                   "command_data.dispatches[i].workers = uint3(min(groups, ulong(command_data.groups_at_once)), 1, 1);\n"
+-                  "command_data.dispatches[i].groups = arg.dispatch;\n"
++                  "command_data.dispatches[i].groups = command_data.dispatches[i].workers;\n"
+                   "} else {\n"
+                   "compute_command cmd(command_data.cmd_buf, i);\n";
+         if (UpdateRootArguments) {

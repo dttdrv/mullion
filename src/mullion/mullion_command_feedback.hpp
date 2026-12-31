@@ -55,7 +55,7 @@ public:
 
 private:
   PassRecorder<Context> ctx_;
-  WMT::Reference<WMT::ComputePipelineState> pipelines_[2][2];
+  WMT::ComputePipelineState pipelines_[2][2];
 };
 
 } // namespace mullion

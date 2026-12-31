@@ -11,6 +11,8 @@ Mullion translates Direct3D 9, 10, 11 and 12 directly to Metal on Apple silicon.
 
 ## Requirements
 
+The [Metal 4 backend](docs/ARCHITECTURE.md#metal-4) on this branch requires macOS 26 or later for Direct3D 9 through 12. Wine can require a newer version of macOS.
+
 Choose the release for the copy of Wine that runs your game. On the same Mac you can have both ARM64 and x86_64 Wine.
 
 | Wine running the game | Mullion release | macOS |
@@ -83,7 +85,7 @@ Set `MULLION_LOG_PATH` to an existing directory the Windows process can open. Sa
 
 | API | Feature level or shader model | Notes |
 |---|---|---|
-| Direct3D 12 | up to 12_2 | 64-bit games only. [How Mullion selects the Metal command queue](docs/ARCHITECTURE.md#metal-3-and-metal-4). |
+| Direct3D 12 | up to 12_2 | 64-bit games only. |
 | Direct3D 11 | up to 11_1 | The game has to [request 11_1](https://learn.microsoft.com/en-us/windows/win32/api/d3d11/nf-d3d11-d3d11createdevice). The default list starts at 11_0. |
 | Direct3D 10 and 10.1 | 10_1 | Runs on the Direct3D 11 backend. |
 | Direct3D 9 and 9Ex | Shader models 1 to 3 | Draws through the Direct3D 11 backend, including the fixed-function pipeline. Point size is limited to one pixel, and 9Ex cannot share textures between programs. |
@@ -111,8 +113,6 @@ Put [`mullion.conf`](https://github.com/dttdrv/mullion/blob/main/mullion.conf) i
 |---|---|---|
 | Collect logs | `MULLION_LOG_PATH=<folder>` | Write one log per DLL. Use an existing Windows path. |
 | Trace GPU work | `MULLION_TRACE_GPU=1` | Enable [GPU tracing](docs/tracing.md). |
-| Try the [experimental queue](docs/ARCHITECTURE.md#metal-3-and-metal-4) for Direct3D 9, 10 and 11 | `MULLION_D3D11_METAL4=1` | Request Metal 4 on supported systems. Leave it unset to use Metal 3. |
-| Compare Direct3D 12 queues | `MULLION_D3D12_METAL4=0` | Use Metal 3 on a machine that would otherwise use Metal 4. |
 | Present asynchronously | `MULLION_ASYNC_PRESENT=1` | With VSync off, show the newest completed frame from a separate queue. This can add latency when the GPU limits frame rate. |
 | Let a game choose another renderer | `MULLION_ROUTER_D3D9=0` | Refuse Direct3D 9 device creation. |
 | Move the shader and pipeline caches | `MULLION_CACHE_ROOT=<folder>` | Use an absolute macOS path without `.` or `..` path components. |

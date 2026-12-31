@@ -5,46 +5,35 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
-#include <type_traits>
 
 namespace mullion {
 
-template <bool Metal4>
+constexpr uint32_t kCommandChunkCount = 32;
+
 class SubmissionQueue {
   // borrowed from the device or the allocation heartbeat. only the submitter changes membership.
   WMT::ResidencySet resident_;
 
-  // borrowed while recording. Metal 4 retains both objects when it starts each buffer.
+  // borrowed while recording. Metal retains both objects when it starts each buffer.
   struct Timeline {
     WMT::Fence fence;
     WMT::SharedEvent event;
     WMTMetal4BindingLayout bindings;
   };
-  struct Implicit {};
-  [[no_unique_address]] std::conditional_t<Metal4, Timeline, Implicit> timeline_;
+  Timeline timeline_;
 
 public:
-  using Queue = std::conditional_t<Metal4, WMT::MTL4CommandQueue, WMT::CommandQueue>;
-  using Buffer = std::conditional_t<Metal4, WMT::Metal4CommandBuffer, WMT::CommandBuffer>;
-  WMT::Reference<Queue> queue;
+  WMT::Reference<WMT::MTL4CommandQueue> queue;
 
   void
-  Create(WMT::Device device, uint64_t capacity) requires (!Metal4) {
-    queue = device.newCommandQueue(capacity);
-  }
-
-  void
-  Create(WMT::Device device, WMT::Fence fence, WMT::SharedEvent event, WMTMetal4BindingLayout bindings) requires Metal4 {
+  Create(WMT::Device device, WMT::Fence fence, WMT::SharedEvent event, WMTMetal4BindingLayout bindings) {
     queue = device.newMTL4CommandQueue();
     timeline_ = {fence, event, bindings};
   }
 
-  WMT::Reference<Buffer>
+  WMT::Reference<WMT::Metal4CommandBuffer>
   Begin(uint64_t value) {
-    if constexpr (Metal4)
-      return queue.newCommandBuffer(timeline_.fence, timeline_.event, value, timeline_.bindings);
-    else
-      return queue.commandBuffer();
+    return queue.newCommandBuffer(timeline_.fence, timeline_.event, value, timeline_.bindings);
   }
 
   // transient heap sets stay on their individual buffers. Metal may enumerate those heaps on reuse.

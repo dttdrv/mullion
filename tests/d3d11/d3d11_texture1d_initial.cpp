@@ -12,7 +12,71 @@
 // the device supports it for Texture1D), so the bytes read back are the bytes given. each texel byte starts as a value
 // derived from its subresource and offset, never 0. each subresource is read back through a STAGING copy (or mapped,
 // for STAGING) and every wrong byte is counted, with the first one's location. there are no shaders.
+// on Mullion a batch of increasing widths interleaves initial data with zeroes. every row fits the largest
+// zero source, so growing it need not submit any of the pending copies before the first read.
+// racing the two types of upload on a fresh device must create one upload queue.
 #include "d3d11_test.hpp"
+#include "../../src/winemetal/winemetal.h"
+#include <barrier>
+#include <thread>
+
+static int
+mixed_uploads(HMODULE bridge, ID3D11Device *device, ID3D11DeviceContext *context) {
+  step("concurrent first use and growing zero source among uploads");
+  auto start = (decltype(&WMTDiagTimeCalls))GetProcAddress(bridge, "WMTDiagTimeCalls");
+  auto take = (decltype(&WMTDiagTakeCalls))GetProcAddress(bridge, "WMTDiagTakeCalls");
+  if (!expect(start && take, "missing bridge call counters"))
+    return 1;
+  struct Row {
+    ComPtr<ID3D11Texture1D> texture;
+    std::vector<UINT> values;
+    HRESULT status = E_PENDING;
+  };
+  std::vector<Row> rows;
+  for (UINT width = 1; width <= D3D11_REQ_TEXTURE1D_U_DIMENSION; width *= 2) {
+    auto &data = rows.emplace_back().values;
+    data.resize(width);
+    for (UINT x = 0; x < width; x++)
+      data[x] = width + x;
+    rows.emplace_back().values.resize(width);
+  }
+  std::barrier together(2);
+  auto create = [&](bool supplied) {
+    for (size_t i = supplied ? 0 : 1; i < rows.size(); i += 2) {
+      auto &row = rows[i];
+      D3D11_TEXTURE1D_DESC desc{UINT(row.values.size()), 1, 1, DXGI_FORMAT_R32_UINT, D3D11_USAGE_DEFAULT,
+                               D3D11_BIND_SHADER_RESOURCE};
+      D3D11_SUBRESOURCE_DATA data{row.values.data()};
+      together.arrive_and_wait();
+      row.status = device->CreateTexture1D(&desc, supplied ? &data : nullptr, &row.texture);
+    }
+  };
+  start();
+  std::thread zeroes(create, false);
+  create(true);
+  zeroes.join();
+  WMTDiagCall calls[WMTUnixCallCount]{};
+  expect(take(calls, WMTUnixCallCount) == WMTUnixCallCount, "incomplete bridge call counters");
+  auto queues = calls[WMTUnix_MTLDevice_newMTL4CommandQueue].count;
+  auto commits = calls[WMTUnix_MTL4CommandBuffer_commitAndSignal].count;
+  printf("%zu texture rows, %llu submissions before first read\n", rows.size(), commits);
+  expect(queues == 1, "concurrent uploads created %llu queues", queues);
+  expect(!commits, "growing the zero source submitted pending uploads");
+  for (auto &row : rows) {
+    CHECK(row.status);
+    D3D11_TEXTURE1D_DESC desc{UINT(row.values.size()), 1, 1, DXGI_FORMAT_R32_UINT, D3D11_USAGE_STAGING, 0,
+                             D3D11_CPU_ACCESS_READ};
+    ComPtr<ID3D11Texture1D> readback;
+    CHECK(device->CreateTexture1D(&desc, nullptr, &readback));
+    context->CopyResource(readback.Get(), row.texture.Get());
+    D3D11_MAPPED_SUBRESOURCE mapped;
+    CHECK(context->Map(readback.Get(), 0, D3D11_MAP_READ, 0, &mapped));
+    expect(!memcmp(mapped.pData, row.values.data(), desc.Width * sizeof(UINT)), "mixed row %u, first value %u",
+           desc.Width, row.values[0]);
+    context->Unmap(readback.Get(), 0);
+  }
+  return 0;
+}
 
 int
 main() {
@@ -21,6 +85,9 @@ main() {
   const D3D_FEATURE_LEVEL level = D3D_FEATURE_LEVEL_11_0;
   CHECK(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, &level, 1, D3D11_SDK_VERSION, &device, nullptr,
                           &context));
+  if (auto bridge = GetModuleHandleA("winemetal.dll"))
+    if (mixed_uploads(bridge, device.Get(), context.Get()))
+      return 1;
   const struct {
     DXGI_FORMAT format;
     UINT bytes;

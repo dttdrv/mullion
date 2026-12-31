@@ -6,7 +6,7 @@
 // source: D3D11_3_FunctionalSpec.htm, 15.6 and 15.7. whole-pixel edges and ONE/ONE ADD make each pixel's exact
 // value the number of draws whose viewport and enabled scissor contain its centre.
 // the measured Metal totals, 65,536 scissors and a little before 87,381 viewports, are not Direct3D limits on
-// state changes. the unrepaired path sends 16 rectangles per change; three crossings plus a target's worth of
+// state changes. the multiple-viewport case sends 16 rectangles per change. three crossings plus a target's worth of
 // draws exercise repeated pass splits, their preserved sums, and the rectangle restored at each split.
 #include "d3d11_test.hpp"
 #include <algorithm>
@@ -46,7 +46,10 @@ main() {
   constexpr UINT draws =
       crossings * (std::max(measured_metal_scissors, measured_metal_viewports) / rectangles_per_change + 1) +
       width * height;
-  static_assert(draws < (UINT64(1) << std::numeric_limits<float>::digits));
+  // 1 + 4,094 × 16 + 15 = 65,520 scissors. the next two draws switch widths without a setter, reaching 65,537.
+  constexpr UINT wide_draws = measured_metal_scissors / rectangles_per_change - 2;
+  constexpr UINT switch_draw = wide_draws + rectangles_per_change - 1;
+  static_assert(draws + 1 < (UINT64(1) << std::numeric_limits<float>::digits));
   const UINT report_limit = 8;
   const DWORD wait_ms = 30 * 1000;
   const DXGI_FORMAT format = DXGI_FORMAT_R32_FLOAT;
@@ -92,16 +95,17 @@ main() {
   ComPtr<ID3D11BlendState> blend;
   CHECK(device->CreateBlendState(&blend_desc, &blend));
 
-  enum { Scissors, Viewports, Both, Unscissored, Deferred, Split, Cases };
+  enum { Scissors, Viewports, Both, Multiple, Unscissored, Deferred, Split, Cases };
   const char *names[Cases] = {
-      "scissors", "viewports", "both", "viewports without scissor", "deferred scissors", "split deferred scissors"
+      "scissors", "viewports", "both", "multiple viewports", "viewports without scissor", "deferred scissors", "split deferred scissors"
   };
   const D3D11_VIEWPORT whole_viewport{0, 0, float(width), float(height), 0, 1};
   const D3D11_RECT whole_scissor{0, 0, LONG(width), LONG(height)};
   for (UINT c = 0; c < Cases; c++) {
-    step("%s: %u draws in one frame", names[c], draws);
-    const bool change_viewport = c == Viewports || c == Both || c == Unscissored;
-    const bool change_scissor = !change_viewport || c == Both;
+    const UINT calls = draws + (c == Multiple ? 2 : 0);
+    step("%s: %u draws in one frame", names[c], calls);
+    const bool change_viewport = c == Viewports || c == Both || c == Multiple || c == Unscissored;
+    const bool change_scissor = !change_viewport || c == Both || c == Multiple;
     const bool enabled = c != Unscissored;
     const UINT parts = c == Split ? 2 : 1;
     auto *record = c == Deferred || c == Split ? deferred.Get() : context.Get();
@@ -125,7 +129,10 @@ main() {
         if (change_viewport) {
           viewport = {float(left), float(top), float(1 + i / (width * height) % width),
                       float(1 + i / (width * height * width) % height), 0, 1};
-          record->RSSetViewports(1, &viewport);
+          // with two viewports the vertex shader still draws through the first
+          const D3D11_VIEWPORT slots[] = {viewport, whole_viewport};
+          const bool wide = c == Multiple && i && i + 1 < draws && (i <= wide_draws || i > switch_draw);
+          record->RSSetViewports(wide ? std::size(slots) : 1, slots);
         }
         if (change_scissor) {
           scissor = {left, top, left + 1 + LONG(i / (width * height) % (width + 1)),
@@ -134,14 +141,22 @@ main() {
             scissor.right = scissor.left;
           record->RSSetScissorRects(1, &scissor);
         }
+        const bool repeat = c == Multiple && i == switch_draw;
+        if (repeat) {
+          record->Draw(3, 0);
+          // the unbound index buffer reads three zeros (D3D11.3 8.20). this triangle covers no pixels.
+          record->DrawIndexed(3, 0, 0);
+        }
         record->Draw(3, 0);
         for (UINT y = 0; y < height; y++)
           for (UINT x = 0; x < width; x++) {
             const float px = x + 0.5f, py = y + 0.5f;
-            want[y * width + x] +=
+            const bool inside =
                 px >= viewport.TopLeftX && px < viewport.TopLeftX + viewport.Width &&
                 py >= viewport.TopLeftY && py < viewport.TopLeftY + viewport.Height &&
                 (!enabled || (px >= scissor.left && px < scissor.right && py >= scissor.top && py < scissor.bottom));
+            if (inside)
+              want[y * width + x] += repeat ? 2 : 1;
           }
       }
       if (record == deferred.Get()) {
@@ -152,7 +167,7 @@ main() {
       for (UINT part = 0; part < parts; part++)
         context->ExecuteCommandList(lists[part].Get(), FALSE);
 
-    step("%s: pixel counts after %u draws", names[c], draws);
+    step("%s: pixel counts after %u draws", names[c], calls);
     context->CopyResource(staging.Get(), target.Get());
     context->Flush();
     D3D11_MAPPED_SUBRESOURCE mapped{};

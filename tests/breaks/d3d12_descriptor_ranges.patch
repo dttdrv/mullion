@@ -1,7 +1,7 @@
 # drops destination ranges whose size array is null
 --- a/src/d3d12/d3d12_descriptor_heap.cpp
 +++ b/src/d3d12/d3d12_descriptor_heap.cpp
-@@ -805,8 +805,8 @@
+@@ -856,7 +856,7 @@
  ) {
    UINT dst_range = 0, dst_done = 0, src_range = 0, src_done = 0;
    while (dst_range < DstRangeCount && src_range < SrcRangeCount) {
@@ -10,4 +10,3 @@
      UINT src_size = SrcRangeSizes ? SrcRangeSizes[src_range] : 1;
      UINT count = std::min(dst_size - dst_done, src_size - src_done);
 
-     auto [dst_heap, dst_first] = Heap::Find(pDevice, DstRangeStarts[dst_range]);

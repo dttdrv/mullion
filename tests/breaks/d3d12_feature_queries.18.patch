@@ -1,11 +1,11 @@
 --- a/src/mullion/mullion_format.cpp
 +++ b/src/mullion/mullion_format.cpp
-@@ -95,6 +95,6 @@
-   set({all}, {WMTPixelFormatBGR10A2Unorm});
-   set({all, Filter}, {WMTPixelFormatRGB9E5Float});
--  set({atomic32}, {WMTPixelFormatR32Uint});
--  set({atomic32, None}, {WMTPixelFormatR32Sint});
-+  set({atomic32 & ~MSAA, atomic32}, {WMTPixelFormatR32Uint});
-+  set({atomic32 & ~MSAA, None}, {WMTPixelFormatR32Sint});
-   set({blended | buffer, all | buffer}, {WMTPixelFormatR32Float, WMTPixelFormatRGBA32Float});
-   set({blended | read_write, all | read_write}, {WMTPixelFormatRG32Float});
+@@ -83,7 +83,7 @@
+             WMTPixelFormatRGB9E5Float, WMTPixelFormatR8Unorm_sRGB, WMTPixelFormatRG8Unorm_sRGB, WMTPixelFormatBGRA10_XR,
+             WMTPixelFormatBGRA10_XR_sRGB, WMTPixelFormatBGR10_XR, WMTPixelFormatBGR10_XR_sRGB});
+   set(all | TextureBufferRead, {WMTPixelFormatBGRA8Unorm});
+-  set(atomic32, {WMTPixelFormatR32Uint, WMTPixelFormatR32Sint});
++  set(atomic32 & ~MSAA, {WMTPixelFormatR32Uint, WMTPixelFormatR32Sint});
+   set(blended | buffer, {WMTPixelFormatR32Float, WMTPixelFormatRGBA32Float});
+   set(blended | read_write, {WMTPixelFormatRG32Float});
+   set(Write | Color | buffer | Sparse, {WMTPixelFormatRGBA32Uint, WMTPixelFormatRGBA32Sint});

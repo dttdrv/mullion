@@ -1,9 +1,7 @@
 # Reset and ClearState keep the pass whose depth bounds samples were found last, and whether they are stale.
-diff --git a/src/d3d12/d3d12_command_list.cpp b/src/d3d12/d3d12_command_list.cpp
-index e5a68a0..2137fca 100644
 --- a/src/d3d12/d3d12_command_list.cpp
 +++ b/src/d3d12/d3d12_command_list.cpp
-@@ -1038,10 +1038,6 @@ public:
+@@ -1045,10 +1045,6 @@
      shading_rate_combiners_[0] = shading_rate_combiners_[1] = D3D12_SHADING_RATE_COMBINER_PASSTHROUGH;
      shading_rate_image_ = nullptr;
      shading_rate_pass_ = nullptr;
@@ -13,4 +11,4 @@ index e5a68a0..2137fca 100644
 -    depth_bounds_stale_ = true;
      pass_dsso_ = 0;
      pass_dsv_readonly_ = 0;
-     pass_rasterizer_set_ = false;
+     pass_rasterizer_.reset();

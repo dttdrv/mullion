@@ -85,7 +85,7 @@ PartitionJoin(BasicBlock *Between, BasicBlock *Reduce, JoinPartition &P) {
 template <typename MatchFn, typename JoinFn, typename PrepFn = void (*)(BasicBlock *)>
 inline PreservedAnalyses
 RunBranchMerge(
-    Function &F, StringRef MetadataName, bool Merge, MatchFn &&match, JoinFn &&join,
+    Function &F, StringRef MetadataName, MatchFn &&match, JoinFn &&join,
     PrepFn &&prep = [](BasicBlock *) {}
 ) {
   auto Kind = F.getContext().getMDKindID(MetadataName);
@@ -94,22 +94,20 @@ RunBranchMerge(
     if (auto Branch = dyn_cast_or_null<CondBrInst>(BB.getTerminatorOrNull()); Branch && Branch->getMetadata(Kind))
       Heads.push_back(&BB);
   bool Changed = false;
-  if (Merge) {
-    for (auto Head : Heads)
-      prep(Head);
-    SmallPtrSet<BasicBlock *, 16> Gone;
-    for (auto Head : Heads) {
-      if (Gone.count(Head))
-        continue;
-      auto First = match(Head, Kind);
-      while (First) {
-        auto Second = match(First->Join, Kind);
-        auto Between = First->Join;
-        if (!Second || !join(*First, *Second))
-          break;
-        Gone.insert(Between);
-        Changed = true;
-      }
+  for (auto Head : Heads)
+    prep(Head);
+  SmallPtrSet<BasicBlock *, 16> Gone;
+  for (auto Head : Heads) {
+    if (Gone.count(Head))
+      continue;
+    auto First = match(Head, Kind);
+    while (First) {
+      auto Second = match(First->Join, Kind);
+      auto Between = First->Join;
+      if (!Second || !join(*First, *Second))
+        break;
+      Gone.insert(Between);
+      Changed = true;
     }
   }
   for (auto &BB : F)

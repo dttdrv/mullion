@@ -27,6 +27,7 @@
 #include "mullion_query.hpp"
 #include "mullion_async_presenter.hpp"
 #include "mullion_residency.hpp"
+#include "mullion_resident.hpp"
 #include "mullion_ring_bump_allocator.hpp"
 #include "mullion_sampler.hpp"
 #include "mullion_scaler.hpp"
@@ -66,6 +67,8 @@ ptr_add(const void *const p, const std::uintptr_t &amount) noexcept {
 }
 
 constexpr unsigned kStages = unsigned(PipelineStage::Compute) + 1;
+constexpr unsigned kConstantBufferBindings =
+    std::numeric_limits<decltype(MTL_SHADER_REFLECTION::ConstantBufferSlotMask)>::digits;
 constexpr unsigned kSamplerBindings = std::numeric_limits<decltype(MTL_SHADER_REFLECTION::SamplerSlotMask)>::digits;
 constexpr unsigned kSRVBindings = std::numeric_limits<decltype(MTL_SHADER_REFLECTION::SRVSlotMaskLo)>::digits +
                                   std::numeric_limits<decltype(MTL_SHADER_REFLECTION::SRVSlotMaskHi)>::digits;
@@ -106,9 +109,16 @@ struct ResourceViewBinding {
 };
 
 struct ResourceViewUpdate {
-  PipelineStage stage;
   unsigned slot;
   ResourceViewBinding binding;
+};
+
+// the slots of a stage a draw or dispatch encodes: all the shader reads at first in a pass, then the changed ones
+struct TableChanges {
+  uint64_t uavs = 0;
+  uint16_t constants = 0;
+  uint16_t samplers = 0;
+  uint32_t views = 0; // how many
 };
 
 struct UnorderedAccessViewBinding : ResourceViewBinding {
@@ -194,12 +204,14 @@ GetResidencyMask(PipelineStage type, bool read, bool write) {
   MULLION_UNREACHABLE;
 }
 
-enum MULLION_ENCODER_LIST_OP {
-  MULLION_ENCODER_LIST_OP_SWAP = 0,
-  MULLION_ENCODER_LIST_OP_SYNCHRONIZE = 1,
-};
-
 class CommandQueue;
+
+struct ArgumentSlice {
+  void *mapped;
+  WMT::Buffer buffer;
+  uint64_t offset;
+  uint64_t address;
+};
 
 struct AllocatedTempBufferSlice {
   WMT::Buffer gpu_buffer;
@@ -208,36 +220,18 @@ struct AllocatedTempBufferSlice {
 };
 
 inline void
-AppendBufferOffset(auto &heap, EncoderData *current, WMTRenderStages stage, uint8_t index, uint64_t offset) {
-  assert(current->type == EncoderType::Render);
-  auto pass = static_cast<RenderEncoderData *>(current);
-  auto tail = pass->cmd_tail;
-  auto moves = tail->type == WMTRenderCommandSetBufferOffsets
-                   ? reinterpret_cast<wmtcmd_render_setbufferoffsets *>(tail)
-                   : nullptr;
-  if (!moves || moves->count == std::size(moves->slots)) {
-    moves = &AppendCommand<wmtcmd_render_setbufferoffsets>(pass->cmd_tail, heap);
-    moves->type = WMTRenderCommandSetBufferOffsets;
-    moves->count = 0;
-    ++pass->commands;
-  }
-  moves->slots[moves->count] = {stage, index};
-  moves->offsets[moves->count++] = offset;
-}
-
-inline void
 AppendDirectDraw(
     auto &heap, RenderEncoderData *pass, void *base, RecordingRange &space, WMTPrimitiveType primitive, WMTDirectDraw draw
 ) {
   // only the last allocation in the current block can grow. the pass may already have crossed a block boundary.
   auto tail = pass->cmd_tail;
-  if (tail->type == WMTRenderCommandSetBufferOffsets) {
-    auto moves = reinterpret_cast<wmtcmd_render_setbufferoffsets *>(tail);
-    static_assert(alignof(WMTDirectDraw) <= alignof(wmtcmd_render_setbufferoffsets));
+  if (tail->type == WMTRenderCommandSetAddresses) {
+    auto moves = reinterpret_cast<wmtcmd_render_setaddresses *>(tail);
+    static_assert(alignof(WMTDirectDraw) <= alignof(wmtcmd_render_setaddresses));
     if (space.offset >= sizeof(*moves) && ptr_add(base, space.offset - sizeof(*moves)) == moves &&
         space.take(sizeof(draw), alignof(WMTDirectDraw))) {
       memcpy(moves + 1, &draw, sizeof(draw));
-      moves->type = WMTRenderCommandDrawWithOffsets;
+      moves->type = WMTRenderCommandDrawWithAddresses;
       moves->primitive_type = primitive;
       return;
     }
@@ -369,12 +363,6 @@ public:
     sampler_[unsigned(stage)][slot] = sampler;
   }
 
-  void
-  bindViews(std::span<const ResourceViewUpdate> changes) {
-    for (auto &change : changes)
-      resview_[unsigned(change.stage)][change.slot] = &change.binding;
-  }
-
   template <PipelineStage stage>
   void
   bindOutputBuffer(unsigned slot, Rc<Buffer> &&buffer, uint64_t viewId, Rc<Counter> &&counter, BufferSlice slice) {
@@ -412,8 +400,7 @@ public:
       cmd.index = SM50_BINDING_INDEX_STREAM_OUTPUT0;
     }
     auto pass = [&](WMT::RenderPipelineState pso, WMTRenderStages written_before) {
-      auto &set = RecordCommand<wmtcmd_render_setpso>(*this, WMTRenderCommandSetPSO);
-      set.pso = pso;
+      PassRecorder{*this}.setRenderPSO(pso);
       draw();
       auto &barrier = RecordCommand<wmtcmd_render_memory_barrier>(*this, WMTRenderCommandMemoryBarrier);
       barrier.scope = WMTBarrierScopeBuffers;
@@ -442,25 +429,26 @@ public:
   void clearState() {
     ibuf_ = {};
     sampler_ = {{}};
-    resview_ = {{}};
     om_uav_ = {{}};
     cs_uav_ = {{}};
     so_ = {{}};
   }
 
   template <PipelineStage stage, PipelineKind kind>
-  void encodeBufferOffset(uint64_t offset, unsigned index, unsigned index2);
+  void encodeArguments(uint64_t offset, unsigned index, unsigned index2);
   template <PipelineKind kind>
-  void encodeVertexBuffers(std::span<const VertexBufferBinding> bindings, uint64_t argument_buffer_offset);
+  void encodeVertexBuffers(
+      const VertexBufferBinding *bindings, uint32_t changed, uint32_t slots, uint64_t argument_buffer_offset
+  );
   template <PipelineStage stage, PipelineKind kind>
   void encodeConstantBuffers(
-      std::span<const ConstantBufferBinding> bindings, const MTL_SM50_SHADER_ARGUMENT *constant_buffers,
-      uint64_t argument_buffer_offset
+      const ConstantBufferBinding *bindings, uint16_t changed, const MTL_SHADER_REFLECTION &reflection,
+      const MTL_SM50_SHADER_ARGUMENT *constant_buffers, uint64_t argument_buffer_offset
   );
   template <PipelineStage stage, PipelineKind kind>
   void encodeShaderResources(
-      const MTL_SHADER_REFLECTION *reflection, const MTL_SM50_SHADER_ARGUMENT *arguments,
-      uint64_t argument_buffer_offset
+      const ResourceViewUpdate *views, const TableChanges &changed, const MTL_SHADER_REFLECTION &reflection,
+      const MTL_SM50_SHADER_ARGUMENT *arguments, uint64_t argument_buffer_offset
   );
   // the targets' offset in the encoder's `so_targets`, and their GPU address
   std::pair<uint64_t, uint64_t>
@@ -469,7 +457,7 @@ public:
   bool prepareTessellationTemplates();
   void encodeTessellationTemplates();
   mullion::mutex tessellation_templates_lock_;
-  WMT::Reference<WMT::Buffer> tessellation_templates_;
+  Resident<WMT::Buffer> tessellation_templates_;
   uint64_t tessellation_templates_encoder_ = ~0ull;
 
   // per stream, the primitives stream output has written and those it would have with room (D3D11_QUERY_DATA_SO_STATISTICS),
@@ -481,7 +469,7 @@ public:
 
   void retainAllocation(Allocation* allocation);
 
-  // the chunk's command buffer uses D3D11's residency set (mullion_heartbeat.hpp): encoders name only what is not in it
+  // the chunk's command buffer uses the device's residency set: encoders name only what is not in it
   bool uses_residency_set = false;
   bool resident(bool kept) const { return uses_residency_set && kept; }
 
@@ -570,6 +558,15 @@ public:
       Rc<Texture> &texture, TextureViewKey view, Rc<Presenter> &presenter, double after, Presenter::PresentState state,
       const Rc<AsyncPresenter> &async_presenter, uint32_t sync_interval
   );
+  void copyCounter(WMT::Buffer src, uint64_t src_offset, WMT::Buffer dst, uint64_t dst_offset);
+  void uploadDepthStencil(
+      const Rc<Buffer> &src, uint64_t src_offset, uint64_t src_length, uint32_t bytes_per_row, uint32_t bytes_per_image,
+      const Rc<Texture> &depth_stencil, uint32_t level, uint32_t slice, bool from_d24s8
+  );
+  void readDepthStencil(
+      const Rc<Texture> &depth_stencil, uint32_t level, uint32_t slice, const Rc<Buffer> &dst, uint64_t dst_offset,
+      uint64_t dst_length, uint32_t bytes_per_row, uint32_t bytes_per_image, bool to_d24s8
+  );
   void copyBufferRenderTarget(const Rc<Texture> &texture, bool load);
 
   void upscale(Rc<Texture> &texture, TextureViewKey view, Rc<Texture> &upscaled, Rc<SpatialScaler> &scaler);
@@ -650,40 +647,20 @@ public:
     return cpu_buffer_;
   }
 
-  template <typename T, bool ComputeCommandEncoder = false>
+  ArgumentSlice arguments;
+
+  template <typename T>
   T *
   getMappedArgumentBuffer(size_t offset) {
-    if constexpr (ComputeCommandEncoder)
-      return reinterpret_cast<T *>(
-          (char *)static_cast<ComputeEncoderData *>(encoder_current)->allocated_argbuf_mapping + offset
-      );
-    return reinterpret_cast<T *>(
-        (char *)static_cast<RenderEncoderData *>(encoder_current)->allocated_argbuf_mapping + offset
-    );
-  }
-
-  template <bool ComputeCommandEncoder = false>
-  uint64_t
-  getFinalArgumentBufferOffset(size_t offset) {
-    if constexpr (ComputeCommandEncoder)
-      return static_cast<ComputeEncoderData *>(encoder_current)->allocated_argbuf_offset + offset;
-    return static_cast<RenderEncoderData *>(encoder_current)->allocated_argbuf_offset + offset;
-  }
-
-  template <bool ComputeCommandEncoder = false>
-  WMT::Buffer
-  getFinalArgumentBuffer() {
-    if constexpr (ComputeCommandEncoder)
-      return static_cast<ComputeEncoderData *>(encoder_current)->allocated_argbuf;
-    return static_cast<RenderEncoderData *>(encoder_current)->allocated_argbuf;
+    return static_cast<T *>(ptr_add(arguments.mapped, offset));
   }
 
   std::pair<WMT::Buffer , size_t> allocateTempBuffer(size_t size, size_t alignment);
   
   AllocatedTempBufferSlice allocateTempBuffer1(size_t size, size_t alignment);
 
-  template <bool Profile, typename CommandBuffer>
-  QueryReadbacks flushCommands(CommandBuffer cmdbuf, uint64_t seqId, AsyncPresenter::Write &present);
+  template <bool Profile>
+  QueryReadbacks flushCommands(WMT::Metal4CommandBuffer cmdbuf, uint64_t seqId, AsyncPresenter::Write &present);
 
   uint64_t currentSeqId() {return seq_id_;}
 
@@ -716,11 +693,6 @@ public:
     // no encoder may follow it in this command buffer
     barrier_carried_ = true;
   }
-  void barrierOnQueue(WMT::CommandBuffer cmdbuf) {
-    barrier_index_++;
-    cmdbuf.encodeSignalEvent(barrier_event_, barrier_index_);
-    cmdbuf.encodeWaitForEvent(barrier_event_, barrier_index_);
-  };
 
   void resolveComputePassBarrier();
 
@@ -740,15 +712,16 @@ public:
 
   InternalCommandLibrary &lib;
   RGB32Copy<ArgumentEncodingContext> rgb32_copy_cmd{*this};
-  EmulatedCommandContext emulated_cmd;
   ClearRTV<ArgumentEncodingContext> clear_rt_cmd;
-  DepthStencilBlitContext blit_depth_stencil_cmd;
   ClearUAV<ArgumentEncodingContext> clear_uav_cmd;
   TileBarrierContext tile_barrier_cmd;
 
 private:
+  ComputeKernel depth_readback_[2]{{"cs_copy_to_buffer_d32s8"}, {"cs_copy_to_buffer_d24s8"}};
   void dropOverwrittenStores(const ClearEncoderData &clear, TextureView &view);
-  MULLION_ENCODER_LIST_OP checkEncoderRelation(EncoderData* former, EncoderData* latter);
+  enum class PassOrder { Independent, Ordered, ConsumedEarlier, ConsumedLater };
+  PassOrder checkEncoderRelation(EncoderData *former, EncoderData *latter);
+  void prependPass(EncoderData *pass, EncoderData *&ordered);
   bool hasDataDependency(EncoderData* from, EncoderData* to);
   bool isEncoderSignatureMatched(RenderEncoderData* former, RenderEncoderData* latter);
   RenderEncoderColorAttachmentData *isClearColorSignatureMatched(ClearEncoderData* former, RenderEncoderData* latter);
@@ -766,8 +739,13 @@ private:
 
   // the device keeps every sampler it made
   std::array<std::array<Sampler *, kSamplerBindings>, kStages> sampler_{};
-  // borrowed from the commands until flush. the first use in a pass records every shader slot, including nulls.
-  std::array<std::array<const ResourceViewBinding *, kSRVBindings>, kStages> resview_{};
+  // each stage's tables as last encoded. a slot that did not change keeps its entry, use and residency within the pass
+  struct StageShadow {
+    std::array<uint64_t, 2 * kConstantBufferBindings> constants;
+    std::array<uint64_t, 3 * kSamplerBindings + 2 * kSRVBindings + 3 * kUAVBindings> resources;
+  };
+  std::array<StageShadow, kStages> tables_;
+  std::array<VertexBufferEntry, std::numeric_limits<uint32_t>::digits> vertex_table_;
 
   std::array<UnorderedAccessViewBinding, kUAVBindings> om_uav_;
   std::array<UnorderedAccessViewBinding, kUAVBindings> cs_uav_;
@@ -778,12 +756,10 @@ private:
   // one needed that it did not have, which the GS dispatch marshal leaves for a later encoder to grow it by
   Rc<Buffer> so_scratch_;
   uint64_t so_scratch_budget_;
-  BufferPages so_scratch_overflow_host_;
-  WMT::Reference<WMT::Buffer> so_scratch_overflow_;
-  uint64_t so_scratch_overflow_va_;
+  HostBuffer so_scratch_overflow_;
   uint64_t &
   scratchOverflow() const {
-    return *static_cast<uint64_t *>(so_scratch_overflow_host_.get());
+    return *static_cast<uint64_t *>(so_scratch_overflow_.memory);
   }
 
   WMT::Reference<WMT::SamplerState> dummy_sampler_;
@@ -795,15 +771,14 @@ private:
   EncoderData *encoder_current = nullptr;
   std::vector<const TextureAllocation *> discarded_;
   const EncoderData *discard_last_ = nullptr;
-  unsigned encoder_count_ = 0;
-  
+  EncoderId discard_from_ = kParityLane;
+
   uint64_t encoder_id_ = kParityLane; // actually important to not start from 0
   std::array<WMT::Reference<WMT::Fence>, kParityLane> fence_pool_;
   union {
     // presentation can also wait on and signal the window readback fence
     std::array<wmtcmd_render_fence_op, 2 * kParityLane + 2> render_fences_;
     std::array<wmtcmd_compute_fence_op, 2 * kParityLane> compute_fences_;
-    std::array<wmtcmd_blit_fence_op, 2 * kParityLane> blit_fences_;
   };
   FenceLocalityCheck fence_locality_;
 
@@ -826,14 +801,13 @@ private:
   Rc<Buffer> statistics_page_;
   uint32_t statistics_offset_ = 0;
   WMT::ComputePipelineState statisticsDispatchPipeline();
-  WMT::Reference<WMT::ComputePipelineState> dispatch_statistics_pso_;
-  uint64_t visibility_result_size_;
+  WMT::ComputePipelineState dispatch_statistics_pso_;
+  // Metal feature set tables, "Maximum visibility query offset": 256 KB from Apple7
+  static constexpr uint64_t kVisibilityResultSize = 256 * 1024;
   std::vector<uint64_t> visibility_result_offsets_;
   std::vector<uint64_t> pixel_segments_;
   TimestampQueryState timestamp_state_;
 
-  WMT::Reference<WMT::Event> barrier_event_;
-  uint64_t barrier_index_ = 0;
   bool barrier_carried_ = false;
 
   uint64_t intrapass_barrier_control_bits_ = 0;

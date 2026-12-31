@@ -45,23 +45,8 @@ public:
   };
 
   void
-  signal(WMT::CommandBuffer cmdbuf, uint64_t value) {
-    if (value < last_signaled_)
-      reset();
-    else if (value == last_signaled_)
-      return;
-    cmdbuf.encodeSignalEvent(event_, value);
-    last_signaled_ = value;
-  }
-
-  void
   wait(uint64_t value, uint64_t timeout = ~0ULL) {
     event_.waitUntilSignaledValue(value, timeout);
-  }
-
-  void
-  wait(WMT::CommandBuffer cmdbuf, uint64_t value) {
-    cmdbuf.encodeWaitForEvent(event_, value);
   }
 
   void reset();

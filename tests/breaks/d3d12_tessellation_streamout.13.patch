@@ -3,7 +3,7 @@
 +++ b/src/d3d12/d3d12_command_signature.cpp
 @@ -360,7 +360,7 @@
        source << "if (command_data.so_targets) {\n";
-       source << "ulong groups = ulong(draw.threadgroups.x) * draw.threadgroups.y;\n";
+       source << "ulong groups = ulong(grid.x) * grid.y;\n";
        source << "ulong zeroed = groups ? " << start << " + " << per_total << " * (groups + ((groups + " << block - 1
 -             << ") >> " << SM50_STREAM_OUTPUT_BLOCK_SHIFT << ") + groups * command_data.so_workloads) : 0;\n";
 +             << ") >> " << SM50_STREAM_OUTPUT_BLOCK_SHIFT << ")) : 0;\n";

@@ -34,7 +34,7 @@ GenericAccessTracker::accessExclusive(
   if (shared_.isLastAccess(id)) {
     barrier_state.barrierSet |= kBarrierTypeRW;
   }
-  shared_.enumerate(id, [&](EncoderId id) { wait_fences.set(id); });
+  shared_.waitBefore(id, wait_fences);
   shared_.clear();
   if (id - exclusive_ < kLane)
     wait_fences.set(exclusive_);
@@ -120,7 +120,7 @@ GenericAccessTracker::accessExclusivePreRaster(
     }
     return;
   }
-  shared_.enumerate(id, [&](EncoderId id) { wait_fences.set(id); });
+  shared_.waitBefore(id, wait_fences);
   if (id - last_exclusive < kLane)
     wait_fences.set(last_exclusive);
 
@@ -218,7 +218,7 @@ GenericAccessTracker::accessExclusiveFragment(
     }
     return;
   }
-  shared_.enumerate(id, [&](EncoderId id) { wait_fences.set(id); });
+  shared_.waitBefore(id, wait_fences);
   if (id - last_exclusive < kLane)
     wait_fences.set(last_exclusive);
   if (shared_.isLastAccess(id) || shared_.isLastAccess(id - 1)) {
@@ -238,35 +238,13 @@ GenericAccessTracker::accessExclusiveFragment(
   isSharedPreRaster = 0;
 }
 
-class WeakFenceMaskLTO {
-public:
-  constexpr WeakFenceMaskLTO() {
-    int i = 0;
-    for (int p = 0; p < kParity; ++p) {
-      for (int l = 0; l < kLane; ++l) {
-        weak_fences_lto[i++].fillGenerationBefore(p, l);
-      }
-    }
-  }
-
-  const FenceSet &
-  operator[](EncoderId i) const {
-    return weak_fences_lto[i % kParityLane];
-  }
-
-private:
-  FenceSet weak_fences_lto[kParityLane];
-};
-
-constexpr auto WEAK_FENCE_MASK = WeakFenceMaskLTO();
-
 FenceSet
 FenceLocalityCheck::collectAndSimplifyWaits(FenceSet strong_fences, EncoderId id, bool implicit_pre_raster_wait) {
   if (implicit_pre_raster_wait)
     strong_fences.set(id - 1);
 
   FenceSet full_fences(strong_fences);
-  full_fences.mergeWithLaneMaskOff(WEAK_FENCE_MASK[id], strong_fences.laneMask());
+  full_fences.includeOlder(id);
 
   FenceSet minimal_fences;
   FenceSet accessible_fences;

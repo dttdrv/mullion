@@ -1,6 +1,6 @@
 #include "d3d12_pipeline.hpp"
 #include "d3d12_device.hpp"
-#include "d3d12_deferred_pipeline.hpp"
+#include "mullion_compile.hpp"
 #include "mullion_memory.hpp"
 #include "mullion_qos.hpp"
 #include "mullion_shader_cache.hpp"
@@ -38,8 +38,10 @@ struct Recorder {
 
 namespace {
 
-constexpr char kRecordMagic[] = "REPLAYPS";
-constexpr char kListMagic[] = "REPLAYLS";
+// a record holds descriptions as they are in memory, pointers and all: a 32-bit program's are its own
+constexpr bool k32Bit = sizeof(void *) == 4;
+constexpr auto &kRecordMagic = k32Bit ? "REPLAYP4" : "REPLAYPS";
+constexpr auto &kListMagic = k32Bit ? "REPLAYL4" : "REPLAYLS";
 constexpr char kBlobMagic[] = "REPLAYBL";
 constexpr char kSamplersMagic[] = "SAMPLERS";
 constexpr uint32_t kFormatLegacy = 1;
@@ -178,12 +180,15 @@ Read(WMT::DispatchData data, std::string &bytes) {
 
 bool
 LoadBlob(
-    Reader &r, uint32_t format, WMT::CacheReader &reader, ReplayInput &last, const void **out_data, size_t *out_size
+    Reader &r, uint32_t format, WMT::CacheReader &reader, ReplayInput &last, const void **out_data, SIZE_T *out_size
 ) {
   *out_data = nullptr;
   *out_size = 0;
   if (format == kFormatLegacy) {
-    if (auto data = r.blob(out_size)) {
+    size_t size = 0;
+    auto data = r.blob(&size);
+    *out_size = size;
+    if (data) {
       last.digest.reset();
       last.bytes.assign(data, *out_size);
       *out_data = last.bytes.data();
@@ -286,13 +291,13 @@ Make(MTLD3D12Device *device, const Sha1Digest &key, WMT::CacheReader &reader, Re
       compute > 1 || (compute && format == kFormatViews))
     return false;
   size_t slot = 0;
-  auto load = [&](const void **data, size_t *size) {
+  auto load = [&](const void **data, SIZE_T *size) {
     if (slot == last.slots.size())
       last.slots.emplace_back();
     return LoadBlob(r, format, reader, last.slots[slot++], data, size);
   };
   const void *signature_blob = nullptr;
-  size_t signature_size = 0;
+  SIZE_T signature_size = 0;
   if (!load(&signature_blob, &signature_size))
     return false;
   auto &digest = last.slots.front().digest;
@@ -381,7 +386,7 @@ Make(MTLD3D12Device *device, const Sha1Digest &key, WMT::CacheReader &reader, Re
 // waits until a pipeline may be made: false once macOS is short of memory
 bool
 Turn(MTLD3D12Device *device, ReplayInputs &last) {
-  while (DeferredPipeline::ApplicationCompiles() || !device->ArchiveHasRoom()) {
+  while (CompileJob::ApplicationCompiles() || !device->ArchiveHasRoom()) {
     if (memory::Governing())
       return false;
     last.slots.clear();
@@ -405,14 +410,15 @@ struct Batch {
   Run() try {
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
     WMTSetThreadQoS(0);
-    DeferredPipeline::EnterBackground();
+    CompileJob::EnterBackground();
     device->KeepsArchive();
     ReplayInputs last;
     std::string bytes;
     for (size_t at; (at = next.fetch_add(1)) < keys.size();) {
       auto &key = keys[at];
       // a mark saves replay work only. the first draw still asks Metal and compiles on a miss
-      if (device->InArchive(key) || device->InArchive(SamplerVariantKey(key, device->UnusedSamplerEmulations()))) {
+      if (device->InArchive(key) ||
+          device->InArchive(ChooseSamplerVariant(device.ptr(), key, device->UnusedSamplerEmulations()).key)) {
         kept++;
         continue;
       }
@@ -464,7 +470,7 @@ Record(MTLD3D12Device *device, const PipelineStateStream &stream, const Sha1Dige
 
 void
 Prebuild(MTLD3D12Device *device) try {
-  auto &cache = ShaderCache::getInstance(WMTMetalVersion(device->GetMetalVersion()));
+  auto &cache = ShaderCache::getInstance();
   auto reader = cache.getReader();
   if (!reader)
     return;
@@ -480,7 +486,7 @@ Prebuild(MTLD3D12Device *device) try {
       if (auto stored = reader.get(SamplersKey()); stored && stored.getBytes(&known, sizeof(known)) == sizeof(known))
         recorder.sampler_emulations = known & MTLD3D12Device::kSamplerEmulations;
     }
-    device->sampler_emulations = recorder.sampler_emulations;
+    device->prior_sampler_emulations = recorder.sampler_emulations;
   }
   if (!first) {
     if (recorder.writer)

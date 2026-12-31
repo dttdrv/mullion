@@ -1,9 +1,8 @@
 # a barrier's transitions are taken as for pixel shading alone
 # family native
-# family native-metal3
 --- a/src/d3d12/d3d12_command_list.cpp
 +++ b/src/d3d12/d3d12_command_list.cpp
-@@ -3916,7 +3916,7 @@ public:
+@@ -3758,7 +3758,7 @@
        // a previous pixel wait cannot cover a vertex read, including one promoted from COMMON
        if (before && after && !((before | after) & write_states) && (pixel_only || (before & ~pixels)))
          continue;
@@ -11,4 +10,4 @@
 +      scope = Scope::Pixels;
      }
      WriteMarkers();
-     if (scope != Scope::None)
+     allocator_->unnamed_writes += std::ranges::any_of(std::span(barriers, Count), [](auto &barrier) {

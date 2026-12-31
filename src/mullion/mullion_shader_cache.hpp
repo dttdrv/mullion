@@ -143,7 +143,7 @@ ShaderReflection ReadShaderReflection(sm50_shader_t shader, const MTL_SHADER_REF
 
 class ShaderCache {
 public:
-  static ShaderCache &getInstance(WMTMetalVersion version);
+  static ShaderCache &getInstance();
 
   // the store's writer and reader, null without a store (MULLION_SHADER_CACHE=0). any thread may use them at any
   // time: the bridge's reader gives each lookup a connection of its own, and its writer queues what it is given and
@@ -194,7 +194,7 @@ public:
   // consumes the scratch keys of one file
   void setArchived(std::span<Sha1Digest> pipelines, uint64_t file);
 
-  ShaderCache(WMTMetalVersion metal_version);
+  ShaderCache();
   ShaderCache(const ShaderCache &copy) = delete;
 
 private:

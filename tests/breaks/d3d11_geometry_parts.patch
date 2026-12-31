@@ -1,23 +1,22 @@
 # a narrowed instance cursor loses the tail; stop on wrap to keep the fault bounded
 # family 7
-diff --git a/src/winemetal/unix/metal_encoders.c b/src/winemetal/unix/metal_encoders.c
 --- a/src/winemetal/unix/metal_encoders.c
 +++ b/src/winemetal/unix/metal_encoders.c
-@@ -1434,7 +1434,7 @@
-   const bool whole = !max || (uint64_t)warps * instances <= max;
-   const uint32_t width = whole || warps <= max ? warps : max,
-                  height = whole ? instances : warps <= max ? max / warps : 1;
--  uint64_t instance = 0;
-+  uint8_t instance = 0;
-   do {
-     uint64_t warp = 0;
-     do {
-@@ -1445,6 +1445,8 @@
-             threadsPerMeshThreadgroup:mesh];
-       warp += width;
-     } while (warp < warps);
-+    if ((uint8_t)(instance + height) <= instance)
-+      return;
-     instance += height;
-   } while (instance < instances);
+@@ -1446,14 +1446,16 @@
+     else if (size.width * size.height * size.depth > max)
+       step.depth = max / (size.width * size.height);
+   }
+   for (uint64_t z = 0; z < size.depth; z += step.depth)
+-    for (uint64_t y = 0; y < size.height; y += step.height)
++    for (uint8_t y = 0; y < size.height; y += step.height)
+       for (uint64_t x = 0; x < size.width; x += step.width) {
+         const uint32_t origin[3] = {x, kind == PackedOrigin ? SM50_PACKED_INSTANCE_ORIGIN : (uint32_t)y, z};
+         set_render_bytes(state, stage, origin, (kind == TessellationOrigin ? 3 : 2) * sizeof(uint32_t), SM50_BINDING_INDEX_DRAW_ORIGIN);
+         MTLSize grid = MTLSizeMake(MIN(step.width, size.width - x), MIN(step.height, size.height - y), MIN(step.depth, size.depth - z));
+         [encoder drawMeshThreadgroups:grid threadsPerObjectThreadgroup:object threadsPerMeshThreadgroup:mesh];
++        if (x + step.width >= size.width && (uint8_t)(y + step.height) <= y)
++          return;
+       }
  }
+
+ /* a geometry draw's `warps` x `instances` object threadgroups, in Metal draws of at most `max` of them (0: one draw),

@@ -64,7 +64,7 @@ names.
 
 Changing an option is a comparison: it shows that the option changes the result, not that it fixes the defect. The
 options a run used belong in its record, above all those that change generated shaders, such as
-`d3d11.sampleNaNToZero`, `d3d11.defuseFma`, `mullion.preciseReplaceBlend` and `mullion.shaderMetalVersion`. {logging: the effective value and
+`d3d11.sampleNaNToZero`, `d3d11.defuseFma` and `mullion.preciseReplaceBlend`. {logging: the effective value and
 source of every option, written once at start-up, with malformed and unknown options reported}.
 
 
@@ -95,9 +95,8 @@ Validation of the test suite is described in [TESTING.md 6.1](TESTING.md#6-runni
 in each test's log. `--validate-shaders` runs shader validation alone, which costs a fraction of the API validation,
 for the tests of the shader path a change touches.
 
-`MULLION_SHADER_LOG=1` gives every Metal 3 command queue a log state (macOS 15 and later), so what the GPU logs while it
-runs shaders, such as shader validation's reports under `MTL_SHADER_VALIDATION=1`, goes to stderr as
-`mullion: shader log: <message>` as it happens, in a game as in a test. Metal 4 command buffers do not log this way yet.
+`MULLION_SHADER_LOG=1` sends what the GPU logs while it runs shaders, such as shader validation's reports under
+`MTL_SHADER_VALIDATION=1`, to stderr as `mullion: shader log: <message>` as it happens, in a game as in a test.
 
 ## 5. Capture a Metal frame
 
@@ -160,12 +159,8 @@ while a game's come from the device and the configuration, so its output is not 
 Converted IR passes the LLVM verifier before optimization ([CODE.md 4.1](CODE.md#4-shaders)), except with `-O0`,
 whose output is unverified and is checked with the verifier before anything else reads it.
 
-**What the converter leaves out.** `MULLION_AIRCONV_SKIP` holds names, separated by commas, of paths the converter
-leaves out of every shader, to find which one a shader goes wrong with or what one costs; each name is described where
-it is read in the source. It is part of the shader cache's key. `custom-border` leaves out the path that samples a
-border color Metal lacks, so such a sampler reads a border Metal has, and `anisotropic-gradients` lets an anisotropic
-sampler with a bias read Metal's own level of detail, whose bias Metal drops once the footprint passes the sampler's
-anisotropy. `MULLION_TRACE_SHADER=1` names the samplers that need either path.
+**Samplers Metal lacks.** `MULLION_TRACE_SHADER=1` names the samplers whose border color Metal does not have, and the
+anisotropic ones with a bias, which Metal drops once the footprint passes the sampler's anisotropy.
 
 **Caches.** Mullion keeps its converted shaders in a cache of its own
 ([`mullion_shader_cache.cpp`](../src/mullion/mullion_shader_cache.cpp)). `MULLION_SHADER_CACHE=0` turns it off, and
@@ -280,9 +275,19 @@ relationships, queue order, reuse and sizes that tell failure from success. A re
 back, and a synchronization reduction keeps the dependency that fails, not a delay that happens to expose it.
 
 `MULLION_D3D12_DUMP_FRAMES=<first>:<count>` writes the back buffers of a run's frames as raw `.frame` files under
-`MULLION_LOG_PATH`, and [`tools/frames.py`](../tools/frames.py) finds regions that change for one frame and change
-back in the next. It does not report corruption that persists, or changes that are small, so empty output does not
-show that rendering was correct. Neither shows the commands that drew a frame.
+`MULLION_LOG_PATH`. [`tools/frames.py`](../tools/frames.py) looks for regions that change for one or two consecutive
+frames and then return. The same pixels must differ from both surrounding frames throughout the interval, and
+those neighbours must agree. A missing capture, resize or format change ends the sequence.
+
+```sh
+python3 tools/frames.py "$MULLION_LOG_PATH" --crops regions
+```
+
+Inspect the PPM strips from left to right, including the frame before and after the reported interval.
+`--max-duration N` checks runs up to N frames long and keeps N + 2 frames for comparison. Use 1 for single-frame
+changes alone. For thin or moving effects, try `--share 0.5 --tolerance 0.08` to require larger changes in fewer
+pixels. Motion can trigger a report, and persistent corruption or a moving effect with no overlapping pixels can
+escape detection. Empty output cannot establish correctness. The captures do not identify the commands responsible.
 
 The reduction becomes a test written as [TESTING.md 5](TESTING.md#5-writing-a-test) describes, seen failing before
 the fix: it is registered in its directory's `meson.build`, and its control is a fault in `tests/breaks` that

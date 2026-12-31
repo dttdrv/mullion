@@ -1,6 +1,5 @@
 # cosine of a zero or a 32-bit denormal is that zero, as the sine's is, not 1
 # family native
-# family native-metal3
 diff --git a/src/airconv/nt/dxbc_converter_base.cpp b/src/airconv/nt/dxbc_converter_base.cpp
 index 388b8f8..c659b48 100644
 --- a/src/airconv/nt/dxbc_converter_base.cpp

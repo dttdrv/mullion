@@ -1,12 +1,13 @@
 # stream-output scratch is reset only while recording
 --- a/src/d3d12/d3d12_command_list.cpp
 +++ b/src/d3d12/d3d12_command_list.cpp
-@@ -2311,7 +2311,7 @@
+@@ -2376,8 +2376,7 @@
      if (allocator_->records_)
        allocator_->RecordGPUHeap(Targets, sizeof(targets), "stream output targets");
      memcpy(Targets, &targets, sizeof(targets));
--    StreamOut(TargetsOffset, ScratchOffset, draw, [&] { DrawPoints(zeroed / sizeof(uint32_t)); }, single);
-+    StreamOut(TargetsOffset, ScratchOffset, draw, [&] { memset(Scratch, 0, zeroed); }, single);
+-    StreamOut(allocator_->gpu_heap_buffer_address_ + TargetsOffset, targets.scratch, draw,
+-              [&] { DrawPoints(zeroed / sizeof(uint32_t)); }, single);
++    StreamOut(allocator_->gpu_heap_buffer_address_ + TargetsOffset, targets.scratch, draw, [&] { memset(Scratch, 0, zeroed); }, single);
    }
 
-   // stream output (SM50_STREAM_OUTPUT_TARGETS at `TargetsOffset`) runs a draw twice: once counting each geometry
+   // stream output (SM50_STREAM_OUTPUT_TARGETS at `targets`) runs a draw twice: once counting each geometry

@@ -311,7 +311,8 @@ MakeDeviceTexture(
   if (format_desc.Flag & MTL_DXGI_FORMAT_VIDEO_PLANAR)
     texture->chroma = new Texture(ChromaInfo(pDevice->GetMTLDevice(), finalDesc.Format, info), pDevice->GetMTLDevice());
 
-  auto &initializer = pDevice->GetMullionDevice().queue().initializer;
+  auto &queue = pDevice->GetMullionDevice().queue();
+  auto &initializer = queue.initializer;
 
   auto initialize = [&](Rc<TextureAllocation> &&allocation) -> HRESULT {
     if (!allocation->texture())
@@ -377,7 +378,7 @@ MakeDeviceTexture(
       return hr;
     // other devices cannot order their reads against this queue. finish both planes before registering either.
     auto upload = initializer.flushToWait();
-    if (!initializer.wait(upload))
+    if (!queue.WaitForUpload(upload))
       return E_FAIL;
     auto share = TextureShare::create(*texture, finalDesc, 0);
     if (!share)

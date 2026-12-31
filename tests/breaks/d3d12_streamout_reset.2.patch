@@ -1,15 +1,15 @@
 # Reset unbinds the stream output targets, but ClearState keeps them.
 --- a/src/d3d12/d3d12_command_list.cpp
 +++ b/src/d3d12/d3d12_command_list.cpp
-@@ -1059,7 +1059,6 @@
+@@ -1074,7 +1074,6 @@
  
      uploaded_vertex_slots_ = 0;
      memset(vertex_buffers_.data(), 0, sizeof(vertex_buffers_));
 -    std::fill(std::begin(so_views_), std::end(so_views_), D3D12_STREAM_OUTPUT_BUFFER_VIEW{});
  
-     index_buffer = {};
      index_type = {};
-@@ -1079,6 +1078,7 @@
+     index_offset = 0;
+@@ -1093,6 +1092,7 @@
        allocator_ = allocator;
  
      ResetState(pInitialPipelineState);

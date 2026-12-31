@@ -8,9 +8,7 @@
 // trace (MULLION_TRACE_ENCODERS) counts the passes of a child process.
 // two colour targets of different formats and a depth buffer; each pipeline draws its own column pair with a
 // colour and a depth of its own, over cleared targets.
-#include "d3d12_test.hpp"
-#include <filesystem>
-#include <fstream>
+#include "d3d12_encoder_trace.hpp"
 
 static const char hlsl[] = R"hlsl(
 cbuffer Draw : register(b0) { float shade; float depth; };
@@ -187,40 +185,7 @@ main(int argc, char **argv) {
   }
   if (argc > 2)
     return draws(vs, ps_both, ps_first, ps_second);
-  // the draws in a child whose library traces its passes
-  char temporary[MAX_PATH], directory[MAX_PATH], exe[MAX_PATH];
-  CHECK(GetTempPathA(sizeof(temporary), temporary) ? S_OK : E_FAIL);
-  CHECK(GetModuleFileNameA(nullptr, exe, sizeof(exe)) ? S_OK : E_FAIL);
-  CHECK(GetTempFileNameA(temporary, "pas", 0, directory) ? S_OK : E_FAIL);
-  DeleteFileA(directory);
-  CHECK(CreateDirectoryA(directory, nullptr) ? S_OK : E_FAIL);
-  SetEnvironmentVariableA("MULLION_LOG_PATH", directory);
-  SetEnvironmentVariableA("MULLION_LOG_LEVEL", "info");
-  SetEnvironmentVariableA("MULLION_TRACE_ENCODERS", "1");
-  SetEnvironmentVariableA("MULLION_DIAG", nullptr);
-  auto command = std::string("\"") + exe + "\" " + (argc > 1 ? argv[1] : "dxil") + " child";
-  STARTUPINFOA startup{sizeof(startup)};
-  PROCESS_INFORMATION process{};
-  CHECK(CreateProcessA(exe, command.data(), nullptr, nullptr, TRUE, 0, nullptr, nullptr, &startup, &process) ? S_OK
-                                                                                                           : E_FAIL);
-  DWORD waited = WaitForSingleObject(process.hProcess, 120000), result = 1;
-  if (waited != WAIT_OBJECT_0)
-    TerminateProcess(process.hProcess, 1);
-  GetExitCodeProcess(process.hProcess, &result);
-  CloseHandle(process.hThread);
-  CloseHandle(process.hProcess);
-  expect(waited == WAIT_OBJECT_0 && result == 0, "the draws: result %lu, wait %lu", result, waited);
-  unsigned render = 0, traced = 0;
-  for (auto &entry : std::filesystem::directory_iterator(directory)) {
-    std::ifstream log(entry.path());
-    for (std::string line; std::getline(log, line);) {
-      unsigned api, r, c, b;
-      if (sscanf(line.c_str(), "info:  D3D12 encoders Metal%u: render=%u compute=%u blit=%u", &api, &r, &c, &b) == 4)
-        render += r, traced++;
-    }
-  }
-  std::filesystem::remove_all(directory);
-  expect(traced != 0, "no D3D12 encoder trace");
+  auto render = count_encoders(std::string(argc > 1 ? argv[1] : "dxil") + " child").render;
   // one pass for the six draws: the pipelines after the first write no target it lacks
   expect(render == 1, "render passes: %u, want 1", render);
   return verdict();

@@ -85,19 +85,24 @@ RWBuffer<uint> result : register(u0);
   auto bridge = LoadLibraryA("winemetal.dll");
   auto devices = (UINT64 (*)())GetProcAddress(bridge, "WMTCopyAllDevices");
   auto object = (UINT64 (*)(UINT64, UINT64))GetProcAddress(bridge, "NSArray_object");
-  auto make = (UINT64 (*)(UINT64, UINT, bool))GetProcAddress(bridge, "MTLCounterSampleBuffer_newTimestampBuffer");
+  auto make = (UINT64 (*)(UINT64, UINT64))GetProcAddress(bridge, "MTL4CounterHeap_new");
   auto release = (void (*)(UINT64))GetProcAddress(bridge, "NSObject_release");
   if (!expect(devices && object && make && release, "Metal counter bridge unavailable"))
     return verdict();
   const auto all = devices(), metal = object(all, 0);
+  // validation aborts on a heap of more entries, where Metal returns none
+  constexpr UINT most = 4096;
   UINT capacity = 1;
-  while (auto samples = make(metal, capacity * 2, true)) {
+  while (capacity < most) {
+    auto samples = make(metal, capacity * 2);
+    if (!samples)
+      break;
     release(samples);
     capacity *= 2;
   }
   std::vector<UINT64> held;
   if (exhaust)
-    while (auto samples = make(metal, 1, true))
+    while (auto samples = make(metal, 1))
       held.push_back(samples);
   ComPtr<ID3D11Device> device;
   ComPtr<ID3D11DeviceContext> immediate, deferred;

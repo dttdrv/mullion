@@ -65,8 +65,7 @@ Wine it runs against. For example, `tests/run.py --build build --wine "$WINE_ROO
 uses a copy of Wine and enables both API and shader validation. [TESTING.md section 6](docs/TESTING.md#6-running-tests-and-reading-results)
 covers validation failures that can occur with indirect commands.
 
-The runner uses the Mac's GPU (`native`). Tests that load Direct3D 12 also run with Metal 4 disabled
-(`native-metal3`). Use `--family` to select one of the two. Both use the same physical GPU.
+The runner uses the Mac's GPU (`native`).
 
 Run new tests and tests of timing, threading or the order of work more than once. With `--repeat <n>`, a test passes
 only if it gives the same passing answer every time.
@@ -104,7 +103,7 @@ answer to another family's, so a change for one GPU's own behaviour still needs 
 fault patches. For code changes it builds the ARM64X and i386 DLLs and the native arm64 bridge with LLVM 23,
 packages the archive and runs the [affected host tests](.github/host-tests.py) with assertions. A second run
 checks a subset under AddressSanitizer and UndefinedBehaviorSanitizer. A warning
-that marks undefined behaviour, or a call into an API newer than macOS 15 without an availability check, fails the
+that marks undefined behaviour, or a call into an API newer than macOS 26 without an availability check, fails the
 build. CI compares compiler and linker warnings, packaged files and exported names against main. A new
 warning fails the check. The archive comparison lists retired Intel libraries separately.
 

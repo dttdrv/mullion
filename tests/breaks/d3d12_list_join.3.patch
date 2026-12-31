@@ -2,12 +2,12 @@
 # family native
 --- a/src/d3d12/d3d12_command_queue.cpp
 +++ b/src/d3d12/d3d12_command_queue.cpp
-@@ -2266,7 +2266,7 @@
+@@ -2554,7 +2554,7 @@
            order_next_ = true;
          if (!available())
-           return;
+           return false;
 -        auto following = i < run.size() ? run.subspan(i) : std::span<const ListJoin>{};
 +        auto following = i < run.size() ? run.subspan(i, 1) : std::span<const ListJoin>{};
          if (!encode(encode, recorded[i].entry, recorded[i].allocator.ptr(), following))
-           return;
+           return false;
        }

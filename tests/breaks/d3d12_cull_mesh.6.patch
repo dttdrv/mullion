@@ -1,6 +1,5 @@
 # a pipeline whose mesh function runs the vertex shader counts as any other geometry pipeline, which leaves the vertex buffers unbound in its mesh stage after a geometry shader's draw
 # family native
-# family native-metal3
 --- a/src/d3d12/d3d12_command_list.cpp
 +++ b/src/d3d12/d3d12_command_list.cpp
 @@ -3489,7 +3489,7 @@

@@ -1,0 +1,13 @@
+# a list that took a pipeline with one emulation never takes one with another
+# family native
+--- a/src/d3d12/d3d12_command_list.cpp
++++ b/src/d3d12/d3d12_command_list.cpp
+@@ -1212,8 +1212,6 @@
+       }, late.state);
+       if (FAILED(hr))
+         return hr;
+-      if (late.binding)
+-        late_left_out_ |= std::visit([](auto &state) { return state->left_out; }, late.state);
+     }
+     return S_OK;
+   } catch (const std::bad_alloc &) {

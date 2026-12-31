@@ -1,13 +1,14 @@
-# SV_DispatchThreadID omits the part origin
---- a/src/airconv/dxbc_signature.cpp
-+++ b/src/airconv/dxbc_signature.cpp
-@@ -1346,7 +1346,8 @@
-         res.thread_id_arg = ctx.builder.CreateAdd(
-             res.thread_id_arg,
-             ctx.builder.CreateMul(
--                origin, llvm::ConstantDataVector::get(ctx.llvm, llvm::ArrayRef<uint32_t>(sm50_shader->threadgroup_size))
-+                llvm::Constant::getNullValue(origin->getType()),
-+                llvm::ConstantDataVector::get(ctx.llvm, llvm::ArrayRef<uint32_t>(sm50_shader->threadgroup_size))
-             )
-         );
-     });
+# SV_DispatchThreadID keeps the origin of the first group each worker ran
+--- a/src/airconv/dxbc_converter.cpp
++++ b/src/airconv/dxbc_converter.cpp
+@@ -1483,6 +1483,9 @@
+     arguments.push_back(&argument);
+   arguments[inputs.worker] = group_id;
++  llvm::Value *origin = llvm::PoisonValue::get(group_id->getType());
++  for (unsigned i = 0; i < 3; i++)
++    origin = builder.CreateInsertElement(origin, first[i], i);
+   arguments[inputs.thread] = builder.CreateAdd(
+-    builder.CreateMul(group_id, llvm::ConstantDataVector::get(context, llvm::ArrayRef<uint32_t>(group_size))),
++    builder.CreateMul(origin, llvm::ConstantDataVector::get(context, llvm::ArrayRef<uint32_t>(group_size))),
+     kernel->getArg(inputs.local)
+   );

@@ -32,10 +32,8 @@ TexturePool::holds(uint64_t bytes) {
 // outside the lock, which the frees would take
 void
 TexturePool::letGo(std::list<Entry> &freed) {
-  for (auto &entry : freed) {
+  for (auto &entry : freed)
     entry.allocation->recycler = nullptr;
-    let_go_(*entry.allocation);
-  }
 }
 
 bool

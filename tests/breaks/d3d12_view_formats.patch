@@ -3,8 +3,8 @@
 +++ b/src/d3d12/d3d12_pipeline_graphics.cpp
 @@ -2067,7 +2067,7 @@
      uint32_t other_encoding = 0;
-     for (unsigned i = 0; i < std::size(Colors); i++) {
-       auto view = WMTPixelFormat(ORIGINAL_FORMAT(Colors[i])), own = WMTPixelFormat(ORIGINAL_FORMAT(color_formats_[i]));
+     for (unsigned i = 0; Colors != color_formats_ && i < std::size(Colors); i++) {
+       auto view = Colors[i], own = WMTPixelFormat(ORIGINAL_FORMAT(color_formats_[i]));
 -      if ((Mask & (1u << i)) && view != own && Forget_sRGB(view) == Forget_sRGB(own))
 +      if ((Mask & (1u << i)) && view != own && false)
          other_encoding |= 1u << i;

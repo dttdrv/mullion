@@ -8,7 +8,6 @@
 #include "mullion_stream_output.hpp"
 #include "DXBCParser/BlobContainer.h"
 #include "DXBCParser/d3d12tokenizedprogramformat.hpp"
-#include "mullion_tasks.hpp"
 #include "log/log.hpp"
 #include "sha1/sha1_util.hpp"
 #include "thread.hpp"
@@ -83,11 +82,17 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
               return CreateVariantShader(cache->device, this, var);
             },
             variant);
-        cache->scheduler_->submit(c.first->second.get());
+        CompileJob::Queue(c.first->second->compile.job);
       }
       return c.first->second.get();
     }
     virtual const Sha1Digest &sha1() { return sha1_; };
+
+    void
+    EndCompiles(void (CompileJob::*end)()) {
+      for (auto &[_, compiled] : variants)
+        ((*compiled->compile.job).*end)();
+    }
 
 #ifdef MULLION_DEBUG
     void dump() final {
@@ -127,10 +132,6 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
   };
   Pipelines<MTL_GRAPHICS_PIPELINE_DESC, MTLCompiledGraphicsPipeline> graphics_;
   Pipelines<ManagedShader, MTLCompiledComputePipeline> compute_;
-
-  // destroyed first, while every queued shader and pipeline is still alive.
-  std::once_flag start_compiler_;
-  std::optional<PipelineCompiler> scheduler_;
 
   CachedSM50Shader *CreateShader(const void *pBytecode,
                                  uint32_t BytecodeLength) {
@@ -215,18 +216,6 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
       return E_INVALIDARG;
     if (!ppShader)
       return S_FALSE;
-    // a draw requires a vertex shader and a dispatch requires a compute shader. start before publishing either,
-    // so a failed worker launch leaves no variant in the cache waiting for a compiler.
-    if constexpr (std::is_same_v<Interface, ID3D11VertexShader> || std::is_same_v<Interface, ID3D11ComputeShader>) {
-      try {
-        std::call_once(start_compiler_, [this] { scheduler_.emplace(); });
-      } catch (const std::bad_alloc &) {
-        return E_OUTOFMEMORY;
-      } catch (const MTLD3DError &error) {
-        ERR("Failed to start shader compiler: ", error.what());
-        return E_FAIL;
-      }
-    }
     *ppShader = ref(new Shader(device, managed_shader));
     // a compute pipeline depends only on its shader, so queue its compile now (usually on a loading screen) instead
     // of at the first dispatch; the dispatch still waits for it, nothing is skipped
@@ -345,32 +334,48 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
   // the pipeline of `key`, made and queued for compile on its first ask
   template <typename Key, typename Pipeline>
   Pipeline *
-  GetOrMake(Pipelines<Key, Pipeline> &pipelines, const Key &key) {
+  GetOrMake(Pipelines<Key, Pipeline> &pipelines, const Key &key, CompileJob::Priority priority) {
     std::lock_guard lock(pipelines.mutex);
     auto &[kept, pipeline] = *pipelines.made.try_emplace(key).first;
     if (!pipeline) {
       pipeline = std::make_unique<Pipeline>(device, kept);
-      scheduler_->submit(pipeline.get());
+      CompileJob::Queue(pipeline->compile.job, priority);
     }
     return pipeline.get();
   }
 
   MTLCompiledGraphicsPipeline *
   GraphicsPipeline(const MTL_GRAPHICS_PIPELINE_DESC &desc) override {
-    return GetOrMake(graphics_, desc);
+    return GetOrMake(graphics_, desc, CompileJob::Priority::Draw);
   }
 
   MTLCompiledComputePipeline *
   ComputePipeline(ManagedShader shader) override {
-    return GetOrMake(compute_, shader);
+    return GetOrMake(compute_, shader, CompileJob::Priority::Normal);
   }
 
 public:
   PipelineCache(MTLD3D11Device *pDevice) :
-      scache_(ShaderCache::getInstance(pDevice->GetMullionDevice().metalVersion())),
+      scache_(ShaderCache::getInstance()),
       device(pDevice),
       blend_states(pDevice),
       so_layouts(pDevice) {};
+
+  // what has not begun never does, and what has is waited for: a pipeline's compile reads its shaders, and a shader's
+  // conversion the shaders it links with
+  ~PipelineCache() {
+    auto drop = [](auto &pipelines) {
+      for (auto &[_, pipeline] : pipelines.made)
+        pipeline->compile.job->Drop();
+    };
+    drop(graphics_);
+    drop(compute_);
+    graphics_.made.clear();
+    compute_.made.clear();
+    for (auto end : {&CompileJob::Drop, &CompileJob::Cancel})
+      for (auto &[_, shader] : shaders_)
+        shader->EndCompiles(end);
+  }
 };
 
 std::unique_ptr<MTLD3D11PipelineCacheBase>

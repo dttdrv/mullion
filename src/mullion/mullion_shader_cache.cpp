@@ -6,17 +6,9 @@
 namespace mullion {
 
 ShaderCache &
-ShaderCache::getInstance(WMTMetalVersion version) {
-  static mullion::mutex mutex;
-  static std::unordered_map<WMTMetalVersion, std::unique_ptr<ShaderCache>> caches;
-
-  std::lock_guard<mullion::mutex> lock(mutex);
-  auto iter = caches.find(version);
-  if (iter == caches.end()) {
-    auto inserted = caches.insert({version, std::make_unique<ShaderCache>(version)});
-    return *inserted.first->second;
-  }
-  return *iter->second;
+ShaderCache::getInstance() {
+  static ShaderCache cache;
+  return cache;
 }
 
 WMT::Reference<WMT::Function>
@@ -56,8 +48,9 @@ namespace {
 // the reflection's size, then those of the stages' parts of it: they share its bytes, so one of them can grow and
 // leave the whole's size as it was
 constexpr uint32_t kReflectionLayout[] = {
-    sizeof(MTL_SHADER_REFLECTION),           sizeof(MTL_TESSELLATOR_REFLECTION), sizeof(MTL_GEOMETRY_SHADER_REFLECTION),
-    sizeof(MTL_POST_TESSELLATOR_REFLECTION), sizeof(MTL_PIXEL_SHADER_REFLECTION)
+    sizeof(MTL_SHADER_REFLECTION),          sizeof(MTL_TESSELLATOR_REFLECTION),
+    sizeof(MTL_GEOMETRY_SHADER_REFLECTION), sizeof(MTL_POST_TESSELLATOR_REFLECTION),
+    sizeof(MTL_PIXEL_SHADER_REFLECTION),    sizeof(MTL_VERTEX_SHADER_REFLECTION)
 };
 // a stored reflection: this, the reflection, its arguments, and the SHA-1 of all three. the sizes tell a record of
 // another layout from this one, and the digest a damaged one
@@ -201,11 +194,11 @@ ShaderCache::setReflection(const Sha1Digest &shader, const ShaderReflection &ref
     writer.set(ReflectionKey(shader), WMT::MakeDispatchData(bytes.data(), bytes.size()));
 }
 
-ShaderCache::ShaderCache(WMTMetalVersion metal_version) {
+ShaderCache::ShaderCache() {
   auto path = ShaderCacheDirectory();
   if (path.empty())
     return;
-  path += str::format("shaders_", (unsigned int)metal_version, ".db");
+  path += "shaders_400.db";
   scache_writer_ = WMT::CacheWriter::alloc_init(path.c_str(), kMullionShaderCacheVersion);
   scache_reader_ = WMT::CacheReader::alloc_init(path.c_str(), kMullionShaderCacheVersion);
 }

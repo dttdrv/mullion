@@ -34,6 +34,7 @@
 #include "llvm/Transforms/IPO/Annotation2Metadata.h"
 #include "llvm/Transforms/IPO/ForceFunctionAttrs.h"
 #include "llvm/Transforms/IPO/InferFunctionAttrs.h"
+#include "llvm/Transforms/Utils/Cloning.h"
 #include "llvm/Transforms/Utils/Mem2Reg.h"
 
 #include "airconv_context.hpp"
@@ -94,7 +95,7 @@ static std::once_flag llvm_overwrite;
 // no guide: Metal's own folding makes the pattern after them (a remainder by a divisor it proves is one, then a
 // select). its trailing zeros and bit reversal are right, so every 32-bit count is of the reversed bits, which
 // Metal does not fold back: clz(x) is ctz(reverse_bits(x)), and popcount(x) popcount(reverse_bits(x)), an operation
-// more each. MULLION_AIRCONV_SKIP=sign-bit-counts leaves the counts as they are
+// more each. tools/metal-bench/integer_miscompiles.swift tells whether a macOS release still needs it
 static bool
 hasDeclaredFunctionWithPrefix(const llvm::Module &M, std::initializer_list<StringRef> Prefixes) {
   for (const auto &F : M)
@@ -107,8 +108,6 @@ hasDeclaredFunctionWithPrefix(const llvm::Module &M, std::initializer_list<Strin
 
 static void
 AvoidNarrowedSignBitCounts(llvm::Module &M) {
-  if (auto skip = getenv("MULLION_AIRCONV_SKIP"); skip && strstr(skip, "sign-bit-counts"))
-    return;
   if (!hasDeclaredFunctionWithPrefix(M, {"air.clz.", "air.popcount."}))
     return;
   std::vector<CallInst *> counts;
@@ -153,11 +152,9 @@ AvoidNarrowedSignBitCounts(llvm::Module &M) {
 // 0xfffffffe / 3 gives 0x55555555 (an M6, macOS 27.3; tools/metal-bench/integer_miscompiles.swift), the remainder
 // with it. a division of two variables is right, and so is one whose dividend Metal cannot see is constant.
 // tests/fuzz.py found it in a ~uint(b == b) / a. so a 32-bit dividend that is a constant is passed through
-// reverse_bits twice, which Metal does not fold. MULLION_AIRCONV_SKIP=constant-dividends leaves it
+// reverse_bits twice, which Metal does not fold
 static void
 AvoidConstantDividends(llvm::Module &M) {
-  if (auto skip = getenv("MULLION_AIRCONV_SKIP"); skip && strstr(skip, "constant-dividends"))
-    return;
   std::vector<BinaryOperator *> divisions;
   for (auto &F : M)
     for (auto &I : instructions(F))
@@ -234,11 +231,8 @@ MeshRegisterVaryings(const MDNode *Node, StringRef Kind, std::set<uint64_t> &Ind
 // DXIL pixel shader's operations have. what the position depends on stays as written, so any two shaders that compute it
 // the same way still give the same: a value it takes from memory that the function also writes could depend on
 // anything, so such a function stays as it is. object and kernel functions, a later stage's inputs, stay as written.
-// MULLION_AIRCONV_SKIP=position-contraction keeps every operation of those stages as written
 static void
 ContractOutsidePosition(llvm::Module &M) {
-  if (auto skip = getenv("MULLION_AIRCONV_SKIP"); skip && strstr(skip, "position-contraction"))
-    return;
   for (auto Kind : {"air.vertex", "air.mesh"}) {
     auto Functions = M.getNamedMetadata(Kind);
     for (unsigned f = 0; Functions && f < Functions->getNumOperands(); f++) {
@@ -425,25 +419,14 @@ runOptimizationPasses(llvm::Module &M, llvm::raw_ostream &Error) {
     // Create a small function pass pipeline to cleanup after all the global
     // optimizations.
     FunctionPassManager GlobalCleanupPM;
-    // MULLION_AIRCONV_SKIP=sample-branch-merge leaves a branch per sample (SampleImplicit)
-    if (auto skip = (getenv("MULLION_AIRCONV_SKIP") ?: getenv("DXMT_AIRCONV_SKIP")); !skip || !strstr(skip, "sample-branch-merge"))
-      GlobalCleanupPM.addPass(llvm::air::MergeSampleBranchesPass());
-    else
-      GlobalCleanupPM.addPass(llvm::air::MergeSampleBranchesPass(false));
-    // MULLION_AIRCONV_SKIP=minmax-branch-merge leaves a minimum and maximum filter branch per sample (MinMaxFilter)
-    {
-      auto skip = getenv("MULLION_AIRCONV_SKIP") ?: getenv("DXMT_AIRCONV_SKIP");
-      GlobalCleanupPM.addPass(llvm::air::MergeMinMaxBranchesPass(!skip || !strstr(skip, "minmax-branch-merge")));
-    }
+    GlobalCleanupPM.addPass(llvm::air::MergeSampleBranchesPass());
+    GlobalCleanupPM.addPass(llvm::air::MergeMinMaxBranchesPass());
     GlobalCleanupPM.addPass(InstCombinePass());
 
     GlobalCleanupPM.addPass(SimplifyCFGPass(SimplifyCFGOptions().convertSwitchRangeToICmp(true)));
 
     GlobalCleanupPM.addPass(llvm::air::Lower16BitTexReadPass());
-    // MULLION_AIRCONV_SKIP names what the converter leaves out, to find the one a shader goes wrong with
-    auto skip = getenv("MULLION_AIRCONV_SKIP") ?: getenv("DXMT_AIRCONV_SKIP");
-    if (!skip || !strstr(skip, "simdgroup-barrier"))
-      GlobalCleanupPM.addPass(llvm::air::SimdgroupImplicitMemBarrierPass());
+    GlobalCleanupPM.addPass(llvm::air::SimdgroupImplicitMemBarrierPass());
     GlobalCleanupPM.addPass(llvm::air::GuardOutOfBoundsPass());
 
     // avoid building LoopSimplify, LCSSA, ScalarEvolution and MemorySSA on loop-free functions
@@ -474,16 +457,10 @@ runOptimizationPasses(llvm::Module &M, llvm::raw_ostream &Error) {
     GlobalCleanupPM.addPass(ADCEPass());
     GlobalCleanupPM.addPass(llvm::air::OrderTextureAccessesPass());
     // loads move ahead of what uses them, at most 32 registers of values ahead: more, and Metal's compiler spills them
-    if (!skip || !strstr(skip, "hoist-loads"))
-      GlobalCleanupPM.addPass(llvm::air::HoistLoadsPass(32));
+    GlobalCleanupPM.addPass(llvm::air::HoistLoadsPass(32));
 
     MPM.addPass(createModuleToFunctionPassAdaptor(std::move(GlobalCleanupPM), true /* ? */));
   }
-
-  if (auto temp = getenv("DXMT_TEMP_O2"))
-    MPM.addPass(createModuleToFunctionPassAdaptor(PB.buildFunctionSimplificationPipeline(
-        temp[0] == '3' ? OptimizationLevel::O3 : OptimizationLevel::O2, ThinOrFullLTOPhase::None
-    )));
 
   // MPM.addPass(VerifierPass());
 
@@ -513,6 +490,18 @@ runOptimizationPasses(llvm::Module &M, llvm::raw_ostream &Error) {
       FAM.invalidate(*F, PreservedAnalyses::none());
       F->eraseFromParent();
     }
+  }
+
+  if (auto *F = M.getFunction(kResidentGroup)) {
+    MAM.invalidate(M, PreservedAnalyses::none());
+    if (!F->use_empty()) {
+      InlineFunctionInfo inlining;
+      if (!InlineFunction(*cast<CallInst>(F->user_back()), inlining).isSuccess()) {
+        Error << "the group of a kernel that runs several cannot be inlined";
+        return false;
+      }
+    }
+    F->eraseFromParent();
   }
 
   ContractOutsidePosition(M);

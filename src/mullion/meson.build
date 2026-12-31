@@ -26,6 +26,7 @@ mullion_src = [
   'mullion_counter.cpp',
   'mullion_memory.cpp',
   'mullion_heartbeat.cpp',
+  'mullion_resident.cpp',
   'mullion_fence.cpp',
   'mullion_keyed_mutex.cpp',
   'mullion_shared_texture.cpp',
