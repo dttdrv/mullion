@@ -143,6 +143,95 @@ template <> struct equal_to<MTL_GRAPHICS_PIPELINE_DESC> {
 
 namespace mullion {
 
+inline void
+HashColorAttachments(Sha1HashState &hash, const WMTColorAttachmentBlendInfo (&colors)[8]) {
+  for (const auto &color : colors) {
+    hash.update(color.pixel_format);
+    hash.update(color.write_mask);
+    hash.update(color.blending_enabled);
+    if (color.blending_enabled) {
+      hash.update(color.rgb_blend_operation);
+      hash.update(color.alpha_blend_operation);
+      hash.update(color.src_rgb_blend_factor);
+      hash.update(color.dst_rgb_blend_factor);
+      hash.update(color.src_alpha_blend_factor);
+      hash.update(color.dst_alpha_blend_factor);
+    }
+  }
+}
+
+inline Sha1Digest
+HashRenderPipelineInfo(
+    const WMTRenderPipelineInfo &info, const Sha1Digest &vertex_hash, const Sha1Digest *fragment_hash
+) {
+  static constexpr char kTag[] = "D3D11_GFX";
+  Sha1HashState hash;
+  hash.update(kTag, sizeof(kTag));
+  hash.update(vertex_hash);
+  const bool has_fragment = fragment_hash != nullptr;
+  hash.update(has_fragment);
+  if (fragment_hash)
+    hash.update(*fragment_hash);
+  HashColorAttachments(hash, info.colors);
+  hash.update(info.alpha_to_coverage_enabled);
+  hash.update(info.logic_operation_enabled);
+  hash.update(info.logic_operation);
+  hash.update(info.rasterization_enabled);
+  hash.update(info.raster_sample_count);
+  hash.update(info.depth_pixel_format);
+  hash.update(info.stencil_pixel_format);
+  hash.update(info.immutable_vertex_buffers);
+  hash.update(info.immutable_fragment_buffers);
+  hash.update(info.input_primitive_topology);
+  hash.update(info.support_indirect_command_buffers);
+  return hash.final();
+}
+
+inline Sha1Digest
+HashMeshRenderPipelineInfo(
+    const WMTMeshRenderPipelineInfo &info, const Sha1Digest &object_hash, const Sha1Digest &mesh_hash,
+    const Sha1Digest *fragment_hash
+) {
+  static constexpr char kTag[] = "D3D11_MESH";
+  Sha1HashState hash;
+  hash.update(kTag, sizeof(kTag));
+  hash.update(object_hash);
+  hash.update(mesh_hash);
+  const bool has_fragment = fragment_hash != nullptr;
+  hash.update(has_fragment);
+  if (fragment_hash)
+    hash.update(*fragment_hash);
+  HashColorAttachments(hash, info.colors);
+  hash.update(info.alpha_to_coverage_enabled);
+  hash.update(info.logic_operation_enabled);
+  hash.update(info.logic_operation);
+  hash.update(info.rasterization_enabled);
+  hash.update(info.raster_sample_count);
+  hash.update(info.depth_pixel_format);
+  hash.update(info.stencil_pixel_format);
+  hash.update(info.immutable_object_buffers);
+  hash.update(info.immutable_mesh_buffers);
+  hash.update(info.immutable_fragment_buffers);
+  hash.update(info.payload_memory_length);
+  hash.update(info.mesh_tgsize_is_multiple_of_sgwidth);
+  hash.update(info.object_tgsize_is_multiple_of_sgwidth);
+  hash.update(info.support_indirect_command_buffers);
+  return hash.final();
+}
+
+inline Sha1Digest
+HashComputePipelineInfo(const WMTComputePipelineInfo &info, const Sha1Digest &compute_hash) {
+  static constexpr char kTag[] = "D3D11_CS";
+  Sha1HashState hash;
+  hash.update(kTag, sizeof(kTag));
+  hash.update(compute_hash);
+  hash.update(info.support_indirect_command_buffers);
+  hash.update(info.tgsize_is_multiple_of_sgwidth);
+  hash.update(info.immutable_buffers);
+  hash.update(info.max_total_threads_per_threadgroup);
+  return hash.final();
+}
+
 struct CompiledGraphicsPipeline {
   struct Geometry {
     uint32_t instances;

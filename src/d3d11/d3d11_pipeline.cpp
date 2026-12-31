@@ -257,9 +257,17 @@ MTLCompiledGraphicsPipeline::RunThreadpoolWork() {
     }
   }
 
-  auto make = [&](const auto &info) {
+  auto make_render = [&](const WMTRenderPipelineInfo &info, const Sha1Digest &archive_key) {
     WMT::Reference<WMT::Error> err;
-    auto state = device_->GetMTLDevice().newRenderPipelineState(info, err);
+    auto state = device_->NewRenderPipelineState(info, archive_key, err);
+    if (!state)
+      ERR("Failed to create a graphics pipeline: ", err.description().getUTF8String());
+    return state;
+  };
+
+  auto make_mesh = [&](const WMTMeshRenderPipelineInfo &info, const Sha1Digest &archive_key) {
+    WMT::Reference<WMT::Error> err;
+    auto state = device_->NewMeshRenderPipelineState(info, archive_key, err);
     if (!state)
       ERR("Failed to create a graphics pipeline: ", err.description().getUTF8String());
     return state;
@@ -272,7 +280,8 @@ MTLCompiledGraphicsPipeline::RunThreadpoolWork() {
     info.input_primitive_topology = description.TopologyClass;
     info.immutable_vertex_buffers = kImmutableTables;
     Rasterize(info, pixel.Function);
-    compiled_.state = make(info);
+    auto archive_key = HashRenderPipelineInfo(info, first.Hash, info.fragment_function ? &pixel.Hash : nullptr);
+    compiled_.state = make_render(info, archive_key);
     return this;
   }
 
@@ -294,15 +303,18 @@ MTLCompiledGraphicsPipeline::RunThreadpoolWork() {
     );
   }
   Rasterize(info, pixel.Function);
-  auto state = make(info);
+  auto archive_key =
+      HashMeshRenderPipelineInfo(info, first.Hash, mesh.Hash, info.fragment_function ? &pixel.Hash : nullptr);
+  auto state = make_mesh(info, archive_key);
   if (state && counting_first.Function) {
     // stream output's counting pass draws nothing
     info.object_function = counting_first.Function;
     info.mesh_function = counting_mesh.Function;
     info.fragment_function = {};
     info.rasterization_enabled = false;
+    auto counting_key = HashMeshRenderPipelineInfo(info, counting_first.Hash, counting_mesh.Hash, nullptr);
     // without it the pipeline cannot stream out: it fails as a whole, as D3D12's does
-    if (!(compiled_.counting = make(info)))
+    if (!(compiled_.counting = make_mesh(info, counting_key)))
       return this;
   }
   compiled_.state = std::move(state);
@@ -334,7 +346,8 @@ MTLCompiledComputePipeline::RunThreadpoolWork() {
   info.tgsize_is_multiple_of_sgwidth = whole_simd_groups_;
   info.immutable_buffers = kImmutableTables;
   WMT::Reference<WMT::Error> err;
-  state_ = device_->GetMTLDevice().newComputePipelineState(info, err);
+  auto archive_key = HashComputePipelineInfo(info, shader.Hash);
+  state_ = device_->NewComputePipelineState(info, archive_key, err);
   if (!state_)
     ERR("Failed to create a compute pipeline: ", err.description().getUTF8String());
   return this;

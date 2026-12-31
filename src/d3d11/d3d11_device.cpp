@@ -1337,6 +1337,27 @@ public:
     return pipeline_cache_->ComputePipeline(shader);
   }
 
+  WMT::Reference<WMT::RenderPipelineState>
+  NewRenderPipelineState(
+      const WMTRenderPipelineInfo &info, const Sha1Digest &archive_key, WMT::Reference<WMT::Error> &error
+  ) override {
+    return pipeline_cache_->NewRenderPipelineState(info, archive_key, error);
+  }
+
+  WMT::Reference<WMT::RenderPipelineState>
+  NewMeshRenderPipelineState(
+      const WMTMeshRenderPipelineInfo &info, const Sha1Digest &archive_key, WMT::Reference<WMT::Error> &error
+  ) override {
+    return pipeline_cache_->NewMeshRenderPipelineState(info, archive_key, error);
+  }
+
+  WMT::Reference<WMT::ComputePipelineState>
+  NewComputePipelineState(
+      const WMTComputePipelineInfo &info, const Sha1Digest &archive_key, WMT::Reference<WMT::Error> &error
+  ) override {
+    return pipeline_cache_->NewComputePipelineState(info, archive_key, error);
+  }
+
   Device &GetMullionDevice() override { return device_; };
 
   void CreateCommandList(ID3D11CommandList** pCommandList) final {

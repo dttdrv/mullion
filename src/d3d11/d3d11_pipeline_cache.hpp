@@ -2,6 +2,7 @@
 #include "d3d11_input_layout.hpp"
 #include "d3d11_shader.hpp"
 #include "d3d11_state_object.hpp"
+#include "sha1/sha1_util.hpp"
 
 namespace mullion {
 
@@ -26,6 +27,15 @@ public:
   virtual HRESULT AddBlendState(const D3D11_BLEND_DESC1 *pBlendDesc, IMTLD3D11BlendState **ppBlendState) = 0;
   virtual MTLCompiledGraphicsPipeline *GraphicsPipeline(const MTL_GRAPHICS_PIPELINE_DESC &desc) = 0;
   virtual MTLCompiledComputePipeline *ComputePipeline(ManagedShader shader) = 0;
+  virtual WMT::Reference<WMT::RenderPipelineState> NewRenderPipelineState(
+      const WMTRenderPipelineInfo &info, const Sha1Digest &archive_key, WMT::Reference<WMT::Error> &error
+  ) = 0;
+  virtual WMT::Reference<WMT::RenderPipelineState> NewMeshRenderPipelineState(
+      const WMTMeshRenderPipelineInfo &info, const Sha1Digest &archive_key, WMT::Reference<WMT::Error> &error
+  ) = 0;
+  virtual WMT::Reference<WMT::ComputePipelineState> NewComputePipelineState(
+      const WMTComputePipelineInfo &info, const Sha1Digest &archive_key, WMT::Reference<WMT::Error> &error
+  ) = 0;
 };
 
 std::unique_ptr<MTLD3D11PipelineCacheBase>

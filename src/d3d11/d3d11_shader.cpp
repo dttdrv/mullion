@@ -53,12 +53,17 @@ public:
     sm50_common.flags = getGlobalShaderFlag(pDevice);
     sm50_common.simd_width = 0; // DXBC has no wave operations
     sm50_common.next = nullptr;
+    Sha1HashState h;
+    h.update(shader->sha1());
+    h.update(variant_digest);
+    h.update(this->func_name.data(), this->func_name.size());
+    key_ = h.final();
   }
 
   bool GetShader(MTL_COMPILED_SHADER *pShaderData) final {
     if (!GetIsDone())
       return false;
-    *pShaderData = {function_};
+    *pShaderData = {function_, key_};
     return true;
   }
 
@@ -85,6 +90,7 @@ private:
   MTLD3D11Device *device_;
   ManagedShader shader_;
   Sha1Digest variant_digest_;
+  Sha1Digest key_;
   WMT::Reference<WMT::Function> function_;
 };
 
