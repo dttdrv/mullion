@@ -2856,10 +2856,9 @@ public:
     // a copy that goes on where the pass's last command, a copy between the same two buffers, ended in both is that
     // copy made longer: Metal runs each copy as a blit of its own, and titles upload small blocks one after another
     // (per-object constants). the buffers differ, so neither part reads what the other writes
-    auto last = reinterpret_cast<wmtcmd_blit_copy_from_buffer_to_buffer *>(
-        static_cast<BlitEncoderData *>(allocator_->encoder_current)->cmd_tail
-    );
-    if (src != dst && last->type == WMTBlitCommandCopyFromBufferToBuffer && last->src == src && last->dst == dst &&
+    auto tail = static_cast<BlitEncoderData *>(allocator_->encoder_current)->cmd_tail;
+    auto last = reinterpret_cast<wmtcmd_blit_copy_from_buffer_to_buffer *>(tail);
+    if (src != dst && tail->type == WMTBlitCommandCopyFromBufferToBuffer && last->src == src && last->dst == dst &&
         last->src_offset + last->copy_length == SrcOffset && last->dst_offset + last->copy_length == DstOffset) {
       last->copy_length += ByteCount;
       return;
