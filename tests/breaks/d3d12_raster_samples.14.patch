@@ -1,12 +1,12 @@
 # lines pass through as Metal's own, not quadrilaterals.
 --- a/src/airconv/dxbc_converter_gs.cpp
 +++ b/src/airconv/dxbc_converter_gs.cpp
-@@ -2430,7 +2430,7 @@
+@@ -2433,7 +2433,7 @@
    // a quadrilateral line is a rectangle 1.4 pixels wide, two triangles whose corners take their end's attributes
    // (D3D11.3 3.4.5): what Metal's own lines are not. conservative rasterization of triangles: each the triangle
    // conservative_triangle makes of it
 -  bool quads = pso_data->quad_lines && own.count == 2,
 +  bool quads = false && own.count == 2,
-        conservative = pso_data->conservative && (own.count == 3 || (own.count == 1 && pso_data->conservative_hull));
-   // or of one raster sample, the fan of its hull, whose vertices all take the first corner's flat inputs; a point's
-   // the hull of its square (conservative_square)
+        forced_quads = quads && pso_data->conservative && !pso_data->conservative_hull,
+        conservative = pso_data->conservative &&
+                       (own.count == 3 || forced_quads || (own.count == 1 && pso_data->conservative_hull));

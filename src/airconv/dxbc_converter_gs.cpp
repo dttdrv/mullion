@@ -2434,7 +2434,9 @@ convert_pass_through_geometry_shader(
   // (D3D11.3 3.4.5): what Metal's own lines are not. conservative rasterization of triangles: each the triangle
   // conservative_triangle makes of it
   bool quads = pso_data->quad_lines && own.count == 2,
-       conservative = pso_data->conservative && (own.count == 3 || (own.count == 1 && pso_data->conservative_hull));
+       forced_quads = quads && pso_data->conservative && !pso_data->conservative_hull,
+       conservative = pso_data->conservative &&
+                      (own.count == 3 || forced_quads || (own.count == 1 && pso_data->conservative_hull));
   // or of one raster sample, the fan of its hull, whose vertices all take the first corner's flat inputs; a point's
   // the hull of its square (conservative_square)
   bool hull = conservative && pso_data->conservative_hull;
@@ -2443,7 +2445,9 @@ convert_pass_through_geometry_shader(
   // or triangles with the depth bias Metal adds only to a depth attachment
   bool biased = pso_data->depth_bias && own.count == 3 && !diamonds && !conservative;
   uint32_t edges = own.count == 3 ? 3 : 1;
-  uint32_t corners = quads ? 4 : diamonds ? 4 * edges : hull ? SM50_CONSERVATIVE_HULL_POINTS : own.count,
+  bool expanded_lines = diamonds || forced_quads;
+  uint32_t corners = quads ? (forced_quads ? 6 : 4)
+                    : diamonds ? 4 * edges : hull ? SM50_CONSERVATIVE_HULL_POINTS : own.count,
            primitives = quads ? 2 : diamonds ? 2 * edges : hull ? SM50_CONSERVATIVE_HULL_POINTS - 2 : 1;
   func_signature.DefineInput(air::InputMesh{
       corners, primitives,
@@ -2460,7 +2464,7 @@ convert_pass_through_geometry_shader(
   // a diamond line is clipped by the clip distances in the mesh stage, its quadrilateral not at all
   PassedOutputs passed(func_signature, *pVertexStage, view_idx != ~0u, pso_data->clip_distance_varyings, !diamonds);
   // the pixel shader's barycentrics are the line's, not its quadrilateral's triangles'
-  bool rows = quads && pso_data->barycentrics;
+  bool rows = quads && !forced_quads && pso_data->barycentrics;
   uint32_t rows_at = passed.end();
   for (uint32_t i = 0; rows && i < SM50_BARYCENTRIC_ROWS; i++)
     func_signature.DefineMeshVertexOutput(air::OutputMeshData{
@@ -2596,6 +2600,14 @@ convert_pass_through_geometry_shader(
         builder.CreateFNeg(builder.CreateFDiv(builder.CreateFMul(scale, sx), h)), 1
     );
   }
+  // The normal turns the line a quarter clockwise on the screen. Each triangle starts at the first end,
+  // whose constant attributes are the line's (D3D11.3 8.14).
+  static constexpr uint32_t quad_indices[] = {0, 2, 1, 1, 2, 3};
+  auto quad_corner = [&](uint32_t u) {
+    auto position = clip[u / 2];
+    auto offset = builder.CreateFMul(half_width, builder.CreateVectorSplat(4, builder.CreateExtractElement(position, 3)));
+    return u % 2 ? builder.CreateFSub(position, offset) : builder.CreateFAdd(position, offset);
+  };
   // what of each of the primitive's corners each of a triangle's vertices has: its own corner's, or for a conservative
   // rasterizer's triangle what conservative_triangle finds there
   pvalue over_w[SM50_CONSERVATIVE_HULL_POINTS][3], window_linear[SM50_CONSERVATIVE_HULL_POINTS][3],
@@ -2604,7 +2616,7 @@ convert_pass_through_geometry_shader(
     for (uint32_t k = 0; k < 3; k++)
       over_w[u][k] = window_linear[u][k] = air.getFloat(u == k ? 1.0 : 0.0);
   std::optional<ConservativeTriangle> triangle;
-  if (conservative && clip[0]) {
+  if (conservative && !forced_quads && clip[0]) {
     triangle = own.count == 1
                    ? conservative_square(builder, air, types, clip[0], function->getArg(viewports_idx), viewport())
                    : conservative_triangle(builder, air, types, clip, function->getArg(viewports_idx), viewport(), hull, !hull);
@@ -2624,6 +2636,22 @@ convert_pass_through_geometry_shader(
         values[k] = k < own.count ? real(component(k, d.reg, d.component)) : nullptr;
     }
     lines = diamond_lines(builder, air, types, clip, own.count, distances, function->getArg(viewports_idx), viewport());
+  } else if (forced_quads && half_width) {
+    // Each half needs its own three vertices and coverage polygon. Its third corner repeats one end,
+    // so add that corner's weights to the same end for interpolation along the line.
+    for (uint32_t i = 0; i < 2; i++) {
+      pvalue face[3];
+      for (uint32_t k = 0; k < 3; k++)
+        face[k] = quad_corner(quad_indices[3 * i + k]);
+      auto &t = lines.emplace_back(
+          conservative_triangle(builder, air, types, face, function->getArg(viewports_idx), viewport())
+      );
+      for (uint32_t u = 0; u < 3; u++) {
+        t.over_w[u][i] = builder.CreateFAdd(t.over_w[u][i], t.over_w[u][2]);
+        t.linear[u][i] = builder.CreateFAdd(t.linear[u][i], t.linear[u][2]);
+        t.over_w[u][2] = t.linear[u][2] = air.getFloat(0);
+      }
+    }
   }
   // vertex j's value of what the corners have, `bits` reads them
   auto blend = [&](pvalue(&parts)[ConservativeTriangle::kMostPoints][3], uint32_t j, pvalue sum, auto &&bits) {
@@ -2637,11 +2665,11 @@ convert_pass_through_geometry_shader(
     }
     return builder.CreateFDiv(value, sum);
   };
-  // a diamond line's quadrilateral's points: its edge's corners weighed there, flat inputs the primitive's first
-  // corner's (D3D11.3 8.14)
-  auto emit_diamond = [&](pvalue vertex, uint32_t u) {
-    auto &line = lines[u / 4];
-    uint32_t p = u % 4;
+  // Each grown triangle or diamond line weighs the ends there, with flat inputs from the first end.
+  auto emit_line = [&](pvalue vertex, uint32_t u) {
+    uint32_t size = forced_quads ? 3 : 4;
+    auto &line = lines[u / size];
+    uint32_t p = u % size;
     air.CreateSetMeshPosition(vertex, line.position[p]);
     for (auto &v : passed.varyings) {
       pvalue value = component(0, v.reg, v.component);
@@ -2651,24 +2679,25 @@ convert_pass_through_geometry_shader(
       }
       air.CreateSetMeshVertexData(vertex, builder.getInt32(v.index), v.integer ? value : real(value));
     }
-    for (uint32_t i = 0; passed.clip_varyings && i < pVertexStage->clip_distance_scalars.size(); i++)
-      passed.set_clip_distance(air, vertex, i, air.getFloat(1));
+    for (uint32_t i = 0; (forced_quads || passed.clip_varyings) && i < pVertexStage->clip_distance_scalars.size(); i++) {
+      auto &d = pVertexStage->clip_distance_scalars[i];
+      auto value = diamonds ? air.getFloat(1) : blend(line.over_w, p, line.sum[p], [&](uint32_t k) {
+        return component(k, d.reg, d.component);
+      });
+      passed.set_clip_distance(air, vertex, i, value);
+    }
     conservative_varyings(air, line, p, vertex, conservative_at, pso_data->barycentrics);
   };
   // a quadrilateral's corners are its ends' to either side, the first end's two then the second's
   auto emit = [&](pvalue vertex, uint32_t u) {
-    if (diamonds) {
+    if (expanded_lines) {
       if (clip[0])
-        emit_diamond(vertex, u);
+        emit_line(vertex, u);
       return;
     }
     uint32_t corner = quads ? u / 2 : hull ? 0 : u;
     if (clip[corner]) {
-      pvalue position = triangle ? grown[u] : clip[corner];
-      if (half_width) {
-        auto offset = builder.CreateFMul(half_width, builder.CreateVectorSplat(4, builder.CreateExtractElement(position, 3)));
-        position = u % 2 ? builder.CreateFSub(position, offset) : builder.CreateFAdd(position, offset);
-      }
+      pvalue position = triangle ? grown[u] : half_width ? quad_corner(u) : clip[corner];
       air.CreateSetMeshPosition(vertex, position);
     }
     for (auto &v : passed.varyings) {
@@ -2765,13 +2794,10 @@ convert_pass_through_geometry_shader(
     builder.CreateCondBr(builder.CreateICmpULT(k_next, builder.getInt32(corners)), loop, after);
     builder.SetInsertPoint(after);
   }
-  // the normal turns the line a quarter clockwise on the screen, so (a+, b+, a-) and (a-, b+, b-) run
-  // counterclockwise, and each starts at the first end, whose constant attributes are the line's (D3D11.3 8.14)
-  static constexpr uint32_t quad_indices[] = {0, 2, 1, 1, 2, 3};
   for (uint32_t i = 0; !hull && !diamonds && i < (quads ? std::size(quad_indices) : own.count); i++)
-    air.CreateSetMeshIndex(builder.getInt32(i), builder.getInt32(quads ? quad_indices[i] : i));
+    air.CreateSetMeshIndex(builder.getInt32(i), builder.getInt32(quads && !forced_quads ? quad_indices[i] : i));
   // a diamond line's (0, 1, 2) and (1, 3, 2), or turned the other way round, counterclockwise where it faces front
-  for (uint32_t e = 0; e < lines.size(); e++) {
+  for (uint32_t e = 0; diamonds && e < lines.size(); e++) {
     auto turned = lines[e].clockwise;
     auto index = [&](uint32_t i, uint32_t straight, uint32_t other) {
       air.CreateSetMeshIndex(
@@ -2784,11 +2810,13 @@ convert_pass_through_geometry_shader(
   for (uint32_t i = 0; !hull && i < primitives; i++)
     passed.set_primitive(air, builder.getInt32(i), chosen);
   if (pVertexStage->cull_distance_scalars.size() || conservative || diamonds)
-    for (uint32_t i = 0; !hull && i < primitives; i++)
-      air.CreateSetMeshPrimitiveCulled(
-          builder.getInt32(i), diamonds && clip[0] ? builder.CreateOr(culled, lines[i / 2].culled) : culled
-      );
-  builder.CreateStore(builder.getInt32((hull && !triangle) || (diamonds && !clip[0]) ? 0 : primitives), count);
+    for (uint32_t i = 0; !hull && i < primitives; i++) {
+      auto hide = culled;
+      if (expanded_lines && clip[0])
+        hide = builder.CreateOr(hide, lines[diamonds ? i / 2 : i].culled);
+      air.CreateSetMeshPrimitiveCulled(builder.getInt32(i), hide);
+    }
+  builder.CreateStore(builder.getInt32((hull && !triangle) || (expanded_lines && !clip[0]) ? 0 : primitives), count);
   builder.CreateBr(done);
 
   builder.SetInsertPoint(done);

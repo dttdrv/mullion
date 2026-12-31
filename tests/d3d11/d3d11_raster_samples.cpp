@@ -102,10 +102,18 @@ int main() {
       {"DISTANCE", 0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, offsetof(Vertex, distance), D3D11_INPUT_PER_VERTEX_DATA, 0},
       {"DISTANCE", 1, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, offsetof(Vertex, distance) + sizeof(Color),
        D3D11_INPUT_PER_VERTEX_DATA, 0}};
-  D3D11_BUFFER_DESC bd{sizeof(Vertex) * Triangle, D3D11_USAGE_DEFAULT, D3D11_BIND_VERTEX_BUFFER};
+  auto geometry = raster_samples::cases();
+  // One draw through the geometry shader must reach every triangle (D3D11.3 8.3). Each 2 by 4 cell
+  // has a fully covered pixel at its top left, so UavInterior checks all 32 even on a paired pattern.
+  const size_t batch = geometry.size();
+  geometry.push_back({"32 triangles through GS", {}});
+  auto &triangles = geometry.back().vertices;
+  for (unsigned y = 0; y < height; y += 4)
+    for (unsigned x = 0; x < width; x += 2)
+      triangles.insert(triangles.end(), {vertex(x, y), vertex(x + 2, y), vertex(x, y + 4)});
+  D3D11_BUFFER_DESC bd{UINT(sizeof(Vertex) * triangles.size()), D3D11_USAGE_DEFAULT, D3D11_BIND_VERTEX_BUFFER};
   ComPtr<ID3D11Buffer> vb;
   CHECK(device->CreateBuffer(&bd, nullptr, &vb));
-  const auto geometry = raster_samples::cases();
   for (auto &[count, s] : shaders)
     for (bool centered : {false, true})
       for (auto mode : {RenderMode::Regular, RenderMode::RtvForced, RenderMode::RtvForcedMsaa, RenderMode::UavForced,
@@ -141,6 +149,8 @@ int main() {
           continue;
         }
         auto all = uav_only ? uav_jobs() : forced ? forced_jobs(forced_msaa ? count : 1) : jobs(count, centered);
+        if (mode == RenderMode::UavForced && (count == 4 || count == 16))
+          all.push_back({batch, ~0u, UavInterior, true});
         ComPtr<ID3D11VertexShader> vs, clip;
         ComPtr<ID3D11GeometryShader> gs;
         ComPtr<ID3D11InputLayout> layout;
@@ -247,9 +257,8 @@ int main() {
             auto &c = geometry[j.geometry];
             step("%s center %u %ux job %zu geometry %zu pass %u mask %#x",
                  context == immediate.Get() ? "immediate" : "deferred", centered, count, n, j.geometry, j.pass, j.mask);
-            std::array<Vertex, Triangle> vertices{};
-            std::copy(c.vertices.begin(), c.vertices.end(), vertices.begin());
-            context->UpdateSubresource(vb.Get(), 0, nullptr, vertices.data(), 0, 0);
+            D3D11_BOX range{0, 0, 0, UINT(sizeof(Vertex) * c.vertices.size()), 1, 1};
+            context->UpdateSubresource(vb.Get(), 0, &range, c.vertices.data(), 0, 0);
             const UINT stride = sizeof(Vertex), offset = 0;
             context->IASetVertexBuffers(0, 1, vb.GetAddressOf(), &stride, &offset);
             context->IASetInputLayout(layout.Get());

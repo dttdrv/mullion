@@ -5333,7 +5333,8 @@ public:
     bool targets = std::any_of(om.RTVs, om.RTVs + std::min<size_t>(om.NumRTVs, std::size(om.RTVs)), [](auto &rtv) {
       return bool(rtv);
     });
-    return TargetIndependentSamples(RasterizedDraw(rs), targets, rs->ForcedRasterSamples() == rs->ForcedSampleCount());
+    uint32_t samples = rs->ForcedRasterSamples();
+    return TargetIndependentSamples(RasterizedDraw(rs), targets, samples == rs->ForcedSampleCount(), samples == 1);
   }
 
   // what the current pipeline's mesh stage does of the rasterizer's work. it draws quadrilateral and diamond lines as

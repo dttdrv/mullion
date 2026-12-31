@@ -1,14 +1,14 @@
 # the hull's points take the second corner's flat inputs
 diff --git a/src/airconv/dxbc_converter_gs.cpp b/src/airconv/dxbc_converter_gs.cpp
-index f652c46..2c95b8e 100644
+index fff0e4976..05dd5e5d0 100644
 --- a/src/airconv/dxbc_converter_gs.cpp
 +++ b/src/airconv/dxbc_converter_gs.cpp
-@@ -2716,7 +2716,7 @@ convert_pass_through_geometry_shader(
-         emit_diamond(vertex, u);
+@@ -2695,7 +2695,7 @@
+         emit_line(vertex, u);
        return;
      }
 -    uint32_t corner = quads ? u / 2 : hull ? 0 : u;
 +    uint32_t corner = quads ? u / 2 : hull ? 1 : u;
      if (clip[corner]) {
-       pvalue position = triangle ? grown[u] : clip[corner];
-       if (half_width) {
+       pvalue position = triangle ? grown[u] : half_width ? quad_corner(u) : clip[corner];
+       air.CreateSetMeshPosition(vertex, position);
