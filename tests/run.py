@@ -433,10 +433,15 @@ def available():
     return total * (level - threshold) // 100
 
 
-def measured(command, env):
-    """what a test runs as in PEAKS: its program and arguments, and Metal's validation, which multiplies its memory. a
-    family or a Metal version takes the test's other paths, whose peaks the most it took holds as well"""
-    return " ".join([*(Path(part).name for part in command), *(["validated"] if "MTL_DEBUG_LAYER" in env else [])])
+def measured(command, env, *, selector=None):
+    """keep a test's worst case across GPU families and Metal versions, separating validation and any exact
+    conformance selector. a program and argument basenames alone can run many different cases."""
+    parts = [Path(part).name for part in command]
+    if selector is not None:
+        parts.append(selector)
+    if "MTL_DEBUG_LAYER" in env:
+        parts.append("validated")
+    return " ".join(parts)
 
 
 def peaks():
@@ -466,7 +471,7 @@ def admitted(peak):
     return available() >= peak + sum(max(0, taken - footprint(group)) for group, taken in reserved.items())
 
 
-def finish(command, env, seconds, log, cwd=None, *, peak_key=None):
+def finish(command, env, seconds, log, cwd=None, *, peak_key=None, selector=None):
     """return exit status (None on timeout) and seconds from launch, excluding admission and diagnostics. a GPU test on
     a machine short of memory can take the machine down with it, and so can tests that grow together after they
     started: a test starts only where the free memory holds the most it took when it last ran here (PEAKS) beside
@@ -474,7 +479,9 @@ def finish(command, env, seconds, log, cwd=None, *, peak_key=None):
     above normal (the kernel's, 1 when normal), and the test waits for that up to PATIENCE seconds, not while it has
     the machine's lock; once the machine is short of memory all the same, the running test that holds the most ends,
     and fails with that said"""
-    key = peak_key if peak_key is not None else measured(command, env)
+    if peak_key is not None and selector is not None:
+        raise ValueError("specify either a custom peak key or a conformance selector")
+    key = peak_key if peak_key is not None else measured(command, env, selector=selector)
     peak = peaks().get(key)
     with ADMITTED:
         ADMITTED.lone += peak is None
@@ -538,12 +545,13 @@ def finish(command, env, seconds, log, cwd=None, *, peak_key=None):
                             process.wait()
                         with ADMITTED:
                             del ADMITTED.reserved[process.pid]
-                            # a test of a second or less is not sampled, and its memory is held as little as that
-                            known = peaks()
-                            known[key] = max(known.get(key, 0), taken)
-                            PEAKS.parent.mkdir(parents=True, exist_ok=True)
-                            PEAKS.with_suffix(f".{os.getpid()}").write_text(json.dumps(known, indent=0, sort_keys=True))
-                            PEAKS.with_suffix(f".{os.getpid()}").replace(PEAKS)
+                            # a new selector stays alone until sampled. a short run says nothing about its peak.
+                            if taken or selector is None:
+                                known = peaks()
+                                known[key] = max(known.get(key, 0), taken)
+                                PEAKS.parent.mkdir(parents=True, exist_ok=True)
+                                PEAKS.with_suffix(f".{os.getpid()}").write_text(json.dumps(known, indent=0, sort_keys=True))
+                                PEAKS.with_suffix(f".{os.getpid()}").replace(PEAKS)
                             ADMITTED.notify_all()
                         if trace.seek(0, os.SEEK_END):
                             trace.seek(0)
