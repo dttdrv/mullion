@@ -347,6 +347,7 @@ public:
     Ordinary,
     Aliasable,
     PrivateColor,
+    PrivateColorUAV,
     PrivateMSColor,
     PrivateSampled
   } storage = Storage::Ordinary;
