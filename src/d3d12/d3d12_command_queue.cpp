@@ -349,6 +349,9 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
     };
     for (auto &list : recorded) {
       uint32_t unnamed_writes = 0;
+      // separate ExecuteCommandLists calls can alias placed memory without an explicit barrier
+      if (list.boundary)
+        last = nullptr;
       // where a predicated region ends, whose resolves may not have run
       const EncoderData *end = nullptr;
       for (auto pass = list.entry; pass; pass = pass->next) {

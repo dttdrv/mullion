@@ -6602,9 +6602,10 @@ public:
     EachBarrier(groups, [&](const PlainBarrier &barrier) {
       aliasing |= barrier.aliases();
       activates |= barrier.before == D3D12_BARRIER_ACCESS_NO_ACCESS;
-      unordered |= (!barrier.resource || static_cast<MTLD3D12Resource *>(barrier.resource)->texture.ptr()) &&
-                   (barrier.after == D3D12_BARRIER_ACCESS_COMMON ||
-                    (barrier.after & D3D12_BARRIER_ACCESS_UNORDERED_ACCESS));
+      auto resource = static_cast<MTLD3D12Resource *>(barrier.resource);
+      // a global barrier can order aliases without changing layout
+      unordered |= !resource || (resource->texture && (barrier.after == D3D12_BARRIER_ACCESS_COMMON ||
+                                                       (barrier.after & D3D12_BARRIER_ACCESS_UNORDERED_ACCESS)));
     });
     allocator_->unnamed_writes += aliasing || unordered;
     if (aliasing)

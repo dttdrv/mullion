@@ -286,10 +286,6 @@ run(bool unordered, const char *only = nullptr) {
       CHECK(lists.back()->Close());
       order.push_back(lists.back().Get());
     }
-    // twice: a list that runs again repeats nothing of its own last run
-    for (int i = 0; i < 2; i++)
-      queue->ExecuteCommandLists(order.size(), order.data());
-    CHECK(forget(readback.Get()));
     if (begin())
       return 1;
     auto list = lists.back().Get();
@@ -299,18 +295,24 @@ run(bool unordered, const char *only = nullptr) {
     out.PlacedFootprint.Footprint = {format, size, size, 1, pitch};
     list->CopyTextureRegion(&out, 0, 0, 0, &in, nullptr);
     transition(list, target.Get(), copy_from, rt);
-    CHECK(submit(device.Get(), queue.Get(), list));
-    CHECK(readback->Map(0, nullptr, (void **)&bytes));
-    unsigned wrong = 0;
-    for (UINT y = 0; y < size; y++)
-      for (UINT x = 0; x < size; x++)
-        wrong += bytes[y * pitch / 4 + x] != texels[test.color];
-    auto got = bytes[0];
-    readback->Unmap(0, nullptr);
-    expect(
-        !wrong, "%s: %u of %u texels are not %08x (the first is %08x)", test.name, wrong, size * size,
-        texels[test.color], got
-    );
+    CHECK(list->Close());
+    // wait for the GPU and check each run before reusing its lists
+    for (int run = 1; run <= 2; run++) {
+      CHECK(forget(readback.Get()));
+      queue->ExecuteCommandLists(order.size(), order.data());
+      CHECK(execute(device.Get(), queue.Get(), list));
+      CHECK(readback->Map(0, nullptr, (void **)&bytes));
+      unsigned wrong = 0;
+      for (UINT y = 0; y < size; y++)
+        for (UINT x = 0; x < size; x++)
+          wrong += bytes[y * pitch / 4 + x] != texels[test.color];
+      auto got = bytes[0];
+      readback->Unmap(0, nullptr);
+      expect(
+          !wrong, "%s run %d: %u of %u texels are not %08x (the first is %08x)", test.name, run, wrong, size * size,
+          texels[test.color], got
+      );
+    }
   }
   return 0;
 }
