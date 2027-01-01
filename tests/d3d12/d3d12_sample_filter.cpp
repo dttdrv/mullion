@@ -3,6 +3,7 @@
 // maximum filters. Metal 26 on Apple9 otherwise takes the magnification filter for the minified read
 // (MULLION_AIRCONV_SKIP=minmax-border leaves out the converter's custom border branch that keeps it right).
 #include "d3d12_test.hpp"
+#include <iterator>
 
 static const char hlsl[] = R"hlsl(
 cbuffer Args : register(b0) { float2 uv; float lod; float least_lod; float pad[7]; };
@@ -32,11 +33,12 @@ main(int argc, char **argv) {
   CHECK(make_device(nullptr, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&device)));
   D3D12_DESCRIPTOR_RANGE range{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1},
       sampler_range{D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER, 1};
+  constexpr float args[12]{0.5f, 0.5f, 2.0f, 0.0f};
   D3D12_ROOT_PARAMETER params[3]{};
   params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
   params[0].DescriptorTable = {1, &range};
   params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
-  params[1].Constants = {0, 0, 12};
+  params[1].Constants = {0, 0, std::size(args)};
   params[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
   params[2].DescriptorTable = {1, &sampler_range};
   auto rs = root_signature(device.Get(), {3, params});
@@ -134,11 +136,7 @@ main(int argc, char **argv) {
   ID3D12DescriptorHeap *heaps[] = {srvs.Get(), samplers.Get()};
   list->SetDescriptorHeaps(2, heaps);
   list->SetGraphicsRootSignature(rs.Get());
-  struct {
-    float uv[2], lod, least_lod;
-    float pad[7];
-  } args{{0.5f, 0.5f}, 2.0f, 0.0f};
-  list->SetGraphicsRoot32BitConstants(1, 12, &args, 0);
+  list->SetGraphicsRoot32BitConstants(1, std::size(args), args, 0);
   list->SetGraphicsRootDescriptorTable(0, srvs->GetGPUDescriptorHandleForHeapStart());
   list->SetGraphicsRootDescriptorTable(2, samplers->GetGPUDescriptorHandleForHeapStart());
   const D3D12_VIEWPORT viewport{0, 0, (float)side, (float)side, 0, 1};
