@@ -755,30 +755,34 @@ metal4_stamp_compute_end(MullionMetal4Encoder *state) {
 
 static void
 metal4_begin_samples(MullionMetal4Encoder *state, const struct WMTSampleBufferAttachmentInfo *sample) {
-  state->samples = (struct WMTSampleBufferAttachmentInfo){0};
-  if (sample)
+  state->samples.sample_buffer = 0;
+  if (!sample || !sample->sample_buffer)
+    return;
+  // the blits around a scaler sample only the beginning of one and the end of the other.
+  if (sample->end_of_encoder_sample_index != MTLCounterDontSample)
     state->samples = *sample;
-  if (state->samples.sample_buffer && state->samples.start_of_encoder_sample_index != MTLCounterDontSample) {
-    uint64_t first = state->samples.start_of_encoder_sample_index;
-    if (state->render) {
-      bool vertex = SamplesVertexStage(&state->samples);
-      if (vertex)
-        [(id<MTL4RenderCommandEncoder>)state->encoder
-            writeTimestampWithGranularity:MTL4TimestampGranularityPrecise
-                               afterStage:MTLRenderStageVertex
-                                 intoHeap:(id<MTL4CounterHeap>)state->samples.sample_buffer
-                                  atIndex:first];
+  uint64_t first = sample->start_of_encoder_sample_index;
+  if (first == MTLCounterDontSample)
+    return;
+  id<MTL4CounterHeap> heap = (id<MTL4CounterHeap>)sample->sample_buffer;
+  if (state->render) {
+    bool vertex = SamplesVertexStage(sample);
+    if (vertex)
       [(id<MTL4RenderCommandEncoder>)state->encoder
           writeTimestampWithGranularity:MTL4TimestampGranularityPrecise
-                             afterStage:MTLRenderStageFragment
-                               intoHeap:(id<MTL4CounterHeap>)state->samples.sample_buffer
-                                atIndex:vertex ? first + 2 : first];
-    } else {
-      [(id<MTL4ComputeCommandEncoder>)state->encoder
-          writeTimestampWithGranularity:MTL4TimestampGranularityRelaxed
-                               intoHeap:(id<MTL4CounterHeap>)state->samples.sample_buffer
+                             afterStage:MTLRenderStageVertex
+                               intoHeap:heap
                                 atIndex:first];
-    }
+    [(id<MTL4RenderCommandEncoder>)state->encoder
+        writeTimestampWithGranularity:MTL4TimestampGranularityPrecise
+                           afterStage:MTLRenderStageFragment
+                             intoHeap:heap
+                              atIndex:vertex ? first + 2 : first];
+  } else {
+    [(id<MTL4ComputeCommandEncoder>)state->encoder
+        writeTimestampWithGranularity:MTL4TimestampGranularityRelaxed
+                             intoHeap:heap
+                              atIndex:first];
   }
 }
 
