@@ -252,7 +252,7 @@ def conformance(args, builds, binary, base):
     for selector in args.only:
         if not any(named(suite, name, (selector,)) for suite, (names, _) in suites.items() for name in names):
             sys.exit(f"no conformance test matches {selector}")
-    changed = 0
+    changed = missing = 0
     for suite, (names, command) in suites.items():
         if not names:
             sys.exit(f"empty conformance suite {suite}")
@@ -265,7 +265,13 @@ def conformance(args, builds, binary, base):
         def one(name):
             argv, env = command(name)
             (logs / name).parent.mkdir(parents=True, exist_ok=True)
-            status, _ = run.finish([binary, *argv], dict(base, **env), args.seconds, logs / f"{name}.txt")
+            program, env = [binary, *argv], dict(base, **env)
+            selector = f"{suite}:{name}"
+            try:
+                status, _ = run.finish(program, env, args.seconds, logs / f"{name}.txt", selector=selector)
+            except run.NotStarted as error:
+                print(f"{suite:14}  {name:48} {error}", flush=True)
+                return None
             text = (logs / f"{name}.txt").read_text(errors="replace")
             word, at = verdict(status, text), ""
             files = dict(pe, **{Path(argv[0]).name.lower(): argv[0]})
@@ -273,8 +279,12 @@ def conformance(args, builds, binary, base):
                 # what went wrong under it, and where its threads are (run.where)
                 at = "; ".join(run.faults(text.splitlines())[:1] + re.findall(r"^stuck: (.*)$", text, re.M)[-1:])
             if word == "crashed":
-                run.finish([binary, *argv], dict(base, **env, WINEDEBUG="+loaddll"), args.seconds, logs / f"{name}.crash.txt")
-                at = site((logs / f"{name}.crash.txt").read_text(errors="replace"), files)
+                try:
+                    run.finish(program, dict(env, WINEDEBUG="+loaddll"), args.seconds, logs / f"{name}.crash.txt", selector=selector)
+                except run.NotStarted as error:
+                    at = f"crash diagnostic {error}"
+                else:
+                    at = site((logs / f"{name}.crash.txt").read_text(errors="replace"), files)
             failed = FAILED.findall(text)
             found = {"verdict": word, "at": at, "skipped": sorted(set(SKIPPED.findall(text))), "failed": len(failed),
                      "first": failed[0] if failed else ""}
@@ -283,23 +293,26 @@ def conformance(args, builds, binary, base):
             return {key: value for key, value in found.items() if value}
 
         with ThreadPoolExecutor(args.jobs) as pool:
-            ran = dict(zip(names, pool.map(one, names)))
+            ran = {name: result for name, result in zip(names, pool.map(one, names)) if result is not None}
+        missing += len(names) - len(ran)
         got = {name: found["verdict"] for name, found in ran.items()}
         record = RECORDS / f"{suite}.json"
         recorded = json.loads(record.read_text()) if record.exists() else {}
-        for name in names:
+        for name in ran:
             was, skipped = recorded.get(name, {}), ran[name].get("skipped", [])
             if (got[name], skipped) != (was.get("verdict"), was.get("skipped", [])):
                 changed += 1
                 print(f"{suite:14}  {name:48} {was.get('verdict', 'unrecorded')} -> {got[name]}  "
                       f"{ran[name].get('at', '')}  skipped: {skipped}", flush=True)
-        if args.update:
+        if args.update and ran:
             kept = {name: entry for name, entry in recorded.items() if name not in ran}
             RECORDS.mkdir(exist_ok=True)
             record.write_text(json.dumps(dict(sorted({**kept, **ran}.items())), indent=1) + "\n")
         counts = {word: sum(v == word for v in got.values()) for word in sorted(set(got.values()))}
         print(f"{suite:14}  {len(got)} ran: " + ", ".join(f"{n} {word}" for word, n in counts.items()), flush=True)
     print(f"{changed} verdicts differ from tests/conformance; logs in {out / 'logs'}")
+    if missing:
+        raise run.NotStarted(f"{missing} conformance tests not started")
     return changed
 
 
