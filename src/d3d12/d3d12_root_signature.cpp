@@ -530,6 +530,7 @@ public:
       constexpr auto local_limit =
           D3D12_RAYTRACING_MAX_SHADER_RECORD_STRIDE - D3D12_SHADER_IDENTIFIER_SIZE_IN_BYTES;
       uint64_t root_cost = 0, local_bytes = 0;
+      bool sampler_table_found = false;
       for (unsigned i = 0; i < desc.NumParameters; i++) {
         if (!desc.pParameters)
           return FAIL(E_INVALIDARG);
@@ -606,6 +607,22 @@ public:
           }
           if (is_normal_range && is_sampler_range)
             return FAIL(E_INVALIDARG);
+          if (is_sampler_range) {
+            // Only one bounded, non-volatile range in space zero can be checked at recording time.
+            auto &range = parameter.DescriptorTable.pDescriptorRanges[0];
+            auto offset = range.OffsetInDescriptorsFromTableStart;
+            if (offset == D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND)
+              offset = 0;
+            if (!sampler_table_found && !local && !LateSamplers && !desc.NumStaticSamplers &&
+                !(desc.Flags & D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED) &&
+                parameter.DescriptorTable.NumDescriptorRanges == 1 && !range.RegisterSpace &&
+                range.BaseShaderRegister < 64 && range.NumDescriptors <= 64 - range.BaseShaderRegister &&
+                offset < 64 && range.NumDescriptors <= 64 - offset)
+              sampler_table = {i, range.BaseShaderRegister, range.NumDescriptors, offset};
+            else
+              sampler_table = {};
+            sampler_table_found = true;
+          }
         }
       }
     }

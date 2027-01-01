@@ -4,6 +4,8 @@
 // opcodes that have no HLSL spelling (sgn, lit, defi, defb, setp, breakp) are encoded as d3dbc tokens and drawn too,
 // and a program naming an opcode the translator does not read is refused by CreatePixelShader. a matrix multiply reads
 // each of its rows as a source of its own (Microsoft Learn, m4x3): past a relative address, and from the program's def.
+// m3x4 multiplies a three-component vector by a 3x4 matrix, so each row is a dp3 over src0.xyz (Microsoft Learn,
+// m3x4 - vs and m3x4 - ps); m4x4 and m4x3 are dp4 over src0.xyzw (Microsoft Learn, m4x4, m4x3).
 #include "d3d9_frame.hpp"
 #include <d3dcompiler.h>
 
@@ -336,6 +338,110 @@ main() {
     expect(close_to(pixel(32, 32), 191, 64, 128), "m4x3 of c[a0.x] did not take its rows from c3 to c5");
     expect(SUCCEEDED(draw(own_rows_vertex.Get(), pixel_shader.Get())), "the m3x3 of def rows draw was refused");
     expect(close_to(pixel(32, 32), 128, 191, 64), "m3x3 did not take the rows the program defines");
+  }
+
+  // the matrix opcodes' dot products and row counts. rows (1, 0, 0, 0.25), (0, 1, 0, 0.25), (0, 0, 1, -0.25),
+  // (0.5, 0, 0, 0.5) over (0.25, 0.5, 0.75, 1) give m3x4 (0.25, 0.5, 0.75, 0.125), which the target reads as
+  // (64, 128, 191) and 32 for w, while a dp4 over the same rows gives (0.5, 0.75, 0.5, 0.625), or (128, 191, 128)
+  // and 159 for w. m4x4 and m4x3 are the dp4 controls with the same rows; m3x3 and m3x2 stay dp3 over their rows.
+  // the second input's w of 2 only changes a dp4, and the relative matrix reads c[a0.x] with a0 = 2, whose c0 and
+  // c1 are zero so a lost address reads zeros
+  {
+    const float rows[4][4] = {{1, 0, 0, 0.25f}, {0, 1, 0, 0.25f}, {0, 0, 1, -0.25f}, {0.5f, 0, 0, 0.5f}};
+    const float input[4] = {0.25f, 0.5f, 0.75f, 1.0f}, deep[4] = {0.25f, 0.5f, 0.75f, 2.0f};
+    const float base[4] = {0.125f, 0.875f, 0.25f, 0.5f}, address[4] = {2.0f, 0, 0, 0}, zero[8] = {};
+    auto matrix_vs = [&](DWORD opcode, DWORD mask, bool relative, bool w_only, std::vector<DWORD> &tokens) {
+      tokens = {
+          D3DVS_VERSION(2, 0),
+          ins(D3DSIO_DCL, 2), 0x00000000, dreg(D3DSPR_INPUT, 0),
+          ins(D3DSIO_MOV, 2), dreg(D3DSPR_TEMP, 1), sreg(D3DSPR_CONST, 20),
+          ins(D3DSIO_MOV, 2), dreg(D3DSPR_TEMP, 0), sreg(D3DSPR_CONST, 22),
+      };
+      if (relative)
+        tokens.insert(tokens.end(), {ins(D3DSIO_MOVA, 2), dreg(D3DSPR_ADDR, 0, 0x1), sreg(D3DSPR_CONST, 21, 0)});
+      tokens.push_back(ins(opcode, relative ? 4 : 3));
+      tokens.push_back(dreg(D3DSPR_TEMP, 0, mask));
+      tokens.push_back(sreg(D3DSPR_TEMP, 1));
+      tokens.push_back(relative ? sreg(D3DSPR_CONST, 0) | D3DVS_ADDRMODE_RELATIVE : sreg(D3DSPR_CONST, 0));
+      if (relative)
+        tokens.push_back(sreg(D3DSPR_ADDR, 0, 0x00));
+      tokens.insert(tokens.end(), {
+          ins(D3DSIO_MOV, 2), dreg(D3DSPR_ATTROUT, 0), sreg(D3DSPR_TEMP, 0, w_only ? 0xFF : 0xE4),
+          ins(D3DSIO_MOV, 2), dreg(D3DSPR_RASTOUT, 0), sreg(D3DSPR_INPUT, 0),
+          ins(D3DSIO_END, 0),
+      });
+    };
+    auto matrix_ps = [&](DWORD opcode, DWORD mask, bool w_only, std::vector<DWORD> &tokens) {
+      tokens = {
+          D3DPS_VERSION(2, 0),
+          ins(D3DSIO_MOV, 2), dreg(D3DSPR_TEMP, 1), sreg(D3DSPR_CONST, 4),
+          ins(D3DSIO_MOV, 2), dreg(D3DSPR_TEMP, 0), sreg(D3DSPR_CONST, 5),
+          ins(opcode, 3), dreg(D3DSPR_TEMP, 0, mask), sreg(D3DSPR_TEMP, 1), sreg(D3DSPR_CONST, 0),
+          ins(D3DSIO_MOV, 2), dreg(D3DSPR_COLOROUT, 0), sreg(D3DSPR_TEMP, 0, w_only ? 0xFF : 0xE4),
+          ins(D3DSIO_END, 0),
+      };
+    };
+    ComPtr<IDirect3DVertexShader9> pass_vertex;
+    ComPtr<IDirect3DPixelShader9> pass_pixel;
+    expect(pass_vs && pass_ps &&
+               SUCCEEDED(device->CreateVertexShader((const DWORD *)pass_vs->GetBufferPointer(), &pass_vertex)) &&
+               SUCCEEDED(device->CreatePixelShader((const DWORD *)pass_ps->GetBufferPointer(), &pass_pixel)),
+           "the pass-through shaders were refused");
+    if (pass_vertex && pass_pixel) {
+      auto draw_matrix_vs = [&](const char *what, DWORD opcode, DWORD mask, bool relative, bool w_only, int r, int g,
+                                int b) {
+        std::vector<DWORD> tokens;
+        matrix_vs(opcode, mask, relative, w_only, tokens);
+        ComPtr<IDirect3DVertexShader9> vertex;
+        expect(SUCCEEDED(device->CreateVertexShader(tokens.data(), &vertex)), what);
+        if (!vertex)
+          return;
+        expect(SUCCEEDED(draw(vertex.Get(), pass_pixel.Get())), what);
+        expect(close_to(pixel(32, 32), r, g, b), what);
+      };
+      auto draw_matrix_ps = [&](const char *what, DWORD opcode, DWORD mask, bool w_only, int r, int g, int b) {
+        std::vector<DWORD> tokens;
+        matrix_ps(opcode, mask, w_only, tokens);
+        ComPtr<IDirect3DPixelShader9> shader;
+        expect(SUCCEEDED(device->CreatePixelShader(tokens.data(), &shader)), what);
+        if (!shader)
+          return;
+        expect(SUCCEEDED(draw(pass_vertex.Get(), shader.Get())), what);
+        expect(close_to(pixel(32, 32), r, g, b), what);
+      };
+      CHECK(device->SetVertexShaderConstantF(0, &rows[0][0], 4));
+      CHECK(device->SetVertexShaderConstantF(20, input, 1));
+      CHECK(device->SetVertexShaderConstantF(21, address, 1));
+      CHECK(device->SetVertexShaderConstantF(22, base, 1));
+      draw_matrix_vs("vs_2_0 m3x4 did not draw dp3 (64, 128, 191)", D3DSIO_M3x4, 0xF, false, false, 64, 128, 191);
+      draw_matrix_vs("vs_2_0 m3x4 did not write w as 32", D3DSIO_M3x4, 0xF, false, true, 32, 32, 32);
+      CHECK(device->SetVertexShaderConstantF(20, deep, 1));
+      draw_matrix_vs("vs_2_0 m3x4 read src0.w (64, 128, 191)", D3DSIO_M3x4, 0xF, false, false, 64, 128, 191);
+      CHECK(device->SetVertexShaderConstantF(20, input, 1));
+      CHECK(device->SetVertexShaderConstantF(0, zero, 2));
+      CHECK(device->SetVertexShaderConstantF(2, &rows[0][0], 4));
+      draw_matrix_vs("vs_2_0 m3x4 of c[a0.x] did not read rows c2 to c5", D3DSIO_M3x4, 0xF, true, false, 64, 128, 191);
+      draw_matrix_vs("vs_2_0 m3x4 of c[a0.x] did not write w as 32", D3DSIO_M3x4, 0xF, true, true, 32, 32, 32);
+      CHECK(device->SetVertexShaderConstantF(0, &rows[0][0], 4));
+      draw_matrix_vs("vs_2_0 m4x3 did not draw dp4 (128, 191, 128)", D3DSIO_M4x3, 0x7, false, false, 128, 191, 128);
+      draw_matrix_vs("vs_2_0 m4x4 did not draw dp4 (128, 191, 128)", D3DSIO_M4x4, 0xF, false, false, 128, 191, 128);
+      draw_matrix_vs("vs_2_0 m4x4 did not write w as 159", D3DSIO_M4x4, 0xF, false, true, 159, 159, 159);
+      draw_matrix_vs("vs_2_0 m3x3 did not draw dp3 (64, 128, 191)", D3DSIO_M3x3, 0x7, false, false, 64, 128, 191);
+      draw_matrix_vs("vs_2_0 m3x2 did not draw dp3 (64, 128) or left z changed", D3DSIO_M3x2, 0x3, false, false, 64,
+                     128, 64);
+      draw_matrix_vs("vs_2_0 m3x4 after m4x4 drew the other program", D3DSIO_M3x4, 0xF, false, false, 64, 128, 191);
+      const float tail[2][4] = {{0.25f, 0.5f, 0.75f, 1.0f}, {0.125f, 0.875f, 0.25f, 0.5f}};
+      CHECK(device->SetPixelShaderConstantF(0, &rows[0][0], 4));
+      CHECK(device->SetPixelShaderConstantF(4, tail[0], 2));
+      draw_matrix_ps("ps_2_0 m3x4 did not draw dp3 (64, 128, 191)", D3DSIO_M3x4, 0xF, false, 64, 128, 191);
+      draw_matrix_ps("ps_2_0 m3x4 did not write w as 32", D3DSIO_M3x4, 0xF, true, 32, 32, 32);
+      draw_matrix_ps("ps_2_0 m4x4 did not draw dp4 (128, 191, 128)", D3DSIO_M4x4, 0xF, false, 128, 191, 128);
+      draw_matrix_ps("ps_2_0 m4x4 did not write w as 159", D3DSIO_M4x4, 0xF, true, 159, 159, 159);
+      CHECK(device->SetPixelShaderConstantF(4, deep, 1));
+      draw_matrix_ps("ps_2_0 m3x4 read src0.w", D3DSIO_M3x4, 0xF, false, 64, 128, 191);
+      draw_matrix_ps("ps_2_0 m3x4 changed its fourth dp3", D3DSIO_M3x4, 0xF, true, 32, 32, 32);
+      draw_matrix_ps("ps_2_0 m4x3 ignored src0.w", D3DSIO_M4x3, 0x7, false, 191, 255, 64);
+    }
   }
 
   // ps_1_2 bem: dst.xy = src0.xy + the stage's bump-environment matrix times src1.xy, with the stage the destination's

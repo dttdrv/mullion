@@ -281,7 +281,6 @@ public:
         Begin(pAsync);
         building_query = ctx_state.building_visibility_queries.find(pAsync);
       }
-      promote_flush = true;
       auto query_id = building_query->second.second;
       bool counted = !dirty_state.any(DirtyState::VisibilityQuery);
       VisibilityQueryBoundary(true);

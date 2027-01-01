@@ -14,6 +14,7 @@ struct ContextInternalState {
   using device_mutex_t = d3d11_device_mutex;
   CommandQueue &cmd_queue;
   bool has_dirty_op_since_last_event = false;
+  bool has_pending_visibility_query = false;
   uint64_t acquired_seq = 0;
   std::unordered_map<Texture *, std::pair<Com<D3D11ResourceCommon, false>, std::function<void(ArgumentEncodingContext &)>>> returned;
 };
@@ -342,7 +343,7 @@ public:
       EmitST([query = Rc(query)](ArgumentEncodingContext &enc) mutable {
         enc.endVisibilityResultQuery(std::move(query));
       });
-      promote_flush = true;
+      ctx_state.has_pending_visibility_query = true;
       if (desc.Query == D3D11_QUERY_PIPELINE_STATISTICS)
         InvalidateCurrentPass(true);
       break;
@@ -364,9 +365,7 @@ public:
   }
 
   HRESULT
-  STDMETHODCALLTYPE
-  GetData(ID3D11Asynchronous *pAsync, void *pData, UINT DataSize, UINT GetDataFlags) override {
-    std::lock_guard<d3d11_device_mutex> lock(mutex);
+  PollQueryData(ID3D11Asynchronous *pAsync, void *pData, UINT DataSize) {
     if (!pAsync || (DataSize && !pData))
       return E_INVALIDARG;
 
@@ -438,6 +437,16 @@ public:
       ERR("Unknown query type ", desc.Query);
       return E_FAIL;
     }
+    return hr;
+  }
+
+  HRESULT
+  STDMETHODCALLTYPE
+  GetData(ID3D11Asynchronous *pAsync, void *pData, UINT DataSize, UINT GetDataFlags) override {
+    std::lock_guard<d3d11_device_mutex> lock(mutex);
+    HRESULT hr = PollQueryData(pAsync, pData, DataSize);
+    if (hr != S_OK && hr != S_FALSE)
+      return hr;
     auto query = static_cast<MTLD3D11Query *>(pAsync);
     // a second poll in one frame waits for the query, and some applications wait with DONOTFLUSH and flush nowhere else
     if (hr == S_FALSE && query->ended_seq == cmd_queue.CurrentSeqId() &&
@@ -470,7 +479,7 @@ public:
   Flush1(D3D11_CONTEXT_TYPE Type, HANDLE hEvent) override {
     std::lock_guard<d3d11_device_mutex> lock(mutex);
 
-    if (ctx_state.has_dirty_op_since_last_event || promote_flush) {
+    if (ctx_state.has_dirty_op_since_last_event || ctx_state.has_pending_visibility_query || promote_flush) {
       InvalidateCurrentPass(true);
       Commit();
     }
@@ -495,10 +504,20 @@ public:
     D3D11_QUERY_DESC desc;
     predicate->GetDesc(&desc);
     BOOL data;
-    HRESULT hr = GetData(predicate, &data, sizeof(data), D3D11_ASYNC_GETDATA_DONOTFLUSH);
-    if (hr == S_FALSE && !(desc.MiscFlags & D3D11_QUERY_MISC_PREDICATEHINT)) {
-      WaitUntilGPUIdle();
-      hr = GetData(predicate, &data, sizeof(data), D3D11_ASYNC_GETDATA_DONOTFLUSH);
+    HRESULT hr = PollQueryData(predicate, &data, sizeof(data));
+    if (hr == S_FALSE && !(desc.MiscFlags & D3D11_QUERY_MISC_PREDICATEHINT) && !this_thread::isInModuleDetachment()) {
+      auto ended_seq = static_cast<MTLD3D11Query *>(predicate)->ended_seq;
+      if (ended_seq && ended_seq < cmd_queue.CurrentSeqId()) {
+        cmd_queue.WaitCPUFence(ended_seq);
+        hr = PollQueryData(predicate, &data, sizeof(data));
+      }
+      if (hr == S_FALSE) {
+        uint64_t seq = cmd_queue.CurrentSeqId();
+        InvalidateCurrentPass(true);
+        Commit();
+        cmd_queue.WaitCPUFence(seq);
+        hr = PollQueryData(predicate, &data, sizeof(data));
+      }
     }
     return hr == S_OK && data == value;
   }
@@ -538,6 +557,8 @@ public:
         auto &query = cmdlist->issued_visibility_query[next_query].first;
         query->Begin();
         query_list[next_query++] = query->End();
+        query->ended_seq = cmd_queue.CurrentSeqId();
+        ctx_state.has_pending_visibility_query = true;
       }
       PrepareTextureUse(part.textures);
       for (const auto &staging : part.read_staging_resources)
@@ -645,6 +666,7 @@ public:
     D3D11_ASSERT(cmdbuf_state == CommandBufferState::Idle);
     ctx_state.cmd_queue.CommitCurrentChunk();
     ctx_state.has_dirty_op_since_last_event = false;
+    ctx_state.has_pending_visibility_query = false;
   };
 
   HRESULT STDMETHODCALLTYPE Signal(ID3D11Fence *pFence, UINT64 Value) override {

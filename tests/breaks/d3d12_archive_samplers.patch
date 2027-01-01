@@ -6,7 +6,7 @@
        if (auto stored = reader.get(SamplersKey()); stored && stored.getBytes(&known, sizeof(known)) == sizeof(known))
          recorder.sampler_emulations = known & MTLD3D12Device::kSamplerEmulations;
      }
--    device->sampler_emulations = recorder.sampler_emulations;
+-    device->prior_sampler_emulations = recorder.sampler_emulations;
    }
    if (!first) {
      if (recorder.writer)

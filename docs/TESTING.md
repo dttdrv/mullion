@@ -190,11 +190,14 @@ has the family it ran as, its verdict, its time and what it said, and the last l
 them the list of known failures has. The run's exit status is zero only when nothing differs from that list. A required
 test that did not run leaves the run incomplete.
 
-The runner records peak memory by test command and Metal validation setting on this Mac. A new command runs
-alone. A measured one waits while other tests might grow into the space it needs. If its recorded peak exceeds
+The runner records peak memory by test command and Metal validation setting on this Mac. Each conformance
+case has a separate peak, including functions that share a command and shader files with the same basename.
+A new command runs alone. An unsampled case stays isolated on later runs. A measured
+test waits while others might grow into the space it needs. If its recorded peak exceeds
 the memory available above the kernel's pressure threshold even by itself, the runner reports
-`failed: not started` with both sizes in bytes. Free that much headroom before rerunning it. The conformance
-runner stops on that refusal so it cannot record a crash for a process it never started.
+`failed: not started` with both sizes in bytes. The conformance runner finishes the other tests and exits
+unsuccessfully. With `--update`, only tests that ran get new verdicts. Free the required headroom and use
+`--only suite:function` for each missing result.
 
 The suite's own failure handling is tested too: missing inputs, unknown tests, contradictory results, interrupted
 processes, stale builds, a changed failure report and a failure followed by a passing retry: `tests/host` has the tests
