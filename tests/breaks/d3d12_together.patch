@@ -1,24 +1,17 @@
 # Metal 4: the parts of a dispatch run side by side, with no barrier between them
 --- a/src/winemetal/unix/metal_encoders.c
 +++ b/src/winemetal/unix/metal_encoders.c
-@@ -2109,13 +2109,13 @@
-     }
-     case WMTComputeCommandMemoryBarrier: {
-       const struct wmtcmd_compute_memory_barrier *body = (const void *)next;
--      if (metal4)
--        [(id<MTL4ComputeCommandEncoder>)encoder
--            barrierAfterEncoderStages:MTLStageDispatch
--                  beforeEncoderStages:MTLStageDispatch
--                    visibilityOptions:body->scope & WMTBarrierScopeAliases
--                                          ? MTL4VisibilityOptionDevice | MTL4VisibilityOptionResourceAlias
--                                          : MTL4VisibilityOptionDevice];
-+      if (metal4) {
-+        if (body->scope & WMTBarrierScopeAliases)
-+          [(id<MTL4ComputeCommandEncoder>)encoder
-+              barrierAfterEncoderStages:MTLStageDispatch
-+                    beforeEncoderStages:MTLStageDispatch
-+                      visibilityOptions:MTL4VisibilityOptionDevice | MTL4VisibilityOptionResourceAlias];
-+      }
-       else
+@@ -2376,9 +2376,10 @@
+             (body->scope & WMTBarrierScopeAliases) || metal4->hazards.has_heap_access
+                 ? (MTL4VisibilityOptionDevice | MTL4VisibilityOptionResourceAlias)
+                 : MTL4VisibilityOptionDevice;
+-        [(id<MTL4ComputeCommandEncoder>)encoder barrierAfterEncoderStages:after
+-                                                      beforeEncoderStages:before
+-                                                        visibilityOptions:visibility];
++        if ((body->scope & WMTBarrierScopeAliases) || metal4->hazards.has_heap_access || metal4->hazards.active_stage)
++          [(id<MTL4ComputeCommandEncoder>)encoder barrierAfterEncoderStages:after
++                                                        beforeEncoderStages:before
++                                                          visibilityOptions:visibility];
+         metal4_hazard_reset(&metal4->hazards);
+       } else {
          [encoder memoryBarrierWithScope:(MTLBarrierScope)(body->scope & ~WMTBarrierScopeAliases)];
-       break;
