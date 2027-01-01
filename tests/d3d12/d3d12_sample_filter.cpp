@@ -6,7 +6,7 @@
 #include <iterator>
 
 static const char hlsl[] = R"hlsl(
-cbuffer Args : register(b0) { float2 uv; float lod; float least_lod; float pad[7]; };
+cbuffer Args : register(b0) { float2 uv; float lod; float least_lod; };
 Texture2D<float4> tex : register(t0);
 SamplerState s : register(s0);
 float4 vs(uint id : SV_VertexID) : SV_Position {
@@ -33,7 +33,7 @@ main(int argc, char **argv) {
   CHECK(make_device(nullptr, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&device)));
   D3D12_DESCRIPTOR_RANGE range{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1},
       sampler_range{D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER, 1};
-  constexpr float args[12]{0.5f, 0.5f, 2.0f, 0.0f};
+  constexpr float args[]{0.5f, 0.5f, 2.0f, 0.0f};
   D3D12_ROOT_PARAMETER params[3]{};
   params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
   params[0].DescriptorTable = {1, &range};
