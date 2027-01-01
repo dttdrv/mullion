@@ -3,7 +3,6 @@
 #include <unordered_map>
 #include <mutex>
 #include "dxbc_converter.hpp"
-#include "transforms/switch_meld.hpp"
 #include "DXBCParser/BlobContainer.h"
 #include "DXBCParser/ShaderBinary.h"
 #include "airconv_error.hpp"
@@ -2428,8 +2427,6 @@ struct Compilation {
 
   int
   Write(sm50_bitcode_t *ppBitcode) {
-    if (mullion::switch_meld::run(*module) && llvm::verifyModule(*module, &out))
-      return Fail();
     auto compiled = std::make_unique<SM50CompiledBitcodeInternal>();
     llvm::raw_svector_ostream OS(compiled->vec);
     if (auto err = mullion::metallib::MetallibWriter().Write(*module, OS))

@@ -50,6 +50,7 @@
 #include "transforms/order_texture_accesses.hpp"
 #include "transforms/simdgroup_implicit_membarrier.hpp"
 #include "transforms/hoist_loads.hpp"
+#include "transforms/switch_meld.hpp"
 
 // dxbc_converter.hpp
 namespace mullion::dxbc {
@@ -518,7 +519,7 @@ runOptimizationPasses(llvm::Module &M, llvm::raw_ostream &Error) {
   ContractOutsidePosition(M);
   AvoidNarrowedSignBitCounts(M);
   AvoidConstantDividends(M);
-  return true;
+  return !switch_meld::run(M) || !verifyModule(M, &Error);
 }
 
 void
