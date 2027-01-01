@@ -470,8 +470,10 @@ main(int argc, char **argv) {
       auto at = scene_bytes.data() + sizeof(Header) + n * sizeof(pointer);
       memcpy(&pointer, at, sizeof(pointer));
       for (UINT i = 0; i < Scene; i++)
-        if (pointer == original_at[i])
+        if (pointer == original_at[i]) {
           pointer = structures[i]->GetGPUVirtualAddress();
+          break;
+        }
       memcpy(at, &pointer, sizeof(pointer));
     }
     auto named = buffer(device.Get(), D3D12_HEAP_TYPE_UPLOAD, scene_bytes.size(), D3D12_RESOURCE_STATE_GENERIC_READ);
