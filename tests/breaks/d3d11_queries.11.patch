@@ -1,6 +1,6 @@
 --- a/src/d3d11/d3d11_context_def.cpp
 +++ b/src/d3d11/d3d11_context_def.cpp
-@@ -353,8 +353,7 @@
+@@ -278,8 +278,7 @@
      case D3D11_QUERY_PIPELINE_STATISTICS: {
        auto building_query = ctx_state.building_visibility_queries.find(pAsync);
        if (building_query == ctx_state.building_visibility_queries.end()) {
@@ -8,5 +8,5 @@
 -        building_query = ctx_state.building_visibility_queries.find(pAsync);
 +        return;
        }
-       promote_flush = true;
        auto query_id = building_query->second.second;
+       bool counted = !dirty_state.any(DirtyState::VisibilityQuery);

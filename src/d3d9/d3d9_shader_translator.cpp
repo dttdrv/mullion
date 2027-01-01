@@ -2198,7 +2198,9 @@ private:
         return false;
       }
       const UINT rows = opcode == D3DSIO_M4x4 || opcode == D3DSIO_M3x4 ? 4 : opcode == D3DSIO_M4x3 || opcode == D3DSIO_M3x3 ? 3 : 2;
-      const bool four = opcode == D3DSIO_M4x4 || opcode == D3DSIO_M4x3 || opcode == D3DSIO_M3x4;
+      // m4x4 and m4x3 read src0.w; m3x4's matrix is 3x4, so each of its four rows is a dp3 over src0.xyz (Microsoft
+      // Learn, m3x4 - vs and m3x4 - ps)
+      const bool four = opcode == D3DSIO_M4x4 || opcode == D3DSIO_M4x3;
       for (UINT row = 0; row < rows; row++, matrix.regnum++) {
         if (!(dest_param.mask & (1 << row)))
           continue;

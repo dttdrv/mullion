@@ -1,9 +1,9 @@
 # copies the first sampler border metadata to every descriptor in a range
 --- a/src/d3d12/d3d12_descriptor_heap.cpp
 +++ b/src/d3d12/d3d12_descriptor_heap.cpp
-@@ -789,7 +789,8 @@
-       return;
-     std::copy_n(samplers_.begin() + From, CopyCount, pHeapTo->samplers_.begin() + DescriptorTo);
+@@ -805,7 +805,8 @@
+       std::atomic_ref(pHeapTo->slot_emulations_[DescriptorTo + i]).store(flags, std::memory_order_relaxed);
+     }
      std::copy_n(mapped_argument_buffer_ + From, CopyCount, pHeapTo->mapped_argument_buffer_ + DescriptorTo);
 -    std::copy_n(borders_ + From, CopyCount, pHeapTo->borders_ + DescriptorTo);
 +    if (CopyCount)

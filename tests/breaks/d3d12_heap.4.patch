@@ -8,9 +8,9 @@
 -  std::vector<Rc<Sampler>> samplers_;
 +  std::vector<Rc<Sampler>> samplers_;
 +  std::vector<uint8_t> written_;
+   std::vector<uint32_t> slot_emulations_;
 
    Rc<Buffer> buffer_;
-   SamplerGPUStorage *mapped_argument_buffer_ = nullptr;
 @@ -704,7 +705,8 @@ public:
        std::fill_n(mapped_argument_buffer_ + 1, samplers_.size() - 1, mapped_argument_buffer_[0]);
      }
