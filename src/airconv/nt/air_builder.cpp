@@ -89,6 +89,23 @@ AIRBuilder::getTypeOverloadSuffix(Type *Ty, Signedness Sign, uint32_t PointerAdd
   return Ret;
 }
 
+// Metal 26's compiler miscompiles an AIR sample whose i8 status result is unused (air_builder.hpp's KeepSampleStatus)
+void
+AIRBuilder::KeepSampleStatus(Value *Status) {
+  if (!Status)
+    return;
+  auto *Function = builder.GetInsertBlock()->getParent();
+  if (!Function || StatusSinkFunction == Function)
+    return;
+  auto &Entry = Function->getEntryBlock();
+  auto Saved = builder.saveIP();
+  builder.SetInsertPoint(&Entry, Entry.begin());
+  auto *Slot = builder.CreateAlloca(builder.getInt8Ty(), nullptr, "mullion.sample_status");
+  builder.restoreIP(Saved);
+  builder.CreateStore(Status, Slot, true);
+  StatusSinkFunction = Function;
+}
+
 // an unbound slot reads 0 and its queries answer 0 (D3D11.3 22.4.22: "If there is no resource bound to the specified
 // slot, 0 is returned"). Metal leaves a null texture's functions undefined, so the runtime binds a texture of the
 // slot's type in its place and a select drops what it answers: a branch round each call costs a sampling shader more
@@ -673,7 +690,8 @@ AIRBuilder::CreateGetNumSamples() {
 }
 
 // the sample's offset from the pixel center (mullion.sample_pos, linked from air_samplepos.metal). Metal's own
-// get_sample_position fails to compile in pipelines that support indirect command buffers, as Mullion's all do
+// get_sample_position fails to compile in pipelines that support indirect command buffers, which Direct3D 12 pipelines
+// ask for where they can
 Value *
 AIRBuilder::CreateSamplePos(Value *SampleCount, Value *Index) {
   auto Attrs = AirAttributes({}, MemoryEffects::none());
