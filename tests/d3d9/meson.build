@@ -45,6 +45,8 @@ test('d3d9_mips', executable('d3d9_mips', ['d3d9_mips.cpp'], dependencies : d3d9
 # a game's own shader: the program it is made from and handed back, the stage that keeps it, its constant tables, the
 # programs and constants the device refuses, and the draw it cannot make until the d3dbc translator lands
 d3d9_shader_deps = d3d9_test_deps + [cpp.find_library('d3dcompiler_47')]
+test('d3d9_skinning', executable('d3d9_skinning', ['d3d9_skinning.cpp'], dependencies : d3d9_shader_deps),
+     env : ['MULLION_SHADER_CACHE=0'], suite : 'window', timeout : 300)
 test('d3d9_shader', executable('d3d9_shader', ['d3d9_shader.cpp'], dependencies : d3d9_shader_deps),
      env : ['MULLION_SHADER_CACHE=0'], suite : 'window', timeout : 300)
 
