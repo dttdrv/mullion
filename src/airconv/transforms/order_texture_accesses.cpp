@@ -5,6 +5,7 @@
 #include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/InstIterator.h"
 #include "llvm/IR/Instructions.h"
+#include "llvm/IR/Metadata.h"
 #include "llvm/IR/Module.h"
 #include "llvm/Support/raw_ostream.h"
 #include "../nt/air_builder.hpp"
@@ -118,13 +119,79 @@ orderAfter(CallInst &Access, const Descriptor &Of, const LoopInfo &Loops) {
   return Changed;
 }
 
+static bool
+isShaderEntryPoint(const Function &F) {
+  const Module *M = F.getParent();
+  if (!M)
+    return false;
+  for (StringRef Kind : {"air.vertex", "air.fragment", "air.kernel", "air.object", "air.mesh"}) {
+    auto *MD = M->getNamedMetadata(Kind);
+    for (unsigned i = 0; MD && i < MD->getNumOperands(); ++i) {
+      auto *Node = MD->getOperand(i);
+      if (Node && Node->getNumOperands() && mdconst::dyn_extract_or_null<Function>(Node->getOperand(0)) == &F)
+        return true;
+    }
+  }
+  return false;
+}
+
+// Whether any reachable subsequent texture access (of any descriptor) or unknown memory call needs this fence.
+// Conservatively assumes distinct descriptors may alias in D3D12, so only pure trailing fences (no reachable
+// texture read/write/sample/gather/atomic or unknown call) and redundant consecutive fences on the same handle
+// are eliminated.
+static bool
+isFenceNeeded(CallInst &Fence) {
+  if (Fence.arg_size() < 1)
+    return true;
+  auto *Handle = Fence.getArgOperand(0);
+  SmallPtrSet<BasicBlock *, 16> Seen;
+  SmallVector<BasicBlock::iterator, 16> Work{std::next(Fence.getIterator())};
+  while (!Work.empty()) {
+    auto It = Work.pop_back_val();
+    auto *Block = It->getParent();
+    bool Stopped = false;
+    for (; It != Block->end(); ++It) {
+      auto *Call = dyn_cast<CallInst>(&*It);
+      if (!Call)
+        continue;
+      auto *Callee = Call->getCalledFunction();
+      if (!Callee || !Callee->isDeclaration())
+        return true;
+      auto Name = Callee->getName();
+      if (Name.starts_with("air.call_") ||
+          (!Name.starts_with("air.") && !Name.starts_with("llvm.") && Call->mayReadOrWriteMemory()))
+        return true;
+      if (Name.starts_with("air.fence_texture")) {
+        if (Call->arg_size() >= 1 && Call->getArgOperand(0) == Handle) {
+          Stopped = true;
+          break;
+        }
+        continue;
+      }
+      if (Name.starts_with("air.read_") || Name.starts_with("air.write_") || Name.starts_with("air.sample_") ||
+          Name.starts_with("air.gather_") || isAtomic(Name))
+        return true;
+    }
+    if (!Stopped)
+      for (auto *Next : successors(Block))
+        if (Seen.insert(Next).second)
+          Work.push_back(Next->begin());
+  }
+  return false;
+}
+
 PreservedAnalyses
 OrderTextureAccessesPass::run(Function &F, FunctionAnalysisManager &AM) {
   auto &DL = F.getDataLayout();
   SmallVector<std::pair<CallInst *, Descriptor>, 8> Accesses;
   SmallVector<Descriptor, 8> Written;
+  SmallVector<CallInst *, 8> Fences;
   for (auto &I : instructions(F)) {
     auto Name = calleeName(I);
+    if (Name.starts_with("air.fence_texture")) {
+      Fences.push_back(cast<CallInst>(&I));
+      continue;
+    }
     bool Atomic = isAtomic(Name), Store = Name.starts_with("air.write_texture");
     if (!Atomic && !Store && !Name.starts_with("air.read_texture"))
       continue;
@@ -134,14 +201,25 @@ OrderTextureAccessesPass::run(Function &F, FunctionAnalysisManager &AM) {
     if (!Store)
       Accesses.push_back({cast<CallInst>(&I), Of});
   }
-  if (Written.empty())
+  if (Written.empty() && Fences.empty())
     return PreservedAnalyses::all();
 
-  auto &Loops = AM.getResult<LoopAnalysis>(F);
   bool Changed = false;
-  for (auto &[Access, Of] : Accesses)
-    if (is_contained(Written, Of))
-      Changed |= orderAfter(*Access, Of, Loops);
+  if (!Written.empty() && !Accesses.empty()) {
+    auto &Loops = AM.getResult<LoopAnalysis>(F);
+    for (auto &[Access, Of] : Accesses)
+      if (is_contained(Written, Of))
+        Changed |= orderAfter(*Access, Of, Loops);
+  }
+
+  if (!Fences.empty() && isShaderEntryPoint(F)) {
+    for (auto *Fence : Fences)
+      if (!isFenceNeeded(*Fence)) {
+        Fence->eraseFromParent();
+        Changed = true;
+      }
+  }
+
   return Changed ? PreservedAnalyses::none() : PreservedAnalyses::all();
 }
 
