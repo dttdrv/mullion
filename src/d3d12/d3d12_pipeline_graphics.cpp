@@ -30,7 +30,7 @@
 #include "com/com_pointer.hpp"
 #include "sha1/sha1_util.hpp"
 #include "DXBCParser/BlobContainer.h"
-#include "DXBCParser/d3d12tokenizedprogramformat.hpp"
+#include "DXBCParser/ShaderBinary.h"
 #include "DXBCParser/DXBCUtils.h"
 #include "util_env.hpp"
 #include <bit>
@@ -180,6 +180,77 @@ MTLD3D12PipelineState::Name(std::initializer_list<const PipelineShader *> shader
   }
 }
 
+// SM 5.1 and DXIL reflection names sampler *ranges*, not registers. Recover the inclusive bounds of
+// every range, including all possible array indices. Unknown layouts keep the device-wide check.
+static uint64_t
+SamplerRegisters(D3D12_SHADER_BYTECODE code, unsigned ranges) {
+  using namespace microsoft;
+  CDXBCParser parser;
+  if (code.BytecodeLength > UINT_MAX || FAILED(parser.ReadDXBC(code.pShaderBytecode, UINT(code.BytecodeLength))))
+    return ~0ull;
+  uint64_t registers = 0;
+  unsigned seen = 0;
+  auto add = [&](uint32_t space, uint32_t first, uint32_t last) {
+    if (space || first > last || last >= 64)
+      return false;
+    registers |= (~0ull << first) & (~0ull >> (63 - last));
+    return ++seen <= ranges;
+  };
+  bool dxil = parser.FindNextMatchingBlob(DXBC_DXIL) != DXBC_BLOB_NOT_FOUND;
+  auto part = parser.FindNextMatchingBlob(dxil ? DXBCFourCC(MAKEFOURCC('P', 'S', 'V', '0')) : DXBC_GenericShaderEx);
+  if (!dxil && part == DXBC_BLOB_NOT_FOUND)
+    part = parser.FindNextMatchingBlob(DXBC_GenericShader);
+  if (part == DXBC_BLOB_NOT_FOUND)
+    return ~0ull;
+  if (dxil) {
+    auto bytes = static_cast<const uint8_t *>(parser.GetBlob(part));
+    const size_t words = parser.GetBlobSize(part) / 4;
+    auto word = [&](size_t i) {
+      uint32_t v;
+      memcpy(&v, bytes + 4 * i, 4);
+      return v;
+    };
+    // PSV0: sized RuntimeInfo, number of resources, byte stride and ResourceBindInfo records.
+    if (words < 2)
+      return ~0ull;
+    size_t at = 1 + word(0) / 4;
+    if (word(0) < 24 || word(0) % 4 || at + 2 > words || word(at + 1) % 4)
+      return ~0ull;
+    auto count = word(at), stride = word(at + 1) / 4;
+    at += 2;
+    if (stride < 4 || count > (words - at) / stride)
+      return ~0ull;
+    for (uint32_t i = 0; i < count; i++, at += stride)
+      if (word(at) == 1 && !add(word(at + 1), word(at + 2), word(at + 3)))
+        return ~0ull;
+  } else {
+    // dcl_sampler sN (SM 5.0 and earlier), or sID[lower:upper], spaceN (SM 5.1). the converter read this shader before
+    D3D10ShaderBinary::CShaderCodeParser tokens(static_cast<const CShaderToken *>(parser.GetBlob(part)));
+    while (!tokens.EndOfShader() && seen < ranges) {
+      D3D10ShaderBinary::CInstruction instruction;
+      tokens.ParseInstruction(&instruction);
+      if (instruction.OpCode() != D3D10_SB_OPCODE_DCL_SAMPLER)
+        continue;
+      const auto &operand = instruction.m_Operands[0];
+      const auto &index = operand.m_Index;
+      const bool bounded = operand.m_IndexDimension == D3D10_SB_OPERAND_INDEX_3D;
+      if (!add(instruction.m_SamplerDecl.Space, index[bounded].m_RegIndex, index[2 * bounded].m_RegIndex))
+        return ~0ull;
+    }
+  }
+  return seen == ranges ? registers : ~0ull;
+}
+
+void
+MTLD3D12PipelineState::MapSamplers(const MTLD3D12RootSignature &signature) {
+  auto [slot, first, count, offset] = signature.sampler_table;
+  if (!count || sampler_slots == ~0ull || specialized_on ||
+      (sampler_slots & ~((~0ull >> (64 - count)) << first)))
+    sampler_slots = 0;
+  else
+    sampler_slots = (sampler_slots >> first) << offset;
+}
+
 HRESULT
 MTLD3D12PipelineState::Make(
     MTLD3D12Device *device, const char *kind, std::initializer_list<D3D12_SHADER_BYTECODE> shaders,
@@ -194,6 +265,7 @@ MTLD3D12PipelineState::Make(
   };
   if (!now && DeferredPipeline::Enabled()) {
     deferred = std::make_shared<DeferredPipeline>(std::move(run));
+    deferred->Speculative(device->sampler_emulations, left_out);
     device->Defer(deferred, archive_key);
     return S_OK;
   }
@@ -212,20 +284,31 @@ MTLD3D12PipelineState::InitializeShader(
       !ShaderFeaturesSupported(Device, Bytecode.pShaderBytecode, Bytecode.BytecodeLength))
     return FAIL(E_INVALIDARG);
 
-  // the reflection of a shader seen before, in this process or an earlier one, leaves its bytecode unparsed
+  // Reuse reflection across runs without initializing the converter. Sampler ranges are recovered
+  // from the container below because cached binding slots can be range IDs.
   auto &cache = ShaderCache::getInstance(WMTMetalVersion(Device->GetMetalVersion()));
   auto &digest = shader.exact;
-  if (ShaderReflection stored; cache.getReflection(digest, stored)) {
+  ShaderReflection stored;
+  if (cache.getReflection(digest, stored)) {
     *pRefl = stored.reflection;
-    return S_OK;
+  } else {
+    SM50Error error;
+    if (SM50Initialize(Bytecode.pShaderBytecode, Bytecode.BytecodeLength, ppShader, pRefl, &error)) {
+      ERR("Failed to initialize shader ", digest.string(), ": ", SM50GetErrorMessageString(error));
+      DumpShaders({Bytecode});
+      return FAIL(E_INVALIDARG);
+    }
+    stored = ReadShaderReflection(*ppShader, *pRefl);
+    cache.setReflection(digest, stored);
   }
-  SM50Error error;
-  if (SM50Initialize(Bytecode.pShaderBytecode, Bytecode.BytecodeLength, ppShader, pRefl, &error)) {
-    ERR("Failed to initialize shader ", digest.string(), ": ", SM50GetErrorMessageString(error));
-    DumpShaders({Bytecode});
-    return FAIL(E_INVALIDARG);
+  // The slot masks can't represent every DXIL range. Use the full binding list, including on a cache hit.
+  unsigned samplers = 0;
+  for (const auto &arg : stored.arguments) {
+    if (arg.Type == SM50BindingType::Sampler)
+      ++samplers;
   }
-  cache.setReflection(digest, ReadShaderReflection(*ppShader, *pRefl));
+  if (samplers)
+    sampler_slots |= SamplerRegisters(Bytecode, samplers);
   return S_OK;
 }
 
@@ -534,6 +617,7 @@ protected:
     WMT::Reference<WMT::Function> statistics_gs;
   };
   std::unordered_map<obj_handle_t, PipelineDescriptor> pipeline_descriptors_;
+  std::shared_ptr<SharedPipeline<WMT::RenderPipelineState>> primary_;
   mullion::mutex render_targets_mutex_;
   // the pixel shader made again when first needed: counting pipeline statistics, with its depth and stencil tests
   // after it (an occlusion query and the depth bounds test of a GPU without one), of coarse pixels (variable rate
@@ -570,8 +654,10 @@ protected:
   template <typename Info>
   WMT::Reference<WMT::RenderPipelineState>
   CreatePipeline(const Info &info, WMT::Reference<WMT::Error> &error,
-                 std::function<WMT::Reference<WMT::Function>()> statistics_geometry_shader = {}) {
-    auto pipeline = MetalPipeline(info, error);
+                 std::function<WMT::Reference<WMT::Function>()> statistics_geometry_shader = {},
+                 SharedPipeline<WMT::RenderPipelineState> *shared = nullptr) {
+    auto make = [&] { return MetalPipeline(info, error); };
+    auto pipeline = shared ? shared->Get(make) : make();
     if (!pipeline || replay::expected ||
         (!rtv_mask && !dsv_mask && !pixel_shader && !statistics_geometry_shader && !topology_inputs_))
       return pipeline;
@@ -587,6 +673,16 @@ protected:
       descriptor.mesh = WMT::Function(info.mesh_function);
     }
     return pipeline;
+  }
+
+  // The archive key includes the sampler variant, but several other Metal states can live under it.
+  // Keep specializations, topology, counting and attachment variants out of this lookup.
+  template <typename Info>
+  WMT::Reference<WMT::RenderPipelineState>
+  CreatePrimaryPipeline(const Info &info, WMT::Reference<WMT::Error> &error) {
+    if (!specialized_on)
+      primary_ = device_->render_pipelines.Keep(archive_key);
+    return CreatePipeline(info, error, {}, primary_.get());
   }
 
   const DepthStencilStates *depth_stencil_ = nullptr;
@@ -1409,6 +1505,7 @@ public:
     else if (ref_ps.NumConstantBuffers && stream.desc_graphics.pRootSignature && root->PixelConstantsSlot != ~0u)
       specialize_signature = root;
     Lean(*this, ids.pipeline, device_, stream, *root);
+    MapSamplers(*root);
     common.flags = SM50_SHADER_FLAG(device_->GetShaderFlags() | left_out | (view_count ? SM50_SHADER_FLAG_VIEW_INSTANCING : 0));
     common.type = SM50_SHADER_COMMON;
     common.metal_version = device_->GetMetalVersion();
@@ -1737,7 +1834,7 @@ public:
                                                              : 0;
       // DispatchMesh splits a grid by what the pipeline itself says one may have
       hr = Make(device_, "mesh shader", {AS, MS, pDesc->PS}, [this, mesh_info, as_func, ms_func, ps_func](auto &error) {
-        if ((pso = CreatePipeline(mesh_info, error)))
+        if ((pso = CreatePrimaryPipeline(mesh_info, error)))
           mesh_grid_limit = pso.maxTotalThreadgroupsPerMeshGrid();
         return bool(pso);
       });
@@ -1806,7 +1903,7 @@ public:
       info.fragment_function = ps_func.handle;
       info.rasterization_enabled = !unrasterized;
       hr = Make(device_, "plain", {pDesc->VS, pDesc->PS}, [this, info, vs_func, ps_func](auto &error) {
-        return bool(pso = CreatePipeline(info, error));
+        return bool(pso = CreatePrimaryPipeline(info, error));
       });
       if (FAILED(hr))
         return hr;
@@ -1903,7 +2000,7 @@ public:
       // every tessellated draw takes the mesh pipeline: its object stage runs the vertex and hull shaders, its mesh
       // stage tessellates and runs the domain shader
       auto make = [self = this, mesh_info, counting_info, drawn, counted](WMT::Reference<WMT::Error> &error) mutable {
-        if (!(self->pso = self->CreatePipeline(mesh_info, error)))
+        if (!(self->pso = self->CreatePrimaryPipeline(mesh_info, error)))
           return false;
         return !self->stream_output || bool(self->tessellation_counting = self->CreatePipeline(counting_info, error));
       };
@@ -1914,6 +2011,7 @@ public:
           if (!make(error))
             ERR("Failed to create tessellation PSO of shaders ", self->name, ": ", error.description().getUTF8String());
         });
+        deferred->Speculative(device_->sampler_emulations, left_out);
         device_->Defer(deferred, archive_key);
       } else if (!make(err)) {
         ERR("Failed to create tessellation PSO of shaders ", name, ": ", err.description().getUTF8String());
@@ -2192,23 +2290,48 @@ CreateGraphicsPipelineState(
   return E_OUTOFMEMORY;
 }
 
-Sha1Digest
-SamplerVariantKey(const Sha1Digest &pipeline, uint32_t left_out) {
-  Sha1HashState key;
-  key.update(pipeline);
-  key.update(left_out);
-  return key.final();
+SamplerVariant
+ChooseSamplerVariant(MTLD3D12Device *device, const Sha1Digest &pipeline, uint32_t unused, bool specialize) {
+  auto variant = [&](uint32_t omitted) -> SamplerVariant {
+    if (!omitted && !specialize)
+      return {0, pipeline};
+    Sha1HashState key;
+    key.update(pipeline);
+    key.update(omitted);
+    return {omitted, key.final()};
+  };
+  const auto predicted = variant(unused & ~device->prior_sampler_emulations);
+  // Prefer the predicted binary, including on a cold miss. A sampler made only after an earlier batch
+  // was archived need not force that batch to compile again. TakeFuller still checks every draw.
+  if (unused == predicted.left_out || !device->KeepsArchive() || device->InArchive(predicted.key))
+    return predicted;
+  auto current = variant(unused);
+  if (device->InArchive(current.key))
+    return current;
+  // A batch can have seen just some of the previous run's samplers. Only vary those bits: emulations
+  // needed now must stay in every candidate. Bound a cold miss to at most 14 additional lookups.
+  auto pending = unused ^ predicted.left_out;
+  bool small = std::popcount(pending) <= 4;
+  for (auto bits = pending; bits; bits = small ? (bits - 1) & pending : bits & (bits - 1)) {
+    auto omitted = unused & ~(small ? bits : 1u << std::countr_zero(bits));
+    if (omitted == predicted.left_out)
+      continue;
+    auto next = variant(omitted);
+    if (device->InArchive(next.key))
+      return next;
+  }
+  return predicted;
 }
 
 void
 Lean(MTLD3D12PipelineState &pso, const Sha1Digest &metal, MTLD3D12Device *device, const PipelineStateStream &stream,
      const MTLD3D12RootSignature &signature) {
-  pso.left_out = device->UnusedSamplerEmulations();
+  auto variant = ChooseSamplerVariant(device, metal, device->UnusedSamplerEmulations(), pso.specialize_signature != nullptr);
+  pso.left_out = variant.left_out;
   pso.late_samplers = signature.LateSamplers;
-  pso.archive_key = metal;
+  pso.archive_key = variant.key;
   if (!pso.left_out && !pso.specialize_signature)
     return;
-  pso.archive_key = SamplerVariantKey(metal, pso.left_out);
   // only a draw or dispatch can request a different variant
   if (replay::expected)
     return;

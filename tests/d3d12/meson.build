@@ -68,6 +68,14 @@ exe = executable('d3d12_xrbias', ['d3d12_xrbias.cpp'], dependencies: d3d12_test_
 foreach front_end : ['dxil', 'dxbc']
   test('d3d12_xrbias_' + front_end, exe, args: [ front_end ], suite: 'window', timeout: 600)
 endforeach
+# Keep live-state sharing independent of the cross-device binary archive tests.
+exe = executable('d3d12_live_pipelines', 'd3d12_live_pipelines.cpp', dependencies: d3d12_test_deps)
+foreach front_end : ['dxil', 'dxbc']
+  test('d3d12_live_pipelines_' + front_end, exe, args: [front_end])
+endforeach
+exe = executable('d3d12_compile_priority', 'd3d12_compile_priority.cpp',
+                 dependencies: d3d12_test_deps + [mullion_dep, util_dep, winemetal_dep])
+test('d3d12_compile_priority', exe, suite: 'timing', is_parallel: false)
 # mullion.preciseReplaceBlend off
 exe = executable('d3d12_blending_fast_replace', ['d3d12_blending.cpp'], dependencies: d3d12_test_deps)
 foreach front_end : ['dxil', 'dxbc']

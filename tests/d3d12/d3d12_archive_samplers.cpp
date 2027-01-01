@@ -9,6 +9,8 @@
 //   does (MULLION_PIPELINE_REPLAY), then the sampler: its draw makes one Metal pipeline, the archive's;
 // - `cold` does what `replay` does on a cache of its own that nothing wrote: no sampler is known when its pipeline is
 //   made, so its draw makes more than one: the pipeline without the path is not the one the sampler needs.
+// - `late` draws with a plain sampler, then makes the biased one. `reuse` draws the same pipeline with
+//   the plain sampler without recompiling, then must upgrade when the biased sampler actually appears.
 // the creations are the bridge's call counts (WMTDiagTakeCalls)
 #include "d3d12_test.hpp"
 #include "../../src/winemetal/winemetal.h"
@@ -64,6 +66,9 @@ main(int argc, char **argv) {
     expect(!run("replay", "warm"), "the replaying process");
     step("a process on a cache nothing wrote does the same");
     expect(!run("cold", "cold"), "the process on a cold cache");
+    step("the sampler history grew after a pipeline was archived");
+    if (expect(!run("late", "mixed"), "the process with a late sampler"))
+      expect(!run("reuse", "mixed"), "the process reusing the earlier variant");
     return verdict();
   }
 
@@ -120,9 +125,11 @@ main(int argc, char **argv) {
                                                IID_PPV_ARGS(&list))) &&
            SUCCEEDED(list->Close());
   };
-  auto sampler = [&] {
+  auto sampler = [&](bool biased = true) {
     D3D12_SAMPLER_DESC desc{D3D12_FILTER_ANISOTROPIC, D3D12_TEXTURE_ADDRESS_MODE_WRAP, D3D12_TEXTURE_ADDRESS_MODE_WRAP,
                             D3D12_TEXTURE_ADDRESS_MODE_WRAP, -1, 16, D3D12_COMPARISON_FUNC_NEVER, {}, 0, D3D12_FLOAT32_MAX};
+    if (!biased)
+      desc.Filter = D3D12_FILTER_MIN_MAG_MIP_POINT, desc.MipLODBias = 0;
     device->CreateSampler(&desc, samplers->GetCPUDescriptorHandleForHeapStart());
   };
   auto pipeline = [&] {
@@ -181,6 +188,29 @@ main(int argc, char **argv) {
   auto winemetal = GetModuleHandleA("winemetal.dll");
   ((decltype(&WMTDiagTimeCalls))GetProcAddress(winemetal, "WMTDiagTimeCalls"))();
   auto totals = (decltype(&WMTDiagTakeCalls))GetProcAddress(winemetal, "WMTDiagTakeCalls");
+  if (role == "late" || role == "reuse") {
+    auto conversions = [&] {
+      WMTDiagCall calls[WMTUnixCallCount]{};
+      totals(calls, WMTUnixCallCount);
+      for (auto &[count, ticks, name] : calls)
+        if (name && !strcmp(name, "SM50Compile"))
+          return count;
+      return uint64_t(0);
+    };
+    sampler(false);
+    conversions();
+    auto held = pipeline();
+    expect(draw(held.Get()) == 7, "draw with the original sampler");
+    auto count = conversions();
+    if (role == "reuse")
+      expect(!count, "%llu shader conversions for an archived variant", (unsigned long long)count);
+    sampler();
+    if (role == "reuse") {
+      expect(draw(held.Get()) == 7, "draw after the new sampler");
+      expect(conversions() > 0, "the new sampler requires the wider variant");
+    }
+    return verdict();
+  }
   // the Metal pipelines made since the last count
   auto made = [&] {
     static WMTDiagCall calls[WMTUnixCallCount];

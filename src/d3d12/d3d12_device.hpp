@@ -546,6 +546,10 @@ public:
   // check what the device's samplers need (MTLD3D12PipelineState::left_out): the list's submission checks it again
   // (MTLD3D12GraphicsCommandList::EmulateLateSamplers)
   bool LateSamplers = false;
+  // A single bounded table of descriptors fixed while the list executes. All other layouts have no slot.
+  struct SamplerTable {
+    UINT slot = ~0u, first = 0, count = 0, offset = 0;
+  } sampler_table;
   // the root argument holding the lock table of 64-bit atomics (MTLD3D12Device::GetAtomicLocks), in every one
   uint32_t AtomicLocksQword;
   // the most any root signature uploads: a qword per parameter (a DWORD of root cost at least), then the two heaps and
@@ -728,6 +732,21 @@ struct SharedFunction {
   WMT::Reference<WMT::DispatchData> data;
 };
 
+// Only the primary Metal state of a description is common to its D3D12 objects. Keep the lock local to
+// one key, and let another creation retry if Metal failed. LiveShaders forgets it with its last owner.
+template <typename State> struct SharedPipeline {
+  mullion::mutex compilation;
+  WMT::Reference<State> state;
+
+  WMT::Reference<State>
+  Get(auto make) {
+    std::lock_guard lock(compilation);
+    if (!state)
+      state = make();
+    return state;
+  }
+};
+
 using PipelineShaderCache = std::unordered_map<Sha1Digest, WMT::Reference<WMT::DispatchData>>;
 struct PipelineStateStream;
 
@@ -755,6 +774,9 @@ public:
   // (MTLD3D12Device::sampler_emulations), and what it is made of, to make it again with them once a draw or dispatch
   // can read a sampler that does
   unsigned left_out = 0;
+  // Sampler registers of every stage until MapSamplers turns them into offsets from the bound table.
+  uint64_t sampler_slots = 0;
+  void MapSamplers(const MTLD3D12RootSignature &signature);
   // its samplers may be written until its command list is submitted (MTLD3D12RootSignature::LateSamplers)
   bool late_samplers = false;
   // what names its Metal pipelines in the program's archive: the description without embedded debug data and
@@ -785,7 +807,7 @@ public:
   virtual void AddRefPrivate() = 0;
   virtual void ReleasePrivate() = 0;
 
-  static HRESULT
+  HRESULT
   InitializeShader(
       MTLD3D12Device *Device, const PipelineShader &shader, sm50_shader_t *ppShader, struct MTL_SHADER_REFLECTION *pRefl
   );
@@ -1023,9 +1045,9 @@ public:
   static constexpr unsigned kSamplerEmulations = SM50_SHADER_FLAG_NO_CUSTOM_BORDER | SM50_SHADER_FLAG_NO_MINMAX_FILTER |
                                                  SM50_SHADER_FLAG_NO_COMPARE_POINT_ZERO | SM50_SHADER_FLAG_NO_ANISO_BIAS |
                                                  SM50_SHADER_FLAG_NO_BIASED_ANISO;
-  // it starts with what the program's samplers needed in the runs before (replay::Prebuild): a game makes
-  // most pipelines after its samplers, and those the replay makes before them have to be the same ones. a pipeline
-  // made before the sampler that needs more is also made twice (MTLD3D12PipelineState::Fuller)
+  // Replay knows what earlier runs needed before this device has seen a sampler. That is a prediction
+  // for a new compile, not a reason to reject an archived pipeline which can handle every current sampler.
+  unsigned prior_sampler_emulations = 0;
   std::atomic<unsigned> sampler_emulations{0};
   void NeedSamplerEmulations(unsigned emulations);
   uint32_t
@@ -1049,6 +1071,8 @@ public:
   // the Metal functions pipelines are made of, with what they were loaded from, by their conversion's key
   // (CompileFunction): made once while any pipeline holds them
   LiveShaders<SharedFunction> functions;
+  LiveShaders<SharedPipeline<WMT::RenderPipelineState>> render_pipelines;
+  LiveShaders<SharedPipeline<WMT::ComputePipelineState>> compute_pipelines;
   LiveShaders<RayFunction> ray_functions;
   // the program's pipelines kept across launches as their GPU binaries (MTLBinaryArchive): a pipeline is looked up
   // there before Metal compiles it, and one that is not there is handed back once it is compiled and added by the
