@@ -32,6 +32,7 @@ namespace mullion {
 class MTLD3D12ComputePipelineStateImpl : public MTLD3D12PipelineObject<MTLD3D12ComputePipelineState> {
 
   MTL_SHADER_REFLECTION ref_cs;
+  std::shared_ptr<SharedPipeline<WMT::ComputePipelineState>> primary_;
 
 public:
   MTLD3D12ComputePipelineStateImpl(MTLD3D12Device *pDevice) :
@@ -51,7 +52,8 @@ public:
     auto start = device_->NamesPasses() ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point();
     SM50_SHADER_ROOT_SIGNATURE_DATA rootsig{};
     rootsig.type = SM50_SHADER_ROOT_SIGNATURE;
-    rootsig.bytecode_length = static_cast<MTLD3D12RootSignature *>(pDesc->pRootSignature)->GetBlob(&rootsig.bytecode);
+    auto *rs = static_cast<MTLD3D12RootSignature *>(pDesc->pRootSignature);
+    rootsig.bytecode_length = rs->GetBlob(&rootsig.bytecode);
     rootsig.next = nullptr;
 
     SM50_SHADER_COMMON_DATA common;
@@ -84,6 +86,7 @@ public:
     if (groups_work_together)
       Logger::info(str::format("compute pipeline ", name, ": its threadgroups work together, it is dispatched in parts"));
 
+    MapSamplers(*rs);
     auto args = (SM50_SHADER_COMPILATION_ARGUMENT_DATA *)&common;
     HRESULT status = E_FAIL;
     auto cs_func = CompileFunction(
@@ -109,15 +112,17 @@ public:
       info.tgsize_is_multiple_of_sgwidth = total_threads > 0 && (total_threads % device_->GetSIMDWidth()) == 0;
       if (total_threads > 0 && total_threads <= 1024)
         info.max_total_threads_per_threadgroup = uint32_t(total_threads);
-      auto *rs = static_cast<MTLD3D12RootSignature *>(pDesc->pRootSignature);
       info.immutable_buffers = (1u << SM50_BINDING_INDEX_ROOT_ARGUMENTS) |
                                (!rs->EncodedStaticSamplers.empty() ? (1u << SM50_BINDING_INDEX_STATIC_SAMPLERS) : 0u);
 
       // a pipeline whose threadgroups work together is measured below (GroupsAtOnce), so it is made here
       HRESULT hr = Make(device_, "compute", {pDesc->CS}, [this, info, cs_func](auto &error) {
-        return bool(pso = device_->Archived(info, error, [&](auto &info, auto &error) {
-          return device_->GetMTLDevice().newComputePipelineState(info, error);
-        }, archive_key));
+        primary_ = device_->compute_pipelines.Keep(archive_key);
+        return bool(pso = primary_->Get([&] {
+          return device_->Archived(info, error, [&](auto &info, auto &error) {
+            return device_->GetMTLDevice().newComputePipelineState(info, error);
+          }, archive_key);
+        }));
       }, groups_work_together);
       if (FAILED(hr))
         return hr;

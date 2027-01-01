@@ -22,6 +22,7 @@
 #include <memory>
 #include <variant>
 #include "d3d12_command_allocator.hpp"
+#include "d3d12_descriptor_heap.hpp"
 #include "d3d12_acceleration_structure.hpp"
 #include "airconv_ray.h"
 #include "com/com_pointer.hpp"
@@ -176,6 +177,7 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
 
   // GPU addresses of the bound CBV/SRV/UAV and sampler heaps (SetDescriptorHeaps)
   uint64_t resource_heap_ = 0, sampler_heap_ = 0;
+  Com<MTLD3D12SamplerDescriptorHeap> sampler_descriptors_;
 
   // a bundle keeps its calls, and ExecuteBundle replays them on the calling list: they read the state the caller set and
   // leave theirs set, as bundles inherit and pass state
@@ -1085,6 +1087,7 @@ public:
     pass_dsv_readonly_ = 0;
     pass_rasterizer_set_ = false;
     compute_root_buf_ = 0;
+    sampler_descriptors_ = nullptr;
 
     rootsig_graphics_ = nullptr;
     memset(rootarg_graphics_staging_, 0, sizeof(rootarg_graphics_staging_));
@@ -2243,7 +2246,16 @@ public:
   template <typename Pipeline>
   bool
   TakeFuller(auto &state, DirtyState dirty) {
-    while (state->left_out & device_->sampler_emulations) {
+    auto needed = device_->sampler_emulations.load();
+    if ((state->left_out & needed) && state->sampler_slots && sampler_descriptors_) {
+      auto root = state->IsComputePipelineState ? rootsig_compute_.ptr() : rootsig_graphics_.ptr();
+      if (root && root->sampler_table.slot < root->ParameterSlots) {
+        auto values = state->IsComputePipelineState ? rootarg_compute_staging_ : rootarg_graphics_staging_;
+        auto table = values[root->SlotQwordOffsets[root->sampler_table.slot]];
+        needed &= sampler_descriptors_->Emulations(table, state->sampler_slots);
+      }
+    }
+    while (state->left_out & needed) {
       ID3D12PipelineState *variant;
       if (HRESULT hr = state->Fuller(device_, variant); FAILED(hr)) {
         if (SUCCEEDED(recording_error_))
@@ -4017,14 +4029,21 @@ public:
   void STDMETHODCALLTYPE SetDescriptorHeaps(UINT HeapCount, ID3D12DescriptorHeap *const *Heaps) {
     if (Bundled() && Record([heaps = std::vector<Com<ID3D12DescriptorHeap>>(Heaps, Heaps + HeapCount)](auto *l) { l->SetDescriptorHeaps(heaps.size(), reinterpret_cast<ID3D12DescriptorHeap *const *>(heaps.data())); }))
       return;
-    // tables carry their full address in their root argument; only directly indexed heaps need the heaps
+    // Tables carry their GPU address. Keep the sampler heap to check the filters at that address.
+    MTLD3D12SamplerDescriptorHeap *samplers = nullptr;
     for (unsigned i = 0; i < HeapCount; i++) {
       D3D12_DESCRIPTOR_HEAP_DESC desc;
       D3D12_GPU_DESCRIPTOR_HANDLE start;
       Heaps[i]->GetDesc(&desc);
       Heaps[i]->GetGPUDescriptorHandleForHeapStart(&start);
-      (desc.Type == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER ? sampler_heap_ : resource_heap_) = start.ptr;
+      if (desc.Type == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER) {
+        sampler_heap_ = start.ptr;
+        samplers = static_cast<MTLD3D12SamplerDescriptorHeap *>(Heaps[i]);
+      } else
+        resource_heap_ = start.ptr;
     }
+    if (sampler_descriptors_.ptr() != samplers)
+      sampler_descriptors_ = samplers;
     WriteHeapArguments(rootsig_graphics_.ptr(), rootarg_graphics_staging_, DirtyState::GraphicsRootArguments);
     WriteHeapArguments(rootsig_compute_.ptr(), rootarg_compute_staging_, DirtyState::ComputeRootArguments);
   };

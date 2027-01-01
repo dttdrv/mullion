@@ -38,8 +38,12 @@
 // "will continue to return FALSE and do nothing" (DXR specification, TraceRayInline control flow and Proceed).
 // repeat commits: "subsequent calls simply have no effect" for a triangle; procedural commits may repeat in the
 // updated inclusive interval. transform 4x3 forms are "transposed -- use whichever is convenient."
+// a build to the same address replaces a deserialized scene even when its bottom-level structures arrive later.
+// https://microsoft.github.io/DirectX-Specs/d3d/Raytracing.html#serialization
 // https://microsoft.github.io/DirectX-Specs/d3d/Raytracing.html#rayquery-intrinsics
 #include "d3d12_rays.hpp"
+#include <fstream>
+#include <iterator>
 
 static const char hlsl[] = R"hlsl(
 RaytracingAccelerationStructure scene : register(t0);
@@ -201,6 +205,9 @@ struct Case {
 
 int
 main(int argc, char **argv) {
+  const bool overwrite = argc == 4 && !strcmp(argv[2], "overwrite");
+  if (overwrite && !SetEnvironmentVariableA("MULLION_CONFIG", "d3d12.keepAccelerationStructureInputs=False"))
+    return printf("failed: could not disable build input retention\n"), 1;
   Compiler compiler;
   if (!front_end(argc, argv, compiler) || !compiler.dxc) {
     printf("skipped: RayQuery needs DXC\n");
@@ -451,6 +458,78 @@ main(int argc, char **argv) {
   scene.build(list.Get(), scene.box_inputs, scene.box_memory.Get());
   CHECK(trace(scene.triangle_memory.Get(), scene.box_memory.Get()));
   compare("built");
+
+  enum { Triangles, Boxes, Scene, Structures };
+  using Header = D3D12_SERIALIZED_RAYTRACING_ACCELERATION_STRUCTURE_HEADER;
+  const UINT instance_count = scene.instances.size();
+  // the serialized scene with its pointers naming the bottom-level structures in other memory
+  auto naming = [&](std::vector<uint8_t> scene_bytes, const UINT64 *original_at,
+                    const ComPtr<ID3D12Resource> *structures) {
+    for (UINT n = 0; n < instance_count; n++) {
+      UINT64 pointer;
+      auto at = scene_bytes.data() + sizeof(Header) + n * sizeof(pointer);
+      memcpy(&pointer, at, sizeof(pointer));
+      for (UINT i = 0; i < Scene; i++)
+        if (pointer == original_at[i]) {
+          pointer = structures[i]->GetGPUVirtualAddress();
+          break;
+        }
+      memcpy(at, &pointer, sizeof(pointer));
+    }
+    auto named = buffer(device.Get(), D3D12_HEAP_TYPE_UPLOAD, scene_bytes.size(), D3D12_RESOURCE_STATE_GENERIC_READ);
+    void *scene_mapped;
+    if (!named || FAILED(named->Map(0, nullptr, &scene_mapped)))
+      return ComPtr<ID3D12Resource>{};
+    memcpy(scene_mapped, scene_bytes.data(), scene_bytes.size());
+    named->Unmap(0, nullptr);
+    return named;
+  };
+
+  if (overwrite) {
+    step("a later build replaces a scene before the original meshes arrive");
+    if (!expect(hits && !failures, "bad control scene before the overwrite"))
+      return verdict();
+    std::ifstream saved(argv[3], std::ios::binary);
+    UINT64 original[Scene];
+    if (!saved.read(reinterpret_cast<char *>(original), sizeof(original)))
+      return printf("failed: missing original mesh addresses\n"), 1;
+    std::vector<uint8_t> bytes{std::istreambuf_iterator<char>(saved), std::istreambuf_iterator<char>()};
+    Header header;
+    if (bytes.size() < sizeof(header) + instance_count * sizeof(UINT64))
+      return printf("failed: truncated serialized scene\n"), 1;
+    memcpy(&header, bytes.data(), sizeof(header));
+    if (header.SerializedSizeInBytesIncludingHeader != bytes.size() ||
+        header.NumBottomLevelAccelerationStructurePointersAfterHeader != instance_count ||
+        header.DeserializedSizeInBytes > scene.scene_size)
+      return printf("failed: unexpected serialized scene header\n"), 1;
+
+    ComPtr<ID3D12Resource> late[Scene] = {
+        scene.memory(device.Get(), scene.triangle_size), scene.memory(device.Get(), scene.box_size)};
+    if (!late[Triangles] || !late[Boxes])
+      return printf("failed: could not allocate the late structures\n"), 1;
+    auto pending = naming(std::move(bytes), original, late);
+    if (!pending)
+      return printf("failed: no scene to deserialize\n"), 1;
+    const auto at = scene.scene_memory->GetGPUVirtualAddress();
+    list->CopyRaytracingAccelerationStructure(
+        at, pending->GetGPUVirtualAddress(), D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_DESERIALIZE
+    );
+    D3D12_RESOURCE_BARRIER order{D3D12_RESOURCE_BARRIER_TYPE_UAV};
+    list->ResourceBarrier(1, &order);
+    CHECK(run());
+    for (auto &instance : scene.instances)
+      instance.mask = 0;
+    CHECK(trace(scene.triangle_memory.Get(), scene.box_memory.Get()));
+    compare("replacement with every instance masked", true);
+
+    scene.build(list.Get(), scene.triangle_inputs, late[Triangles].Get());
+    scene.build(list.Get(), scene.box_inputs, late[Boxes].Get());
+    CHECK(trace_at(at, false));
+    compare("replacement after the old scene's meshes arrived", true);
+    expect(!failures, "%u wrong rays after overwriting the scene", failures);
+    return verdict();
+  }
+
   // DXR updates keep NumDescs fixed. Replacing the masks must leave the out-of-place source intact.
   {
     auto update = scene.scene_inputs;
@@ -551,7 +630,6 @@ main(int argc, char **argv) {
         D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS
     );
   };
-  using Header = D3D12_SERIALIZED_RAYTRACING_ACCELERATION_STRUCTURE_HEADER;
   using SerializationInfo = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_SERIALIZATION_DESC;
   const auto UA = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
   unsigned given_wrong = 0;
@@ -561,7 +639,6 @@ main(int argc, char **argv) {
   };
   // the structures of the scene over the originals, with the sizes their prebuild information gave
   scene.build_scene(list.Get(), scene.triangle_memory.Get(), scene.box_memory.Get());
-  enum { Triangles, Boxes, Scene, Structures };
   const char *const structure_names[Structures] = {"the triangle structure", "the box structure", "the scene"};
   ID3D12Resource *const originals[Structures] = {scene.triangle_memory.Get(), scene.box_memory.Get(), scene.scene_memory.Get()};
   const UINT64 original_sizes[Structures] = {scene.triangle_size, scene.box_size, scene.scene_size};
@@ -613,7 +690,6 @@ main(int argc, char **argv) {
     CHECK(bytes_of(decoded[i].Get(), decoded_sizes[i], UA, decoded_bytes[i]));
   }
   Header headers[Structures];
-  const UINT instance_count = scene.instances.size();
   for (UINT i = 0; i < Structures; i++) {
     auto name = structure_names[i];
     memcpy(&headers[i], serialized_bytes[i].data(), sizeof(Header));
@@ -707,25 +783,42 @@ main(int argc, char **argv) {
   ComPtr<ID3D12Resource> restored[Structures], brought[Structures];
   for (UINT i = 0; i < Structures; i++)
     restored[i] = scene.memory(device.Get(), headers[i].DeserializedSizeInBytes);
-  // the serialized scene with its pointers naming the bottom-level structures in other memory
-  auto naming = [&](ComPtr<ID3D12Resource> *structures) {
-    auto scene_bytes = serialized_bytes[Scene];
-    for (UINT n = 0; n < instance_count; n++) {
-      UINT64 pointer;
-      auto at = scene_bytes.data() + sizeof(Header) + n * sizeof(pointer);
-      memcpy(&pointer, at, sizeof(pointer));
-      for (UINT i = 0; i < Scene; i++)
-        if (pointer == original_at[i])
-          pointer = structures[i]->GetGPUVirtualAddress();
-      memcpy(at, &pointer, sizeof(pointer));
+  // serialization needs the inputs kept. read the same bytes in a fresh device without them.
+  char temp[MAX_PATH], path[MAX_PATH], exe[MAX_PATH];
+  auto length = GetModuleFileNameA(nullptr, exe, sizeof(exe));
+  auto directory = GetTempPathA(sizeof(temp), temp);
+  if (!length || length >= sizeof(exe) || !directory || directory >= sizeof(temp) ||
+      !GetTempFileNameA(temp, "dxr", 0, path))
+    return printf("failed: no temporary file for the serialized scene\n"), 1;
+  {
+    std::ofstream saved(path, std::ios::binary);
+    saved.write(reinterpret_cast<const char *>(original_at), Scene * sizeof(UINT64));
+    saved.write(reinterpret_cast<const char *>(serialized_bytes[Scene].data()), serialized_bytes[Scene].size());
+    saved.close();
+    if (!saved) {
+      DeleteFileA(path);
+      return printf("failed: could not save the scene\n"), 1;
     }
-    auto named = buffer(device.Get(), D3D12_HEAP_TYPE_UPLOAD, scene_bytes.size(), D3D12_RESOURCE_STATE_GENERIC_READ);
-    void *scene_mapped;
-    if (named && SUCCEEDED(named->Map(0, nullptr, &scene_mapped)))
-      memcpy(scene_mapped, scene_bytes.data(), scene_bytes.size());
-    return named;
-  };
-  brought[Scene] = naming(restored);
+  }
+  std::string command = std::string("\"") + exe + "\" dxil overwrite \"" + path + "\"";
+  STARTUPINFOA startup{sizeof(startup)};
+  PROCESS_INFORMATION process{};
+  DWORD result = ~0u;
+  if (CreateProcessA(exe, command.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &startup, &process)) {
+    if (WaitForSingleObject(process.hProcess, 120000) != WAIT_OBJECT_0) {
+      TerminateProcess(process.hProcess, ~0u);
+      WaitForSingleObject(process.hProcess, 60000);
+    } else
+      GetExitCodeProcess(process.hProcess, &result);
+    CloseHandle(process.hThread);
+    CloseHandle(process.hProcess);
+  }
+  ::expect(DeleteFileA(path), "cannot remove the temporary scene");
+  ::expect(!result, "overwritten scene without retained inputs: exit %lu", result);
+
+  brought[Scene] = naming(serialized_bytes[Scene], original_at, restored);
+  if (!::expect(brought[Scene].Get(), "cannot upload the restored scene"))
+    return verdict();
   for (UINT i = 0; i < Scene; i++) {
     UINT64 size = serialized_info[i].SerializedSizeInBytes;
     brought[i] = buffer(device.Get(), D3D12_HEAP_TYPE_DEFAULT, size, D3D12_RESOURCE_STATE_COPY_DEST);
@@ -748,7 +841,9 @@ main(int argc, char **argv) {
   ComPtr<ID3D12Resource> early[Structures];
   for (UINT i = 0; i < Structures; i++)
     early[i] = scene.memory(device.Get(), headers[i].DeserializedSizeInBytes);
-  auto early_scene = naming(early);
+  auto early_scene = naming(serialized_bytes[Scene], original_at, early);
+  if (!::expect(early_scene.Get(), "cannot upload the early scene"))
+    return verdict();
   list->CopyRaytracingAccelerationStructure(
       early[Scene]->GetGPUVirtualAddress(), early_scene->GetGPUVirtualAddress(),
       D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_DESERIALIZE

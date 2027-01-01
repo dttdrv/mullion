@@ -1,0 +1,13 @@
+# a pipeline whose shader does not ask for feedback reads the wrong texture when the sample status is not kept live
+# family native
+--- a/src/airconv/nt/dxbc_converter_base.cpp
++++ b/src/airconv/nt/dxbc_converter_base.cpp
+@@ -1992,7 +1992,6 @@
+     auto skip = getenv("MULLION_AIRCONV_SKIP") ?: getenv("DXMT_AIRCONV_SKIP");
+     return skip && strstr(skip, "sample-status");
+   }();
+-  if (!Feedback && !skip_sample_status)
+-    air.KeepSampleStatus(Sampled.second);
++  (void)skip_sample_status;
+   return {ClampSample(Tex, Sampled.first), Sampled.second};
+ }

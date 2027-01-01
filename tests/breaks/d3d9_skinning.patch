@@ -1,0 +1,14 @@
+# packed blend indices are normalized like weights, so a relative lookup reads the wrong bone
+--- a/src/d3d9/d3d9_shader_translator.cpp
++++ b/src/d3d9/d3d9_shader_translator.cpp
+@@ -1252,6 +1252,10 @@
+       case D3DDECLTYPE_UBYTE4:
++        writer_->instruction(D3D10_SB_OPCODE_UTOF, false, {dxbc::dest_temp(shadow, declared), dxbc::src_input(at, swizzle)});
++        writer_->instruction(D3D10_SB_OPCODE_MUL, false, {dxbc::dest_temp(shadow, declared), dxbc::src_temp(shadow),
++                                                       dxbc::src_immediate(1.f / 255, 1.f / 255, 1.f / 255, 1.f / 255)});
++        break;
+       case D3DDECLTYPE_UDEC3:
+         writer_->instruction(D3D10_SB_OPCODE_UTOF, false, {dxbc::dest_temp(shadow, declared), dxbc::src_input(at, swizzle)});
+         break;
+       case D3DDECLTYPE_SHORT2:
+       case D3DDECLTYPE_SHORT4:
