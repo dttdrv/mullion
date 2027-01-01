@@ -740,33 +740,32 @@ public:
   }
 
   HRESULT STDMETHODCALLTYPE
-  QueryInterface(REFIID riid, void **ppvObject) {
+  QueryInterface(REFIID riid, void **ppvObject) override {
     return QueryObject<MTLD3D12Pageable, ID3D12DescriptorHeap, ID3D12Pageable>(
         this, "D3D12DescriptorHeap", riid, ppvObject
     );
   }
 
-  virtual D3D12_DESCRIPTOR_HEAP_DESC *STDMETHODCALLTYPE
-  GetDesc(D3D12_DESCRIPTOR_HEAP_DESC *__ret) {
+  D3D12_DESCRIPTOR_HEAP_DESC *STDMETHODCALLTYPE
+  GetDesc(D3D12_DESCRIPTOR_HEAP_DESC *__ret) override {
     *__ret = desc_;
     return __ret;
   }
 
-  virtual D3D12_CPU_DESCRIPTOR_HANDLE *STDMETHODCALLTYPE
-  GetCPUDescriptorHandleForHeapStart(D3D12_CPU_DESCRIPTOR_HANDLE *__ret) {
+  D3D12_CPU_DESCRIPTOR_HANDLE *STDMETHODCALLTYPE
+  GetCPUDescriptorHandleForHeapStart(D3D12_CPU_DESCRIPTOR_HANDLE *__ret) override {
     *__ret = GetSamplerDescriptor(this, 0);
     return __ret;
   }
 
-  virtual D3D12_GPU_DESCRIPTOR_HANDLE *STDMETHODCALLTYPE
-  GetGPUDescriptorHandleForHeapStart(D3D12_GPU_DESCRIPTOR_HANDLE *__ret) {
+  D3D12_GPU_DESCRIPTOR_HANDLE *STDMETHODCALLTYPE
+  GetGPUDescriptorHandleForHeapStart(D3D12_GPU_DESCRIPTOR_HANDLE *__ret) override {
     __ret->ptr = argument_buffer_gpu_address_;
     return __ret;
   }
 
-
-  virtual HRESULT
-  AddSampler(UINT Index, const D3D12_SAMPLER_DESC *pDesc, bool IntegerBorder) {
+  HRESULT
+  AddSampler(UINT Index, const D3D12_SAMPLER_DESC *pDesc, bool IntegerBorder) override {
     if (!pDesc)
       return FAIL(E_INVALIDARG);
     if (Index >= samplers_.size())
