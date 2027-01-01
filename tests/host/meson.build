@@ -112,6 +112,12 @@ test('host_geometry_packing',
                 dependencies : airconv_host_dep,
                 cpp_args : ['-w'], override_options : ['cpp_std=c++20'], native : true),
      suite : 'host', timeout : 120)
+test('host_switch_meld',
+     executable('host_switch_meld', 'switch_meld.cpp',
+                include_directories : llvm_include_path_darwin,
+                dependencies : airconv_host_dep,
+                cpp_args : ['-w'], override_options : ['cpp_std=c++20'], native : true),
+     suite : 'host', timeout : 120)
 test('host_dxil_header',
      executable('host_dxil_header', 'dxil_header.cpp', dependencies : airconv_host_dep,
                 cpp_args : ['-w'], override_options : ['cpp_std=c++20'], native : true),
