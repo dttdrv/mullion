@@ -1,0 +1,37 @@
+# a later scene with no retained inputs looks like the one waiting for its meshes
+diff --git a/src/d3d12/d3d12_acceleration_structure.hpp b/src/d3d12/d3d12_acceleration_structure.hpp
+index 3940fea98..dc89b1533 100644
+--- a/src/d3d12/d3d12_acceleration_structure.hpp
++++ b/src/d3d12/d3d12_acceleration_structure.hpp
+@@ -202,6 +202,5 @@ struct AccelerationStructure {
+   CompactedSize compacted_size;
+-  // what the queue has run of it so far: whether a build or a copy has filled it, how many times, and of what inputs.
+-  // lists are recorded in any order, so only the queue knows
++  // what the queue has run of it so far: whether a build or a copy has filled it, and of what inputs. lists are
++  // recorded in any order, so only the queue knows
+   bool built = false;
+-  uint64_t generation = 0;
+   std::shared_ptr<const AccelerationStructureInputs> inputs;
+diff --git a/src/d3d12/d3d12_command_queue.cpp b/src/d3d12/d3d12_command_queue.cpp
+index 2eb13be94..fe5df1737 100644
+--- a/src/d3d12/d3d12_command_queue.cpp
++++ b/src/d3d12/d3d12_command_queue.cpp
+@@ -934,3 +934,3 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
+     std::shared_ptr<AccelerationStructure> structure;
+-    uint64_t generation;
++    std::shared_ptr<const AccelerationStructureInputs> inputs;
+     D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS described;
+@@ -2220,3 +2220,2 @@ public:
+             structure.built = true;
+-            structure.generation++;
+             if (filled->kept)
+@@ -2411,3 +2410,3 @@ public:
+           if (auto structure = waits ? device_->LookupAccelerationStructure(data->destination) : nullptr)
+-            unresolved_.push_back({data->destination, structure, structure->generation, desc.Inputs, std::move(instances)});
++            unresolved_.push_back({data->destination, structure, structure->inputs, desc.Inputs, std::move(instances)});
+           break;
+@@ -2422,3 +2421,3 @@ public:
+           bool there = device_->LookupAccelerationStructure(waiting.destination) == waiting.structure &&
+-                       waiting.structure->generation == waiting.generation;
++                       waiting.structure->inputs == waiting.inputs;
+           if (there && !resolved(waiting.instances)) {
