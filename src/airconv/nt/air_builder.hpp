@@ -202,6 +202,12 @@ public:
     );
   }
 
+  // Metal 26's compiler miscompiles an AIR sample whose i8 status result is unused: a pipeline without indirect
+  // command buffers reads zero from the texture, and one with them can be refused with AGXMetal Code=3 "Fragment
+  // shader cannot be used with indirect command buffers". One volatile store of the first sample's status keeps it
+  // live in the shader; the stored value has no semantic effect.
+  void KeepSampleStatus(Value *Status);
+
   Value *CreateTextureQuery(const Texture &Texture, Value *Handle, Texture::Query Query, Value *Level);
 
   /**
@@ -697,6 +703,7 @@ protected:
       Value *Reference, ArrayRef<Value *> Before, Value *Offset, ArrayRef<Value *> After
   );
 
+  Function *StatusSinkFunction = nullptr;
   Signedness
   getTexelSign(const Texture &Texture) {
     switch (Texture.sample_type) {
