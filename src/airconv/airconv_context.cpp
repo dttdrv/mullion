@@ -328,11 +328,27 @@ ContractOutsidePosition(llvm::Module &M) {
 }
 
 bool
+shouldVerifyModule() {
+#ifndef NDEBUG
+  return true;
+#else
+  static const bool verify = [] {
+    const char *env = getenv("MULLION_AIRCONV_VERIFY");
+    if (!env || env[0] == '\0')
+      return false;
+    StringRef value(env);
+    return value != "0" && !value.equals_insensitive("false") && !value.equals_insensitive("off");
+  }();
+  return verify;
+#endif
+}
+
+bool
 runOptimizationPasses(llvm::Module &M, llvm::raw_ostream &Error) {
   // a pixel shader that was not shaded coarsely keeps every lane's writes
   mullion::dxbc::FinishFeedbackLanes(M);
   // Metal says of ill-formed IR only "Failed to materializeAll"
-  if (verifyModule(M, &Error))
+  if (shouldVerifyModule() && verifyModule(M, &Error))
     return false;
 
   // once, before any compilation on any thread runs InstCombine, which reads it
