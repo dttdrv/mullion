@@ -1495,6 +1495,7 @@ Converter::SparseTexel(const TextureResourceHandle &Tex, llvm::Value *Address, l
     Access = Function::Create(
         FunctionType::get(Stored ? ir.getVoidTy() : Texel, Params, false), GlobalValue::InternalLinkage, Name, Module
     );
+    Access->addFnAttr(Attribute::AlwaysInline);
     IRBuilderBase::InsertPointGuard Guard(ir);
     auto Entry = llvm::BasicBlock::Create(ctx.llvm, "entry", Access);
     auto Inside = llvm::BasicBlock::Create(ctx.llvm, "inside", Access);
@@ -1574,7 +1575,12 @@ Converter::SparseTexel(const TextureResourceHandle &Tex, llvm::Value *Address, l
   };
   if (Stored)
     Args.push_back(Stored);
-  return ir.CreateCall(Access, Args);
+  auto Result = ir.CreateCall(Access, Args);
+  // a call slows typed accesses even where no buffer is sparse, but a copy in each of many multiplies the compile time
+  constexpr unsigned MostInlined = 4;
+  if (Access->hasNUsesOrMore(MostInlined + 1))
+    Access->removeFnAttr(Attribute::AlwaysInline);
+  return Result;
 }
 
 void
@@ -1987,6 +1993,13 @@ Converter::Sample(const SampleAccess &S, const SampleLOD &LOD, llvm::Value *Refe
   // a comparison filter does not reduce
   if (!Reference)
     Sampled = MinMaxFilter(S, LOD, Sampled);
+  // a shader that asks for no feedback still needs the status live for Metal's non-indirect-command-buffer pipelines
+  static const bool skip_sample_status = [] {
+    auto skip = getenv("MULLION_AIRCONV_SKIP") ?: getenv("DXMT_AIRCONV_SKIP");
+    return skip && strstr(skip, "sample-status");
+  }();
+  if (!Feedback && !skip_sample_status)
+    air.KeepSampleStatus(Sampled.second);
   return {ClampSample(Tex, Sampled.first), Sampled.second};
 }
 
@@ -3017,9 +3030,21 @@ Converter::CustomBorder(
   auto Sampler = S.Sampler, SamplerMetadata = S.SamplerMetadata, Border = S.Border;
   using namespace llvm;
   using namespace llvm::air;
+  // Metal 26 on Apple9 takes the magnification filter for a minified read of a one-mip texture when the shader has
+  // the minimum and maximum filter emulation and no custom border branch: a pipeline with the border emulation left
+  // out keeps the branch where the minimum and maximum filter emulation is in the shader
+  // (MULLION_AIRCONV_SKIP=minmax-border leaves the branch out as before)
+  static const bool skip_minmax_border = [] {
+    auto Skip = getenv("MULLION_AIRCONV_SKIP") ?: getenv("DXMT_AIRCONV_SKIP");
+    return Skip && strstr(Skip, "minmax-border");
+  }();
+  bool ReducingStatic = false;
+  for (auto &[Metadata, Reduces] : KnownReductions)
+    ReducingStatic |= Reduces;
+  const bool Omit = air.Has(SM50_SHADER_FLAG_NO_CUSTOM_BORDER) &&
+                    (skip_minmax_border || (air.Has(SM50_SHADER_FLAG_NO_MINMAX_FILTER) && !ReducingStatic));
   // D3D's cubes ignore address modes
-  if (!Border || air.Has(SM50_SHADER_FLAG_NO_CUSTOM_BORDER) || !Tex.Range ||
-      AIRBuilder::getTextureInfo(Tex.Logical).is_cube)
+  if (!Border || Omit || !Tex.Range || AIRBuilder::getTextureInfo(Tex.Logical).is_cube)
     return Value;
   // only samplers with a border pay for it
   auto Head = ir.GetInsertBlock();
