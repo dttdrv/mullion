@@ -200,9 +200,10 @@ struct AccelerationStructure {
   uint64_t size = 0;
   uint32_t instance_capacity = 0;
   CompactedSize compacted_size;
-  // what the queue has run of it so far: whether a build or a copy has filled it, and of what inputs. lists are
-  // recorded in any order, so only the queue knows
+  // what the queue has run of it so far: whether a build or a copy has filled it, how many times, and of what inputs.
+  // lists are recorded in any order, so only the queue knows
   bool built = false;
+  uint64_t generation = 0;
   std::shared_ptr<const AccelerationStructureInputs> inputs;
 
   AccelerationStructure(MTLD3D12Device *device, uint64_t size, uint32_t instance_count);
