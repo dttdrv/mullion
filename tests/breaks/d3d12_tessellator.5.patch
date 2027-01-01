@@ -1,12 +1,12 @@
 # the last points of a quad's block are the next row's first
 --- a/src/airconv/shaders/air_tessellation.metal
 +++ b/src/airconv/shaders/air_tessellation.metal
-@@ -671,7 +671,7 @@
- float2
- inside_point(quad_patch patch, tess_part part, int i, device const uint *) {
+@@ -718,7 +718,7 @@
+ tess_place
+ inside_point(quad_patch, tess_part part, int i, device const uint *) {
    int row = part.cells[0] + 1;
--  return grid_point(patch, part.at[0] + i % row, part.at[1] + i / row);
-+  return grid_point(patch, part.at[0] + i % part.cells[0], part.at[1] + i / row);
+-  return {1, part.at[0] + i % row, part.at[1] + i / row};
++  return {1, part.at[0] + i % part.cells[0], part.at[1] + i / row};
  }
  
- float2
+ tess_place
