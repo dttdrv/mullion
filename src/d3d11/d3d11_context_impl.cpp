@@ -4082,7 +4082,18 @@ public:
       return [=](ArgumentEncodingContext &enc) {
         auto [read, read_offset] = enc.access(source, SrcX, Size, ResourceAccess::Read);
         auto [target, target_offset] = write(enc);
-        RecordCopy(enc, BufferPlace{read->buffer(), SrcX + read_offset}, BufferPlace{target, target_offset}, Size);
+        BufferPlace from{read->buffer(), SrcX + read_offset};
+        const BufferPlace to{target, target_offset};
+        if (from.buffer == to.buffer && from.offset < to.offset + Size && to.offset < from.offset + Size) {
+          if (from.offset == to.offset)
+            return;
+          // overlapping copies read the original bytes (D3D11.3 5.6.2.1)
+          auto [buffer, offset] = enc.allocateTempBuffer(Size, alignof(uint32_t));
+          const BufferPlace snapshot{buffer, offset};
+          RecordCopy(enc, from, snapshot, Size, WMTBlitCommandCopyFromBufferToScratch);
+          from = snapshot;
+        }
+        RecordCopy(enc, from, to, Size);
       };
     };
     // a copy that is not between staging buffers goes before the open render pass where it can (HoistedCopy), and

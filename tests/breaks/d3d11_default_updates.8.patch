@@ -1,12 +1,12 @@
 # buffer copies omit the source storage offset
 --- a/src/d3d11/d3d11_context_impl.cpp
 +++ b/src/d3d11/d3d11_context_impl.cpp
-@@ -4097,7 +4097,7 @@
+@@ -4082,7 +4082,7 @@
        return [=](ArgumentEncodingContext &enc) {
          auto [read, read_offset] = enc.access(source, SrcX, Size, ResourceAccess::Read);
          auto [target, target_offset] = write(enc);
--        RecordCopy(enc, BufferPlace{read->buffer(), SrcX + read_offset}, BufferPlace{target, target_offset}, Size);
-+        RecordCopy(enc, BufferPlace{read->buffer(), SrcX}, BufferPlace{target, target_offset}, Size);
-       };
-     };
-     // a copy that is not between staging buffers goes before the open render pass where it can (HoistedCopy), and
+-        BufferPlace from{read->buffer(), SrcX + read_offset};
++        BufferPlace from{read->buffer(), SrcX};
+         const BufferPlace to{target, target_offset};
+         if (from.buffer == to.buffer && from.offset < to.offset + Size && to.offset < from.offset + Size) {
+           if (from.offset == to.offset)
