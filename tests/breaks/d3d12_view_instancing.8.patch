@@ -7,7 +7,7 @@
    air.RasterScale = function->getArg(raster_scale);
 -  LoadViewInstance(air, function, view_idx, true);
 +  LoadViewInstance(air, function, view_idx, false);
-   setup_metal_version(module, common_arguments(pArgs).flags);
+   setup_metal_version(module);
    auto payload = function->getArg(payload_idx);
    auto word = [&](uint32_t i) {
 @@ -3245,7 +3245,7 @@

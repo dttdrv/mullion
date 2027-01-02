@@ -10,7 +10,6 @@
 #include "objc/objc-runtime.h"
 #include "bridge_internal.h"
 #include "airconv_ray.h"
-#include "metal3_internal.h"
 
 @protocol MTLDeviceSPI <MTLDevice>
 #if __MAC_OS_X_VERSION_MAX_ALLOWED < 260400
@@ -21,10 +20,7 @@
 id<MTLLibrary>
 wmt_new_library_with_source(id<MTLDevice> device, NSString *source, NSError **error) {
   MTLCompileOptions *options = [[MTLCompileOptions alloc] init];
-  if (@available(macOS 26.0, *))
-    options.languageVersion = MTLLanguageVersion4_0;
-  else
-    options.languageVersion = MTLLanguageVersion3_2;
+  options.languageVersion = MTLLanguageVersion4_0;
   id<MTLLibrary> library = [device newLibraryWithSource:source options:options error:error];
   [options release];
   return library;
@@ -126,8 +122,6 @@ unix_MTLDevice_newBufferWithMemory(
     else
       info->memory.ptr = NULL;
     info->gpu_address = [buffer gpuAddress];
-    if (buffer && wmt_legacy_host())
-      wmt3_track_buffer(buffer);
     return (obj_handle_t)buffer;
   }
 }
@@ -139,8 +133,6 @@ unix_MTLDevice_newBuffer(obj_handle_t device_handle, struct WMTBufferInfo *info)
     id<MTLBuffer> buffer = [device newBufferWithLength:info->length options:(enum MTLResourceOptions)info->options];
     info->memory.ptr = [buffer storageMode] == MTLStorageModePrivate ? NULL : [buffer contents];
     info->gpu_address = [buffer gpuAddress];
-    if (buffer && wmt_legacy_host())
-      wmt3_track_buffer(buffer);
     return (obj_handle_t)buffer;
   }
 }
@@ -165,14 +157,8 @@ unix_MTLDevice_newSamplerState(obj_handle_t device_handle, struct WMTSamplerInfo
     sampler_desc.lodAverage = info->lod_average;
     sampler_desc.normalizedCoordinates = info->normalized_coords;
     sampler_desc.supportArgumentBuffers = info->support_argument_buffers;
-    if (info->reduction_mode != WMTSamplerReductionModeWeightedAverage) {
-      if (@available(macOS 26.0, *)) {
-        sampler_desc.reductionMode = (MTLSamplerReductionMode)info->reduction_mode;
-      } else {
-        [sampler_desc release];
-        return 0;
-      }
-    }
+    if (info->reduction_mode != WMTSamplerReductionModeWeightedAverage)
+      sampler_desc.reductionMode = (MTLSamplerReductionMode)info->reduction_mode;
     // the property MoltenVK sets for VK_EXT_non_seamless_cube_map (MTLSamplerDescriptor+MoltenVK.m); a device without it
     // filters across the faces as before
     if (info->force_cube_seams) {
@@ -240,10 +226,6 @@ uint64_t unix_MTLTexture_arrayLength(obj_handle_t texture) { return [(id<MTLText
 uint64_t unix_MTLTexture_mipmapLevelCount(obj_handle_t texture) { return [(id<MTLTexture>)texture mipmapLevelCount]; }
 bool
 unix_MTLDevice_supportsFamily(obj_handle_t device, enum WMTGPUFamily gpu_family) {
-  if (wmt_legacy_host()) {
-    if (gpu_family == WMTGPUFamilyMetal4)
-      return false;
-  }
   return [(id<MTLDevice>)device supportsFamily:(MTLGPUFamily)gpu_family];
 }
 bool unix_MTLDevice_supportsBCTextureCompression(obj_handle_t device) { return [(id<MTLDevice>)device supportsBCTextureCompression]; }
@@ -265,18 +247,12 @@ obj_handle_t
 unix_MTLDevice_newSharedBufferWithBytes(obj_handle_t device, const void *bytes, uint64_t length) {
   id<MTLBuffer> buffer =
       [(id<MTLDevice>)device newBufferWithBytes:bytes length:length options:MTLResourceStorageModeShared];
-  if (buffer && wmt_legacy_host())
-    wmt3_track_buffer(buffer);
   return (obj_handle_t)buffer;
 }
 uint64_t unix_MTLResource_allocatedSize(obj_handle_t resource) { return [(id<MTLResource>)resource allocatedSize]; }
 void
 unix_MTLCommandQueue_removeResidencySet(obj_handle_t queue, obj_handle_t set) {
-  if (@available(macOS 26.0, *)) {
-    [(id<MTL4CommandQueue>)queue removeResidencySet:(id<MTLResidencySet>)set];
-  } else {
-    wmt3_queue_remove_residency((WMT3Queue *)queue, (id<MTLResidencySet>)set);
-  }
+  [(id<MTL4CommandQueue>)queue removeResidencySet:(id<MTLResidencySet>)set];
 }
 
 void
@@ -293,10 +269,8 @@ fill_texture_descriptor(MTLTextureDescriptor *desc, struct WMTTextureInfo *info)
   if (info->usage & WMTTextureUsageLossyCompression)
     desc.compressionType = MTLTextureCompressionTypeLossy;
   desc.resourceOptions = (MTLResourceOptions)info->options;
-  if (info->placement_sparse_page_size) {
-    if (@available(macOS 26.0, *))
-      desc.placementSparsePageSize = (MTLSparsePageSize)info->placement_sparse_page_size;
-  }
+  if (info->placement_sparse_page_size)
+    desc.placementSparsePageSize = (MTLSparsePageSize)info->placement_sparse_page_size;
 };
 
 void
@@ -318,8 +292,6 @@ obj_handle_t
 unix_MTLDevice_newTexture(obj_handle_t device_handle, struct WMTTextureInfo *info) {
   @autoreleasepool {
     id<MTLDevice> device = (id<MTLDevice>)device_handle;
-    if (info->placement_sparse_page_size && wmt_legacy_host())
-      return 0;
     MTLTextureDescriptor *desc = [[MTLTextureDescriptor alloc] init];
     fill_texture_descriptor(desc, info);
 
@@ -336,8 +308,6 @@ obj_handle_t
 unix_MTLBuffer_newTexture(obj_handle_t buffer_handle, struct WMTTextureInfo *info, uint64_t offset, uint64_t bytes_per_row) {
   @autoreleasepool {
     id<MTLBuffer> buffer = (id<MTLBuffer>)buffer_handle;
-    if (info->placement_sparse_page_size && wmt_legacy_host())
-      return 0;
     MTLTextureDescriptor *desc = [[MTLTextureDescriptor alloc] init];
     fill_texture_descriptor(desc, info);
 
@@ -544,7 +514,6 @@ unix_MTLDevice_newRenderPipelineState(
 }
 
 // the device's Metal 4 compiler, made once
-API_AVAILABLE(macos(26.0))
 id<MTL4Compiler>
 device_compiler(id<MTLDevice> device) {
   static char key;
@@ -641,7 +610,6 @@ unix_MTLTexture_replaceRegion(
 
 /* runs what `encode` encodes and waits for it: how a device is asked what its documentation leaves out. `map` first
  * maps sparse memory on the same queue, or is nil. `used` is all the work reaches. false when any of it failed */
-API_AVAILABLE(macos(26.0))
 static bool
 ask_gpu(
     id<MTLDevice> device, NSArray<id<MTLAllocation>> *used, void (^map)(id<MTL4CommandQueue>),
@@ -680,7 +648,6 @@ ask_gpu(
  * GetAttributeAtVertex is built on): one triangle whose vertices output 1, 3 and 5 is drawn, and the pixel's shader
  * returns what it reads. macOS 27.2 on an Apple M4 returns other values (1, 1, 0 as bits; tests/native/vertex_value),
  * and a device that does reports no barycentrics */
-API_AVAILABLE(macos(26.0))
 static bool
 vertex_values_work(id<MTLDevice> device) {
   bool works = false;
@@ -737,23 +704,18 @@ unix_MTLDevice_supportsShaderBarycentricCoordinates(obj_handle_t device_handle) 
   static dispatch_once_t once;
   static bool works;
   id<MTLDevice> device = (id<MTLDevice>)device_handle;
-  if (@available(macOS 26.0, *)) {
-    // what is asked is whether a pixel reads its inputs at each vertex: "Access to pre-raster per-vertex values", Apple10
-    if (![device supportsShaderBarycentricCoordinates])
-      return false;
-    dispatch_once(&once, ^{
-      works = vertex_values_work(device);
-    });
-    return works;
-  } else {
+  // what is asked is whether a pixel reads its inputs at each vertex: "Access to pre-raster per-vertex values", Apple10
+  if (![device supportsShaderBarycentricCoordinates])
     return false;
-  }
+  dispatch_once(&once, ^{
+    works = vertex_values_work(device);
+  });
+  return works;
 }
 
 // a 2x1 texture of 0 and 1, sampled at its middle with every filter linear, as reductionMode needs: a sampler that
 // reduces reads 0 for the minimum and 1 for the maximum, one that averages 0.5 for both. an M4 (Apple9, macOS 27.2)
 // averages, whatever the mode, filter or format
-API_AVAILABLE(macos(26.0))
 static bool
 probe_sampler_reduction(id<MTLDevice> device) {
   bool honoured = false;
@@ -816,36 +778,32 @@ probe_sampler_reduction(id<MTLDevice> device) {
 
 bool
 unix_MTLDevice_supportsSamplerReduction(obj_handle_t device_handle) {
-  if (@available(macOS 26.0, *)) {
-    // the devices measured so far, by their registry IDs
-    static pthread_mutex_t mutex = PTHREAD_MUTEX_INITIALIZER;
-    static struct {
-      uint64_t id;
-      bool honoured;
-    } measured[16];
-    static unsigned count;
-    id<MTLDevice> device = (id<MTLDevice>)device_handle;
-    uint64_t registry = device.registryID;
-    // "Sampler minimum and maximum reduction", Apple10
-    if (![device supportsFamily:MTLGPUFamilyApple10])
-      return false;
-    pthread_mutex_lock(&mutex);
-    unsigned i = 0;
-    while (i < count && measured[i].id != registry)
-      i++;
-    bool ret;
-    if (i == count) {
-      ret = probe_sampler_reduction(device);
-      if (count < sizeof(measured) / sizeof(measured[0]))
-        measured[count++] = (typeof(measured[0])){registry, ret};
-    } else {
-      ret = measured[i].honoured;
-    }
-    pthread_mutex_unlock(&mutex);
-    return ret;
-  } else {
+  // the devices measured so far, by their registry IDs
+  static pthread_mutex_t mutex = PTHREAD_MUTEX_INITIALIZER;
+  static struct {
+    uint64_t id;
+    bool honoured;
+  } measured[16];
+  static unsigned count;
+  id<MTLDevice> device = (id<MTLDevice>)device_handle;
+  uint64_t registry = device.registryID;
+  // "Sampler minimum and maximum reduction", Apple10
+  if (![device supportsFamily:MTLGPUFamilyApple10])
     return false;
+  pthread_mutex_lock(&mutex);
+  unsigned i = 0;
+  while (i < count && measured[i].id != registry)
+    i++;
+  bool ret;
+  if (i == count) {
+    ret = probe_sampler_reduction(device);
+    if (count < sizeof(measured) / sizeof(measured[0]))
+      measured[count++] = (typeof(measured[0])){registry, ret};
+  } else {
+    ret = measured[i].honoured;
   }
+  pthread_mutex_unlock(&mutex);
+  return ret;
 }
 
 
@@ -998,9 +956,7 @@ unix_MTLDevice_supportsPlacementSparse(obj_handle_t device_handle) {
   if (@available(macOS 26.4, *))
     return [device supportsPlacementSparse];
   // Metal feature set tables, note 9. all macOS Apple7 and newer devices support placement heaps.
-  if (@available(macOS 26.0, *))
-    return [device supportsFamily:MTLGPUFamilyApple7];
-  return false;
+  return [device supportsFamily:MTLGPUFamilyApple7];
 }
 
 struct WMTSize
@@ -1020,17 +976,12 @@ unix_MTLDevice_newPlacementSparseBuffer(
     obj_handle_t device, uint64_t length, enum WMTResourceOptions options, enum WMTSparsePageSize page_size,
     uint64_t *gpu_address
 ) {
-  if (@available(macOS 26.0, *)) {
-    @autoreleasepool {
-      id<MTLBuffer> buffer = [(id<MTLDevice>)device newBufferWithLength:length
-                                                                options:(MTLResourceOptions)options
-                                                placementSparsePageSize:(MTLSparsePageSize)page_size];
-      *gpu_address = [buffer gpuAddress];
-      return (obj_handle_t)buffer;
-    }
-  } else {
-    *gpu_address = 0;
-    return 0;
+  @autoreleasepool {
+    id<MTLBuffer> buffer = [(id<MTLDevice>)device newBufferWithLength:length
+                                                              options:(MTLResourceOptions)options
+                                              placementSparsePageSize:(MTLSparsePageSize)page_size];
+    *gpu_address = [buffer gpuAddress];
+    return (obj_handle_t)buffer;
   }
 }
 
@@ -1049,128 +1000,120 @@ unix_MTLDevice_sparseTailHolds(
   bool holds = true;
   *first_mip = 0;
   *bytes_out = 0;
-  if (@available(macOS 26.0, *)) {
-    @autoreleasepool {
-      id<MTLDevice> device = (id<MTLDevice>)device_handle;
-      struct WMTTextureInfo info = *info_in;
-      MTLSparsePageSize page_size = (MTLSparsePageSize)info.placement_sparse_page_size;
-      if (!page_size || info.sample_count > 1 || !block_bytes || !block_width || !block_height)
-        return holds;
-      MTLTextureDescriptor *desc = [[MTLTextureDescriptor alloc] init];
-      fill_texture_descriptor(desc, &info);
-      desc.storageMode = MTLStorageModePrivate;
-      id<MTLTexture> texture = [device newTextureWithDescriptor:desc];
-      [desc release];
-      if (!texture)
-        return holds;
-      NSUInteger first = texture.firstMipmapInTail, mips = texture.mipmapLevelCount;
-      *first_mip = first;
-      *bytes_out = texture.tailSizeInBytes;
-      NSUInteger page = [device sparseTileSizeInBytesForSparsePageSize:page_size];
-      if (first >= mips || !*bytes_out || !page) {
-        [texture release];
-        return holds;
-      }
-      // the tail's pages, along x, as the queue maps a texture's packed tiles (Tiling::place)
-      NSUInteger pages = (*bytes_out + page - 1) / page;
-      MTLHeapDescriptor *heap_desc = [[MTLHeapDescriptor alloc] init];
-      heap_desc.type = MTLHeapTypePlacement;
-      heap_desc.storageMode = MTLStorageModePrivate;
-      heap_desc.maxCompatiblePlacementSparsePageSize = page_size;
-      heap_desc.size = pages * page;
-      id<MTLHeap> heap = [device newHeapWithDescriptor:heap_desc];
-      [heap_desc release];
-      // each tail mip's blocks, one after the other, every byte of a mip its own value
-      NSUInteger offsets[32] = {0}, rows[32] = {0}, images[32] = {0}, total = 0;
-      for (NSUInteger m = first; m < mips && m < 32; m++) {
-        NSUInteger w = MAX(1, info.width >> m), h = MAX(1, info.height >> m);
-        NSUInteger d = info.type == WMTTextureType3D ? MAX(1, info.depth >> m) : 1;
-        rows[m] = (w + block_width - 1) / block_width * block_bytes;
-        images[m] = (h + block_height - 1) / block_height * rows[m];
-        offsets[m] = total;
-        total += images[m] * d;
-      }
-      id<MTLBuffer> upload = heap ? [device newBufferWithLength:total options:MTLResourceStorageModeShared] : nil;
-      id<MTLBuffer> readback = upload ? [device newBufferWithLength:total options:MTLResourceStorageModeShared] : nil;
-      if (readback) {
-        const MTL4UpdateSparseTextureMappingOperation op = {
-            .mode = MTLSparseTextureMappingModeMap,
-            .textureRegion = MTLRegionMake3D(0, 0, 0, pages, 1, 1),
-            .textureLevel = first,
-        };
-        const NSUInteger *offset = offsets, *row = rows, *image = images;
-        void (^map)(id<MTL4CommandQueue>) = ^(id<MTL4CommandQueue> queue) {
-          [queue updateTextureMappings:texture heap:heap operations:&op count:1];
-        };
-        bool completed = ask_gpu(device, @[ texture, heap, upload, readback ], map, ^(id<MTL4CommandBuffer> commands) {
-          id<MTL4ComputeCommandEncoder> blit = [commands computeCommandEncoder];
-          [blit barrierAfterQueueStages:MTLStageResourceState
-                           beforeStages:MTLStageBlit
-                      visibilityOptions:MTL4VisibilityOptionDevice];
-          for (int pass = 0; pass < 2; pass++) {
-            for (NSUInteger m = first; m < mips && m < 32; m++) {
-              NSUInteger w = MAX(1, info.width >> m), h = MAX(1, info.height >> m);
-              NSUInteger d = info.type == WMTTextureType3D ? MAX(1, info.depth >> m) : 1;
-              if (!pass) {
-                memset((char *)upload.contents + offset[m], 0x40 + (int)m, image[m] * d);
-                [blit copyFromBuffer:upload
-                           sourceOffset:offset[m]
-                      sourceBytesPerRow:row[m]
-                    sourceBytesPerImage:image[m]
-                             sourceSize:MTLSizeMake(w, h, d)
-                              toTexture:texture
-                       destinationSlice:0
-                       destinationLevel:m
-                      destinationOrigin:MTLOriginMake(0, 0, 0)];
-              } else {
-                [blit copyFromTexture:texture
-                                 sourceSlice:0
-                                 sourceLevel:m
-                                sourceOrigin:MTLOriginMake(0, 0, 0)
-                                  sourceSize:MTLSizeMake(w, h, d)
-                                    toBuffer:readback
-                           destinationOffset:offset[m]
-                      destinationBytesPerRow:row[m]
-                    destinationBytesPerImage:image[m]];
-              }
-            }
-            [blit barrierAfterEncoderStages:MTLStageBlit
-                        beforeEncoderStages:MTLStageBlit
-                          visibilityOptions:MTL4VisibilityOptionDevice];
-          }
-          [blit endEncoding];
-        });
-        if (completed) {
-          const unsigned char *bytes = readback.contents;
-          for (NSUInteger m = first; m < mips && m < 32 && holds; m++) {
+  @autoreleasepool {
+    id<MTLDevice> device = (id<MTLDevice>)device_handle;
+    struct WMTTextureInfo info = *info_in;
+    MTLSparsePageSize page_size = (MTLSparsePageSize)info.placement_sparse_page_size;
+    if (!page_size || info.sample_count > 1 || !block_bytes || !block_width || !block_height)
+      return holds;
+    MTLTextureDescriptor *desc = [[MTLTextureDescriptor alloc] init];
+    fill_texture_descriptor(desc, &info);
+    desc.storageMode = MTLStorageModePrivate;
+    id<MTLTexture> texture = [device newTextureWithDescriptor:desc];
+    [desc release];
+    if (!texture)
+      return holds;
+    NSUInteger first = texture.firstMipmapInTail, mips = texture.mipmapLevelCount;
+    *first_mip = first;
+    *bytes_out = texture.tailSizeInBytes;
+    NSUInteger page = [device sparseTileSizeInBytesForSparsePageSize:page_size];
+    if (first >= mips || !*bytes_out || !page) {
+      [texture release];
+      return holds;
+    }
+    // the tail's pages, along x, as the queue maps a texture's packed tiles (Tiling::place)
+    NSUInteger pages = (*bytes_out + page - 1) / page;
+    MTLHeapDescriptor *heap_desc = [[MTLHeapDescriptor alloc] init];
+    heap_desc.type = MTLHeapTypePlacement;
+    heap_desc.storageMode = MTLStorageModePrivate;
+    heap_desc.maxCompatiblePlacementSparsePageSize = page_size;
+    heap_desc.size = pages * page;
+    id<MTLHeap> heap = [device newHeapWithDescriptor:heap_desc];
+    [heap_desc release];
+    // each tail mip's blocks, one after the other, every byte of a mip its own value
+    NSUInteger offsets[32] = {0}, rows[32] = {0}, images[32] = {0}, total = 0;
+    for (NSUInteger m = first; m < mips && m < 32; m++) {
+      NSUInteger w = MAX(1, info.width >> m), h = MAX(1, info.height >> m);
+      NSUInteger d = info.type == WMTTextureType3D ? MAX(1, info.depth >> m) : 1;
+      rows[m] = (w + block_width - 1) / block_width * block_bytes;
+      images[m] = (h + block_height - 1) / block_height * rows[m];
+      offsets[m] = total;
+      total += images[m] * d;
+    }
+    id<MTLBuffer> upload = heap ? [device newBufferWithLength:total options:MTLResourceStorageModeShared] : nil;
+    id<MTLBuffer> readback = upload ? [device newBufferWithLength:total options:MTLResourceStorageModeShared] : nil;
+    if (readback) {
+      const MTL4UpdateSparseTextureMappingOperation op = {
+          .mode = MTLSparseTextureMappingModeMap,
+          .textureRegion = MTLRegionMake3D(0, 0, 0, pages, 1, 1),
+          .textureLevel = first,
+      };
+      const NSUInteger *offset = offsets, *row = rows, *image = images;
+      void (^map)(id<MTL4CommandQueue>) = ^(id<MTL4CommandQueue> queue) {
+        [queue updateTextureMappings:texture heap:heap operations:&op count:1];
+      };
+      bool completed = ask_gpu(device, @[ texture, heap, upload, readback ], map, ^(id<MTL4CommandBuffer> commands) {
+        id<MTL4ComputeCommandEncoder> blit = [commands computeCommandEncoder];
+        [blit barrierAfterQueueStages:MTLStageResourceState
+                         beforeStages:MTLStageBlit
+                    visibilityOptions:MTL4VisibilityOptionDevice];
+        for (int pass = 0; pass < 2; pass++) {
+          for (NSUInteger m = first; m < mips && m < 32; m++) {
+            NSUInteger w = MAX(1, info.width >> m), h = MAX(1, info.height >> m);
             NSUInteger d = info.type == WMTTextureType3D ? MAX(1, info.depth >> m) : 1;
-            for (NSUInteger i = 0; i < images[m] * d; i++)
-              if (bytes[offsets[m] + i] != (unsigned char)(0x40 + m)) {
-                holds = false;
-                break;
-              }
+            if (!pass) {
+              memset((char *)upload.contents + offset[m], 0x40 + (int)m, image[m] * d);
+              [blit copyFromBuffer:upload
+                         sourceOffset:offset[m]
+                    sourceBytesPerRow:row[m]
+                  sourceBytesPerImage:image[m]
+                           sourceSize:MTLSizeMake(w, h, d)
+                            toTexture:texture
+                     destinationSlice:0
+                     destinationLevel:m
+                    destinationOrigin:MTLOriginMake(0, 0, 0)];
+            } else {
+              [blit copyFromTexture:texture
+                               sourceSlice:0
+                               sourceLevel:m
+                              sourceOrigin:MTLOriginMake(0, 0, 0)
+                                sourceSize:MTLSizeMake(w, h, d)
+                                  toBuffer:readback
+                         destinationOffset:offset[m]
+                    destinationBytesPerRow:row[m]
+                  destinationBytesPerImage:image[m]];
+            }
           }
+          [blit barrierAfterEncoderStages:MTLStageBlit
+                      beforeEncoderStages:MTLStageBlit
+                        visibilityOptions:MTL4VisibilityOptionDevice];
+        }
+        [blit endEncoding];
+      });
+      if (completed) {
+        const unsigned char *bytes = readback.contents;
+        for (NSUInteger m = first; m < mips && m < 32 && holds; m++) {
+          NSUInteger d = info.type == WMTTextureType3D ? MAX(1, info.depth >> m) : 1;
+          for (NSUInteger i = 0; i < images[m] * d; i++)
+            if (bytes[offsets[m] + i] != (unsigned char)(0x40 + m)) {
+              holds = false;
+              break;
+            }
         }
       }
-      [readback release];
-      [upload release];
-      [heap release];
-      [texture release];
     }
-    return holds;
-  } else {
-    return holds;
+    [readback release];
+    [upload release];
+    [heap release];
+    [texture release];
   }
+  return holds;
 }
 
 obj_handle_t
 unix_MTLDevice_newMTL4CommandQueue(obj_handle_t device) {
   @autoreleasepool {
-    if (@available(macOS 26.0, *)) {
-      return (obj_handle_t)[(id<MTLDevice>)device newMTL4CommandQueue];
-    } else {
-      return wmt3_queue_new((id<MTLDevice>)device);
-    }
+    return (obj_handle_t)[(id<MTLDevice>)device newMTL4CommandQueue];
   }
 }
 
@@ -1189,13 +1132,11 @@ unix_MTL4CommandQueue_updateMappings(
     obj_handle_t queue_handle, obj_handle_t resource, bool texture, obj_handle_t heap, const void *operations,
     uint64_t count
 ) {
-  if (@available(macOS 26.0, *)) {
-    id<MTL4CommandQueue> queue = (id<MTL4CommandQueue>)queue_handle;
-    if (texture)
-      [queue updateTextureMappings:(id<MTLTexture>)resource heap:(id<MTLHeap>)heap operations:operations count:count];
-    else
-      [queue updateBufferMappings:(id<MTLBuffer>)resource heap:(id<MTLHeap>)heap operations:operations count:count];
-  }
+  id<MTL4CommandQueue> queue = (id<MTL4CommandQueue>)queue_handle;
+  if (texture)
+    [queue updateTextureMappings:(id<MTLTexture>)resource heap:(id<MTLHeap>)heap operations:operations count:count];
+  else
+    [queue updateBufferMappings:(id<MTLBuffer>)resource heap:(id<MTLHeap>)heap operations:operations count:count];
 }
 
 void
@@ -1203,33 +1144,27 @@ unix_MTL4CommandQueue_copyMappings(
     obj_handle_t queue_handle, obj_handle_t source, obj_handle_t destination, bool texture, const void *operations,
     uint64_t count
 ) {
-  if (@available(macOS 26.0, *)) {
-    id<MTL4CommandQueue> queue = (id<MTL4CommandQueue>)queue_handle;
-    if (texture)
-      [queue copyTextureMappingsFromTexture:(id<MTLTexture>)source
-                                  toTexture:(id<MTLTexture>)destination
-                                 operations:operations
-                                      count:count];
-    else
-      [queue copyBufferMappingsFromBuffer:(id<MTLBuffer>)source
-                                 toBuffer:(id<MTLBuffer>)destination
+  id<MTL4CommandQueue> queue = (id<MTL4CommandQueue>)queue_handle;
+  if (texture)
+    [queue copyTextureMappingsFromTexture:(id<MTLTexture>)source
+                                toTexture:(id<MTLTexture>)destination
                                operations:operations
                                     count:count];
-  }
+  else
+    [queue copyBufferMappingsFromBuffer:(id<MTLBuffer>)source
+                               toBuffer:(id<MTLBuffer>)destination
+                             operations:operations
+                                  count:count];
 }
 
 void
 unix_MTL4CommandQueue_event(obj_handle_t queue_handle, obj_handle_t event_handle, uint64_t value, bool wait) {
-  if (@available(macOS 26.0, *)) {
-    id<MTL4CommandQueue> queue = (id<MTL4CommandQueue>)queue_handle;
-    id<MTLEvent> event = (id<MTLEvent>)event_handle;
-    if (wait)
-      [queue waitForEvent:event value:value];
-    else
-      [queue signalEvent:event value:value];
-  } else {
-    wmt3_queue_event((WMT3Queue *)queue_handle, (id)event_handle, value, wait);
-  }
+  id<MTL4CommandQueue> queue = (id<MTL4CommandQueue>)queue_handle;
+  id<MTLEvent> event = (id<MTLEvent>)event_handle;
+  if (wait)
+    [queue waitForEvent:event value:value];
+  else
+    [queue signalEvent:event value:value];
 }
 
 uint64_t
@@ -1306,15 +1241,7 @@ unix_MTLCounterSampleBuffer_resolveCounterRange(
   if (!heap || !data_out || !len || data_length > (uint64_t)len * sizeof(uint64_t))
     return;
   @autoreleasepool {
-    NSData *data;
-    if (@available(macOS 26.0, *)) {
-      data = [(id<MTL4CounterHeap>)heap resolveCounterRange:NSMakeRange(start, len)];
-    } else {
-      id<MTLCounterSampleBuffer> buffer = (id<MTLCounterSampleBuffer>)heap;
-      if ((uint64_t)start + len > buffer.sampleCount)
-        return;
-      data = [buffer resolveCounterRange:NSMakeRange(start, len)];
-    }
+    NSData *data = [(id<MTL4CounterHeap>)heap resolveCounterRange:NSMakeRange(start, len)];
     if (data.length >= data_length)
       [data getBytes:data_out length:data_length];
   }
@@ -1388,11 +1315,7 @@ unix_MTLResidencySet_requestResidency(obj_handle_t residency_set) {
 
 void
 unix_MTLCommandQueue_addResidencySet(obj_handle_t queue, obj_handle_t residency_set) {
-  if (@available(macOS 26.0, *)) {
-    [(id<MTL4CommandQueue>)queue addResidencySet:(id<MTLResidencySet>)residency_set];
-  } else {
-    wmt3_queue_add_residency((WMT3Queue *)queue, (id<MTLResidencySet>)residency_set);
-  }
+  [(id<MTL4CommandQueue>)queue addResidencySet:(id<MTLResidencySet>)residency_set];
 }
 
 obj_handle_t
@@ -1404,12 +1327,8 @@ unix_MTLDevice_newHeap(obj_handle_t device_handle, const struct WMTHeapInfo *inf
     desc.type = (MTLHeapType)info->type;
     if (desc.type == MTLHeapTypeSparse)
       desc.sparsePageSize = (MTLSparsePageSize)info->sparse_page_size;
-    else if (info->sparse_page_size) {
-      if (wmt_legacy_host())
-        return 0; // placement sparse is not available on the Metal 3 backend
-      if (@available(macOS 26.0, *))
-        desc.maxCompatiblePlacementSparsePageSize = (MTLSparsePageSize)info->sparse_page_size;
-    }
+    else if (info->sparse_page_size)
+      desc.maxCompatiblePlacementSparsePageSize = (MTLSparsePageSize)info->sparse_page_size;
     desc.size = info->size;
 
     obj_handle_t ret = (obj_handle_t)[device newHeapWithDescriptor:desc];
@@ -1428,8 +1347,6 @@ unix_MTLDevice_heapBufferSizeAndAlign(obj_handle_t device, uint64_t length, enum
 
 struct WMTSizeAndAlign
 unix_MTLDevice_heapTextureSizeAndAlign(obj_handle_t device, struct WMTTextureInfo *info) {
-  if (info->placement_sparse_page_size && wmt_legacy_host())
-    return (struct WMTSizeAndAlign){0, 0};
   MTLTextureDescriptor *desc = [[MTLTextureDescriptor alloc] init];
   fill_texture_descriptor(desc, info);
   MTLSizeAndAlign ret = [(id<MTLDevice>)device heapTextureSizeAndAlignWithDescriptor:desc];
@@ -1449,8 +1366,6 @@ unix_MTLHeap_newBuffer(obj_handle_t heap_handle, struct WMTBufferInfo *info, uin
     info->memory.ptr = [heap storageMode] == MTLStorageModePrivate ? NULL : [buffer contents];
 
     info->gpu_address = [buffer gpuAddress];
-    if (buffer && wmt_legacy_host())
-      wmt3_track_buffer(buffer);
     return (obj_handle_t)buffer;
   }
 }
@@ -1459,8 +1374,6 @@ obj_handle_t
 unix_MTLHeap_newTexture(obj_handle_t heap_handle, struct WMTTextureInfo *info, uint64_t offset) {
   @autoreleasepool {
     id<MTLHeap> heap = (id<MTLHeap>)heap_handle;
-    if (info->placement_sparse_page_size && wmt_legacy_host())
-      return 0;
     MTLTextureDescriptor *desc = [[MTLTextureDescriptor alloc] init];
     fill_texture_descriptor(desc, info);
 
@@ -1629,92 +1542,90 @@ unix_MTLDevice_sparseResidencyInTiles(obj_handle_t device_handle) {
   bool ret = false;
   if (!unix_MTLDevice_supportsPlacementSparse(device_handle))
     return false;
-  if (@available(macOS 26.0, *)) {
-    @autoreleasepool {
-      const MTLSparsePageSize page_size = MTLSparsePageSize16;
-      NSUInteger page = [device sparseTileSizeInBytesForSparsePageSize:page_size];
-      if (!page)
-        return false;
-      MTLSize tile = [device sparseTileSizeWithTextureType:MTLTextureType2D
-                                               pixelFormat:MTLPixelFormatR32Uint
-                                               sampleCount:1
-                                            sparsePageSize:page_size];
-      MTLTextureDescriptor *desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR32Uint
-                                                                                      width:tile.width * 4
-                                                                                     height:tile.height * 4
-                                                                                  mipmapped:NO];
-      desc.storageMode = MTLStorageModePrivate;
-      desc.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
-      desc.placementSparsePageSize = page_size;
-      id<MTLTexture> texture = [device newTextureWithDescriptor:desc];
-      MTLHeapDescriptor *heap_desc = [[MTLHeapDescriptor alloc] init];
-      heap_desc.type = MTLHeapTypePlacement;
-      heap_desc.storageMode = MTLStorageModePrivate;
-      heap_desc.maxCompatiblePlacementSparsePageSize = page_size;
-      heap_desc.size = page;
-      id<MTLHeap> heap = texture ? [device newHeapWithDescriptor:heap_desc] : nil;
-      [heap_desc release];
-      id<MTLLibrary> library = heap ? wmt_new_library_with_source(
-                                          device,
-                                          @"#include <metal_stdlib>\n"
-                                           "using namespace metal;\n"
-                                           "kernel void residency(texture2d<uint> t [[texture(0)]],\n"
-                                           "                      constant uint2 *at [[buffer(0)]],\n"
-                                           "                      device uint *out [[buffer(1)]]) {\n"
-                                           "  out[0] = t.sparse_read(at[0]).resident();\n"
-                                           "  out[1] = t.sparse_read(at[1]).resident();\n"
-                                           "}\n",
-                                          NULL
-                                      )
-                                    : nil;
-      id<MTLFunction> function = [library newFunctionWithName:@"residency"];
-      id<MTLComputePipelineState> pipeline = function ? [device newComputePipelineStateWithFunction:function error:nil] : nil;
-      id<MTLBuffer> at = pipeline ? [device newBufferWithLength:4 * sizeof(uint32_t) options:MTLResourceStorageModeShared] : nil;
-      id<MTLBuffer> out = at ? [device newBufferWithLength:2 * sizeof(uint32_t) options:MTLResourceStorageModeShared] : nil;
-      MTL4ArgumentTableDescriptor *table_desc = [[[MTL4ArgumentTableDescriptor alloc] init] autorelease];
-      table_desc.maxBufferBindCount = 2;
-      table_desc.maxTextureBindCount = 1;
-      id<MTL4ArgumentTable> table = [[device newArgumentTableWithDescriptor:table_desc error:nil] autorelease];
-      if (out && table) {
-        uint32_t *coordinates = at.contents, *answers = out.contents;
-        coordinates[0] = tile.width + tile.width / 2, coordinates[1] = tile.height / 2;
-        coordinates[2] = 1, coordinates[3] = 0;
-        answers[0] = answers[1] = ~0u;
-        [table setTexture:texture.gpuResourceID atIndex:0];
-        [table setAddress:at.gpuAddress atIndex:0];
-        [table setAddress:out.gpuAddress atIndex:1];
-        const MTL4UpdateSparseTextureMappingOperation op = {
-            .mode = MTLSparseTextureMappingModeMap,
-            .textureRegion = MTLRegionMake3D(1, 0, 0, 1, 1, 1),
-        };
-        void (^map)(id<MTL4CommandQueue>) = ^(id<MTL4CommandQueue> queue) {
-          [queue updateTextureMappings:texture heap:heap operations:&op count:1];
-        };
-        if (ask_gpu(device, @[ texture, heap, pipeline, at, out ], map, ^(id<MTL4CommandBuffer> commands) {
-              id<MTL4ComputeCommandEncoder> encoder = [commands computeCommandEncoder];
-              [encoder barrierAfterQueueStages:MTLStageResourceState
-                                  beforeStages:MTLStageDispatch
-                             visibilityOptions:MTL4VisibilityOptionDevice];
-              [encoder setComputePipelineState:pipeline];
-              [encoder setArgumentTable:table];
-              [encoder dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
-              [encoder endEncoding];
-            }))
-          ret = answers[0] == 0 && answers[1] == 1;
-        if (answers[0] + answers[1] != 1)
-          fprintf(stderr, "mullion: a sparse read's residency is neither by texel nor by tile here (%u, %u)\n", answers[0],
-                  answers[1]);
-      } else {
-        fprintf(stderr, "mullion: how a sparse read answers for residency could not be asked\n");
-      }
-      [out release];
-      [at release];
-      [pipeline release];
-      [function release];
-      [library release];
-      [heap release];
-      [texture release];
+  @autoreleasepool {
+    const MTLSparsePageSize page_size = MTLSparsePageSize16;
+    NSUInteger page = [device sparseTileSizeInBytesForSparsePageSize:page_size];
+    if (!page)
+      return false;
+    MTLSize tile = [device sparseTileSizeWithTextureType:MTLTextureType2D
+                                             pixelFormat:MTLPixelFormatR32Uint
+                                             sampleCount:1
+                                          sparsePageSize:page_size];
+    MTLTextureDescriptor *desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR32Uint
+                                                                                    width:tile.width * 4
+                                                                                   height:tile.height * 4
+                                                                                mipmapped:NO];
+    desc.storageMode = MTLStorageModePrivate;
+    desc.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+    desc.placementSparsePageSize = page_size;
+    id<MTLTexture> texture = [device newTextureWithDescriptor:desc];
+    MTLHeapDescriptor *heap_desc = [[MTLHeapDescriptor alloc] init];
+    heap_desc.type = MTLHeapTypePlacement;
+    heap_desc.storageMode = MTLStorageModePrivate;
+    heap_desc.maxCompatiblePlacementSparsePageSize = page_size;
+    heap_desc.size = page;
+    id<MTLHeap> heap = texture ? [device newHeapWithDescriptor:heap_desc] : nil;
+    [heap_desc release];
+    id<MTLLibrary> library = heap ? wmt_new_library_with_source(
+                                        device,
+                                        @"#include <metal_stdlib>\n"
+                                         "using namespace metal;\n"
+                                         "kernel void residency(texture2d<uint> t [[texture(0)]],\n"
+                                         "                      constant uint2 *at [[buffer(0)]],\n"
+                                         "                      device uint *out [[buffer(1)]]) {\n"
+                                         "  out[0] = t.sparse_read(at[0]).resident();\n"
+                                         "  out[1] = t.sparse_read(at[1]).resident();\n"
+                                         "}\n",
+                                        NULL
+                                    )
+                                  : nil;
+    id<MTLFunction> function = [library newFunctionWithName:@"residency"];
+    id<MTLComputePipelineState> pipeline = function ? [device newComputePipelineStateWithFunction:function error:nil] : nil;
+    id<MTLBuffer> at = pipeline ? [device newBufferWithLength:4 * sizeof(uint32_t) options:MTLResourceStorageModeShared] : nil;
+    id<MTLBuffer> out = at ? [device newBufferWithLength:2 * sizeof(uint32_t) options:MTLResourceStorageModeShared] : nil;
+    MTL4ArgumentTableDescriptor *table_desc = [[[MTL4ArgumentTableDescriptor alloc] init] autorelease];
+    table_desc.maxBufferBindCount = 2;
+    table_desc.maxTextureBindCount = 1;
+    id<MTL4ArgumentTable> table = [[device newArgumentTableWithDescriptor:table_desc error:nil] autorelease];
+    if (out && table) {
+      uint32_t *coordinates = at.contents, *answers = out.contents;
+      coordinates[0] = tile.width + tile.width / 2, coordinates[1] = tile.height / 2;
+      coordinates[2] = 1, coordinates[3] = 0;
+      answers[0] = answers[1] = ~0u;
+      [table setTexture:texture.gpuResourceID atIndex:0];
+      [table setAddress:at.gpuAddress atIndex:0];
+      [table setAddress:out.gpuAddress atIndex:1];
+      const MTL4UpdateSparseTextureMappingOperation op = {
+          .mode = MTLSparseTextureMappingModeMap,
+          .textureRegion = MTLRegionMake3D(1, 0, 0, 1, 1, 1),
+      };
+      void (^map)(id<MTL4CommandQueue>) = ^(id<MTL4CommandQueue> queue) {
+        [queue updateTextureMappings:texture heap:heap operations:&op count:1];
+      };
+      if (ask_gpu(device, @[ texture, heap, pipeline, at, out ], map, ^(id<MTL4CommandBuffer> commands) {
+            id<MTL4ComputeCommandEncoder> encoder = [commands computeCommandEncoder];
+            [encoder barrierAfterQueueStages:MTLStageResourceState
+                                beforeStages:MTLStageDispatch
+                           visibilityOptions:MTL4VisibilityOptionDevice];
+            [encoder setComputePipelineState:pipeline];
+            [encoder setArgumentTable:table];
+            [encoder dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+            [encoder endEncoding];
+          }))
+        ret = answers[0] == 0 && answers[1] == 1;
+      if (answers[0] + answers[1] != 1)
+        fprintf(stderr, "mullion: a sparse read's residency is neither by texel nor by tile here (%u, %u)\n", answers[0],
+                answers[1]);
+    } else {
+      fprintf(stderr, "mullion: how a sparse read answers for residency could not be asked\n");
     }
+    [out release];
+    [at release];
+    [pipeline release];
+    [function release];
+    [library release];
+    [heap release];
+    [texture release];
   }
   return ret;
 }

@@ -1296,7 +1296,7 @@ convert_dxbc_geometry_shader(
   llvm::air::AIRBuilder air(options.flags, builder, nulldbg);
   air.RasterScale = function->getArg(raster_scale);
   LoadViewInstance(air, function, view_idx, true);
-  setup_metal_version(module, options.flags);
+  setup_metal_version(module);
   if (options.flags & SM50_SHADER_FLAG_TOUCH_INDIRECT_BUFFERS) {
     binding_map->TouchIndirectBuffers(function, builder);
     if (domain_binding)
@@ -2282,14 +2282,14 @@ convert_dxbc_geometry_shader(
 // the object stage's (SM50StreamOutputDirect)
 llvm::Error
 convert_null_geometry_shader(
-    const char *name, llvm::LLVMContext &context, llvm::Module &module, uint32_t payload_size, SM50_SHADER_FLAG flags
+    const char *name, llvm::LLVMContext &context, llvm::Module &module, uint32_t payload_size
 ) {
   air::FunctionSignatureBuilder func_signature;
   func_signature.DefineInput(air::InputPayload{.size = payload_size});
   func_signature.DefineInput(air::InputMesh{1, 1, air::MeshOutputTopology::Point});
   auto [function, function_metadata] = func_signature.CreateFunction(name, context, module, 0, false);
   llvm::IRBuilder<> builder(llvm::BasicBlock::Create(context, "entry", function));
-  setup_metal_version(module, flags);
+  setup_metal_version(module);
   builder.CreateRetVoid();
   module.getOrInsertNamedMetadata("air.mesh")->addOperand(function_metadata);
   return llvm::Error::success();
@@ -2537,7 +2537,7 @@ convert_pass_through_geometry_shader(
   llvm::air::AIRBuilder air({}, builder, nulldbg);
   air.RasterScale = function->getArg(raster_scale);
   LoadViewInstance(air, function, view_idx, true);
-  setup_metal_version(module, common_arguments(pArgs).flags);
+  setup_metal_version(module);
   auto payload = function->getArg(payload_idx);
   auto word = [&](uint32_t i) {
     return builder.CreateLoad(types._int, builder.CreateConstInBoundsGEP1_32(types._int, payload, i));
@@ -3233,7 +3233,7 @@ convert_dxbc_vertex_for_geometry_shader(
   llvm::raw_null_ostream nulldbg{};
   llvm::air::AIRBuilder air(options.flags, builder, nulldbg);
 
-  setup_metal_version(module, options.flags);
+  setup_metal_version(module);
   if (options.flags & SM50_SHADER_FLAG_TOUCH_INDIRECT_BUFFERS)
     binding_map->TouchIndirectBuffers(function, builder);
 

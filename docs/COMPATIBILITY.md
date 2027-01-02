@@ -8,8 +8,7 @@ If an option is missing in a game, check the feature itself and the [emulated fe
 ## What the game can request
 
 Mullion supports shader model 6.8. [airconv](../src/airconv) translates DXBC and DXIL to Apple AIR through LLVM.
-All four APIs use [one renderer](ARCHITECTURE.md#metal-4). The native Metal 4 path needs macOS 26 and an M1 or later.
-The experimental macOS 15 path uses Metal 3.2 and lacks placement sparse resources. Check the Wine host separately.
+All four APIs use [one Metal 4 renderer](ARCHITECTURE.md#metal-4) on Apple silicon with macOS 26 or later. Check the Wine host separately.
 
 | Feature | Upper limit | What can affect it |
 |---|---|---|

@@ -1,5 +1,4 @@
 #include "mullion_shader_cache.hpp"
-#include "mullion_info.hpp"
 #include "util_env.hpp"
 #include "util_string.hpp"
 #include <algorithm>
@@ -199,8 +198,7 @@ ShaderCache::ShaderCache() {
   auto path = ShaderCacheDirectory();
   if (path.empty())
     return;
-  // a cache entry holds converted AIR for one language version; the files stay apart like the Metal 4 store's name did
-  path += str::format("shaders_", ShaderMetalVersion(), ".db");
+  path += "shaders_400.db";
   scache_writer_ = WMT::CacheWriter::alloc_init(path.c_str(), kMullionShaderCacheVersion);
   scache_reader_ = WMT::CacheReader::alloc_init(path.c_str(), kMullionShaderCacheVersion);
 }

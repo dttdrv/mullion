@@ -328,21 +328,8 @@ void setup_temp_register(
   }
 }
 
-SM50_SHADER_FLAG
-host_shader_flags() {
-#if defined(__APPLE__) && __ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__ >= 260000
-  return SM50_SHADER_FLAG(0);
-#elif defined(__APPLE__)
-  if (__builtin_available(macOS 26.0, *))
-    return SM50_SHADER_FLAG(0);
-  return SM50_SHADER_FLAG_METAL32;
-#else
-  return SM50_SHADER_FLAG(0);
-#endif
-}
-
 void
-setup_metal_version(llvm::Module &module, SM50_SHADER_FLAG flags, bool coherent_texture) {
+setup_metal_version(llvm::Module &module, bool coherent_texture) {
   using namespace llvm;
   auto &context = module.getContext();
   auto number = [&](uint32_t value) -> Metadata * {
@@ -358,7 +345,7 @@ setup_metal_version(llvm::Module &module, SM50_SHADER_FLAG flags, bool coherent_
             )
         );
   };
-  if (coherent_texture || (flags & SM50_SHADER_FLAG_METAL32)) {
+  if (coherent_texture) {
     version(7, 3, 2);
     module.setTargetTriple(llvm::Triple("air64-apple-macosx15.0.0"));
   } else {
@@ -656,10 +643,6 @@ llvm::Error convert_dxbc_pixel_shader(
       func_signature.UseLateFragmentTests();
   }
   auto options = common_arguments(pArgs);
-  // SV_Barycentrics and per-vertex inputs need Metal 4's shading language, which macOS 15's Metal 3.2 does not load
-  if ((options.flags & SM50_SHADER_FLAG_METAL32) &&
-      (shader_info->use_barycentrics || shader_info->vertex_value_reg_mask))
-    return llvm::make_error<UnsupportedFeature>("SV_Barycentrics and per-vertex inputs need Metal 4's shading language");
   auto rootsig = argument<SM50_SHADER_ROOT_SIGNATURE>(pArgs);
 
   std::vector<IREffect> prologue;
@@ -983,7 +966,7 @@ llvm::Error convert_dxbc_pixel_shader(
   llvm::air::AIRBuilder air(options.flags, builder, nulldbg);
   LoadViewInstance(air, function, view_idx, false);
 
-  setup_metal_version(module, options.flags);
+  setup_metal_version(module);
   if (pso_data && pso_data->blend.mode == SM50_BLEND_PRECISE)
     module.getOrInsertNamedMetadata("air.compile_options")
         ->addOperand(llvm::MDTuple::get(context, {llvm::MDString::get(context, "air.compile.fast_math_disable")}));
@@ -1611,7 +1594,7 @@ llvm::Error convert_dxbc_compute_shader(
   llvm::raw_null_ostream nulldbg{};
   llvm::air::AIRBuilder air(options.flags, builder, nulldbg);
 
-  setup_metal_version(module, options.flags, coherent_texture);
+  setup_metal_version(module, coherent_texture);
   setup_temp_register(shader_info, resource_map, types, module, builder);
   setup_immediate_constant_buffer(shader_info, resource_map, air);
 
@@ -1754,7 +1737,7 @@ llvm::Error convert_dxbc_vertex_shader(
   air.RasterScale = function->getArg(raster_scale);
   LoadViewInstance(air, function, view_idx, !rasterization_disabled);
 
-  setup_metal_version(module, options.flags);
+  setup_metal_version(module);
 
   resource_map.vertex_id_with_base = function->getArg(vertex_idx);
   if (draw) {
@@ -2818,8 +2801,7 @@ AIRCONV_API int SM50CompileGeometryPipelineGeometry(
                             : SM50GeometryPayloadSize(
                                   pso_data ? pso_data->input_primitive : 0, pso_data && pso_data->strip_topology,
                                   vs->max_output_register
-                              ),
-                     mullion::dxbc::common_arguments(pGeometryShaderArgs).flags
+                              )
                  );
   });
 }

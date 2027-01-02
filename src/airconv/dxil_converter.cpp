@@ -5536,7 +5536,7 @@ convert_dxil_mesh_stage(
   if (options.flags & SM50_SHADER_FLAG_TOUCH_INDIRECT_BUFFERS)
     binding_map->TouchIndirectBuffers(function, builder);
 
-  setup_metal_version(module, options.flags);
+  setup_metal_version(module);
   setup_temp_register(shader_info, resource_map, types, module, builder);
   setup_immediate_constant_buffer(shader_info, resource_map, air);
 
@@ -5650,7 +5650,7 @@ convert_dxil_ray_shader(
   llvm::IRBuilder<> builder(entry_bb);
   llvm::raw_null_ostream nulldbg{};
   llvm::air::AIRBuilder air(options.flags, builder, nulldbg);
-  setup_metal_version(module, options.flags);
+  setup_metal_version(module);
   setup_temp_register(shader_info, resource_map, types, module, builder);
   setup_immediate_constant_buffer(shader_info, resource_map, air);
 
@@ -5712,7 +5712,7 @@ convert_ray_dispatcher(
   };
   if (dispatcher >= SM50_RAY_DISPATCHER_COUNT)
     return llvm::make_error<UnsupportedFeature>("a ray tracing pipeline has no such dispatcher");
-  setup_metal_version(module, host_shader_flags());
+  setup_metal_version(module);
   auto context_ty = ray_context_type(context);
   llvm::Type *i8p = llvm::PointerType::get(context, 0), *i32 = llvm::Type::getInt32Ty(context);
   auto void_ty = llvm::Type::getVoidTy(context);

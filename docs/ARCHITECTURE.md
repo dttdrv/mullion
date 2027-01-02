@@ -512,13 +512,11 @@ capability is reported only when everything it promises works.
 
 ### Metal 4
 
-Direct3D 9 through 12 record the same Metal commands. On macOS 26 and later, Apple silicon runs them on
-Metal 4. The bridge [targets macOS 15](../macos-min.txt). Its experimental [adapter](../src/winemetal/unix/metal3_backend.c)
-executes the same commands with earlier APIs. The [Wine host](../README.md#requirements) has its own minimum.
+Direct3D 9 through 12 submit commands through the same Metal 4 queue implementation. The bridge
+[requires macOS 26 or later](../macos-min.txt). The [Wine host](../README.md#requirements) has its own minimum.
 
-The [command and ray kernels](../src/mullion/meson.build) build from one set of sources. The renderer selects
-the library for the host's [shader language](../src/mullion/mullion_info.cpp) when creating a device. Shader
-caches and pipeline archives distinguish Metal 4.0 from 3.2. The same versions apply to 32-bit and 64-bit Windows programs.
+The renderer loads one [library of command and ray kernels](../src/mullion/meson.build) for both
+32-bit and 64-bit Windows programs. The guest pointer width does not change the Metal language version.
 
 [Apple's feature tables](https://developer.apple.com/metal/Metal-Feature-Set-Tables.pdf#page=6), note 9, list
 placement sparse buffers and textures on Apple7 Macs and Apple8 or later. The [bridge](../src/winemetal/unix/metal_device.c)
@@ -528,7 +526,7 @@ Without placement support or the right tile size, the [Direct3D feature level](C
 [Address-driven acceleration structure builds](../src/d3d12/d3d12_acceleration_structure.hpp) require Metal 4
 and Apple9 or later. On M1 and M2 the [compute builder](../src/mullion/mullion_bvh.h) writes a bounding volume
 hierarchy in GPU memory. [Inline queries](../src/airconv/airconv_ray_query.h) and [ray pipelines](../src/mullion/mullion_ray.metal)
-traverse it on the same queue. This also supplies ray tracing on the earlier host path. Verify actual hits, misses
+traverse it on the same queue. Verify actual hits, misses
 and traversal order on the target GPU. A successful build alone [can hide missing intersections](https://github.com/dttdrv/mullion/commit/436167f7a2d4a7d319aecacdd78f2bd210276b1e).
 
 An inline ray query against a null view must miss. The [device](../src/d3d12/d3d12_device.cpp) builds an

@@ -6,10 +6,9 @@
 namespace mullion {
 
 // Metal feature set tables: "Address-driven acceleration structure builds", distinct from tracing rays. their native
-// Metal 4 build and stream commands are macOS 26's; macOS 15's Metal 3.2 builds the compute BVH instead
 inline bool
 AddressDrivenBuilds(WMT::Device device) {
-  return device.supportsFamily(WMTGPUFamilyApple9) && device.supportsFamily(WMTGPUFamilyMetal4);
+  return device.supportsFamily(WMTGPUFamilyApple9);
 }
 
 using AccelerationStructureHeader = SM50_RAY_HEADER;
