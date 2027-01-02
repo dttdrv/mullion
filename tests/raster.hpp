@@ -616,7 +616,8 @@ template <typename Plane> inline std::vector<Vertex> clip_polygon(const std::vec
   }
   return out;
 }
-template <typename Apply> inline void planes(const Case &c, Apply apply) {
+// the planes a primitive is cut by, its clip distances' among them unless they are tested at each sample (clipped)
+template <typename Apply> inline void planes(const Case &c, Apply apply, bool with_distances = true) {
   apply([](const auto &v) { return double(v.position[3]); });
   for (unsigned axis = 0; axis < 2; axis++)
     for (int sign : {-1, 1})
@@ -625,7 +626,7 @@ template <typename Apply> inline void planes(const Case &c, Apply apply) {
     apply([](const auto &v) { return double(v.position[2]); });
     apply([](const auto &v) { return double(v.position[3]) - v.position[2]; });
   }
-  unsigned clips = clip_count(c.mode);
+  unsigned clips = with_distances ? clip_count(c.mode) : 0;
   for (unsigned d = 0; d < clips; d++)
     apply([&](const auto &v) { return double(v.distance[d]); });
 }
@@ -700,7 +701,30 @@ inline bool line(const Screen &a, const Screen &b, double x, double y, bool quad
   return true;
 }
 
-inline std::vector<Color> expected(const Case &c, double ox = 0, double oy = 0) {
+// whether a clip distance leaves out the point of the triangle: 15.4.1 rasterizes where the interpolated distance is
+// >= 0, and 15.4.3 leaves out only what is < 0, so a point on the zero line is drawn whichever side of it the triangle
+// lies on. the line is no edge of a primitive, to which the top-left rule (3.4.2.1) would apply
+inline bool clipped(const Case &c, const std::array<Vertex, 3> &v, double x, double y) {
+  std::array<Screen, 3> p;
+  for (unsigned i = 0; i < Triangle; i++)
+    p[i] = project(v[i], c.viewport);
+  const double sign = edge(p[0], p[1], p[2].x, p[2].y) < 0 ? -1 : 1;
+  for (unsigned d = 0; d < clip_count(c.mode); d++) {
+    double sum = 0;
+    for (unsigned i = 0; i < Triangle; i++)
+      // a corner of no weight is left out, as its distance may be an infinity
+      if (double weight = sign * edge(p[(i + 1) % Triangle], p[(i + 2) % Triangle], x, y))
+        sum += weight * p[i].invw * v[i].distance[d];
+    if (!(sum >= 0))
+      return true;
+  }
+  return false;
+}
+
+// with `line_drawn` triangles' clip distances are tested at each sample, as D3D has it (clipped). otherwise they cut the
+// triangle, whose new edge then follows the top-left rule: what Metal's own clipping draws, which leaves out the samples
+// on the line where the triangle lies above or left of it
+inline std::vector<Color> expected(const Case &c, double ox = 0, double oy = 0, bool line_drawn = false) {
   std::vector<Color> pixels(width * height);
   if (!c.instances || c.vertices.empty() || c.viewport.w == 0 || c.viewport.h == 0)
     return pixels;
@@ -739,7 +763,7 @@ inline std::vector<Color> expected(const Case &c, double ox = 0, double oy = 0) 
         bias = std::max(c.bias_clamp, bias);
     }
     if (c.shape != Line)
-      planes(c, [&](auto plane) { polygon = clip_polygon(polygon, plane); });
+      planes(c, [&](auto plane) { polygon = clip_polygon(polygon, plane); }, c.shape == Point || !line_drawn);
     polygon.erase(std::remove_if(polygon.begin(), polygon.end(), [](const auto &v) { return v.position[3] <= 0; }),
                   polygon.end());
     if (polygon.empty())
@@ -771,7 +795,7 @@ inline std::vector<Color> expected(const Case &c, double ox = 0, double oy = 0) 
             if (triangle({project(polygon[0], c.viewport), project(polygon[i], c.viewport),
                           project(polygon[i + 1], c.viewport)},
                          px, py, value, front)) {
-              hit = true;
+              hit = !line_drawn || !clipped(c, {polygon[0], polygon[i], polygon[i + 1]}, px, py);
               break;
             }
         } else if (c.shape == Point) {

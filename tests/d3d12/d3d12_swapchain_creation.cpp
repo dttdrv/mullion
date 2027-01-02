@@ -11,9 +11,13 @@
 // that page also requires SampleDesc {1,0}. CreateSwapChainForHwnd: "Only one flip presentation model swap chain
 // ... at a time may be associated with an HWND."
 // https://learn.microsoft.com/en-us/windows/win32/api/dxgi1_2/nf-dxgi1_2-idxgifactory2-createswapchainforhwnd
+// that page names no error for a second one. Windows returns E_ACCESSDENIED, with the debug layer's "Only one flip
+// model swap chain can be associate with an HWND" (https://github.com/obsproject/obs-studio/issues/9863).
 #include "d3d12_test.hpp"
+#include <atomic>
 #include <dxgi1_4.h>
 #include <limits>
+#include <thread>
 
 int
 main() {
@@ -104,13 +108,93 @@ main() {
         step("%s effect %u duplicate HWND and release/recreate", legacy ? "legacy" : "HWND", effect);
         ComPtr<IDXGISwapChain> first, duplicate;
         CHECK(create(desc, first));
+        ULONGLONG began = GetTickCount64();
         HRESULT hr = create(desc, duplicate);
-        expect(FAILED(hr) && !duplicate, "second flip chain for HWND: %#lx", hr);
+        ULONGLONG took = GetTickCount64() - began;
+        expect(hr == E_ACCESSDENIED && !duplicate, "second flip chain for HWND: %#lx", hr);
+        expect(took < 1000, "the refusal of a chain that nothing makes room for took %llu ms", took);
         duplicate.Reset();
         first.Reset();
         CHECK(create(desc, first));
       }
     }
+    // Wine's test_swapchain_present_count: the queue waits for a fence when the chain presents, the fence is signaled,
+    // and the chain is released and replaced at once, while its present may still be the queue's to run. the next chain
+    // is of the same queue or of another one. the presents of a resized chain go to the other queue, which
+    // ResizeBuffers1 gave it, and a busy queue has more work all the time: neither says when the chain is gone
+    ComPtr<ID3D12CommandQueue> second;
+    CHECK(device->CreateCommandQueue(&queue_desc, IID_PPV_ARGS(&second)));
+    ComPtr<ID3D12Fence> work;
+    CHECK(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&work)));
+    UINT64 done = 0;
+    for (const char *kind : {"plain", "busy", "resized"})
+      for (UINT round = 0; round < 16; round++) {
+        step("a %s chain whose present waited behind a fence is replaced, round %u", kind, round);
+        const bool resized = *kind == 'r', busy = *kind == 'b';
+        auto &making = round & 2 ? second : queue, &other = round & 2 ? queue : second;
+        auto &presenting = resized ? other : making, &next = round & 1 ? other : making;
+        DXGI_SWAP_CHAIN_DESC1 desc{64, 64, DXGI_FORMAT_R8G8B8A8_UNORM, FALSE, {1, 0}, DXGI_USAGE_RENDER_TARGET_OUTPUT,
+                                   buffer_count};
+        desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+        ComPtr<ID3D12Fence> fence;
+        CHECK(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence)));
+        ComPtr<IDXGISwapChain1> chain, replacement;
+        CHECK(factory->CreateSwapChainForHwnd(making.Get(), window, &desc, nullptr, nullptr, &chain));
+        if (!chain)
+          return verdict();
+        if (resized) {
+          ComPtr<IDXGISwapChain3> chain3;
+          CHECK(chain.As(&chain3));
+          const UINT nodes[buffer_count] = {1, 1};
+          IUnknown *queues[buffer_count] = {presenting.Get(), presenting.Get()};
+          CHECK(chain3->ResizeBuffers1(buffer_count, 64, 64, DXGI_FORMAT_UNKNOWN, 0, nodes, queues));
+        }
+        CHECK(presenting->Wait(fence.Get(), 1));
+        CHECK(chain->Present(0, 0));
+        std::atomic<bool> stop = false;
+        auto feed = [&] { presenting->Signal(work.Get(), ++done); };
+        // a head start, so that the queue has work left when the chain is asked for
+        for (UINT i = 0; busy && i < 256; i++)
+          feed();
+        std::thread feeder([&] {
+          while (busy && !stop)
+            feed();
+        });
+        CHECK(fence->Signal(1));
+        chain.Reset();
+        const ULONGLONG began = GetTickCount64();
+        HRESULT hr = factory->CreateSwapChainForHwnd(next.Get(), window, &desc, nullptr, nullptr, &replacement);
+        const ULONGLONG took = GetTickCount64() - began;
+        stop = true;
+        feeder.join();
+        expect(hr == S_OK && replacement, "creation after a chain whose present waited: %#lx", hr);
+        expect(took < 900, "the creation took %llu ms", took);
+        // the next round's present is not behind this one's work
+        feed();
+        CHECK(work->SetEventOnCompletion(done, nullptr));
+      }
+    // a present that does not run, as nothing signals its fence, does not hold up the next creation for long. it is
+    // behind two waits: Mullion encodes what is behind one, and the chain is free then
+    step("a chain whose present waits for good is replaced");
+    DXGI_SWAP_CHAIN_DESC1 desc{64, 64, DXGI_FORMAT_R8G8B8A8_UNORM, FALSE, {1, 0}, DXGI_USAGE_RENDER_TARGET_OUTPUT,
+                               buffer_count};
+    desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+    ComPtr<ID3D12Fence> fence;
+    CHECK(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence)));
+    ComPtr<IDXGISwapChain1> chain;
+    CHECK(factory->CreateSwapChainForHwnd(queue.Get(), window, &desc, nullptr, nullptr, &chain));
+    CHECK(queue->Wait(fence.Get(), 1));
+    CHECK(queue->Wait(fence.Get(), 2));
+    if (chain)
+      CHECK(chain->Present(0, 0));
+    chain.Reset();
+    const ULONGLONG began = GetTickCount64();
+    factory->CreateSwapChainForHwnd(second.Get(), window, &desc, nullptr, nullptr, &chain);
+    const ULONGLONG took = GetTickCount64() - began;
+    expect(took < 2000, "the creation waited %llu ms for a present nothing runs", took);
+    chain.Reset();
+    CHECK(fence->Signal(2));
+    CHECK(factory->CreateSwapChainForHwnd(second.Get(), window, &desc, nullptr, nullptr, &chain));
   }
   for (int type = D3D12_COMMAND_LIST_TYPE_DIRECT; type <= D3D12_COMMAND_LIST_TYPE_COPY; type++) {
     if (type == D3D12_COMMAND_LIST_TYPE_BUNDLE)

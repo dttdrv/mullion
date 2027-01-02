@@ -39,11 +39,15 @@ V vs(In i, uint instance : SV_InstanceID) {
 #endif
   return v;
 }
-// a geometry shader that passes triangles on, drawn before and after a case's draw in the same pass
+// a geometry shader that passes triangles on, drawn before and after a case's draw in the same pass, with a pixel
+// shader of its own: after a geometry shader SV_PrimitiveID comes from it alone, and D3D12 refuses a pipeline whose
+// pixel shader reads one the geometry shader does not write (vkd3d-proton's test_shader_io_mismatch, which runs on
+// Windows)
 [maxvertexcount(3)] void gs(triangle V i[3], inout TriangleStream<V> s) {
   for (uint k = 0; k < 3; k++)
     s.Append(i[k]);
 }
+uint4 ps_gs(V v) : SV_Target { return uint4(0, v.instance + 1, v.id, 1); }
 uint4 ps(V v, uint primitive : SV_PrimitiveID) : SV_Target {
 #if !CULL
   if (culled.Load((v.instance * PRIMITIVES + primitive) * 4))
@@ -364,12 +368,13 @@ main(int argc, char **argv) {
       desc.SampleDesc.Count = 1;
       CHECK(device->CreateGraphicsPipelineState(&desc, IID_PPV_ARGS(&pso[reference])));
       if (reference) {
-        auto gs = compiler.compile(hlsl, "gs", "gs", defines);
-        if (gs.empty()) {
-          printf("failed: the geometry shader does not compile\n");
+        auto gs = compiler.compile(hlsl, "gs", "gs", defines), ps_gs = compiler.compile(hlsl, "ps_gs", "ps", defines);
+        if (gs.empty() || ps_gs.empty()) {
+          printf("failed: the geometry shader pipeline does not compile\n");
           return 1;
         }
         desc.GS = bytecode(gs);
+        desc.PS = bytecode(ps_gs);
         CHECK(device->CreateGraphicsPipelineState(&desc, IID_PPV_ARGS(&gs_pso)));
       }
     }

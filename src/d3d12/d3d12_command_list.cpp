@@ -187,8 +187,9 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
   Com<MTLD3D12RootSignature, false> rootsig_compute_;
   uint64_t rootarg_compute_staging_[MTLD3D12RootSignature::kMaxUploadQwords];
 
-  // GPU addresses of the bound CBV/SRV/UAV and sampler heaps (SetDescriptorHeaps)
-  uint64_t resource_heap_ = 0, sampler_heap_ = 0;
+  struct BoundHeap {
+    uint64_t address = 0, bytes = 0;
+  } resource_heap_, sampler_heap_;
   Com<MTLD3D12SamplerDescriptorHeap> sampler_descriptors_;
 
   // a bundle keeps its calls, and ExecuteBundle replays them on the calling list: they read the state the caller set and
@@ -257,9 +258,9 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
       RootArgumentsChanged(dirty);
     };
     if (rootsig->ResourceHeapQword != ~0u)
-      write(rootsig->ResourceHeapQword, resource_heap_);
+      write(rootsig->ResourceHeapQword, resource_heap_.address);
     if (rootsig->SamplerHeapQword != ~0u)
-      write(rootsig->SamplerHeapQword, sampler_heap_);
+      write(rootsig->SamplerHeapQword, sampler_heap_.address);
     write(rootsig->AtomicLocksQword, device_->GetAtomicLocks());
   }
 
@@ -783,7 +784,11 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
     MTLD3D12CommandAllocatorImpl *allocator;
     PredicateEncoderData *predicate = nullptr;
 
-    PredicatedPasses(MTLD3D12GraphicsCommandListImpl *list) : allocator(list->allocator_.ptr()) {
+    PredicatedPasses(MTLD3D12GraphicsCommandListImpl *list, ID3D12Resource *destination = nullptr) :
+        allocator(list->allocator_.ptr()) {
+      // a copy can overwrite a marker without leaving COPY_DEST. the marker itself is never predicated.
+      if (list->Marks(destination))
+        list->WriteMarkers();
       if (!list->predication_region_)
         return;
       allocator->InvalidateCurrentPass();
@@ -1152,6 +1157,7 @@ public:
     pass_dsso_ = 0;
     pass_dsv_readonly_ = 0;
     pass_rasterizer_.reset();
+    resource_heap_ = sampler_heap_ = {};
     sampler_descriptors_ = nullptr;
 
     rootsig_graphics_ = nullptr;
@@ -1192,7 +1198,10 @@ public:
     discarded_.clear();
     stores_.clear();
     markers_.clear();
+    // a reset allocator can reuse these addresses for unrelated passes.
     plain_pass_ = nullptr;
+    targets_pass_ = nullptr;
+    uav_draw_pass_ = nullptr;
     order_serial_ = 0;
     overlap_targets_.clear();
     named_.clear();
@@ -2388,6 +2397,14 @@ public:
     return Indices::View;
   }
 
+  // whether an index of all ones is a vertex of the bound strip, where Metal cuts every strip. a 32-bit one names no
+  // vertex a buffer has
+  bool
+  AllOnesIsVertex() {
+    return pso_graphics_ && index_type == WMTIndexTypeUInt16 && Strip(topology_) &&
+           pso_graphics_->strip_cut == D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_DISABLED;
+  }
+
   bool
   Geometry(Indices indices) {
     return pso_graphics_->geometry_shader || PassesAdjacency() || indices == Indices::Cuts;
@@ -2716,7 +2733,9 @@ public:
     const UINT stride = index_type == WMTIndexTypeUInt32 ? sizeof(uint32_t) : sizeof(uint16_t);
     const UINT start = StartVertexLocation * stride; // byte addresses wrap (D3D11.3 8.19.1)
     const UINT size = index_view_.SizeInBytes;
-    auto mode = start < size && IndexCountPerInstance <= (size - start) / stride ? Indices::Native : IndexedMode();
+    auto mode = start < size && IndexCountPerInstance <= (size - start) / stride && !AllOnesIsVertex()
+                    ? Indices::Native
+                    : IndexedMode();
     if (!PreDraw(mode))
       return;
     if (!active_statistics_.empty())
@@ -2866,6 +2885,13 @@ public:
   Dispatch(UINT X, UINT Y, UINT Z) {
     if (RejectInRenderPass())
       return;
+    // more than D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION groups is invalid; NVIDIA's drivers drop such a
+    // dispatch when Y or Z is over, and run it when only X is, and applications ship against that
+    if (Y > D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION ||
+        Z > D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION) {
+      WARN("Dispatch: ", X, " by ", Y, " by ", Z, " groups is over the limit in Y or Z, dropped");
+      return;
+    }
     if (Bundled() && Record([=](auto *l) { l->Dispatch(X, Y, Z); }))
       return;
     // groups that wait for one another need the cores to themselves: their pass has no other dispatch
@@ -3139,7 +3165,7 @@ public:
   ) {
     if (RejectInRenderPass())
       return;
-    PredicatedPasses predicated(this);
+    PredicatedPasses predicated(this, pDstBuffer);
     if (!pDstBuffer || !pSrcBuffer)
       return;
     auto from = static_cast<MTLD3D12Resource *>(pSrcBuffer)->buffer->current();
@@ -3248,7 +3274,7 @@ public:
   ) {
     if (RejectInRenderPass())
       return;
-    PredicatedPasses predicated(this);
+    PredicatedPasses predicated(this, pDst ? pDst->pResource : nullptr);
     if (!pDst || !pSrc)
       return;
     auto dst_desc = pDst->pResource->GetDesc();
@@ -3519,7 +3545,7 @@ public:
   CopyResource(ID3D12Resource *pDstResource, ID3D12Resource *pSrcResource) {
     if (RejectInRenderPass())
       return;
-    PredicatedPasses predicated(this);
+    PredicatedPasses predicated(this, pDstResource);
     auto *pDst = static_cast<MTLD3D12Resource *>(pDstResource);
     auto *pSrc = static_cast<MTLD3D12Resource *>(pSrcResource);
     if (!pDst || !pSrc || (pDst == pSrc))
@@ -3591,14 +3617,14 @@ public:
   ) {
     if (RejectInRenderPass())
       return;
-    PredicatedPasses predicated(this);
+    bool in = flags & D3D12_TILE_COPY_FLAG_LINEAR_BUFFER_TO_SWIZZLED_TILED_RESOURCE;
+    PredicatedPasses predicated(this, in ? tiled_resource : buffer);
     PreBlit();
     // the buffer holds each tile as 64KB of rows a full tile wide, in the region's order; packed tiles are undefined
     Tiling tiling(tiled_resource);
     auto res = static_cast<MTLD3D12Resource *>(tiled_resource);
     auto desc = res->GetDesc();
     auto linear = static_cast<MTLD3D12Resource *>(buffer)->buffer->current()->buffer();
-    bool in = flags & D3D12_TILE_COPY_FLAG_LINEAR_BUFFER_TO_SWIZZLED_TILED_RESOURCE;
     const UINT64 tile = D3D12_TILED_RESOURCE_TILE_SIZE_IN_BYTES;
     MTL_DXGI_FORMAT_DESC format{};
     UINT block = tiling.texture && SUCCEEDED(MTLQueryDXGIFormat(device_->GetMTLDevice(), desc.Format, format)) &&
@@ -3931,6 +3957,7 @@ public:
                                   D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE;
     enum class Scope { None, Pixels, All, Aliasing };
     auto scope = Scope::None;
+    bool marked = false;
     for (auto &barrier : std::span(barriers, Count)) {
       if (barrier.Type != D3D12_RESOURCE_BARRIER_TYPE_TRANSITION) {
         scope = barrier.Type == D3D12_RESOURCE_BARRIER_TYPE_ALIASING ? Scope::Aliasing : std::max(scope, Scope::All);
@@ -3938,6 +3965,7 @@ public:
       }
       if (begins(barrier))
         continue;
+      marked = marked || Marks(barrier.Transition.pResource);
       auto before = barrier.Transition.StateBefore, after = barrier.Transition.StateAfter;
       if (scope >= Scope::All)
         continue;
@@ -3947,7 +3975,9 @@ public:
         continue;
       scope = pixel_only ? Scope::Pixels : Scope::All;
     }
-    WriteMarkers();
+    if (marked || scope == Scope::Aliasing) {
+      WriteMarkers();
+    }
     allocator_->unnamed_writes += std::ranges::any_of(std::span(barriers, Count), [](auto &barrier) {
       auto texture = [&] { return static_cast<MTLD3D12Resource *>(barrier.Transition.pResource)->texture.ptr(); };
       return barrier.Type == D3D12_RESOURCE_BARRIER_TYPE_ALIASING ||
@@ -4042,22 +4072,47 @@ public:
       call(this);
   };
 
+  // after a heap change table state is undefined. keep offsets as vkd3d-proton does for applications that
+  // only set some tables again, without leaving a pointer to a replaced or unbound heap.
+  void
+  BindHeap(BoundHeap &heap, BoundHeap next) {
+    auto old = std::exchange(heap, next);
+    if (!old.address || old.address == next.address)
+      return;
+    auto rebase = [&](MTLD3D12RootSignature *root, uint64_t *staging, DirtyState dirty) {
+      if (!root)
+        return;
+      for (uint32_t slot = 0; slot < root->ParameterSlots; slot++) {
+        if (root->SlotTypes[slot] != D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE)
+          continue;
+        uint64_t offset = staging[root->SlotQwordOffsets[slot]] - old.address;
+        if (offset < old.bytes)
+          SetRootQword(root, staging, dirty, slot, offset < next.bytes ? next.address + offset : 0);
+      }
+    };
+    rebase(rootsig_graphics_.ptr(), rootarg_graphics_staging_, DirtyState::GraphicsRootArguments);
+    rebase(rootsig_compute_.ptr(), rootarg_compute_staging_, DirtyState::ComputeRootArguments);
+  }
+
   void STDMETHODCALLTYPE SetDescriptorHeaps(UINT HeapCount, ID3D12DescriptorHeap *const *Heaps) {
     if (Bundled() && Record([heaps = std::vector<Com<ID3D12DescriptorHeap>>(Heaps, Heaps + HeapCount)](auto *l) { l->SetDescriptorHeaps(heaps.size(), reinterpret_cast<ID3D12DescriptorHeap *const *>(heaps.data())); }))
       return;
-    // Tables carry their GPU address. Keep the sampler heap to check the filters at that address.
+    BoundHeap views, filters;
     MTLD3D12SamplerDescriptorHeap *samplers = nullptr;
     for (unsigned i = 0; i < HeapCount; i++) {
       D3D12_DESCRIPTOR_HEAP_DESC desc;
       D3D12_GPU_DESCRIPTOR_HANDLE start;
       Heaps[i]->GetDesc(&desc);
       Heaps[i]->GetGPUDescriptorHandleForHeapStart(&start);
+      BoundHeap binding{start.ptr, uint64_t(desc.NumDescriptors) * kDescriptorStep};
       if (desc.Type == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER) {
-        sampler_heap_ = start.ptr;
+        filters = binding;
         samplers = static_cast<MTLD3D12SamplerDescriptorHeap *>(Heaps[i]);
       } else
-        resource_heap_ = start.ptr;
+        views = binding;
     }
+    BindHeap(resource_heap_, views);
+    BindHeap(sampler_heap_, filters);
     if (sampler_descriptors_.ptr() != samplers)
       sampler_descriptors_ = samplers;
     WriteHeapArguments(rootsig_graphics_.ptr(), rootarg_graphics_staging_, DirtyState::GraphicsRootArguments);
@@ -4917,6 +4972,8 @@ public:
     }
     if (!QueryCount)
       return;
+    if (Marks(pDstBuffer))
+      WriteMarkers();
     OrderingPoint();
     auto dst = resource->buffer->current()->buffer();
     const bool binary = Type == D3D12_QUERY_TYPE_BINARY_OCCLUSION;
@@ -5730,18 +5787,16 @@ public:
           recording_error_ = E_INVALIDARG;
           return;
         }
-    // a DEFAULT value is written in order with the list's other work. a marker (MARKER_IN, MARKER_OUT: written once
-    // the work before has begun, or has completed) waits for the next barrier, DEFAULT write or Close, which write
-    // the markers waiting together: a title writes thousands a frame (dttdrv/mullion#32: Starfield about 5,000), and
-    // a write of its own ends the pass around it. nothing else reads or writes a marker's buffer before then, as that
-    // needs a barrier out of COPY_DEST, which writing one promotes the buffer to
+    // a marker can wait until the next DEFAULT write, access to its buffer, alias handoff or Close.
+    // flushing at unrelated barriers would split the surrounding draw or dispatch pass.
     for (UINT i = 0; i < Count; i++) {
       auto &param = pParams[i];
       if (pModes && pModes[i] != D3D12_WRITEBUFFERIMMEDIATE_MODE_DEFAULT) {
-        // a marker says how far the GPU got, to an application that reads it after a device removal and at no other
-        // time (d3d12.immediateMarkers)
-        if (device_->immediate_markers)
+        if (device_->immediate_markers) {
+          markers_low_ = markers_.empty() ? param.Dest : std::min(markers_low_, param.Dest);
+          markers_high_ = markers_.empty() ? param.Dest : std::max(markers_high_, param.Dest);
           markers_.push_back({param.Dest, param.Value});
+        }
         continue;
       }
       WriteMarkers();
@@ -5755,6 +5810,20 @@ public:
     UINT value;
   };
   std::vector<Marker> markers_;
+  D3D12_GPU_VIRTUAL_ADDRESS markers_low_ = 0, markers_high_ = 0;
+
+  // a smaller placed buffer can share the allocation that covers a larger one. compare GPU addresses.
+  bool
+  Marks(ID3D12Resource *resource) const {
+    if (!resource || markers_.empty())
+      return false;
+    auto start = resource->GetGPUVirtualAddress();
+    if (!start || start > markers_high_)
+      return false;
+    auto width = resource->GetDesc().Width;
+    return (markers_low_ < start || markers_low_ - start < width) &&
+           std::ranges::any_of(markers_, [&](auto &marker) { return marker.address - start < width; });
+  }
 
   void
   WriteMarkers() {
@@ -7054,7 +7123,6 @@ public:
   void
   OrderEnhancedBarriers(UINT32 NumBarrierGroups, const D3D12_BARRIER_GROUP *pBarrierGroups) {
     const std::span groups(pBarrierGroups, NumBarrierGroups);
-    WriteMarkers();
     barrier_serial_++;
     constexpr auto pixels =
         D3D12_BARRIER_SYNC_PIXEL_SHADING | D3D12_BARRIER_SYNC_DEPTH_STENCIL | D3D12_BARRIER_SYNC_RENDER_TARGET;
@@ -7064,6 +7132,11 @@ public:
     EachBarrier(groups, [&](const PlainBarrier &barrier) {
       if (barrier.sync_after == D3D12_BARRIER_SYNC_SPLIT)
         return;
+      if (!markers_.empty() &&
+          (barrier.aliases() || Marks(barrier.resource) ||
+           (!barrier.resource && (barrier.before == D3D12_BARRIER_ACCESS_COMMON ||
+                                  (barrier.before & D3D12_BARRIER_ACCESS_COPY_DEST)))))
+        WriteMarkers();
       orders = true;
       vertices |= !barrier.sync_after || (barrier.sync_after & ~pixels);
     });

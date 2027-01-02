@@ -1,8 +1,8 @@
 # typed fetch omits the current texel offset
 --- a/src/mullion/mullion_context.cpp
 +++ b/src/mullion/mullion_context.cpp
-@@ -434,7 +434,7 @@
-     assert(arg.Flags & MTL_SM50_SHADER_ARGUMENT_TBUFFER_OFFSET);
+@@ -414,7 +414,7 @@
+       return unbound();
      auto [view, first] = accessView<stage>(binding.buffer, binding.viewId, flags, binding.slice.firstElement);
      entry[0] = view.gpu_resource_id;
 -    entry[1] = (uint64_t(binding.slice.elementCount) << 32) | first;

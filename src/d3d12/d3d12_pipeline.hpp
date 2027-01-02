@@ -183,8 +183,9 @@ public:
 
 // a pipeline's cached blob (ID3D12PipelineState::GetCachedBlob, D3D12_CACHED_PIPELINE_STATE). what makes a pipeline
 // quick to create again is kept by the shader cache and by Metal's, by the shaders themselves, so a blob carries
-// only the header, AIRCONV_VERSION, and pipeline key: a blob from another driver, another pipeline, or an older build
-// is rejected with D3D12_ERROR_DRIVER_VERSION_MISMATCH so the application rebuilds it
+// only the header, AIRCONV_VERSION, and pipeline key: a blob from another driver or an older build is rejected with
+// D3D12_ERROR_DRIVER_VERSION_MISMATCH so the application rebuilds it, and this build's blob of another pipeline with
+// E_INVALIDARG, as native drivers and vkd3d-proton answer a description that does not match its cached state
 inline constexpr char kCachedPipeline[] = "Mullion pipeline 2";
 
 struct CachedPipelineHeader {
@@ -218,9 +219,10 @@ CheckCachedPipeline(const D3D12_CACHED_PIPELINE_STATE &Cached, const Sha1Digest 
     return D3D12_ERROR_DRIVER_VERSION_MISMATCH;
   CachedPipelineHeader header{};
   memcpy(&header, Cached.pCachedBlob, sizeof(header));
-  if (memcmp(header.magic, kCachedPipeline, sizeof(kCachedPipeline)) != 0 || header.version != AIRCONV_VERSION ||
-      header.key != expected_key)
+  if (memcmp(header.magic, kCachedPipeline, sizeof(kCachedPipeline)) != 0 || header.version != AIRCONV_VERSION)
     return D3D12_ERROR_DRIVER_VERSION_MISMATCH;
+  if (header.key != expected_key)
+    return E_INVALIDARG;
   return S_OK;
 }
 

@@ -178,6 +178,10 @@ HRESULT ParseSignatureParams(const void *pSignature, UINT BlobSize, bool bForceS
     dst[i].ComponentType = static_cast<D3D10_SB_REGISTER_COMPONENT_TYPE>(params[i].ComponentType);
     dst[i].Register = params[i].Register;
     dst[i].Mask = params[i].Mask;
+    if constexpr (requires { params[i].MinPrecision; })
+      dst[i].MinPrecision = params[i].MinPrecision;
+    else
+      dst[i].MinPrecision = D3D_MIN_PRECISION{};
     if (!bForceStringReference) {
       const size_t len = strlen(src_str) + 1;
       memcpy(dst_str, src_str, len);
@@ -323,19 +327,25 @@ void CSignatureParser::SetView(D3D11_SIGNATURE_PARAMETER *pParams, UINT Count) {
   m_OwnParameters = false;
 }
 
+const D3D11_SIGNATURE_PARAMETER *CSignatureParser::FindParameter(LPCSTR SemanticName, UINT SemanticIndex) const {
+  if (!SemanticName)
+    return nullptr;
+  for (UINT i = 0; i < m_cParameters; ++i) {
+    auto &parameter = m_pSignatureParameters[i];
+    if (SemanticIndex == parameter.SemanticIndex && strcasecmp(SemanticName, parameter.SemanticName) == 0)
+      return &parameter;
+  }
+  return nullptr;
+}
+
 HRESULT CSignatureParser::FindParameterRegister(LPCSTR SemanticName, UINT SemanticIndex,
                                                 UINT *pFoundParameterRegister) const {
-  if (!SemanticName)
+  auto *parameter = FindParameter(SemanticName, SemanticIndex);
+  if (!parameter)
     return E_FAIL;
-  for (UINT i = 0; i < m_cParameters; ++i) {
-    if (SemanticIndex == m_pSignatureParameters[i].SemanticIndex &&
-        strcasecmp(SemanticName, m_pSignatureParameters[i].SemanticName) == 0) {
-      if (pFoundParameterRegister)
-        *pFoundParameterRegister = m_pSignatureParameters[i].Register;
-      return S_OK;
-    }
-  }
-  return E_FAIL;
+  if (pFoundParameterRegister)
+    *pFoundParameterRegister = parameter->Register;
+  return S_OK;
 }
 
 void CSignatureParser5::Cleanup() {

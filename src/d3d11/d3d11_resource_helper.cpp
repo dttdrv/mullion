@@ -245,11 +245,12 @@ DescribeMetalTexture(
   if (BindFlags & D3D11_BIND_UNORDERED_ACCESS) {
     if (BindFlags & D3D11_BIND_DEPTH_STENCIL)
       return E_INVALIDARG;
+    // a typeless texture can take an R32 UAV even when its own family has no writable view (D3D11.3 5.3.9.5)
     if (!WritableBGRATexture(pDevice, srgb ? Forget_sRGB(metal_format.PixelFormat) : metal_format.PixelFormat) &&
         !TypedUnorderedAccess(
             srgb ? MTLGetDXGIFormatCapability(metal_format, pDevice->format_caps[encoded]) : capability,
             pDevice->format_caps[srgb ? encoded : metal_format.BufferPixelFormat]
-        ))
+        ) && !CastsToR32UnorderedAccess(Format))
       return E_INVALIDARG;
   }
   // a plane's format is the one a shader reads the depth stencil texture in

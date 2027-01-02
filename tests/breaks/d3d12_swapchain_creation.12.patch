@@ -1,0 +1,12 @@
+# a held present keeps its swap chain as the application does, so that it does not count as released
+--- a/src/d3d12/d3d12_command_queue.cpp
++++ b/src/d3d12/d3d12_command_queue.cpp
+@@ -390,7 +390,7 @@
+   using Releases = std::vector<std::shared_ptr<void>>;
+   // Present's arguments, and what they need until the frame is encoded
+   struct Presentation {
+-    Com<ComObjectWithInitialRef<IMTLDXGISwapChain>, false> swapchain;
++    Com<ComObjectWithInitialRef<IMTLDXGISwapChain>> swapchain;
+     Presenter *presenter;
+     Com<MTLD3D12Resource, false> backbuffer;
+     TextureViewKey view;

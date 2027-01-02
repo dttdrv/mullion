@@ -1,0 +1,8 @@
+# a queue that waits for a fence ends the wait for a window at once, the fences between the queues of ResizeBuffers1 too
+--- a/src/dxgi/dxgi_flip_window.hpp
++++ b/src/dxgi/dxgi_flip_window.hpp
+@@ -29,3 +29,3 @@
+   // at once: the queues of ResizeBuffers1 wait for each other, and another thread may be about to signal
+-  static constexpr std::chrono::milliseconds kFenceWait{50};
++  static constexpr std::chrono::milliseconds kFenceWait{0};
+   static constexpr std::chrono::milliseconds kPoll{4};

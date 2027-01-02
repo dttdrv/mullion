@@ -1,12 +1,12 @@
 # a forced sample count Metal cannot rasterize is taken
 --- a/src/d3d12/d3d12_pipeline_graphics.cpp
 +++ b/src/d3d12/d3d12_pipeline_graphics.cpp
-@@ -1259,7 +1259,7 @@
-     if (rasterizer.ForcedSampleCount != 0 && rasterizer.ForcedSampleCount != 1 && rasterizer.ForcedSampleCount != 4 &&
-         rasterizer.ForcedSampleCount != 8 && rasterizer.ForcedSampleCount != 16)
-       return E_INVALIDARG;
--    if (rasterizer.ForcedSampleCount > 1 && !TargetIndependent(device_->GetMTLDevice(), *pDesc, RasterizedDraw(*pDesc, MS.pShaderBytecode, {})) &&
-+    if (false && rasterizer.ForcedSampleCount > 1 && !TargetIndependent(device_->GetMTLDevice(), *pDesc, RasterizedDraw(*pDesc, MS.pShaderBytecode, {})) &&
+@@ -1659,7 +1659,7 @@
+       draw.geometry = &ref_gs.GeometryShader;
+     forced = TargetIndependent(device_->GetMTLDevice(), *pDesc, draw);
+     // Metal rasterizes the sample counts its textures take, and Mullion others where it rasterizes the samples itself
+-    if (rasterizer.ForcedSampleCount > 1 && !forced &&
++    if (false && rasterizer.ForcedSampleCount > 1 && !forced &&
          !RasterSampleCount(device_->GetMTLDevice(), rasterizer.ForcedSampleCount))
        return E_INVALIDARG;
-     if (rasterizer.ConservativeRaster != D3D12_CONSERVATIVE_RASTERIZATION_MODE_OFF) {
+     // a root constant is a constant buffer in the shader. only a supplied signature can be bound again.

@@ -194,7 +194,8 @@ Lossy(WMT::Device device, const WMTTextureInfo &info) {
     return false;
   static const bool family = device.supportsFamily(WMTGPUFamilyApple8);
   if (!family || (info.options & 0xf0) != WMTResourceStorageModePrivate /* the storage mode bits */ ||
-      (info.usage & (WMTTextureUsageShaderWrite | WMTTextureUsagePixelFormatView | WMTTextureUsageShaderAtomic)))
+      (info.usage & (WMTTextureUsageShaderWrite | WMTTextureUsagePixelFormatView | WMTTextureUsageShaderAtomic |
+                     WMTTextureUsageUncompressed)))
     return false;
   // the half and float formats: an integer or normalized texture (IDs, masks, packed data) keeps its values exact
   switch (WMTPixelFormat(ORIGINAL_FORMAT(info.pixel_format))) {

@@ -404,15 +404,6 @@ ArgumentEncodingContext::encodeResourceView(const MTL_SM50_SHADER_ARGUMENT &arg,
   }
   if (!(arg.Flags & MTL_SM50_SHADER_ARGUMENT_TEXTURE))
     return;
-  if (binding.buffer) {
-    assert(arg.Flags & MTL_SM50_SHADER_ARGUMENT_TBUFFER_OFFSET);
-    auto [view, first] = accessView<stage>(binding.buffer, binding.viewId, flags, binding.slice.firstElement);
-    entry[0] = view.gpu_resource_id;
-    entry[1] = (uint64_t(binding.slice.elementCount) << 32) | first;
-    makeResident<stage, kind>(binding.buffer.ptr(), view, read, write);
-    return;
-  }
-
   auto unbound = [&] {
     auto stand_in = lib.UnboundTexture(
         WMTTextureType((arg.Flags >> MTL_SM50_SHADER_ARGUMENT_TEXTURE_TYPE_SHIFT) & 0xf),
@@ -427,6 +418,17 @@ ArgumentEncodingContext::encodeResourceView(const MTL_SM50_SHADER_ARGUMENT &arg,
     entry[0] = stand_in.id;
     entry[1] = SM50_TEXTURE_METADATA_UNBOUND;
   };
+  // switching shaders can leave a view of the other kind in the same slot.
+  if (arg.Flags & MTL_SM50_SHADER_ARGUMENT_TBUFFER_OFFSET) {
+    if (!binding.buffer)
+      return unbound();
+    auto [view, first] = accessView<stage>(binding.buffer, binding.viewId, flags, binding.slice.firstElement);
+    entry[0] = view.gpu_resource_id;
+    entry[1] = (uint64_t(binding.slice.elementCount) << 32) | first;
+    makeResident<stage, kind>(binding.buffer.ptr(), view, read, write);
+    return;
+  }
+
   if (!binding.texture)
     return unbound();
 

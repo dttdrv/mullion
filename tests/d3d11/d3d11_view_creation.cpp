@@ -667,12 +667,7 @@ RWBuffer<uint> result : register(u1);
     D3D11_TEXTURE2D_DESC desc{4, 4, 1, 1, parent, {1, 0}, D3D11_USAGE_DEFAULT,
                               D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET | D3D11_BIND_UNORDERED_ACCESS};
     ComPtr<ID3D11Texture2D> texture;
-    if (parent == DXGI_FORMAT_B8G8R8X8_TYPELESS) {
-      if (FAILED(device->CreateTexture2D(&desc, nullptr, &texture)))
-        continue;
-    } else {
-      CHECK(device->CreateTexture2D(&desc, nullptr, &texture));
-    }
+    CHECK(device->CreateTexture2D(&desc, nullptr, &texture));
     const bool typeless = parent != DXGI_FORMAT_R8G8B8A8_UNORM;
     for (DXGI_FORMAT child : {DXGI_FORMAT_R32_UINT, DXGI_FORMAT_R32_SINT, DXGI_FORMAT_R32_FLOAT}) {
       step("R32 views parent=%u child=%u", parent, child);

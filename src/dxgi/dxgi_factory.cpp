@@ -1,5 +1,6 @@
 #include "com/com_pointer.hpp"
 #include "config/config.hpp"
+#include "dxgi_flip_window.hpp"
 #include "dxgi_interfaces.h"
 #include "dxgi_object.hpp"
 #include "dxgi_removal.hpp"
@@ -11,47 +12,12 @@
 #include "Metal.hpp"
 #include "mullion_format.hpp"
 #include <unordered_map>
-#include <unordered_set>
 #include <vector>
 
 namespace mullion::dxgi {
 
 Com<IMTLDXGIAdapter> CreateAdapter(WMT::Device Device,
                                    IDXGIFactory2 *pFactory, Config &config);
-
-// the HWND reservation must outlive the factory call and cover both frontends (CreateSwapChainForHwnd, Remarks).
-class FlipWindow final : public ComObjectWithInitialRef<IUnknown> {
-  inline static mullion::mutex mutex_;
-  inline static std::unordered_set<HWND> windows_;
-  HWND window_;
-  bool acquired_;
-
-public:
-  FlipWindow(HWND window) : window_(window) {
-    std::lock_guard lock(mutex_);
-    acquired_ = windows_.insert(window).second;
-  }
-
-  ~FlipWindow() override {
-    if (acquired_) {
-      std::lock_guard lock(mutex_);
-      windows_.erase(window_);
-    }
-  }
-
-  bool acquired() const { return acquired_; }
-
-  HRESULT STDMETHODCALLTYPE
-  QueryInterface(REFIID riid, void **object) final {
-    InitReturnPtr(object);
-    if (!object)
-      return E_POINTER;
-    if (riid != __uuidof(IUnknown))
-      return E_NOINTERFACE;
-    *object = ref(this);
-    return S_OK;
-  }
-};
 
 class MTLDXGIFactory;
 
@@ -333,15 +299,10 @@ public:
     try {
       Com<FlipWindow> window;
       if (hWnd && (desc.SwapEffect == DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL || desc.SwapEffect == DXGI_SWAP_EFFECT_FLIP_DISCARD)) {
-        window = Com<FlipWindow>::transfer(new FlipWindow(hWnd));
-        // a chain the application has released may still be kept by a present its queue has not run yet (Wine's
-        // test_swapchain_present_count replaces a chain so, on Windows): the window is asked for again after those
-        if (!window->acquired()) {
-          swapchain_factory->ReleasedSwapChains();
-          window = Com<FlipWindow>::transfer(new FlipWindow(hWnd));
-        }
-        if (!window->acquired())
-          return DXGI_ERROR_INVALID_CALL;
+        window = FlipWindow::Take(hWnd);
+        // Windows' error, measured: the documentation has the rule and names no error for it
+        if (!window)
+          return E_ACCESSDENIED;
       }
       Com<IDXGISwapChain1> chain;
       HRESULT hr = swapchain_factory->CreateSwapChain(this, hWnd, &desc, &fsDesc, &chain);

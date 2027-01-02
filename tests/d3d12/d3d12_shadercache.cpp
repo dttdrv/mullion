@@ -4,8 +4,9 @@
 // shaders write that value plus a root constant. stream output expands strips (14.1: "Just before Streaming Out,
 // all topologies are always expanded to lists"). dual source blending uses "outputs o0 and o1 simultaneously as
 // input sources to a blending operation with the single RenderTarget at slot 0." (17.6). the reference follows
-// those operations. ordinary stages map registers directly: "a value written to o3 always goes to v3 in the
-// subsequent Stage." (4.4.3.2). the reordered pixel shader therefore reads EXTRA as DATA and DATA as EXTRA.x.
+// those operations. the reordered pixel shader declares EXTRA and DATA in other registers than the vertex shader
+// writes them, which D3D12 refuses to link (E_INVALIDARG; vkd3d-proton's test_shader_io_mismatch, which runs on
+// Windows); after a mesh shader, whose outputs link by semantic alone, it reads them by name.
 // two vertex shaders with the same embedded signature and different bodies reuse the same pixel conversion:
 // the supplier's body changes no pixel conversion input (Microsoft Learn, Creating a Root Signature).
 // stream-output gaps leave bytes untouched: "the components specified by RegisterMask are skipped in
@@ -512,6 +513,11 @@ main(int argc, char **argv) {
       }
       ComPtr<ID3D12PipelineState> pipeline;
       auto made_before = conversions;
+      if (!mesh && variant == 13) {
+        HRESULT hr = device->CreateGraphicsPipelineState(&desc, IID_PPV_ARGS(&pipeline));
+        expect(hr == E_INVALIDARG && !pipeline, "inputs in other registers than their outputs returned %08lx", hr);
+        continue;
+      }
       if (!mesh) {
         CHECK(device->CreateGraphicsPipelineState(&desc, IID_PPV_ARGS(&pipeline)));
       } else {
@@ -547,16 +553,18 @@ main(int argc, char **argv) {
           expect(conversions == made_before, "sample count changes the Metal pipeline, not the conversion");
         if (variant == 6 || variant == 25)
           expect(conversions == made_before, "a target format of the output's own type is not a conversion input");
-        if (variant == 3 || variant == 5 || (variant >= 7 && variant <= 13) || variant == 17 || variant == 18 ||
+        if (variant == 3 || variant == 5 || (variant >= 7 && variant <= 12) || variant == 17 || variant == 18 ||
             variant == 19 || variant == 21 || variant == 26)
           expect(conversions - made_before == 1, "a new conversion input must have its own entry");
       }
       // a mesh shader an amplification shader feeds is a conversion of its own (it runs no grid of its own), so kind 4
-      // converts its mesh shader too
+      // converts its mesh shader too. the reordered pixel shader makes no pipeline after a vertex shader, so kind 3
+      // converts it first
       if (!strcmp(argv[2], "cold") && store_exists() && mesh && variant == 13)
         expect(
-            conversions - made_before == 1,
-            "pixel linkage converts the mesh shader and reuses amplification"
+            conversions - made_before == (kind == 3 ? 2 : 1),
+            "pixel linkage converts the mesh shader and reuses amplification: %lld conversions",
+            (long long)(conversions - made_before)
         );
       // the mesh pipeline's two: a hull function is converted for its domain shader's outputs
       if (!strcmp(argv[2], "cold") && store_exists() && kind == 2 && variant == 22)
@@ -662,8 +670,6 @@ main(int argc, char **argv) {
                        ? 8
                        : (!mesh ? (variant == 19 ? data1 / 16 + data0 / 256 : data / 16 + data1 / 256) : 0) + base +
                              root + shader + 1 + stages + (variant == 13);
-      if (variant == 13 && !mesh)
-        color = extra_value + base + ((data / 16 + data1 / 256 + shader + 1) & 1);
       for (UINT y = 0; y < size; y++)
         for (UINT x = 0; x < size; x++) {
           if (points)

@@ -30,6 +30,7 @@ struct D3D11_SIGNATURE_PARAMETER {
   D3D10_SB_REGISTER_COMPONENT_TYPE ComponentType;
   UINT Register;
   BYTE Mask;
+  D3D_MIN_PRECISION MinPrecision;
 };
 
 class CSignatureParser {
@@ -50,6 +51,7 @@ public:
   }
 
   UINT GetNumParameters() const { return m_cParameters; }
+  const D3D11_SIGNATURE_PARAMETER *FindParameter(LPCSTR SemanticName, UINT SemanticIndex) const;
   HRESULT FindParameterRegister(LPCSTR SemanticName, UINT SemanticIndex, UINT *pFoundParameterRegister) const;
 
 private:

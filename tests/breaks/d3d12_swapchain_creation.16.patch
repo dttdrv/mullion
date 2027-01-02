@@ -1,0 +1,10 @@
+# the wait for a window does not end at once where the application still has the swap chain
+--- a/src/dxgi/dxgi_flip_window.hpp
++++ b/src/dxgi/dxgi_flip_window.hpp
+@@ -71,5 +71,5 @@
+       }
+       const auto now = std::chrono::steady_clock::now();
+-      if (std::holds_alternative<Active>(entry->second) || now - began >= kReleasedWait)
++      if (now - began >= kReleasedWait)
+         return nullptr;
+       if (auto *pending = std::get_if<Pending>(&entry->second)) {

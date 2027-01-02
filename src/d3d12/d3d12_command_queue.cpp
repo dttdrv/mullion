@@ -390,7 +390,7 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
   using Releases = std::vector<std::shared_ptr<void>>;
   // Present's arguments, and what they need until the frame is encoded
   struct Presentation {
-    Com<IUnknown> swapchain;
+    Com<ComObjectWithInitialRef<IMTLDXGISwapChain>, false> swapchain;
     Presenter *presenter;
     Com<MTLD3D12Resource, false> backbuffer;
     TextureViewKey view;
@@ -3152,18 +3152,10 @@ public:
     return mullion::CreateSwapChain(pFactory, device_, this, hWnd, pDesc, pFullscreenDesc, ppSwapChain);
   }
 
-  // the presents the queue holds back keep their swap chains: they are run first, unless the queue waits for a fence,
-  // which only the application ends
-  void STDMETHODCALLTYPE
-  ReleasedSwapChains() override {
-    std::unique_lock<mullion::mutex> lock(held_mutex_);
-    held_changed_.wait(lock, [&] { return held_.empty() || gate_->closed; });
-  }
-
   HRESULT
   Present(
-      IUnknown *swapchain, Presenter *presenter, MTLD3D12Resource *backbuffer, TextureViewKey view,
-      FrameLatency *latency, double after, uint64_t id, uint64_t number, MTLD3D12Resource *previous,
+      ComObjectWithInitialRef<IMTLDXGISwapChain> *swapchain, Presenter *presenter, MTLD3D12Resource *backbuffer,
+      TextureViewKey view, FrameLatency *latency, double after, uint64_t id, uint64_t number, MTLD3D12Resource *previous,
       std::vector<PresentCopy> copies, SpatialScaler *scaler, WMT::Texture upscaled, bool occluded, UINT flags,
       AsyncPresenter *async_presenter
   ) override {

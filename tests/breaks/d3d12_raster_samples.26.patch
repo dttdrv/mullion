@@ -1,0 +1,12 @@
+# a cut triangle's forced clip distances are divided by the sum of its weights, whose rounding moves their line
+--- a/src/airconv/dxbc_converter_gs.cpp
++++ b/src/airconv/dxbc_converter_gs.cpp
+@@ -875,7 +875,7 @@
+   }
+   // by the determinant, not the point's own sum of weights: that differs from it by a rounding of its own, which would
+   // scale the distance at each point otherwise and move its line. a degenerate triangle's weights are whole
+-  cut = builder.CreateFDiv(cut, builder.CreateSelect(triangle.degenerate, air.getFloat(1), triangle.det));
++  cut = builder.CreateFDiv(cut, triangle.sum[u]);
+   auto a = from_first(triangle.window[1][0], triangle.window[1][1]);
+   auto b = from_first(triangle.window[2][0], triangle.window[2][1]), p = from_first(point[0], point[1]);
+   // the slopes' parts too: outside a thin triangle they are large and nearly cancel

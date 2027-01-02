@@ -477,6 +477,9 @@ enum WMTTextureUsage : uint32_t {
   WMTTextureUsageRenderTarget = 4,
   WMTTextureUsagePixelFormatView = 16,
   WMTTextureUsageShaderAtomic = 32,
+  // Mullion's own, never Metal's: the texture is made without lossless compression (allowGPUOptimizedContents = NO),
+  // and the bit is taken off its usage
+  WMTTextureUsageUncompressed = 64,
   // Mullion's own, never Metal's: the texture is made with lossy compression (MTLTextureCompressionTypeLossy), and
   // the bit is taken off its usage (mullion::memory::Lossy decides where Metal takes it)
   WMTTextureUsageLossyCompression = 128,

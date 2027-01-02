@@ -45,6 +45,7 @@
 #include "mullion_state.hpp"
 #include "mullion_submission.hpp"
 #include "mullion_texture_pool.hpp"
+#include "com/com_object.hpp"
 #include "com/com_pointer.hpp"
 #include "log/log.hpp"
 #include "sha1/sha1_util.hpp"
@@ -193,10 +194,10 @@ public:
   // `previous` onto every slice of `backbuffer` first; `view` of it is shown, upscaled into `upscaled` by `scaler`
   // (MetalFX) where they are given
   virtual HRESULT Present(
-      IUnknown *swapchain, Presenter *presenter, MTLD3D12Resource *backbuffer, TextureViewKey view,
-      FrameLatency *latency, double after, uint64_t id, uint64_t number, MTLD3D12Resource *previous = nullptr,
-      std::vector<PresentCopy> copies = {}, SpatialScaler *scaler = nullptr, WMT::Texture upscaled = {},
-      bool occluded = false, UINT flags = 0, AsyncPresenter *async_presenter = nullptr
+      ComObjectWithInitialRef<IMTLDXGISwapChain> *swapchain, Presenter *presenter, MTLD3D12Resource *backbuffer,
+      TextureViewKey view, FrameLatency *latency, double after, uint64_t id, uint64_t number,
+      MTLD3D12Resource *previous = nullptr, std::vector<PresentCopy> copies = {}, SpatialScaler *scaler = nullptr,
+      WMT::Texture upscaled = {}, bool occluded = false, UINT flags = 0, AsyncPresenter *async_presenter = nullptr
   ) = 0;
   // true while the queue holds its work behind a Wait for a fence value no Signal has given yet: what it was given
   // completes only once the application signals it
@@ -1450,9 +1451,9 @@ public:
   DepthBoundsMode depth_bounds_mode = DepthBoundsMode::Off;
   // timestamp queries (d3d12.timestampQueries): without them a query samples nothing and a resolve writes nothing
   bool timestamp_queries = true;
-  // off by default, as an application reads nothing from them but timing:
   // WriteBufferImmediate's markers (d3d12.immediateMarkers): without them only DEFAULT values are written
-  bool immediate_markers = false;
+  bool immediate_markers = true;
+  // off by default:
   // the tiers of what shaders emulate (d3d12.reportEmulatedFeatures): conservative rasterization, variable rate
   // shading and sampler feedback, reported as absent without it
   bool report_emulated_features = false;
