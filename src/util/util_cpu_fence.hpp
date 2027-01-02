@@ -2,6 +2,7 @@
 #include "winemetal.h"
 #include <atomic>
 #include <cstdint>
+#include <mutex>
 
 namespace mullion {
 
@@ -34,6 +35,24 @@ public:
   void unlock() {
     if (state_.exchange(Free, std::memory_order_release) == Contended)
       WMTWakeCPUWaiters(&state_);
+  }
+};
+
+// first use can race on the same guest wait as a mutex, including the guard of a local static.
+class CpuOnce {
+  CpuMutex mutex_;
+  std::atomic<bool> done_{false};
+
+public:
+  template <typename Initialize>
+  void operator()(Initialize initialize) {
+    if (done_.load(std::memory_order_acquire))
+      return;
+    std::lock_guard lock(mutex_);
+    if (!done_.load(std::memory_order_relaxed)) {
+      initialize();
+      done_.store(true, std::memory_order_release);
+    }
   }
 };
 

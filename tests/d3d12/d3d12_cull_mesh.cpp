@@ -169,6 +169,15 @@ bench(Compiler &compiler) {
   auto readback = buffer(device.Get(), D3D12_HEAP_TYPE_READBACK, 16, D3D12_RESOURCE_STATE_COPY_DEST);
   UINT64 frequency;
   CHECK(queue->GetTimestampFrequency(&frequency));
+
+  D3D12_PLACED_SUBRESOURCE_FOOTPRINT layout;
+  UINT64 bytes;
+  auto desc = target->GetDesc();
+  device->GetCopyableFootprints(&desc, 0, 1, 0, &layout, nullptr, nullptr, &bytes);
+  auto image = buffer(device.Get(), D3D12_HEAP_TYPE_READBACK, bytes, D3D12_RESOURCE_STATE_COPY_DEST);
+  if (!readback || !image || !frequency)
+    return printf("failed: missing readback or timestamp frequency\n"), 1;
+  UINT checked = 0;
   struct Scene {
     const char *name, *ps;
     UINT grid, layers;
@@ -206,7 +215,11 @@ bench(Compiler &compiler) {
       desc.SampleDesc.Count = 1;
       ComPtr<ID3D12PipelineState> pso;
       CHECK(device->CreateGraphicsPipelineState(&desc, IID_PPV_ARGS(&pso)));
-      UINT vertices = scene.grid * (scene.grid * 9 / 16) * 6;
+      const UINT rows = scene.grid * 9 / 16, vertices = scene.grid * rows * 6;
+      uint8_t *pixels;
+      CHECK(image->Map(0, nullptr, (void **)&pixels));
+      memset(pixels, 0x7f, bytes);
+      image->Unmap(0, nullptr);
       std::vector<double> times;
       for (UINT f = 0; f < frames; f++) {
         CHECK(allocator->Reset());
@@ -228,17 +241,42 @@ bench(Compiler &compiler) {
         }
         list->EndQuery(queries.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 1);
         list->ResolveQueryData(queries.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 0, 2, readback.Get(), 0);
+        if (f + 1 == frames) {
+          transition(list.Get(), target.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE);
+          D3D12_TEXTURE_COPY_LOCATION dst{image.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT},
+              src{target.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
+          dst.PlacedFootprint = layout;
+          list->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+          transition(list.Get(), target.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
+        }
         CHECK(submit(device.Get(), queue.Get(), list.Get()));
         UINT64 *stamps;
         CHECK(readback->Map(0, nullptr, (void **)&stamps));
-        if (f >= 5)
-          times.push_back(double(stamps[1] - stamps[0]) * 1000 / frequency);
+        const UINT64 start = stamps[0], end = stamps[1];
         readback->Unmap(0, nullptr);
+        if (end <= start)
+          return printf("failed: %s, frame %u: invalid timestamps\n", scene.name, f), 1;
+        if (f >= 5)
+          times.push_back(double(end - start) * 1000 / frequency);
       }
+      // a missed mesh-grid split can make a partial draw look faster. check each quad away from its edges.
+      CHECK(image->Map(0, nullptr, (void **)&pixels));
+      UINT wrong = 0;
+      for (UINT y = 0; y < rows; y++)
+        for (UINT x = 0; x < scene.grid; x++) {
+          UINT px = (x * width + width / 2) / scene.grid, py = (y * height + height / 2) / rows;
+          bool hidden = cull && scene.culled && (y * scene.grid + x) % 10;
+          wrong += pixels[layout.Offset + py * layout.Footprint.RowPitch + 4 * px + 3] != (hidden ? 0 : 255);
+        }
+      image->Unmap(0, nullptr);
+      if (wrong)
+        return printf("failed: %s, cull %d: %u wrong quad centers\n", scene.name, cull, wrong), 1;
+      checked += scene.grid * rows;
       std::sort(times.begin(), times.end());
       printf("bench %-40s %-8s gpu median %.3f ms (p10 %.3f)\n", scene.name, cull ? "cull" : "no-cull",
              times[times.size() / 2], times[times.size() / 10]);
     }
+  printf("passed: %u quad centers\n", checked);
   return 0;
 }
 

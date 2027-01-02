@@ -1313,7 +1313,9 @@ ArgumentEncodingContext::flushCommands(
         for (auto cmd = reinterpret_cast<const wmtcmd_base *>(&data->cmd_head); cmd;
              cmd = reinterpret_cast<const wmtcmd_base *>(cmd->next.ptr)) {
           geometry += (cmd->type >= WMTRenderCommandMullionGeometryDraw && cmd->type <= WMTRenderCommandMullionGeometryDrawIndexedIndirect) ||
-                      cmd->type == WMTRenderCommandMullionMeshDraw;
+                      cmd->type == WMTRenderCommandMullionMeshDraw ||
+                      cmd->type == WMTRenderCommandMullionGeometryResolved ||
+                      cmd->type == WMTRenderCommandMullionGeometryIndexedResolved;
           tessellation += (cmd->type >= WMTRenderCommandMullionTessellationMeshDraw &&
                            cmd->type <= WMTRenderCommandMullionTessellationMeshDrawIndexedIndirect) ||
                           cmd->type == WMTRenderCommandMullionTessellationResolved;

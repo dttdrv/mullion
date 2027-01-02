@@ -1532,9 +1532,18 @@ public:
     });
   }
 
+  static ArgumentSlice
+  IndirectGrid(ArgumentEncodingContext &enc, size_t bytes, bool resolved) {
+    if (resolved)
+      return enc.queue().AllocateArgumentBuffer(enc.currentSeqId(), bytes);
+    auto temp = enc.allocateTempBuffer1(bytes, alignof(uint64_t));
+    return {nullptr, temp.gpu_buffer, temp.offset, temp.gpu_address + temp.offset};
+  }
+
   template <bool Indexed>
   void
   GeometryDrawIndirect(auto arguments) {
+    const bool resolved = !m_parent->GetMullionDevice().supportsIndirectMeshArguments();
     EmitOP([=, index_buffer = MeshIndexBuffer<Indexed>(), inputs = GetGeometryInputs()](ArgumentEncodingContext &enc) {
       auto args = arguments(enc);
       auto encoder = enc.currentRenderEncoder();
@@ -1552,8 +1561,8 @@ public:
       auto parts = indirect_geometry_parts(
           max_part, max_warps ? max_warps : enc.indirectGeometryBound(encoder->so_count_pso ? invocations : 0)
       );
-      auto dispatch = enc.allocateTempBuffer1(parts * (8 + sizeof(MULLION_DISPATCH_ARGUMENTS)), 8);
-      auto grids = dispatch.offset + parts * 8;
+      auto origins = parts * 2 * sizeof(uint32_t);
+      auto dispatch = IndirectGrid(enc, origins + parts * sizeof(MULLION_DISPATCH_ARGUMENTS), resolved);
       auto [ib, ib_offset, ib_stride] = index_buffer(enc);
       if (enc.pipelineStatisticsActive())
         enc.countPipelineStatistics(
@@ -1562,11 +1571,29 @@ public:
       enc.bumpVisibilityResultOffset();
       enc.resolveRenderPassBarrier();
       auto encode = [&] {
+        if (dispatch.mapped) {
+          encoder->resolve_mesh_grids = true;
+          auto &cmd = RecordCommand<wmtcmd_render_mullion_geometry_resolved>(
+              enc, Indexed ? WMTRenderCommandMullionGeometryIndexedResolved : WMTRenderCommandMullionGeometryResolved
+          );
+          cmd.indirect_args_address = args.address;
+          cmd.origins.set(dispatch.mapped);
+          cmd.index_buffer = 0;
+          cmd.index_buffer_offset = 0;
+          if constexpr (Indexed) {
+            cmd.index_buffer = ib;
+            cmd.index_buffer_offset = ib_offset;
+          }
+          cmd.parts = parts;
+          cmd.vertex_per_warp = vertex_per_warp;
+          cmd.mesh_threads = encoder->geometry_mesh_invocations;
+          return;
+        }
         auto &cmd = RecordCommand<std::conditional_t<
             Indexed, wmtcmd_render_mullion_geometry_draw_indexed_indirect,
             wmtcmd_render_mullion_geometry_draw_indirect>>(enc, Indexed ? WMTRenderCommandMullionGeometryDrawIndexedIndirect : WMTRenderCommandMullionGeometryDrawIndirect);
-        cmd.dispatch_args_buffer = dispatch.gpu_buffer;
-        cmd.dispatch_args_offset = grids;
+        cmd.dispatch_args_buffer = dispatch.buffer;
+        cmd.dispatch_args_offset = dispatch.offset + origins;
         cmd.vertex_per_warp = vertex_per_warp;
         cmd.parts = parts;
         cmd.origins_offset = dispatch.offset;
@@ -1583,14 +1610,14 @@ public:
       else
         encode();
       enc.encodeMeshDispatchMarshal(
-          args.buffer, dispatch.gpu_buffer,
+          args.buffer, dispatch.buffer,
           {.draw_arguments = args.address,
-           .dispatch_arguments_out = dispatch.gpu_address + grids,
+           .dispatch_arguments_out = dispatch.address + origins,
            .max_object_threadgroups = max_part,
            .vertex_count_per_warp = vertex_increment_per_warp,
            .so_targets = targets,
            .so_invocations = invocations,
-           .origins_out = dispatch.gpu_address + dispatch.offset,
+           .origins_out = dispatch.address,
            .parts = parts}
       );
     });
@@ -1603,12 +1630,7 @@ public:
       auto args = arguments(enc);
       auto encoder = enc.currentRenderEncoder();
       const auto &tessellation = encoder->tessellation;
-      auto dispatch = [&]() -> ArgumentSlice {
-        if (tessellation.max_object_threadgroups)
-          return enc.queue().AllocateArgumentBuffer(enc.currentSeqId(), sizeof(MULLION_DISPATCH_ARGUMENTS));
-        auto temp = enc.allocateTempBuffer1(sizeof(MULLION_DISPATCH_ARGUMENTS), 4);
-        return {nullptr, temp.gpu_buffer, temp.offset, temp.gpu_address + temp.offset};
-      }();
+      auto dispatch = IndirectGrid(enc, sizeof(MULLION_DISPATCH_ARGUMENTS), tessellation.max_object_threadgroups != 0);
       auto [ib, ib_offset, ib_stride] = index_buffer(enc);
       if (enc.pipelineStatisticsActive())
         enc.countPipelineStatistics(
@@ -1682,8 +1704,15 @@ public:
     EncodeDrawIndirect<false>(
         status, raster->primitive, raster->control_points,
         [offset = slot.Offset, stride = slot.Stride, vertices = slot.Buffer->buffer(),
-         filled = slot.Buffer->streamOutputFilled()](ArgumentEncodingContext &enc) -> IndirectArguments {
+         filled = slot.Buffer->streamOutputFilled(),
+         resolved = status == DrawCallStatus::Geometry && !m_parent->GetMullionDevice().supportsIndirectMeshArguments()](
+            ArgumentEncodingContext &enc
+        ) -> IndirectArguments {
           auto arguments = enc.allocateTempBuffer1(sizeof(MULLION_DRAW_ARGUMENTS), 16);
+          if (resolved)
+            enc.makeResident<PipelineStage::Vertex, PipelineKind::Geometry>(
+                arguments.gpu_buffer, MULLION_RESOURCE_RESIDENCY_OBJECT_GS_READ
+            );
           auto address = arguments.gpu_address + arguments.offset;
           auto [counter, counter_offset] = enc.access<PipelineStage::Vertex>(filled, vertices);
           enc.encodeDrawAutoMarshal(

@@ -467,7 +467,7 @@ class MTLD3D12StateObjectImpl : public MTLD3D12DeviceChild<MTLD3D12StateObject, 
       shaders.insert({ExportName(name), {library, name, info}});
     Export(shaders, {desc.pExports, desc.NumExports}, shaders_);
     libraries_.push_back(library);
-    if (device_->NamesPasses())
+    if (diag::name_passes)
       this->name += library->digest.string() + " ";
     for (auto &subobject : ReadSubobjects(desc.DXILLibrary)) {
       if (!desc.NumExports)
@@ -613,13 +613,13 @@ public:
   // identifiers
   HRESULT
   Initialize(const D3D12_STATE_OBJECT_DESC *pDesc, MTLD3D12StateObjectImpl *pParent) {
-    auto start = device_->NamesPasses() ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point();
+    auto start = diag::name_passes ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point();
     type_ = pDesc->Type;
     libraries_.clear();
     if (pParent) {
       if (type_ != D3D12_STATE_OBJECT_TYPE_RAYTRACING_PIPELINE || pParent->type_ != type_)
         return FAIL(E_INVALIDARG);
-      if (device_->NamesPasses())
+      if (diag::name_passes)
         name = pParent->name;
       shaders_ = pParent->shaders_;
       exports_ = pParent->exports_;
@@ -702,7 +702,7 @@ public:
       case D3D12_STATE_SUBOBJECT_TYPE_EXISTING_COLLECTION: {
         auto &desc = *(const D3D12_EXISTING_COLLECTION_DESC *)subobject.pDesc;
         auto collection = static_cast<MTLD3D12StateObjectImpl *>(desc.pExistingCollection);
-        if (device_->NamesPasses())
+        if (diag::name_passes)
           name += collection->name;
         Export(collection->shaders_, {desc.pExports, desc.NumExports}, shaders_);
         Export(collection->exports_, {desc.pExports, desc.NumExports}, exports_);
@@ -1061,7 +1061,7 @@ public:
       return hr;
     if (!MakePipeline(CallDepth()).pipeline)
       return FAIL(E_FAIL);
-    if (device_->NamesPasses())
+    if (diag::name_passes)
       device_->PipelineMade(name, "ray", start);
     return S_OK;
   }
@@ -1124,7 +1124,7 @@ public:
   SetPipelineStackSize(UINT64 PipelineStackSizeInBytes) {
     if (PipelineStackSizeInBytes >= 0xffffffff)
       return;
-    auto start = device_->NamesPasses() ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point();
+    auto start = diag::name_passes ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point();
     bool known;
     {
       std::unique_lock<mullion::mutex> lock(pipeline_lock_);
@@ -1133,7 +1133,7 @@ public:
     }
     if (type_ != D3D12_STATE_OBJECT_TYPE_RAYTRACING_PIPELINE || known)
       return;
-    if (MakePipeline(CallDepth()).pipeline && device_->NamesPasses())
+    if (MakePipeline(CallDepth()).pipeline && diag::name_passes)
       device_->PipelineMade(name, "ray", start);
   }
 

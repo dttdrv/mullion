@@ -44,7 +44,7 @@ CutTessellation(
       geometry || stream_output
           ? dxbc::get_max_workload_vertices(factor, domain)
           : dxbc::tessellation_pieces(factor, domain, output, stages.mesh_vertex_size, stages.conservative).count;
-  auto grids = dxbc::tessellation_grids(workloads, pieces, instances, stages.max_mesh_threadgroups);
+  auto grids = dxbc::tessellation_grids(workloads, pieces * instances, stages.max_mesh_threadgroups);
   // stream output's group and the primitives before it (tessellation_payload_type)
   uint32_t payload =
       std::min(16384u, (std::max(hull.MeshPayloadSize, 16u) + (stream_output ? 36u : 0u) + 15) & ~15u);
@@ -53,7 +53,7 @@ CutTessellation(
   // Counting only the payload also lost 55 of 2560 factor-64 patches (d3d12_tessellation_mesh_output).
   uint32_t object_limit = 0;
   if (mesh_bytes != UINT64_MAX) {
-    auto bytes = payload + uint64_t(grids.workloads) * pieces * grids.instances * dxbc::mesh_size_limit;
+    auto bytes = payload + uint64_t(grids.workloads) * grids.invocations * dxbc::mesh_size_limit;
     object_limit = uint32_t(std::clamp<uint64_t>(mesh_bytes / 2 / bytes, 1, UINT32_MAX));
   }
   return {

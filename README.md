@@ -11,7 +11,7 @@ Mullion translates Direct3D 9, 10, 11 and 12 to Metal on Apple silicon. All four
 
 ## Requirements
 
-Mullion 0.7 is in development for ARM64 Wine on Apple silicon. Direct3D 9 through 12 share a [Metal 4 backend](docs/ARCHITECTURE.md#metal-4) on macOS 26 or later. The bridge targets macOS 15 with an experimental adapter for earlier Metal APIs. Wine and the [features your game requires](docs/COMPATIBILITY.md) can raise that minimum.
+Mullion 0.7 requires Apple silicon, macOS 26 or later and ARM64 Wine. Direct3D 9 through 12 share a [Metal 4 backend](docs/ARCHITECTURE.md#metal-4). Your Wine build or the [features a game uses](docs/COMPATIBILITY.md) may require a newer version of macOS.
 
 Choose the release for the copy of Wine that runs your game. On the same Mac you can have both ARM64 and x86_64 Wine.
 

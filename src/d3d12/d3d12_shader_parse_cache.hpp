@@ -58,7 +58,7 @@ ShaderParseEstimatedBytes(const void *bytecode, size_t length) {
 // airconv's initialized_by_bytecode (0a878363) share one parse across sequential pipelines created during loading,
 // while evicting older idle parses once the byte budget is reached instead of pinning every shader's IR for the entire
 // lifetime of every live ID3D12PipelineState.
-class ShaderParseCache {
+template <typename Mutex = std::mutex> class ShaderParseCache {
   struct Entry {
     Sha1Digest key;
     size_t bytes;
@@ -73,9 +73,9 @@ class ShaderParseCache {
     }
   };
 
-  std::mutex mutex_;
+  Mutex mutex_;
   std::list<Entry> lru_;
-  std::unordered_map<Sha1Digest, std::list<Entry>::iterator> by_key_;
+  std::unordered_map<Sha1Digest, typename std::list<Entry>::iterator> by_key_;
   size_t max_bytes_;
   size_t bytes_ = 0;
 
@@ -96,7 +96,7 @@ public:
     // duplicate and evicted references go to airconv after the lock
     try {
       std::list<Entry> retired;
-      std::lock_guard<std::mutex> lock(mutex_);
+      std::lock_guard lock(mutex_);
       if (auto it = by_key_.find(key); it != by_key_.end()) {
         lru_.splice(lru_.begin(), lru_, it->second);
         return;
@@ -120,13 +120,13 @@ public:
 
   size_t
   Bytes() {
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::lock_guard lock(mutex_);
     return bytes_;
   }
 
   size_t
   Count() {
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::lock_guard lock(mutex_);
     return lru_.size();
   }
 };

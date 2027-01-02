@@ -1545,7 +1545,7 @@ public:
         plain_pass_ = nullptr;
     }
     allocator_->encoder_count_--;
-    if (pass->type == EncoderType::Render && device_->NamesPasses())
+    if (pass->type == EncoderType::Render && diag::name_passes)
       device_->PassName(pass);
     pass->~RenderEncoderData();
   }
@@ -1995,7 +1995,7 @@ public:
       fragment_bindings_ = {};
       if (!stores_.empty() && !pso_graphics_->buffers_only)
         stores_.clear();
-      bool named = device_->NamesPasses();
+      bool named = diag::name_passes;
       // ignoring a failed pipeline means omitting the draw while it is still possible.
       auto pipeline = SelectPipeline(named || device_->ignore_failed_pipelines ? CompileJob::Use::Immediate
                                                                               : CompileJob::Use::Recording);
@@ -2182,17 +2182,19 @@ public:
   }
 
   // indirect mesh arguments require Apple9. earlier devices read the GPU-written grid once the pass's
-  // producers complete. an object grid or an already split predicated grid has no further limit.
+  // producers complete. mesh-only geometry takes DRAW_ORIGIN instead of DispatchMesh's raster-scale origin.
   void
-  ResolveMeshGrid(const uint32_t *grid, WMTSize object, WMTSize mesh, uint64_t limit) {
-    assert(grid && (!limit || raster_scale_words_));
+  ResolveMeshGrid(const uint32_t *grid, WMTSize object, WMTSize mesh, uint64_t limit,
+                  WMTMeshGridOrigin origin = WMTMeshGridOriginDispatch) {
+    assert(grid && (origin == WMTMeshGridOriginGeometry || !limit || raster_scale_words_));
     static_cast<RenderEncoderData *>(allocator_->encoder_current)->resolve_mesh_grids = true;
     auto &cmd = RecordCommand<wmtcmd_render_mullion_mesh_resolved>(*allocator_.ptr(), WMTRenderCommandMullionMeshResolved);
     cmd.grid.set(grid);
     cmd.object_threadgroup_size = object;
     cmd.mesh_threadgroup_size = mesh;
-    cmd.raster_scale.set(limit ? raster_scale_words_ : nullptr);
+    cmd.raster_scale.set(origin == WMTMeshGridOriginDispatch && limit ? raster_scale_words_ : nullptr);
     cmd.max_mesh_threadgroups = limit;
+    cmd.origin = origin;
   }
 
   void
@@ -2473,7 +2475,7 @@ public:
       return targets(pso.GeometryPipeline(true, choice.counting));
     if (pso.deferred) {
       // mesh dispatch needs the compiled grid limit. counting and statistics can rebind the pipeline here.
-      if (pso.mesh_shader || pso.stream_output || choice.statistics)
+      if (pso.mesh_shader || pso.mesh_only || pso.stream_output || choice.statistics)
         use = CompileJob::Use::Immediate;
       HRESULT hr = CompileJob::Resolve(pso.deferred, use);
       if (hr == S_FALSE)
@@ -2528,24 +2530,26 @@ public:
     // not one primitive fits an object threadgroup's payload, or they are not the pipeline's
     if (!increment)
       return;
+    const bool mesh_only = MeshOnly();
     const bool pack_instances = Count == 1 && Args.InstanceCount > 1 &&
                                 topology_ == D3D_PRIMITIVE_TOPOLOGY_POINTLIST &&
                                 !pso_graphics_->stream_output && !pso_graphics_->conservative_hull &&
-                                !pso_graphics_->ps_primitive_id && !MeshOnly() &&
+                                !pso_graphics_->ps_primitive_id && !mesh_only &&
                                 pso_graphics_->geometry_shader && pso_graphics_->mesh_reads_root_arguments;
     uint32_t warps = pack_instances ? (Args.InstanceCount - 1) / vertex_per_warp + 1 : (Count - 1) / increment + 1;
     uint32_t dispatch_instances = pack_instances ? 1 : Args.InstanceCount;
-    auto parts = geometry_draw_parts(
-        warps, dispatch_instances,
-        get_gs_max_object_threadgroups(
-            topology_, pso_graphics_->vertex_registers, pso_graphics_->mesh_instances, device_->GetMullionDevice().meshBytesPerDraw(),
-            pso_graphics_->gs_mesh_invocations
-        )
+    uint64_t max_threadgroups = get_gs_max_object_threadgroups(
+        topology_, pso_graphics_->vertex_registers, pso_graphics_->mesh_instances, device_->GetMullionDevice().meshBytesPerDraw(),
+        pso_graphics_->gs_mesh_invocations
     );
+    if (mesh_only) {
+      assert(pso_graphics_->mesh_grid_limit);
+      max_threadgroups = std::min(max_threadgroups, pso_graphics_->mesh_grid_limit);
+    }
+    auto parts = geometry_draw_parts(warps, dispatch_instances, max_threadgroups);
     if (!parts)
       return;
     auto address = UploadDrawInputs(View, Args, "geometry inputs", Count);
-    bool mesh_only = MeshOnly();
     auto stage = mesh_only ? WMTRenderStageMesh : WMTRenderStageObject;
     EncodeAddress(stage, address, SM50_BINDING_INDEX_INDEX_BUFFER);
     auto draw = [&] {
@@ -2601,18 +2605,14 @@ public:
     cmd.instance_count = 1;
   }
 
-  // a draw of `warps` object threadgroups an instance to the stream output targets, with `scratch` bytes of scratch, the
-  // first `zeroed` of them zeroed before it. one whose scratch no heap has room for fails the list when it is closed
+  // only the GPU reads and writes scratch. keep it out of the guest's mapped recording arena.
   template <typename Draw>
   void
   StreamOutDraw(uint64_t scratch, uint64_t zeroed, uint32_t warps, uint32_t instances, Draw draw, bool single = false) {
-    auto [Scratch, ScratchOffset] = allocator_->AllocateGPUHeap(scratch, 16);
-    if (!Scratch) {
-      ERR("Stream output needs ", scratch, " bytes of scratch, more than a list has");
-      return;
-    }
     auto targets = StreamOutputTargets();
-    targets.scratch = allocator_->gpu_heap_buffer_address_ + ScratchOffset;
+    auto [buffer, offset] = allocator_->AllocateTempBuffer(scratch, 16, &targets.scratch);
+    if (!buffer)
+      return;
     targets.warps = warps;
     targets.instances = instances;
     auto [Targets, TargetsOffset] = allocator_->AllocateGPUHeap(sizeof(targets), 16);
@@ -2819,7 +2819,7 @@ public:
       return false;
 
     if (icb || dirty_state_.test(DirtyState::ComputePipelineState)) {
-      bool named = device_->NamesPasses();
+      bool named = diag::name_passes;
       auto use = named || device_->ignore_failed_pipelines ? CompileJob::Use::Immediate
                                                            : CompileJob::Use::Recording;
       HRESULT hr = pso_compute_->deferred ? CompileJob::Resolve(pso_compute_->deferred, use) : S_OK;
@@ -5354,11 +5354,9 @@ public:
     if (pso_graphics_->stream_output) {
       if (!allocator_->so_scratch_size_) {
         auto budget = device_->so_scratch_budget.load();
-        auto [Scratch, ScratchOffset] = allocator_->AllocateGPUHeap(budget, 16);
-        // a list whose scratch no heap has room for fails when it is closed
-        if (!Scratch)
+        auto [buffer, offset] = allocator_->AllocateTempBuffer(budget, 16, &allocator_->so_scratch_address_);
+        if (!buffer)
           return;
-        allocator_->so_scratch_address_ = allocator_->gpu_heap_buffer_address_ + ScratchOffset;
         allocator_->so_scratch_size_ = budget;
       }
       auto [Targets, TargetsOffset] = allocator_->AllocateGPUHeap(uint64_t(MaxCommandCount) * sizeof(SM50_STREAM_OUTPUT_TARGETS), 16);
@@ -5414,10 +5412,14 @@ public:
         EncodeAddress(WMTRenderStageMesh, cmd->statistics + i * sizeof(PipelineStatisticsResult),
                       SM50_BINDING_INDEX_PIPELINE_STATISTICS);
       auto draw = [&] {
-        if (dispatch_mesh && !device_->indirect_mesh_arguments)
+        if ((dispatch_mesh || geometry) && !device_->GetMullionDevice().supportsIndirectMeshArguments()) {
+          // only a mesh grid (mesh_only geometry, or DispatchMesh without an object stage) has the pipeline's limit
+          const bool mesh_grid = mesh_only || (dispatch_mesh && !pso_graphics_->object_stage);
           return ResolveMeshGrid(
-              meshes[i].threadgroups, object, mesh, pso_graphics_->object_stage ? 0 : pso_graphics_->mesh_grid_limit
+              meshes[i].threadgroups, object, mesh, mesh_grid ? pso_graphics_->mesh_grid_limit : 0,
+              mesh_only ? WMTMeshGridOriginGeometry : WMTMeshGridOriginDispatch
           );
+        }
         if (pso_graphics_->tessellation.max_object_threadgroups)
           return AppendResolvedTessellationDraw(
               *allocator_.ptr(), *static_cast<RenderEncoderData *>(allocator_->encoder_current),
@@ -6905,7 +6907,7 @@ public:
     if (!allocator_->encoder_current || allocator_->encoder_current->type != EncoderType::Compute)
       StartComputePass();
     static_cast<ComputeEncoderData *>(allocator_->encoder_current)->rays = true;
-    if (device_->NamesPasses())
+    if (diag::name_passes)
       device_->NamePass(allocator_->encoder_current, state_object_->name, Rays.pipeline);
     PassRecorder pass{*allocator_.ptr()};
     pass.setComputePSO(Rays.pipeline, {device_->GetSIMDWidth(), 1, 1});
@@ -6968,17 +6970,18 @@ public:
       CountDraw(0, 0);
     // the groups are the amplification shader's, or without one the mesh shader's
     auto size = [](const uint32_t threads[3]) { return WMTSize{threads[0], threads[1], threads[2]}; };
-    // a predicated mesh draw is an indirect one, whose command's first word a skip zeroes, as a dispatch's is
+    // resolve one predicate for the whole grid. the reader splits it only if the predicate passes.
+    if (predication_region_ && !device_->GetMullionDevice().supportsIndirectMeshArguments()) {
+      auto address = UploadPredicatedArguments(D3D12_DISPATCH_ARGUMENTS{ThreadGroupCountX, ThreadGroupCountY, ThreadGroupCountZ});
+      auto word = (address - allocator_->gpu_heap_buffer_address_) / sizeof(uint32_t);
+      return ResolveMeshGrid(
+          static_cast<const uint32_t *>(allocator_->gpu_heap_) + word, size(pso_graphics_->object_threads),
+          size(pso_graphics_->mesh_threads), pso_graphics_->object_stage ? 0 : pso_graphics_->mesh_grid_limit
+      );
+    }
     auto draw = [&](UINT x, UINT y, UINT z) {
       if (predication_region_) {
         auto address = UploadPredicatedArguments(D3D12_DISPATCH_ARGUMENTS{x, y, z});
-        if (!device_->indirect_mesh_arguments) {
-          auto word = (address - allocator_->gpu_heap_buffer_address_) / sizeof(uint32_t);
-          return ResolveMeshGrid(
-              static_cast<const uint32_t *>(allocator_->gpu_heap_) + word, size(pso_graphics_->object_threads),
-              size(pso_graphics_->mesh_threads), 0
-          );
-        }
         auto &cmd = RecordCommand<wmtcmd_render_draw_meshthreadgroups_indirect>(
             *allocator_.ptr(), WMTRenderCommandDrawMeshThreadgroupsIndirect
         );

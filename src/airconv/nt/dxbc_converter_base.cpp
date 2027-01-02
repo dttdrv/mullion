@@ -1480,20 +1480,36 @@ Converter::SparseTexel(const TextureResourceHandle &Tex, llvm::Value *Address, l
     auto Inside = llvm::BasicBlock::Create(ctx.llvm, "inside", Access);
     auto Outside = llvm::BasicBlock::Create(ctx.llvm, "outside", Access);
     auto Base = Access->getArg(0), Index = Access->getArg(2);
-    ir.SetInsertPoint(Outside);
-    Stored ? ir.CreateRetVoid() : ir.CreateRet(Constant::getNullValue(Texel));
+    auto Real = [&](double V) { return ConstantFP::get(F32, V); };
+    auto Zero = Constant::getNullValue(Texel);
     ir.SetInsertPoint(Entry);
-    // all ones is past the view (TexelAddress), and an address of 0 a null descriptor's
+    auto Empty = ir.CreateInsertElement(Zero, Floats ? (Constant *)Real(1) : ir.getInt32(1), uint64_t(3));
+    ir.SetInsertPoint(Outside);
+    Stored ? ir.CreateRetVoid() : ir.CreateRet(Zero);
+    auto Past = Outside;
+    llvm::BasicBlock *MissingAlpha = nullptr;
+    llvm::SwitchInst *Defaults = nullptr;
+    if (!Stored) {
+      // past the view, only components present in the format read zero (D3D11.3 22.4.7). null views read all zero.
+      Past = llvm::BasicBlock::Create(ctx.llvm, "past", Access);
+      MissingAlpha = llvm::BasicBlock::Create(ctx.llvm, "missing_alpha", Access);
+      ir.SetInsertPoint(Past);
+      Defaults = ir.CreateSwitch(Access->getArg(1), Outside);
+      ir.SetInsertPoint(MissingAlpha);
+      ir.CreateRet(ir.CreateSelect(ir.CreateICmpEQ(Base, ir.getInt64(0)), Zero, Empty));
+    }
+    ir.SetInsertPoint(Entry);
     ir.CreateCondBr(
-        ir.CreateOr(ir.CreateICmpEQ(Index, ir.getInt32(~0u)), ir.CreateICmpEQ(Base, ir.getInt64(0))), Outside, Inside
+        ir.CreateOr(ir.CreateICmpEQ(Index, ir.getInt32(~0u)), ir.CreateICmpEQ(Base, ir.getInt64(0))), Past, Inside
     );
     ir.SetInsertPoint(Inside);
     auto Switch = ir.CreateSwitch(Access->getArg(1), Outside, std::size(Formats));
-    auto Real = [&](double V) { return ConstantFP::get(F32, V); };
     auto Least = [&](Value *V, double Bound) { return ir.CreateSelect(ir.CreateFCmpOLT(V, Real(Bound)), Real(Bound), V); };
     for (auto &[Code, Channels, Bits, Type] : Formats) {
       if (Floats == (Type == Uint || Type == Sint))
         continue;
+      if (Defaults && Channels < 4)
+        Defaults->addCase(ir.getInt32(Code), MissingAlpha);
       auto Case = llvm::BasicBlock::Create(ctx.llvm, "", Access);
       Switch->addCase(ir.getInt32(Code), Case);
       ir.SetInsertPoint(Case);
@@ -1508,10 +1524,7 @@ Converter::SparseTexel(const TextureResourceHandle &Tex, llvm::Value *Address, l
         return ir.CreateIntToPtr(ir.CreateAdd(First, ir.getInt64(Place * Bytes)), ir.getPtrTy(1));
       };
       Value *Word = Packed && !Stored ? (Value *)ir.CreateAlignedLoad(I32, At(0), Align(4)) : ir.getInt32(0);
-      // a channel the format lacks reads 0, alpha 1
-      Value *Read = ir.CreateInsertElement(
-          Constant::getNullValue(Texel), Floats ? (Constant *)Real(1) : ir.getInt32(1), uint64_t(3)
-      );
+      Value *Read = Empty;
       for (unsigned i = 0; i < Channels; i++) {
         auto Field = maskTrailingOnes<uint32_t>(Packed && i == 3 ? 2 : Bits);
         double One = Signed ? Field >> 1 : Field; // what a normalized 1 is
@@ -1548,8 +1561,11 @@ Converter::SparseTexel(const TextureResourceHandle &Tex, llvm::Value *Address, l
       Stored ? ir.CreateRetVoid() : ir.CreateRet(Read);
     }
   }
+  Value *Base = ir.CreateLoad(I64, ir.CreateConstGEP1_32(I64, Tex.Range, 1));
+  if (!Stored && Tex.Texture.Unbound)
+    Base = ir.CreateSelect(Tex.Texture.Unbound, ir.getInt64(0), Base);
   SmallVector<Value *, 4> Args{
-      ir.CreateLoad(I64, ir.CreateConstGEP1_32(I64, Tex.Range, 1)),
+      Base,
       ir.CreateAnd(ir.CreateTrunc(Tex.Metadata, I32), ir.getInt32(~SM50_TEXEL_BUFFER_METADATA_SPARSE)), Address
   };
   if (Stored)

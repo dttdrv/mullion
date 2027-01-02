@@ -306,7 +306,9 @@ MTLD3D12PipelineState::DumpShaders(std::initializer_list<D3D12_SHADER_BYTECODE> 
 
 void
 MTLD3D12PipelineState::Name(std::initializer_list<const PipelineShader *> shaders) {
-  static const bool dump_all = env::getEnvVar("MULLION_SHADER_DUMP_ALL") == "1";
+  static constinit CpuOnce once;
+  static constinit bool dump_all = false;
+  once([] { dump_all = env::getEnvVar("MULLION_SHADER_DUMP_ALL") == "1"; });
   bool dump = dump_all || Logger::logLevel() == LogLevel::Trace || trace::Heavy(trace::Shader);
   for (auto *shader : shaders) {
     if (!shader->code.pShaderBytecode)
@@ -1077,7 +1079,7 @@ protected:
   // a geometry pipeline's variant, made by the draw that first needs it
   WMT::RenderPipelineState
   DrawnVariant(D3D12_SHADER_BYTECODE GS, bool strip, bool counting, uint32_t primitive, bool pass_through, bool single) {
-    auto start = device_->NamesPasses() ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point();
+    auto start = diag::name_passes ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point();
     auto VS = Bytecode(topology_inputs_->vs);
     SM50Shader shader_vs, shader_gs;
     GeometryMetal metal;
@@ -1093,7 +1095,7 @@ protected:
     }
     device_->RetainShaderParse(VS, shader_vs);
     device_->RetainShaderParse(GS, shader_gs);
-    if (variant && device_->NamesPasses())
+    if (variant && diag::name_passes)
       device_->PipelineMade(name, "graphics", start);
     return variant;
   }
@@ -1527,7 +1529,7 @@ public:
         view_instances[i] = {i, location.RenderTargetArrayIndex, location.ViewportArrayIndex, 0};
       }
     }
-    auto start = device_->NamesPasses() ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point();
+    auto start = diag::name_passes ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point();
     stream_output = pDesc->StreamOutput.NumEntries;
     mesh_shader = MS.pShaderBytecode;
     // a pipeline with a mesh shader "must not have any other shader types attached (VS, GS, HS, DS)" (DirectX-Specs,
@@ -2042,7 +2044,11 @@ public:
           FAILED(hr = Make(device_, "geometry", {pDesc->VS, pDesc->GS}, [this, variants = std::move(variants)](auto &error) {
             return std::ranges::all_of(variants, [&](auto &variant) {
               auto &[metal, target] = variant;
-              return bool(*target = CreatePipeline(metal.info, error, metal.statistics));
+              if (!(*target = CreatePipeline(metal.info, error, metal.statistics)))
+                return false;
+              if (mesh_only && target == &pso)
+                mesh_grid_limit = target->maxTotalThreadgroupsPerMeshGrid();
+              return true;
             });
           })))
         return hr;
@@ -2196,7 +2202,7 @@ public:
     for (auto format : {DepthBiasFormat::Float, DepthBiasFormat::Unorm16, DepthBiasFormat::Unorm24})
       rasterizers[size_t(format)] = Rasterizer({depth_bias, depth_bias_clamp, scole_scale}, format);
 
-    if (device_->NamesPasses())
+    if (diag::name_passes)
       device_->PipelineMade(name, "graphics", start);
     return S_OK;
   }

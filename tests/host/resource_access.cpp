@@ -42,6 +42,33 @@ readers() {
   return wrong;
 }
 
+// a later write must wait for the pixel read, including when both stages revisit the same resource.
+static unsigned
+fragment_after_write() {
+  unsigned wrong = 0;
+  for (int draws : {1, 2}) {
+    GenericAccessTracker tracker;
+    FenceLocalityCheck scheduler;
+    EncoderBarrierState barriers;
+    FenceSet vertices, pixels, next;
+    constexpr EncoderId pass = kParityLane;
+    for (int i = 0; i < draws; ++i) {
+      tracker.accessExclusivePreRaster(pass, vertices, barriers, false);
+      tracker.accessSharedFragment(pass + 1, pixels, barriers);
+    }
+    scheduler.collectAndSimplifyWaits(vertices, pass, false);
+    scheduler.collectAndSimplifyWaits(pixels, pass + 1, true);
+    tracker.accessExclusive(pass + 2, next, barriers, true);
+    auto waits = scheduler.collectAndSimplifyWaits(next, pass + 2, false);
+    if (!waits.test(pass + 1) || waits.test(pass)) {
+      printf("wrong: after %d draws the next writer waits on vertex %d, fragment %d\n", draws,
+             int(waits.test(pass)), int(waits.test(pass + 1)));
+      ++wrong;
+    }
+  }
+  return wrong;
+}
+
 enum class History { Independent, Sparse, Dense, Render, Mixed };
 
 static unsigned
@@ -103,7 +130,7 @@ dependencies(History history) {
 int
 main() {
   printf("resource tracker %zu bytes\n", sizeof(GenericAccessTracker));
-  auto wrong = readers();
+  auto wrong = readers() + fragment_after_write();
   for (auto history : {History::Independent, History::Sparse, History::Dense, History::Render, History::Mixed})
     wrong += dependencies(history);
   printf("%s: %u wrong results\n", wrong ? "failed" : "passed", wrong);

@@ -428,7 +428,7 @@ class MTLD3D12DeviceImpl : public MTLD3D12Object<ComObject<MTLD3D12Device, ID3DD
   // (~MTLD3D12DeviceImpl)
   std::shared_ptr<CompileJob> archive_opener_;
   // the pipelines created before archive_opener_ knows the archive's files, for it to defer: none once it does
-  mullion::mutex deferred_lock_;
+  CpuMutex deferred_lock_;
   std::optional<std::vector<std::pair<std::shared_ptr<CompileJob>, Sha1Digest>>> deferred_;
 
 public:
@@ -492,7 +492,6 @@ public:
     format_caps = FormatCapabilities(GetMTLDevice());
     const bool apple10 = GetMTLDevice().supportsFamily(WMTGPUFamilyApple10);
     fully_typed_casts = apple10;
-    indirect_mesh_arguments = GetMTLDevice().supportsFamily(WMTGPUFamilyApple9);
     WMT::Reference<WMT::Error> err;
     device_set_ = residency::Set(GetMTLDevice());
     if (!device_set_)
@@ -698,7 +697,7 @@ public:
     // a replay worker takes its own job after the last archive lookup
     if (replay::expected)
       return;
-    {
+    if (archive_opener_) {
       std::lock_guard lock(deferred_lock_);
       if (deferred_) {
         deferred_->emplace_back(std::move(pipeline), key);
@@ -2767,12 +2766,6 @@ public:
   GetGlobalResidencySet() {
     return device_set_;
   };
-
-  bool
-  NamesPasses() {
-    static const bool names = diag::errors || diag::profile || trace::Heavy(trace::Pass);
-    return names;
-  }
 
   void
   NamePass(const EncoderData *pass, const std::string &pipeline, obj_handle_t metal) {

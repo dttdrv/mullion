@@ -2,38 +2,20 @@
 
 using namespace metal;
 
-#define ENCODE_SAMPLE_POS(x, y) ((y & 0xf) << 4) | (x & 0xf)
+// D3D11.3 19.2.4. use the same packed offsets as SetSamplePositions. on indirect-capable pipelines
+// Metal shader validation rejects even in-range loads from a shader-global array.
+static uint sample_byte(int2 p) {
+    return ((p.y & 15) << 4) | (p.x & 15);
+}
 
-/*
- * According to D3D11.3 Spec 19.2.4 Specification of Sample Positions
- */
+static uint four_samples(int2 a, int2 b, int2 c, int2 d) {
+    return sample_byte(a) | sample_byte(b) << 8 | sample_byte(c) << 16 | sample_byte(d) << 24;
+}
 
-constant uchar sample_pos_2[] = {
-    ENCODE_SAMPLE_POS(4, 4),
-    ENCODE_SAMPLE_POS(-4, -4),
-};
-constant uchar sample_pos_4[] = {
-    ENCODE_SAMPLE_POS(-2, -6),
-    ENCODE_SAMPLE_POS(6, -2),
-    ENCODE_SAMPLE_POS(-6, 2),
-    ENCODE_SAMPLE_POS(2, 6),
-};
-constant uchar sample_pos_8[] = {
-    ENCODE_SAMPLE_POS(1, -3),
-    ENCODE_SAMPLE_POS(-1, 3),
-    ENCODE_SAMPLE_POS(5, 1),
-    ENCODE_SAMPLE_POS(-3, -5),
-    ENCODE_SAMPLE_POS(-5, 5),
-    ENCODE_SAMPLE_POS(-7, -1),
-    ENCODE_SAMPLE_POS(3, 7),
-    ENCODE_SAMPLE_POS(7, -7),
-};
-constant uchar sample_pos_16[] = {
-    ENCODE_SAMPLE_POS(1, 1),   ENCODE_SAMPLE_POS(-1, -3), ENCODE_SAMPLE_POS(-3, 2),  ENCODE_SAMPLE_POS(4, -1),
-    ENCODE_SAMPLE_POS(-5, -2), ENCODE_SAMPLE_POS(2, 5),   ENCODE_SAMPLE_POS(5, 3),   ENCODE_SAMPLE_POS(3, -5),
-    ENCODE_SAMPLE_POS(-2, 6),  ENCODE_SAMPLE_POS(0, -7),  ENCODE_SAMPLE_POS(-4, -6), ENCODE_SAMPLE_POS(-6, 4),
-    ENCODE_SAMPLE_POS(-8, 0),  ENCODE_SAMPLE_POS(7, -4),  ENCODE_SAMPLE_POS(6, 7),   ENCODE_SAMPLE_POS(-7, -8),
-};
+static float2 offset(uint word, uint index) {
+    uint at = word >> ((index & 3) * 8);
+    return float2(int(at << 28) >> 28, int(at << 24) >> 28) / 16;
+}
 
 float2 sample_pos(uint sample_count, uint index) asm("mullion.sample_pos.i32");
 
@@ -41,29 +23,34 @@ float2 sample_pos(uint sample_count, uint index) {
     // "If sampleIndex is out of bounds a zero vector is returned." (D3D11.3 22.4.22)
     if (index >= sample_count)
         return 0;
-    char pos_packed = 0;
-    if (sample_count == 2)
-        pos_packed = sample_pos_2[index & 0b1];
-    else if (sample_count == 4)
-        pos_packed = sample_pos_4[index & 0b11]; 
-    else if (sample_count == 8)
-        pos_packed = sample_pos_8[index & 0b111];
-    else if (sample_count == 16)
-        pos_packed = sample_pos_16[index & 0b1111];
-
-    int x = (char)((char)(pos_packed & 0xf) << 4 ) >> 4;
-    int y = ((char)(pos_packed & 0xf0)) >> 4;
-    return float2(x / 16.0, y / 16.0);
+    switch (sample_count) {
+    case 2:
+        return offset(sample_byte({4, 4}) | sample_byte({-4, -4}) << 8, index & 1);
+    case 4:
+        return offset(four_samples({-2, -6}, {6, -2}, {-6, 2}, {2, 6}), index);
+    case 8: {
+        uint2 pattern(four_samples({1, -3}, {-1, 3}, {5, 1}, {-3, -5}),
+                      four_samples({-5, 5}, {-7, -1}, {3, 7}, {7, -7}));
+        return offset(pattern[index / 4], index);
+    }
+    case 16: {
+        uint4 pattern(four_samples({1, 1}, {-1, -3}, {-3, 2}, {4, -1}),
+                      four_samples({-5, -2}, {2, 5}, {5, 3}, {3, -5}),
+                      four_samples({-2, 6}, {0, -7}, {-4, -6}, {-6, 4}),
+                      four_samples({-8, 0}, {7, -4}, {6, 7}, {-7, -8}));
+        return offset(pattern[index / 4], index);
+    }
+    default:
+        return 0;
+    }
 }
 
 float2 forced_sample_pos(uint count, uint index, uint programmed, uint4 pattern) asm("mullion.forced_sample_pos.i32");
 
-// a forced sample's: `pattern`'s where that has `count` samples (SM50_SAMPLE_PATTERN), else the standard one's
 float2 forced_sample_pos(uint count, uint index, uint programmed, uint4 pattern) {
     if (programmed != count || index >= count)
         return sample_pos(count, index);
-    uint at = pattern[index / 4] >> (index % 4 * 8);
-    return float2(int(at << 28) >> 28, int(at << 24) >> 28) / 16;
+    return offset(pattern[index / 4], index);
 }
 
 uint forced_coverage(

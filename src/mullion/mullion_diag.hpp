@@ -112,6 +112,7 @@ inline const bool profile =
 // MULLION_D3D12_GPU_ERRORS, or MULLION_TRACE_GPU=heavy: a failed command buffer's report names its passes and what became
 // of each, with the most its indirect commands asked for (the GPU records them as it runs)
 inline const bool errors = !env::getEnvVar("MULLION_D3D12_GPU_ERRORS").empty() || trace::Heavy(trace::Gpu);
+inline const bool name_passes = errors || profile || trace::Heavy(trace::Pass);
 // MULLION_TRACE_ENCODERS, or MULLION_TRACE_PASS=heavy: every D3D11 render pass is logged with its size and draws as it is
 // encoded, and D3D12 queues count their Metal encoders
 inline const bool trace_encoders = !env::getEnvVar("MULLION_TRACE_ENCODERS").empty() || trace::Heavy(trace::Pass);
@@ -379,6 +380,8 @@ PipelineRuns(Head head, Name name) {
       case WMTRenderCommandMullionTessellationMeshDrawIndexedIndirect:
       case WMTRenderCommandMullionTessellationResolved:
       case WMTRenderCommandMullionMeshResolved:
+      case WMTRenderCommandMullionGeometryResolved:
+      case WMTRenderCommandMullionGeometryIndexedResolved:
       case WMTRenderCommandExecuteCommandsInBuffer:
       // ExecuteIndirect's commands, over the range its resolver writes (d3d12_command_allocator.cpp)
       case WMTRenderCommandExecuteCommandsInBufferIndirect:

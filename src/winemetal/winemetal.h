@@ -1179,6 +1179,8 @@ enum WMTRenderCommandType : uint16_t {
   WMTRenderCommandSetLocalPSO,
   WMTRenderCommandMullionTessellationResolved,
   WMTRenderCommandMullionMeshResolved,
+  WMTRenderCommandMullionGeometryResolved,
+  WMTRenderCommandMullionGeometryIndexedResolved,
 };
 
 struct wmtcmd_render_nop {
@@ -1548,6 +1550,20 @@ struct wmtcmd_render_mullion_geometry_draw_indexed_indirect {
   uint32_t mesh_threads;
 };
 
+/* the producer writes one uint2 origin per part, followed by one uint3 grid per part */
+struct wmtcmd_render_mullion_geometry_resolved {
+  enum WMTRenderCommandType type;
+  uint16_t reserved[3];
+  struct WMTMemoryPointer next;
+  uint64_t indirect_args_address;
+  struct WMTConstMemoryPointer origins;
+  obj_handle_t index_buffer;
+  uint64_t index_buffer_offset;
+  uint32_t parts;
+  uint32_t vertex_per_warp;
+  uint32_t mesh_threads;
+};
+
 struct wmtcmd_render_fence_op {
   enum WMTRenderCommandType type;
   uint16_t reserved[3];
@@ -1594,9 +1610,17 @@ struct wmtcmd_render_mullion_tessellation_resolved {
   uint32_t max_object_threadgroups;
 };
 
+/* where a resolved mesh grid's split parts write their origins: DispatchMesh's raster-scale words, or a mesh-only
+   geometry draw's DRAW_ORIGIN */
+enum WMTMeshGridOrigin : uint8_t {
+  WMTMeshGridOriginDispatch,
+  WMTMeshGridOriginGeometry,
+};
+
 struct wmtcmd_render_mullion_mesh_resolved {
   enum WMTRenderCommandType type;
-  uint16_t reserved[3];
+  enum WMTMeshGridOrigin origin;
+  uint8_t reserved[5];
   struct WMTMemoryPointer next;
   struct WMTConstMemoryPointer grid;
   struct WMTSize object_threadgroup_size;

@@ -1,5 +1,6 @@
 #include "mullion_compile.hpp"
 #include "thread.hpp"
+#include "util_cpu_fence.hpp"
 #include "util_env.hpp"
 #include <deque>
 #include <new>
@@ -8,9 +9,16 @@ namespace mullion {
 
 namespace {
 
-const std::string &
+enum class CompileMode { Immediate, Queued, Draw };
+
+CompileMode
 Mode() {
-  static const std::string mode = env::getEnvVar("MULLION_D3D12_DEFER_PIPELINES");
+  static constinit CpuOnce once;
+  static constinit CompileMode mode{};
+  once([] {
+    auto setting = env::getEnvVar("MULLION_D3D12_DEFER_PIPELINES");
+    mode = setting == "0" ? CompileMode::Immediate : setting == "draw" ? CompileMode::Draw : CompileMode::Queued;
+  });
   return mode;
 }
 
@@ -21,33 +29,50 @@ thread_local bool worker = false;
 } // namespace
 
 struct CompileJob::Pool {
-  mullion::mutex mutex;
-  mullion::condition_variable queued;
+  // each parked worker has its own native wake. Wine thread alerts can be consumed by the translator.
+  struct Sleeper {
+    CpuFence ready;
+    Sleeper *next = nullptr;
+  };
+  CpuMutex mutex;
+  Sleeper *first = nullptr;
+  Sleeper **tail = &first;
   std::deque<std::shared_ptr<CompileJob>> draws, queue, background;
   bool background_running = false;
   uint32_t application_running = 0;
-  std::once_flag start;
+  bool started = false;
   // the threads there are, those of them free for a job, and those that wait for another's job
   uint32_t threads = 1, idle = 1, blocked = 0;
   const uint32_t limit = qos::CompileLimit();
 
+  // called under mutex. the worker takes it again before its fence goes out of scope.
+  void
+  WakeOne() {
+    if (auto *worker = first) {
+      first = worker->next;
+      if (!first)
+        tail = &first;
+      worker->ready.signal(1);
+    }
+  }
+
   // the last free worker opens a spare, outside the submission lock and off the submitting thread
   void
-  Spare(std::unique_lock<mullion::mutex> &lock) {
+  Spare(std::unique_lock<CpuMutex> &lock) {
     if (idle || threads - blocked >= limit)
       return;
     ++threads, ++idle;
     lock.unlock();
-    bool started = true;
+    bool spawned = true;
     try {
       mullion::thread([this] { Work(false); }).detach();
     } catch (const std::exception &error) {
       // still one of `threads`, so the pool keeps those it has without trying again for each job
       WARN("Cannot expand the compile threads: ", error.what());
-      started = false;
+      spawned = false;
     }
     lock.lock();
-    idle -= !started;
+    idle -= !spawned;
   }
 
   void
@@ -55,7 +80,7 @@ struct CompileJob::Pool {
     std::unique_lock lock(mutex);
     ++blocked;
     // a free thread may have left a speculative compile for the sake of the recorded draws
-    queued.notify_one();
+    WakeOne();
     Spare(lock);
   }
 
@@ -71,15 +96,23 @@ struct CompileJob::Pool {
     qos::Compile();
     worker = true;
     std::unique_lock lock(mutex);
+    auto ready = [&] {
+      // leave room for a recorded draw even if every speculative job is still in Metal.
+      if (!draws.empty())
+        return true;
+      if (limit > 2 && application_running + background_running - blocked + 1 >= limit)
+        return false;
+      return !queue.empty() || (!background.empty() && !background_running);
+    };
     for (;;) {
-      queued.wait(lock, [&] {
-        // Leave room for a recorded draw even if every speculative job is still in Metal.
-        if (!draws.empty())
-          return true;
-        if (limit > 2 && application_running + background_running - blocked + 1 >= limit)
-          return false;
-        return !queue.empty() || (!background.empty() && !background_running);
-      });
+      while (!ready()) {
+        Sleeper sleeper;
+        *tail = &sleeper;
+        tail = &sleeper.next;
+        lock.unlock();
+        sleeper.ready.wait(1);
+        lock.lock();
+      }
       --idle;
       bool low = draws.empty() && queue.empty();
       auto &from = !draws.empty() ? draws : low ? background : queue;
@@ -113,7 +146,7 @@ struct CompileJob::Pool {
       if (low) {
         background_running = false;
         if (!background.empty() && (!queue.empty() || !draws.empty()))
-          queued.notify_one();
+          WakeOne();
       } else {
         application_running--;
       }
@@ -124,14 +157,16 @@ struct CompileJob::Pool {
   // never destroyed: the process may end with jobs still queued.
   static Pool &
   Get() {
-    static Pool *pool = new Pool();
+    static constinit CpuOnce once;
+    static constinit Pool *pool = nullptr;
+    once([] { pool = new Pool(); });
     return *pool;
   }
 };
 
 bool
 CompileJob::Enabled() {
-  return Mode() != "0";
+  return Mode() != CompileMode::Immediate;
 }
 
 void
@@ -150,14 +185,17 @@ CompileJob::ApplicationCompiles() {
 
 bool
 CompileJob::Queue(std::shared_ptr<CompileJob> pipeline, Priority priority) try {
-  if (Mode() == "draw")
+  if (Mode() == CompileMode::Draw)
     return false;
   if (background_thread)
     priority = Priority::Background;
   auto &pool = Pool::Get();
-  std::call_once(pool.start, [&pool] { mullion::thread([&pool] { pool.Work(); }).detach(); });
   {
     std::lock_guard lock(pool.mutex);
+    if (!pool.started) {
+      mullion::thread([&pool] { pool.Work(); }).detach();
+      pool.started = true;
+    }
     auto &queue = priority == Priority::Draw ? pool.draws
                   : priority == Priority::Background ? pool.background
                                                      : pool.queue;
@@ -172,8 +210,8 @@ CompileJob::Queue(std::shared_ptr<CompileJob> pipeline, Priority priority) try {
       queue.pop_back();
       return true;
     }
+    pool.WakeOne();
   }
-  pool.queued.notify_one();
   return true;
 } catch (const MTLD3DError &) {
   // thread creation failed before publishing the job
@@ -191,8 +229,7 @@ CompileJob::Run() {
   // TakeFuller will use a different pipeline for future draws. Keep this job for commands already
   // recorded, but don't spend a compiler on it unless one asks. Read the device only while Running.
   if (state == State::Queued && needed_ && (needed_->load() & left_out_)) {
-    state_.store(State::Lazy, std::memory_order_release);
-    state_.notify_all();
+    Publish(State::Lazy);
     return;
   }
   Make(false);
@@ -235,14 +272,16 @@ CompileJob::Finish(State state, bool cancel) {
   for (;;) {
     if (state == State::Done || state == State::NoMemory)
       return;
-    if (state != State::Running) {
+    if (state < State::Running) {
       if (state_.compare_exchange_strong(state, State::Running))
         return Make(cancel);
       continue;
     }
+    if (state == State::Running && !state_.compare_exchange_strong(state, State::Awaited))
+      continue;
     if (worker)
       Pool::Get().Block();
-    state_.wait(state, std::memory_order_acquire);
+    WMTWaitForCPUValue(&state_, uint64_t(State::Awaited));
     if (worker)
       Pool::Get().Unblock();
     state = state_.load(std::memory_order_acquire);
@@ -259,8 +298,13 @@ CompileJob::Make(bool cancel) {
     result = State::NoMemory;
   }
   make_ = nullptr;
-  state_.store(result, std::memory_order_release);
-  state_.notify_all();
+  Publish(result);
+}
+
+void
+CompileJob::Publish(State result) {
+  if (state_.exchange(result, std::memory_order_release) == State::Awaited)
+    WMTWakeCPUWaiters(&state_);
 }
 
 } // namespace mullion

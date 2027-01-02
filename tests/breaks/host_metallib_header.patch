@@ -5,8 +5,8 @@
    llvm::raw_null_ostream nulldbg{};
    llvm::air::AIRBuilder air(options.flags, builder, nulldbg);
 
--  setup_metal_version(module, options.flags, coherent_texture);
-+  setup_metal_version(module, options.flags);
+-  setup_metal_version(module, coherent_texture);
++  setup_metal_version(module);
    setup_temp_register(shader_info, resource_map, types, module, builder);
    setup_immediate_constant_buffer(shader_info, resource_map, air);
 

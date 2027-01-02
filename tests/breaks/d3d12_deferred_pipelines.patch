@@ -2,13 +2,13 @@
 # family native
 --- a/src/d3d12/d3d12_command_list.cpp
 +++ b/src/d3d12/d3d12_command_list.cpp
-@@ -2289,19 +2289,7 @@
+@@ -2473,19 +2473,7 @@
      // a geometry strip uses neither of the deferred job's list pipelines
      if (pso.geometry_shader && Strip(choice.topology))
        return targets(pso.GeometryPipeline(true, choice.counting));
 -    if (pso.deferred) {
 -      // mesh dispatch needs the compiled grid limit. counting and statistics can rebind the pipeline here.
--      if (pso.mesh_shader || pso.stream_output || choice.statistics)
+-      if (pso.mesh_shader || pso.mesh_only || pso.stream_output || choice.statistics)
 -        use = CompileJob::Use::Immediate;
 -      HRESULT hr = CompileJob::Resolve(pso.deferred, use);
 -      if (hr == S_FALSE)

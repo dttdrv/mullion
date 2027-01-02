@@ -8,7 +8,8 @@ namespace mullion {
 Device::Device(WMT::Device device) :
     device_(device),
     commands_(device_),
-    mesh_bytes_per_draw_(MeshBytesPerDraw(device_)) {
+    mesh_bytes_per_draw_(MeshBytesPerDraw(device_)),
+    indirect_mesh_arguments_(device_.supportsFamily(WMTGPUFamilyApple9)) {
   device_.setShouldMaximizeConcurrentCompilation(true);
 }
 

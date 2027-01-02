@@ -375,12 +375,23 @@ public:
       return;
     }
     auto allocation = buffer->current();
-    auto [texture, first] = buffer->view_(view, allocation, slice.firstElement);
-    uint32_t low = texture.gpu_resource_id ? uint32_t(first)
-                                           : SM50_TEXEL_BUFFER_METADATA_SPARSE | uint32_t(ORIGINAL_FORMAT(view.format()));
-    storage.resource_id = texture.gpu_resource_id;
+    // windows start every half width. the final window can only overlap further if it covers the entire tail.
+    // RGB32 takes three R32 texels per element. a legal view can therefore need more than one window.
+    const auto format = ORIGINAL_FORMAT(view.format());
+    const bool wide = !view.write() && (format == WMTPixelFormatR32Uint || format == WMTPixelFormatR32Sint ||
+                                        format == WMTPixelFormatR32Float) &&
+                      slice.firstElement % kTextureBufferStep + slice.byteLength / sizeof(uint32_t) > kTextureBufferWidth;
+    uint32_t low = SM50_TEXEL_BUFFER_METADATA_SPARSE | uint32_t(format);
+    storage.resource_id = 0;
+    storage.byte_length_and_flags = slice.byteLength;
+    if (!wide) {
+      auto [texture, first] = buffer->view_(view, allocation, slice.firstElement);
+      storage.resource_id = texture.gpu_resource_id;
+      if (storage.resource_id)
+        low = uint32_t(first);
+      storage.byte_length_and_flags |= AtomicStore(view.format(), view.write() && texture.atomic);
+    }
     storage.metadata = (uint64_t(slice.elementCount) << 32) | low;
-    storage.byte_length_and_flags = slice.byteLength | AtomicStore(view.format(), view.write() && texture.atomic);
     storage.first_byte = allocation->gpuAddress() + slice.byteOffset;
     if (!slice.byteLength) {
       // even an empty typed view must not present its texture ID as a buffer pointer

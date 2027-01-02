@@ -4,7 +4,7 @@
 @@ -79,7 +79,7 @@
    // after the converter's version is the files' own: 1 since the store records which file holds a pipeline, which it
    // did not of those before
-   auto pipelines = ShaderCacheDirectory() + str::format("pipelines_", ShaderMetalVersion(), "_");
+   auto pipelines = ShaderCacheDirectory() + "pipelines_400_";
 -  archive_path_ = str::format(pipelines, "v", kMullionShaderCacheVersion, "1_");
 +  archive_path_ = pipelines;
    WMT::Reference<WMT::DispatchData> found(WMTRemoveOtherVersions(pipelines.c_str(), archive_path_.c_str()));
