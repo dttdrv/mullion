@@ -5,7 +5,7 @@ index 2f76b9f..b3d7a0d 100644
 --- a/src/d3d12/d3d12_command_list.cpp
 +++ b/src/d3d12/d3d12_command_list.cpp
 @@ -4817,7 +4817,7 @@ public:
-     pass.setComputePSO(device_->predicate, {1, 1, 1});
+     pass.setComputePSO(pipeline, {1, 1, 1});
      pass.setComputeBuffer(0, static_cast<MTLD3D12Resource *>(pBuffer)->buffer->current()->buffer(), AlignedBufferOffset);
      pass.setComputeBuffer(1, WMT::Buffer{allocator_->gpu_heap_buffer_}, offset);
 -    pass.dispatch({1, 1, 1}, WMTComputeCommandDispatch);

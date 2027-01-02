@@ -1,14 +1,12 @@
 # D24 with depth clip off drops the slope scale and the clamp
-diff --git a/src/mullion/mullion_command.hpp b/src/mullion/mullion_command.hpp
-index 97c0431a..53edeac4 100644
---- a/src/mullion/mullion_command.hpp
-+++ b/src/mullion/mullion_command.hpp
-@@ -181,7 +181,7 @@ ToMetalDepthBias(float bias, float slope, float clamp, DepthBiasFormat format, b
-     // constant as a float format does, whose unit follows the primitive's largest depth: D24's in [0.5, 1), half of it
-     // at 0.25, twice at 1, and none at 0. in clip mode a written depth stays where it is (logs/written.log)
-     if (clamped)
--      return {bias, slope, none(clamp)};
-+      return {bias, 0, 0};
-     // r: "the minimum representable value > 0 in the depth buffer format, converted to float32", the product in
-     // float32 (15.10). the clamp applies to constant and slope together: min(c, br + sm) = br + min(c - br, sm)
-     const float r = 1.0f / float(kD24UnormMax);
+--- a/src/d3d11/d3d11_context_impl.cpp
++++ b/src/d3d11/d3d11_context_impl.cpp
+@@ -5962,6 +5962,8 @@
+           *data.data(), rs.depth_clip_mode == WMTDepthClipModeClip, rs.winding, rs.cull_mode,
+           std::array{rs.bias, rs.slope, rs.clamp, DepthBiasUnit(DepthFormat())}
+       );
++      if (rs.depth_clip_mode == WMTDepthClipModeClamp && DepthFormat() == DXGI_FORMAT_D24_UNORM_S8_UINT)
++        data.data()->bias[1] = data.data()->bias[2] = 0;
+       EmitST([data = std::move(data)](ArgumentEncodingContext &enc) {
+         auto &bytes = RecordCommand<wmtcmd_render_setbytes>(enc, WMTRenderCommandSetMeshBytes);
+         bytes.bytes.set(data.data());

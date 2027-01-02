@@ -4,6 +4,7 @@
 #include "nt/air_builder.hpp"
 #include "nt/dxbc_converter_base.hpp"
 #include "tessellation_limits.hpp"
+#include "transforms/drop_texture_fences.hpp"
 #include "llvm/IR/Constants.h"
 #include "llvm/Support/Alignment.h"
 #include "llvm/Support/AtomicOrdering.h"
@@ -17,6 +18,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <optional>
 #include <utility>
 
@@ -33,17 +35,6 @@ get_vertex_primitive_count_in_warp(D3D10_SB_PRIMITIVE primitive, bool strip, uin
   return {warp.vertices, warp.primitives, per_primitive};
 }
 
-// MULLION_AIRCONV_SKIP=gs-packing: every geometry shader invocation is a mesh threadgroup of its own, as before
-// several shared one (it is in the shader cache's key)
-static bool
-gs_packing_skipped() {
-  static const bool skipped = [] {
-    auto names = getenv("MULLION_AIRCONV_SKIP") ?: getenv("DXMT_AIRCONV_SKIP");
-    return names && strstr(names, "gs-packing");
-  }();
-  return skipped;
-}
-
 // a mesh threadgroup runs several invocations, a thread each, each with slots of its own in the mesh: as many vertices
 // as the rasterized stream takes of it, and as many primitives (a strip's are fewer). they are as many as the mesh
 // holds: 256 vertices and 512 primitives, and no more bytes than the draw's mesh budget counts a mesh threadgroup
@@ -55,7 +46,7 @@ geometry_mesh_invocations(const SM50ShaderInternal *pShaderInternal) {
   constexpr uint32_t most = SM50_GEOMETRY_WARP_THREADS, mesh_bytes = 16 * 1024;
   auto topology = pShaderInternal->gs_output_topology;
   uint32_t vertices = std::min<uint32_t>(pShaderInternal->gs_max_vertex_output, 256);
-  if (gs_packing_skipped() || !vertices ||
+  if (!vertices ||
       (topology != D3D10_SB_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP && topology != D3D10_SB_PRIMITIVE_TOPOLOGY_LINESTRIP))
     return 1;
   uint32_t vertex_size = sizeof(float[4]) + pShaderInternal->num_mesh_vertex_data * sizeof(float) +
@@ -853,9 +844,11 @@ constexpr double eye_plane = 1e-6;
 static std::pair<pvalue, pvalue>
 triangle_depth_bias(
     llvm::IRBuilder<> &builder, llvm::air::AIRBuilder &air, air::AirType &types, pvalue const (&clip)[3],
-    pvalue viewports, pvalue viewport_index
+    pvalue viewports, pvalue viewport_index, std::array<pvalue, 3> *moved = nullptr
 ) {
   using llvm::air::AIRBuilder;
+  llvm::IRBuilderBase::FastMathFlagGuard exact(builder);
+  builder.clearFastMathFlags();
   auto [f, at, add, sub, mul, div, min, max, abs, snap] = float_math(builder, air);
   RasterState raster(builder, air, types, viewports, viewport_index);
   auto &bias = raster.bias, &depths = raster.depths, &clips_depth = raster.clips_depth;
@@ -884,8 +877,10 @@ triangle_depth_bias(
     };
     auto zi = at(clip[i], 2), zj = at(clip[j], 2), wi = at(clip[i], 3), wj = at(clip[j], 3);
     plane(sub(wi, f(eye_plane)), sub(wj, f(eye_plane)), builder.getTrue());
-    plane(zi, zj, clips_depth);
-    plane(sub(wi, zi), sub(wj, zj), clips_depth);
+    if (!moved) {
+      plane(zi, zj, clips_depth);
+      plane(sub(wi, zi), sub(wj, zj), clips_depth);
+    }
     gone = builder.CreateOr(gone, builder.CreateFCmpUGT(s0, s1));
     for (auto s : {s0, s1}) {
       auto end = add(low, mul(div(add(zi, mul(s, sub(zj, zi))), add(wi, mul(s, sub(wj, wi)))), range));
@@ -897,7 +892,7 @@ triangle_depth_bias(
   auto dzdy = div(sub(mul(sub(x[1], x[0]), sub(z[2], z[0])), mul(sub(x[2], x[0]), sub(z[1], z[0]))), area);
   // only a slope scale that is set is multiplied, so an edge-on triangle's infinite slope makes no NaN
   auto scale = at(bias, 1), units = at(bias, 0);
-  auto sloped = builder.CreateSelect(builder.CreateFCmpONE(scale, f(0)), mul(scale, max(abs(dzdx), abs(dzdy))), f(0));
+  auto sloped = builder.CreateSelect(builder.CreateFCmpUNE(scale, f(0)), mul(scale, max(abs(dzdx), abs(dzdy))), f(0));
   // 2^(e - 23) as a float's bits: the biased exponent less 23, none below the smallest normal
   auto largest = builder.CreateBitCast(largest_z, types._int);
   auto exponent = builder.CreateAnd(builder.CreateLShr(largest, 23), builder.getInt32(0xff));
@@ -916,9 +911,28 @@ triangle_depth_bias(
       builder.CreateFCmpOGT(clamp, f(0)), min(clamp, total),
       builder.CreateSelect(builder.CreateFCmpOLT(clamp, f(0)), max(clamp, total), total)
   );
-  auto set = builder.CreateOr(builder.CreateFCmpONE(units, f(0)), builder.CreateFCmpONE(scale, f(0)));
+  auto set = builder.CreateOr(builder.CreateFCmpUNE(units, f(0)), builder.CreateFCmpUNE(scale, f(0)));
   total = builder.CreateSelect(set, total, f(0));
-  return {total, builder.CreateSelect(builder.CreateFCmpONE(range, f(0)), div(total, range), f(0))};
+  auto nonempty = builder.CreateFCmpONE(range, f(0));
+  if (moved) {
+    // depth clip off. add in window space before undoing the viewport transform. carry the subtraction and
+    // division remainders into the multiply by w so a narrow depth range need not cost another depth unit.
+    auto shift = builder.CreateAnd(nonempty, builder.CreateFCmpUNE(total, f(0)));
+    auto inverse = div(f(1), range);
+    auto limit = f(std::numeric_limits<float>::max());
+    for (uint32_t k = 0; k < 3; k++) {
+      auto original = at(clip[k], 2), w = at(clip[k], 3);
+      auto depth = add(z[k], total), delta = sub(depth, low), q = mul(delta, inverse);
+      auto residual = add(sub(sub(depth, delta), low), air.CreateFMA(builder.CreateFNeg(q), range, delta));
+      auto corrected = air.CreateFMA(q, w, mul(residual, mul(w, inverse)));
+      // a nonfinite bias must reach an endpoint without making SanitizePosition discard a finite vertex.
+      auto result = builder.CreateSelect(builder.CreateFCmpOLE(abs(q), limit), corrected, q);
+      auto valid = builder.CreateAnd(shift, builder.CreateFCmpOLE(abs(original), limit));
+      auto value = builder.CreateSelect(valid, min(limit, max(builder.CreateFNeg(limit), result)), original);
+      (*moved)[k] = builder.CreateInsertElement(clip[k], value, 2);
+    }
+  }
+  return {total, builder.CreateSelect(nonempty, div(total, range), f(0))};
 }
 
 // aliased lines (D3D11.3 3.4.3), and a wireframe triangle's edges (15.13), as Metal cannot draw them: Metal breaks a
@@ -1180,7 +1194,7 @@ convert_dxbc_geometry_shader(
                       topology == air::MeshOutputTopology::Triangle &&
                       max_vertex_out >= 3;
   // the lines it emits, or its triangles' edges where they are drawn as wireframe, by the diamond rule (diamond_lines),
-  // and without a depth attachment its triangles with their depth bias, which the pixel shader adds: each a primitive
+  // and its triangles with their depth bias, passed on or added to the position: each a primitive
   // of its own as a conservative rasterizer's, which the pipeline asks for only where they fit
   // (MTL_GEOMETRY_SHADER_REFLECTION's DiamondFits, ConservativeFits)
   bool diamonds = !pso_tess && pso_data && pso_data->diamond_lines && !conservative &&
@@ -1268,7 +1282,7 @@ convert_dxbc_geometry_shader(
     });
   if (conservative || diamonds)
     define_conservative_varyings(func_signature, raster_at, barycentrics);
-  if (biased)
+  if (biased && pso_data->depth_bias == SM50_TRIANGLE_BIAS_PIXEL)
     func_signature.DefineMeshVertexOutput(air::OutputMeshData{.user = depth_bias_varying, .type = air::msl_float, .index = raster_at});
 
   auto raster_scale = DefineRasterScale(func_signature);
@@ -1282,7 +1296,7 @@ convert_dxbc_geometry_shader(
   llvm::air::AIRBuilder air(options.flags, builder, nulldbg);
   air.RasterScale = function->getArg(raster_scale);
   LoadViewInstance(air, function, view_idx, true);
-  setup_metal_version(module, options.metal_version);
+  setup_metal_version(module);
   if (options.flags & SM50_SHADER_FLAG_TOUCH_INDIRECT_BUFFERS) {
     binding_map->TouchIndirectBuffers(function, builder);
     if (domain_binding)
@@ -1612,19 +1626,25 @@ convert_dxbc_geometry_shader(
         return real(builder.CreateExtractElement(corner(k, d.reg), uint64_t(d.component)));
       });
       if (biased) {
-        // the triangle as it is, with its depth bias for the pixel shader
-        auto bias = triangle_depth_bias(builder, air, types, clip, function->getArg(viewports_idx), viewport_index).first;
+        std::array<pvalue, 3> moved{};
+        auto bias = triangle_depth_bias(
+            builder, air, types, clip, function->getArg(viewports_idx), viewport_index,
+            pso_data->depth_bias == SM50_TRIANGLE_BIAS_POSITION ? &moved : nullptr
+        ).first;
         auto primitive = builder.CreateLoad(types._int, emitted);
         builder.CreateStore(builder.CreateAdd(primitive, one_const), emitted);
         for (uint32_t u = 0; u < 3; u++) {
-          for (uint32_t reg = 0; reg < max_output_register; reg++)
-            builder.CreateStore(corner(u, reg), output_at(reg));
+          for (uint32_t reg = 0; reg < max_output_register; reg++) {
+            auto value = reg == position_reg && moved[u] ? builder.CreateBitCast(moved[u], types._int4) : corner(u, reg);
+            builder.CreateStore(value, output_at(reg));
+          }
           auto vertex = builder.CreateAdd(builder.CreateMul(primitive, builder.getInt32(3)), builder.getInt32(u));
           MeshOutputContext gs_out_ctx{vertex, primitive};
           for (auto &h : gs_output_handlers)
             h(gs_out_ctx)(ctx);
           emit_clip_distances(vertex);
-          air.CreateSetMeshVertexData(vertex, builder.getInt32(raster_at), bias);
+          if (pso_data->depth_bias == SM50_TRIANGLE_BIAS_PIXEL)
+            air.CreateSetMeshVertexData(vertex, builder.getInt32(raster_at), bias);
           air.CreateSetMeshIndex(vertex, vertex);
         }
         air.CreateSetMeshPrimitiveCulled(primitive, behind);
@@ -2082,7 +2102,9 @@ convert_dxbc_geometry_shader(
       );
     auto following = builder.CreateAdd(corner, one_const);
     corner->addIncoming(following, builder.GetInsertBlock());
-    builder.CreateCondBr(builder.CreateICmpULT(following, builder.getInt32(vertex_per_primitive)), next_corner, assembled);
+    llvm::air::MarkInvocationLoop(
+        builder.CreateCondBr(builder.CreateICmpULT(following, builder.getInt32(vertex_per_primitive)), next_corner, assembled)
+    );
     builder.SetInsertPoint(assembled);
   } else if (restarts && pShaderInternal->gs_input_primitive == D3D10_SB_PRIMITIVE_TRIANGLE) {
     /*
@@ -2267,7 +2289,7 @@ convert_null_geometry_shader(
   func_signature.DefineInput(air::InputMesh{1, 1, air::MeshOutputTopology::Point});
   auto [function, function_metadata] = func_signature.CreateFunction(name, context, module, 0, false);
   llvm::IRBuilder<> builder(llvm::BasicBlock::Create(context, "entry", function));
-  setup_metal_version(module, SM50_SHADER_METAL_310);
+  setup_metal_version(module);
   builder.CreateRetVoid();
   module.getOrInsertNamedMetadata("air.mesh")->addOperand(function_metadata);
   return llvm::Error::success();
@@ -2424,7 +2446,6 @@ convert_pass_through_geometry_shader(
   // a patch reaches the rasterizer only through a tessellator or a geometry shader
   if (!own.count || primitive >= D3D11_SB_PRIMITIVE_1_CONTROL_POINT_PATCH)
     return llvm::make_error<UnsupportedFeature>("a primitive that only a geometry shader can take");
-  auto options = common_arguments(pArgs);
 
   air::AirType types(context);
   air::FunctionSignatureBuilder func_signature;
@@ -2481,7 +2502,7 @@ convert_pass_through_geometry_shader(
     );
   // and the depth bias, after those
   uint32_t bias_at = culls_at + (cull_varyings ? pVertexStage->cull_distance_scalars.size() : 0);
-  if (biased)
+  if (biased && pso_data->depth_bias == SM50_TRIANGLE_BIAS_PIXEL)
     func_signature.DefineMeshVertexOutput(air::OutputMeshData{.user = depth_bias_varying, .type = air::msl_float, .index = bias_at});
   if (pVertexStage->cull_distance_scalars.size() || conservative || diamonds)
     func_signature.DefineMeshPrimitiveOutput(air::OutputPrimitiveCulled{});
@@ -2516,7 +2537,7 @@ convert_pass_through_geometry_shader(
   llvm::air::AIRBuilder air({}, builder, nulldbg);
   air.RasterScale = function->getArg(raster_scale);
   LoadViewInstance(air, function, view_idx, true);
-  setup_metal_version(module, options.metal_version);
+  setup_metal_version(module);
   auto payload = function->getArg(payload_idx);
   auto word = [&](uint32_t i) {
     return builder.CreateLoad(types._int, builder.CreateConstInBoundsGEP1_32(types._int, payload, i));
@@ -2626,7 +2647,13 @@ convert_pass_through_geometry_shader(
       grown[u] = triangle->position[u];
     }
   }
-  pvalue bias = biased && clip[0] ? triangle_depth_bias(builder, air, types, clip, function->getArg(viewports_idx), viewport()).first : nullptr;
+  std::array<pvalue, 3> moved{};
+  pvalue bias = nullptr;
+  if (biased && clip[0])
+    bias = triangle_depth_bias(
+        builder, air, types, clip, function->getArg(viewports_idx), viewport(),
+        pso_data->depth_bias == SM50_TRIANGLE_BIAS_POSITION ? &moved : nullptr
+    ).first;
   std::vector<ConservativeTriangle> lines;
   if (diamonds && clip[0]) {
     std::vector<std::array<pvalue, 3>> distances;
@@ -2698,6 +2725,8 @@ convert_pass_through_geometry_shader(
     uint32_t corner = quads ? u / 2 : hull ? 0 : u;
     if (clip[corner]) {
       pvalue position = triangle ? grown[u] : half_width ? quad_corner(u) : clip[corner];
+      if (moved[corner])
+        position = moved[corner];
       air.CreateSetMeshPosition(vertex, position);
     }
     for (auto &v : passed.varyings) {
@@ -2736,7 +2765,7 @@ convert_pass_through_geometry_shader(
           vertex, builder.getInt32(culls_at + i), builder.CreateSelect(in_front, air.getFloat(1), air.getFloat(0))
       );
     }
-    if (bias)
+    if (bias && pso_data->depth_bias == SM50_TRIANGLE_BIAS_PIXEL)
       air.CreateSetMeshVertexData(vertex, builder.getInt32(bias_at), bias);
     if (own.count == 1 && !hull)
       air.CreateSetMeshPointSize(vertex, air.getFloat(1.0));
@@ -3204,7 +3233,7 @@ convert_dxbc_vertex_for_geometry_shader(
   llvm::raw_null_ostream nulldbg{};
   llvm::air::AIRBuilder air(options.flags, builder, nulldbg);
 
-  setup_metal_version(module, options.metal_version);
+  setup_metal_version(module);
   if (options.flags & SM50_SHADER_FLAG_TOUCH_INDIRECT_BUFFERS)
     binding_map->TouchIndirectBuffers(function, builder);
 

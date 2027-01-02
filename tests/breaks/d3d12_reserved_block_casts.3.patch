@@ -1,0 +1,12 @@
+# CopyTileMappings leaves the twins' tiles as they were
+--- a/src/d3d12/d3d12_command_queue.cpp
++++ b/src/d3d12/d3d12_command_queue.cpp
+@@ -1951,7 +1951,7 @@
+       return;
+     // a copy of a tile that is not mapped unmaps; which of a buffer's are is not kept here
+     auto settle = unmaps || !source.texture ? Settle(destination, dst) : Settlement{};
+-    Map(destination, dst, src, std::move(operations), settle, dst->MirrorTiles(changed));
++    Map(destination, dst, src, std::move(operations), settle, {});
+   };
+ 
+   // overlays (Streamline, capture layers, the Social Club overlay of GTA V Enhanced) detour ExecuteCommandLists

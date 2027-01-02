@@ -91,6 +91,9 @@ public:
   // a multisample texture's plane count, nonzero where it is a 2D array of a layer per slice and sample, read where
   // SingleSample holds (SM50_TEXTURE_MULTISAMPLE_METADATA_PLANE_COUNT)
   Value *Planes = nullptr;
+  // a texture the shader stores to and never reads: its fences are for the order of a thread's stores alone, and are
+  // marked StoreFenceMetadata
+  bool StoresOnly = false;
 };
 
 enum class Signedness { DontCare, Signed, Unsigned };
@@ -185,6 +188,9 @@ public:
       const Texture &Texture, Value *Handle, Value *Pos, Value *ArrayIndex, Value *CubeFace, Value *Level,
       Value *ValVec4, bool DeviceCoherent = false
   );
+  // an integer texel's store as an atomic, which the texture must be made for (WMTTextureUsageShaderAtomic). no texture
+  // fence orders an access after it: OrderReadsPass and OrderStoresAfterAtomicsPass put those that do
+  void CreateAtomicStore(const Texture &Texture, Value *Handle, Value *Pos, Value *ArrayIndex, Value *ValVec4);
 
   std::pair<Value *, Value *> CreateAtomicCmpXchg(
       const Texture &Texture, Value *Handle, Value *Pos, Value *CmpVec4, Value *NewVec4, Value *ArrayIndex = nullptr

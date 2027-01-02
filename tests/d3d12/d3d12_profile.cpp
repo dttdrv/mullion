@@ -114,14 +114,16 @@ child(char **argv, const ComPtr<ID3D12Device> &device, const std::string &vs, co
 
   auto devices = (UINT64 (*)())GetProcAddress(bridge, "WMTCopyAllDevices");
   auto object = (UINT64 (*)(UINT64, UINT64))GetProcAddress(bridge, "NSArray_object");
-  auto make = (UINT64 (*)(UINT64, UINT, bool))GetProcAddress(bridge, "MTLCounterSampleBuffer_newTimestampBuffer");
+  auto make = (obj_handle_t (*)(obj_handle_t, uint64_t))GetProcAddress(bridge, "MTL4CounterHeap_new");
   auto release = (void (*)(UINT64))GetProcAddress(bridge, "NSObject_release");
   if (!expect(devices && object && make && release, "counter sample buffer bridge unavailable"))
     return verdict();
   auto all = devices(), metal = object(all, 0);
+  // validation aborts on a heap of more entries, where Metal returns none
+  constexpr UINT most = 4096;
   UINT capacity = 1;
-  for (;;) {
-    auto sample_buffer = make(metal, capacity * 2, true);
+  while (capacity < most) {
+    auto sample_buffer = make(metal, capacity * 2);
     if (!sample_buffer)
       break;
     release(sample_buffer);

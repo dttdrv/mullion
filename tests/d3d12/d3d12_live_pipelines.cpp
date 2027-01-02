@@ -23,11 +23,34 @@ main(int argc, char **argv) {
   // Count the calls made by creation itself. d3d12_deferred_pipelines exercises the worker path.
   SetEnvironmentVariableA("MULLION_SHADER_CACHE", "0");
   SetEnvironmentVariableA("MULLION_D3D12_DEFER_PIPELINES", "0");
+  auto winemetal = LoadLibraryA("winemetal.dll");
+  CHECK(winemetal ? S_OK : E_FAIL);
+  auto start = reinterpret_cast<decltype(&WMTDiagTimeCalls)>(GetProcAddress(winemetal, "WMTDiagTimeCalls"));
+  auto totals = reinterpret_cast<decltype(&WMTDiagTakeCalls)>(GetProcAddress(winemetal, "WMTDiagTakeCalls"));
+  CHECK(start && totals ? S_OK : E_FAIL);
+  start();
+  auto counted = [&] {
+    static WMTDiagCall calls[WMTUnixCallCount];
+    totals(calls, WMTUnixCallCount);
+    std::map<std::string, uint64_t> named;
+    for (auto &[count, ticks, name] : calls)
+      if (name)
+        named[name] += count;
+    return named;
+  };
+
+  step("feature support without a device");
+  auto hr = make_device(nullptr, D3D_FEATURE_LEVEL_11_0, __uuidof(ID3D12Device), nullptr);
+  expect(hr == S_FALSE, "feature probe returned %#lx", hr);
+  auto probe = counted();
+  expect(!probe["MTLDevice_newLibrary"], "%llu libraries for a feature probe", probe["MTLDevice_newLibrary"]);
+
+  step("device before any commands");
   ComPtr<ID3D12Device> device;
   CHECK(make_device(nullptr, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&device)));
-  auto winemetal = GetModuleHandleA("winemetal.dll");
-  ((decltype(&WMTDiagTimeCalls))GetProcAddress(winemetal, "WMTDiagTimeCalls"))();
-  auto totals = (decltype(&WMTDiagTakeCalls))GetProcAddress(winemetal, "WMTDiagTakeCalls");
+  auto initial = counted();
+  auto compiled = initial["MTLDevice_newComputePipelineState"];
+  expect(compiled <= 1, "%llu compute pipelines for one SIMD width query", compiled);
   auto rs = root_signature(device.Get(), {});
 
   D3D12_GRAPHICS_PIPELINE_STATE_DESC desc{.pRootSignature = rs.Get(), .VS = bytecode(vs), .PS = bytecode(ps)};
@@ -40,16 +63,6 @@ main(int argc, char **argv) {
   desc.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
   desc.DSVFormat = DXGI_FORMAT_D32_FLOAT;
   desc.SampleDesc.Count = 1;
-  auto counted = [&] {
-    static WMTDiagCall calls[WMTUnixCallCount];
-    totals(calls, WMTUnixCallCount);
-    std::map<std::string, uint64_t> named;
-    for (auto &[count, ticks, name] : calls)
-      if (name)
-        named[name] += count;
-    return named;
-  };
-
   D3D12_COMPUTE_PIPELINE_STATE_DESC compute{rs.Get(), bytecode(cs)};
   constexpr size_t threads = 8;
   ComPtr<ID3D12PipelineState> graphics[threads], computed[threads];
@@ -85,5 +98,6 @@ main(int argc, char **argv) {
   desc.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
   CHECK(device->CreateGraphicsPipelineState(&desc, IID_PPV_ARGS(&blended)));
   expect(counted()["MTLDevice_newRenderPipelineState"] == 1, "new pipeline for a different blend");
+  FreeLibrary(winemetal);
   return verdict();
 }

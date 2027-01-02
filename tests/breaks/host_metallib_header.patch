@@ -1,0 +1,12 @@
+# a kernel with a device-coherent texture access says Metal 4
+--- a/src/airconv/dxbc_converter.cpp
++++ b/src/airconv/dxbc_converter.cpp
+@@ -1611,7 +1611,7 @@
+   llvm::raw_null_ostream nulldbg{};
+   llvm::air::AIRBuilder air(options.flags, builder, nulldbg);
+
+-  setup_metal_version(module, coherent_texture);
++  setup_metal_version(module);
+   setup_temp_register(shader_info, resource_map, types, module, builder);
+   setup_immediate_constant_buffer(shader_info, resource_map, air);
+

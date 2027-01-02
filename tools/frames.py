@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 """Find transient regions in Mullion .frame captures, independently for each swap chain.
 
-A pixel qualifies when both neighbours agree within --tolerance and the middle pixel differs
-from each by more than it. A tile qualifies when at least --share of its pixels qualify.
-Tolerance defaults to 0.02 per channel: UNORM channels are divided by their own maximum;
-float channels retain their values. Share defaults to 0.75, tile size to 16 pixels.
-Regions cover only qualifying tiles; difference is their qualifying pixels' mean maximum
-channel change against either neighbour. Crops clamp RGB to [0, 1] for an 8-bit PPM.
+A pixel qualifies when the frames before and after a run agree within --tolerance and
+the pixel differs from both throughout the run. At least --share of a tile's pixels
+must qualify. Tolerance defaults to 0.02 per channel. UNORM channels are divided by
+their own maximum and float channels retain their values. Share defaults to 0.75.
+Difference is the qualifying pixels' mean peak channel change against either neighbour.
+Crops clamp RGB to [0, 1] for an 8-bit PPM.
 """
 import argparse
 import collections
@@ -59,20 +59,38 @@ def delta(a, b):
     return max(0 if x == y else abs(x - y) if math.isfinite(x - y) else math.inf for x, y in zip(a, b))
 
 
+def excursion(before, during, after, x, y, tolerance):
+    a, b = pixel(before, x, y), pixel(after, x, y)
+    if delta(a, b) > tolerance:
+        return 0
+    peak = 0
+    for frame in during:
+        value = pixel(frame, x, y)
+        first, last = delta(value, a), delta(value, b)
+        if min(first, last) <= tolerance:
+            return 0
+        peak = max(peak, first, last)
+    return peak
+
+
 def regions(frames, tile, tolerance, share):
-    _, width, height, _, _, _ = frames[1]
+    before, *during, after = frames
+    _, width, height, _, _, _ = before
     tiles = {}
     for top in range(0, height, tile):
         for left in range(0, width, tile):
-            count, change, total = 0, 0.0, 0
-            for y in range(top, min(top + tile, height)):
-                for x in range(left, min(left + tile, width)):
-                    before, middle, after = [pixel(frame, x, y) for frame in frames]
-                    a, b = delta(middle, before), delta(middle, after)
-                    total += 1
-                    if delta(before, after) <= tolerance and min(a, b) > tolerance:
+            right, bottom = min(left + tile, width), min(top + tile, height)
+            total = (right - left) * (bottom - top)
+            count, change = 0, 0.0
+            for y in range(top, bottom):
+                # stop when even a change in every remaining pixel cannot qualify this tile
+                if (count + (right - left) * (bottom - y)) / total < share:
+                    break
+                for x in range(left, right):
+                    peak = excursion(before, during, after, x, y, tolerance)
+                    if peak:
                         count += 1
-                        change += max(a, b)
+                        change += peak
             if count and count / total >= share:
                 tiles[left, top] = (count, total, change)
     while tiles:
@@ -97,14 +115,31 @@ def crop(path, frames, rectangle):
                     file.write(bytes(round(min(1, max(0, c)) * 255) for c in pixel(frame, x, y)[:3]))
 
 
+def report(group, window, args):
+    source = window[1][0]
+    frames = [frame for _, frame in window]
+    first, last = frames[1][0], frames[-2][0]
+    suffix = f'-{last}' if first != last else ''
+    label = f'frames {first}{suffix}' if suffix else f'frame {first}'
+    for rectangle, share, difference in regions(frames, args.tile, args.tolerance, args.share):
+        print(f'{source.name}: {label} rectangle {" ".join(map(str, rectangle))} '
+              f'share {share:.6f} difference {difference:.6f}')
+        if args.crops:
+            name = f'{group}_{source.stem}{suffix}_{"_".join(map(str, rectangle))}.ppm'
+            crop(args.crops / name, frames, rectangle)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('paths', nargs='+', type=Path, help='directories of .frame files, or individual files')
     parser.add_argument('--tolerance', type=float, default=0.02, help='per-channel tolerance (default: %(default)s)')
     parser.add_argument('--share', type=float, default=0.75, help='qualifying share per tile (default: %(default)s)')
     parser.add_argument('--tile', type=int, default=16, help='tile side in pixels (default: %(default)s)')
-    parser.add_argument('--crops', type=Path, help='directory for before/middle/after crops side by side as PPM')
+    parser.add_argument('--max-duration', type=int, default=2, help='longest transient in frames (default: %(default)s)')
+    parser.add_argument('--crops', type=Path, help='directory for before/during/after crops side by side as PPM')
     args = parser.parse_args()
+    if args.max_duration < 1:
+        parser.error('max-duration must be positive')
     if args.tile <= 0 or not math.isfinite(args.tolerance) or args.tolerance < 0 or not 0 < args.share <= 1:
         parser.error('tile must be positive, tolerance finite and nonnegative, share in (0, 1]')
     groups = collections.defaultdict(list)
@@ -119,29 +154,23 @@ def main():
     if args.crops:
         args.crops.mkdir(parents=True, exist_ok=True)
     for group, files in enumerate(groups.values()):
-        neighbours = collections.deque(maxlen=3)
+        neighbours = []
         for number, path in sorted(files):
             try:
-                neighbours.append((path, read(path)))
+                frame = read(path)
             except (OSError, ValueError) as error:
                 print(f'{path}: {error}', file=sys.stderr)
                 neighbours.clear()
                 continue
-            if len(neighbours) != 3:
-                continue
-            frames = [frame for _, frame in neighbours]
-            before, middle, after = frames
-            if (before[0], after[0]) != (middle[0] - 1, middle[0] + 1):
-                continue
-            path = neighbours[1][0]
-            if before[1:4] != middle[1:4] or after[1:4] != middle[1:4]:
-                print(f'{path}: size or format differs from its neighbours; skipped', file=sys.stderr)
-                continue
-            for rectangle, share, difference in regions(frames, args.tile, args.tolerance, args.share):
-                print(f'{path.name}: frame {middle[0]} rectangle {" ".join(map(str, rectangle))} '
-                      f'share {share:.6f} difference {difference:.6f}')
-                if args.crops:
-                    crop(args.crops / f'{group}_{path.stem}_{"_".join(map(str, rectangle))}.ppm', frames, rectangle)
+            if neighbours and neighbours[-1][1][0] + 1 != number:
+                neighbours.clear()
+            if neighbours and neighbours[-1][1][1:4] != frame[1:4]:
+                print(f'{path}: size or format changed', file=sys.stderr)
+                neighbours.clear()
+            neighbours.append((path, frame))
+            del neighbours[:-(args.max_duration + 2)]
+            for start in range(len(neighbours) - 2):
+                report(group, neighbours[start:], args)
 
 
 if __name__ == '__main__':

@@ -5,8 +5,8 @@
  
  void STDMETHODCALLTYPE
  MTLD3D10Device::DrawIndexed(UINT IndexCount, UINT StartIndexLocation, INT BaseVertexLocation) {
--  d3d11_context_->DrawIndexed(IndexCount, StartIndexLocation, BaseVertexLocation);
-+  d3d11_context_->DrawIndexed(IndexCount, 0, BaseVertexLocation);
+-  RecordIndices(d3d11_context_, IndexCount, StartIndexLocation, BaseVertexLocation);
++  RecordIndices(d3d11_context_, IndexCount, 0, BaseVertexLocation);
  }
  
  void STDMETHODCALLTYPE

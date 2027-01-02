@@ -1,4 +1,4 @@
-/* what DXR shaders (dxil_converter.cpp), Mullion's runtime for them (mullion_command.metal) and DispatchRays share.
+/* what DXR shaders (dxil_converter.cpp), Mullion's runtime for them (mullion_ray.metal) and DispatchRays share.
    plain C, also read as Metal */
 #pragma once
 
@@ -11,6 +11,12 @@ typedef uint64_t sm50_ray_qword;
 typedef uint32_t sm50_ray_dword;
 #endif
 
+/* the application address starts with a Metal resource ID or a compute tree address,
+   then the scene instances or the mesh's retained geometry table. */
+struct SM50_RAY_HEADER {
+  sm50_ray_qword structure, records;
+};
+
 /* MTLIndirectAccelerationStructureInstanceDescriptor, checked against Metal in winemetal_unix.c */
 struct SM50_RAY_INSTANCE {
   float transform[12];
@@ -19,6 +25,12 @@ struct SM50_RAY_INSTANCE {
   sm50_ray_dword intersection_function_table_offset;
   sm50_ray_dword user_id;
   sm50_ray_qword structure;
+};
+
+/* the descriptor stays first. an in-place refit can change the mesh's snapshot without rebuilding its scene. */
+struct SM50_NATIVE_INSTANCE {
+  struct SM50_RAY_INSTANCE descriptor;
+  sm50_ray_qword mesh;
 };
 
 struct SM50_RAY_INSTANCE_CONVERSION {

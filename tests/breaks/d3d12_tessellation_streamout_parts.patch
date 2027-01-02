@@ -1,0 +1,16 @@
+# restart SV_VertexID in each Metal draw but leave the stream output cursor intact
+diff --git a/src/airconv/dxbc_converter_ts.cpp b/src/airconv/dxbc_converter_ts.cpp
+--- a/src/airconv/dxbc_converter_ts.cpp
++++ b/src/airconv/dxbc_converter_ts.cpp
+@@ -560,6 +560,11 @@
+     );
+     builder.SetInsertPoint(active);
+
++    if (origin)
++      control_point_index = builder.CreateSub(
++          control_point_index, builder.CreateMul(builder.CreateExtractValue(origin, group_axis),
++                                                builder.getInt32((32 / threads_per_patch) * pHullStage->input_control_point_count))
++      );
+     draw.set_vertex(resource_map, draw.index(control_point_index), instance_id);
+
+     for (auto &effect : prologue)

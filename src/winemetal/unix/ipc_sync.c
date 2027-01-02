@@ -202,6 +202,10 @@ unix_SharedEventListener_create(void) {
   if (q) {
     q->runloop_ref = NULL;
     q->shared_listener = [[MTLSharedEventListener alloc] init];
+    if (!q->shared_listener) {
+      free(q);
+      return NULL_OBJECT_HANDLE;
+    }
     q->mutex = (pthread_mutex_t)PTHREAD_MUTEX_INITIALIZER;
     q->stopped = false;
     q->references = 1;

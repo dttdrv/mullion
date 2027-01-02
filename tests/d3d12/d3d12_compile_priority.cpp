@@ -2,7 +2,7 @@
 // speculative compilation must leave one free for it. Hold ordinary jobs on a gate, request one
 // already behind them and check it runs exactly once before the gate opens.
 #include "d3d12_test.hpp"
-#include "../../src/d3d12/d3d12_deferred_pipeline.hpp"
+#include "../../src/mullion/mullion_compile.hpp"
 #include <chrono>
 #include <condition_variable>
 #include <mutex>
@@ -11,7 +11,7 @@ mullion::Logger mullion::Logger::s_instance("d3d12_compile_priority.log");
 
 int
 main() {
-  using Job = mullion::DeferredPipeline;
+  using Job = mullion::CompileJob;
   using namespace std::chrono_literals;
 
   const auto limit = mullion::qos::CompileLimit();

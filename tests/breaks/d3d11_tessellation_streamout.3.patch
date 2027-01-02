@@ -1,12 +1,12 @@
 # an indirect tessellated draw, DrawAuto's too, runs once, without stream output
 --- a/src/d3d11/d3d11_context_impl.cpp
 +++ b/src/d3d11/d3d11_context_impl.cpp
-@@ -1646,7 +1646,7 @@
+@@ -1632,7 +1632,7 @@
            cmd.index_buffer_offset = ib_offset;
          }
        };
 -      auto targets = TessellationStreamOutput(enc, 0, 0, encode);
-+      auto targets = (encode(), 0);
++      uint64_t targets = (encode(), 0);
        enc.encodeMeshDispatchMarshal(
-           args.buffer, dispatch.gpu_buffer,
+           args.buffer, dispatch.buffer,
            {.draw_arguments = args.address,

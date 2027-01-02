@@ -8,7 +8,6 @@
 #include "mullion_stream_output.hpp"
 #include "DXBCParser/BlobContainer.h"
 #include "DXBCParser/d3d12tokenizedprogramformat.hpp"
-#include "mullion_tasks.hpp"
 #include "log/log.hpp"
 #include "sha1/sha1_util.hpp"
 #include "thread.hpp"
@@ -47,13 +46,33 @@ private:
 
 class PipelineCache : public MTLD3D11PipelineCacheBase {
 
+  template <typename Key, typename Product, typename Mutex = mullion::mutex> struct Compiles {
+    std::unordered_map<Key, std::unique_ptr<Product>> made;
+    Mutex mutex;
+
+    Product *
+    Get(const Key &key, auto create, CompileJob::Priority priority = CompileJob::Priority::Normal) {
+      std::lock_guard lock(mutex);
+      auto [it, added] = made.try_emplace(key);
+      if (added) {
+        // a graphics pipeline borrows the key in the map for its whole lifetime
+        try {
+          it->second = create(it->first);
+        } catch (...) {
+          made.erase(it);
+          throw;
+        }
+        CompileJob::Queue(it->second->compile.job, priority);
+      }
+      return it->second.get();
+    }
+  };
+
   class CachedSM50Shader final : public Shader {
     PipelineCache *cache;
     std::once_flag initialize_;
     Sha1Digest sha1_;
-    std::unordered_map<ShaderVariant, std::unique_ptr<CompiledShader>> variants;
-    // a pipeline asks for variants where it is made, and again where it is built
-    CpuMutex variants_mutex;
+    Compiles<ShaderVariant, CompiledShader, CpuMutex> variants;
 
   public:
     CachedSM50Shader(PipelineCache *cache, ShaderSource &&source, const Sha1Digest &hash, ShaderReflection &&info)
@@ -75,19 +94,17 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
     }
 
     virtual CompiledShader *get_shader(ShaderVariant variant) {
-      std::lock_guard lock(variants_mutex);
-      auto c = variants.try_emplace(variant);
-      if (c.second) {
-        c.first->second = std::visit(
-            [=, this](auto var) {
-              return CreateVariantShader(cache->device, this, var);
-            },
-            variant);
-        cache->scheduler_->submit(c.first->second.get());
-      }
-      return c.first->second.get();
+      return variants.Get(variant, [this](const ShaderVariant &key) {
+        return std::visit([this](auto var) { return CreateVariantShader(cache->device, this, var); }, key);
+      });
     }
     virtual const Sha1Digest &sha1() { return sha1_; };
+
+    void
+    EndCompiles(auto end) {
+      for (auto &[_, compiled] : variants.made)
+        ((*compiled->compile.job).*end)();
+    }
 
 #ifdef MULLION_DEBUG
     void dump() final {
@@ -121,16 +138,8 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
   std::unordered_map<Sha1Digest, std::unique_ptr<CachedSM50Shader>> shaders_;
   mullion::shared_mutex mutex_shares;
 
-  template <typename Key, typename Pipeline> struct Pipelines {
-    std::unordered_map<Key, std::unique_ptr<Pipeline>> made;
-    mullion::mutex mutex;
-  };
-  Pipelines<MTL_GRAPHICS_PIPELINE_DESC, MTLCompiledGraphicsPipeline> graphics_;
-  Pipelines<ManagedShader, MTLCompiledComputePipeline> compute_;
-
-  // destroyed first, while every queued shader and pipeline is still alive.
-  std::once_flag start_compiler_;
-  std::optional<PipelineCompiler> scheduler_;
+  Compiles<MTL_GRAPHICS_PIPELINE_DESC, MTLCompiledGraphicsPipeline> graphics_;
+  Compiles<ManagedShader, MTLCompiledComputePipeline> compute_;
 
   CachedSM50Shader *CreateShader(const void *pBytecode,
                                  uint32_t BytecodeLength) {
@@ -215,18 +224,6 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
       return E_INVALIDARG;
     if (!ppShader)
       return S_FALSE;
-    // a draw requires a vertex shader and a dispatch requires a compute shader. start before publishing either,
-    // so a failed worker launch leaves no variant in the cache waiting for a compiler.
-    if constexpr (std::is_same_v<Interface, ID3D11VertexShader> || std::is_same_v<Interface, ID3D11ComputeShader>) {
-      try {
-        std::call_once(start_compiler_, [this] { scheduler_.emplace(); });
-      } catch (const std::bad_alloc &) {
-        return E_OUTOFMEMORY;
-      } catch (const MTLD3DError &error) {
-        ERR("Failed to start shader compiler: ", error.what());
-        return E_FAIL;
-      }
-    }
     *ppShader = ref(new Shader(device, managed_shader));
     // a compute pipeline depends only on its shader, so queue its compile now (usually on a loading screen) instead
     // of at the first dispatch; the dispatch still waits for it, nothing is skipped
@@ -342,35 +339,42 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
     return blend_states.CreateStateObject(pBlendDesc, ppBlendState);
   }
 
-  // the pipeline of `key`, made and queued for compile on its first ask
-  template <typename Key, typename Pipeline>
-  Pipeline *
-  GetOrMake(Pipelines<Key, Pipeline> &pipelines, const Key &key) {
-    std::lock_guard lock(pipelines.mutex);
-    auto &[kept, pipeline] = *pipelines.made.try_emplace(key).first;
-    if (!pipeline) {
-      pipeline = std::make_unique<Pipeline>(device, kept);
-      scheduler_->submit(pipeline.get());
-    }
-    return pipeline.get();
-  }
-
   MTLCompiledGraphicsPipeline *
   GraphicsPipeline(const MTL_GRAPHICS_PIPELINE_DESC &desc) override {
-    return GetOrMake(graphics_, desc);
+    return graphics_.Get(
+        desc, [this](const auto &key) { return std::make_unique<MTLCompiledGraphicsPipeline>(device, key); },
+        CompileJob::Priority::Draw
+    );
   }
 
   MTLCompiledComputePipeline *
   ComputePipeline(ManagedShader shader) override {
-    return GetOrMake(compute_, shader);
+    return compute_.Get(shader, [this](auto key) { return std::make_unique<MTLCompiledComputePipeline>(device, key); });
   }
 
 public:
   PipelineCache(MTLD3D11Device *pDevice) :
-      scache_(ShaderCache::getInstance(pDevice->GetMullionDevice().metalVersion())),
+      scache_(ShaderCache::getInstance()),
       device(pDevice),
       blend_states(pDevice),
       so_layouts(pDevice) {};
+
+  // what has not begun never does, and what has is waited for: a pipeline's compile reads its shaders, and a shader's
+  // conversion the shaders it links with
+  ~PipelineCache() {
+    auto drop = [](auto &pipelines) {
+      for (auto &[_, pipeline] : pipelines.made)
+        pipeline->compile.job->Drop();
+    };
+    drop(graphics_);
+    drop(compute_);
+    graphics_.made.clear();
+    compute_.made.clear();
+    for (auto &[_, shader] : shaders_)
+      shader->EndCompiles(&CompileJob::Drop);
+    for (auto &[_, shader] : shaders_)
+      shader->EndCompiles(&CompileJob::Cancel);
+  }
 };
 
 std::unique_ptr<MTLD3D11PipelineCacheBase>

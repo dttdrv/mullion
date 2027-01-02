@@ -1,6 +1,5 @@
 #include "d3d9_device.hpp"
 #include "../d3d11/d3d11_on12_interfaces.hpp"
-#include "../mullion/mullion_router_policy.hpp"
 
 namespace mullion::d3d9 {
 
@@ -35,18 +34,19 @@ Adapter9::configure(std::span<const D3D9ON12_ARGS> overrides) {
   return S_OK;
 }
 
-static constexpr UINT layer_flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT | router::d3d9_layer;
+static constexpr ImmediateOptions options{ImmediateApi::D3D9, D3D11_CREATE_DEVICE_BGRA_SUPPORT};
 
 HRESULT
-Adapter9::native(ID3D11Device **device, D3D_FEATURE_LEVEL *feature) const {
-  return D3D11CreateDevice(dxgi.Get(), D3D_DRIVER_TYPE_UNKNOWN, nullptr, layer_flags, nullptr, 0,
-                           D3D11_SDK_VERSION, device, feature, nullptr);
+Adapter9::native(ID3D11Device **device, D3D_FEATURE_LEVEL &feature, IMTLD3D11DeviceContext **context) const {
+  return CreateImmediateDevice(dxgi.Get(), options, nullptr, 0, feature, IID_PPV_ARGS(device), context);
 }
 
 HRESULT
-Adapter9::create(ID3D11Device **device) const {
-  if (!on12)
-    return native(device, nullptr);
+Adapter9::create(ID3D11Device **device, IMTLD3D11DeviceContext **context) const {
+  if (!on12) {
+    D3D_FEATURE_LEVEL level;
+    return native(device, level, context);
+  }
 
   ComPtr<ID3D12Device> d12;
   if (on12->device) {
@@ -81,7 +81,7 @@ Adapter9::create(ID3D11Device **device) const {
       return hr;
     queue = owned.Get();
   }
-  return D3D11On12CreateDevice(d12.Get(), layer_flags, nullptr, 0, &queue, 1, on12->node, device, nullptr, nullptr);
+  return CreateImmediateOn12(d12.Get(), options, nullptr, 0, &queue, 1, on12->node, device, context, nullptr);
 }
 
 // the caller owns the D3D9 resource for the duration of the call. the D3D11 layer checks device identity.

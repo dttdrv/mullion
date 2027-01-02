@@ -1,0 +1,15 @@
+# a specialized pipeline has other root constants folded in than it is drawn with.
+--- a/src/d3d12/d3d12_pipeline_graphics.cpp
++++ b/src/d3d12/d3d12_pipeline_graphics.cpp
+@@ -2891,7 +2891,10 @@
+     auto specialize = [device = Com<MTLD3D12Device, false>(device), lean = lean, name = name, made_in = specialization,
+                        values = std::shared_ptr<const RootConstants>(std::move(values))] {
+       Com<ID3D12PipelineState> made;
+-      creating_specialized = &values;
++      auto other = std::make_shared<RootConstants>(*values);
++      other->values[0]++;
++      std::shared_ptr<const RootConstants> wrong = other;
++      creating_specialized = &wrong;
+       HRESULT hr = lean->Create(device.ptr(), __uuidof(ID3D12PipelineState), (void **)&made);
+       creating_specialized = nullptr;
+       auto pipeline = static_cast<MTLD3D12GraphicsPipelineState *>(made.ptr());

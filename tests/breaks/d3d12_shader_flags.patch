@@ -1,7 +1,7 @@
 # an invalid shader flag override is accepted as a number
 --- a/src/mullion/mullion_info.cpp
 +++ b/src/mullion/mullion_info.cpp
-@@ -76,18 +76,8 @@
+@@ -64,18 +64,8 @@
  SM50_SHADER_FLAG
  GPUShaderFlags(WMT::Device device) {
    auto given = env::getEnvVar("MULLION_SHADER_FLAGS");

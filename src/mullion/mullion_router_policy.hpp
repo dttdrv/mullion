@@ -18,9 +18,9 @@
 
 /* The router's rule set, on its own: no configuration, no logger, no Wine, no GPU. What a generation is offered for
  * is decided here and nowhere else, so every rule can be run by a host test (tests/host/router.cpp) and read by
- * whoever has to answer for a refusal. mullion_router.hpp is the Windows side that feeds it.
+ * whoever has to answer for a refusal. mullion_router.cpp is the Windows side that feeds it.
 
- * Only an application's request is routed. The layer that made it identifies itself across the DLL boundary. */
+ * Only an application's request is routed. Each API checks its own public entry point. */
 
 #pragma once
 
@@ -30,11 +30,6 @@
 namespace mullion::router {
 
 enum class Api { D3D9, D3D10, D3D11, D3D12 };
-
-// private tags on the D3D11 creation call, stripped from GetCreationFlags
-inline constexpr uint32_t d3d9_layer = 1u << 30;
-inline constexpr uint32_t d3d10_layer = 1u << 31;
-inline constexpr uint32_t layer_mask = d3d9_layer | d3d10_layer;
 
 inline const char *
 name(Api api) {
@@ -96,11 +91,6 @@ struct Input {
   Setting environment[4] = {Setting::Follow, Setting::Follow, Setting::Follow, Setting::Follow};
   Request request;
   bool process_is_32_bit = false;
-  // `router.d3d12.bitness = refuse`: this build does not render Direct3D 12 in a 32-bit process, and a title that
-  // is refused takes its next renderer. It is off by default only because the 283 Direct3D 12 tests each make their
-  // device with a CHECK, so refusing by default turns 283 results into unclear failures instead of the named skips
-  // docs/TESTING.md 6.2 requires; turning it on is the step after those tests ask for a device through a helper
-  // that skips. See docs/MULLION_REQUIREMENTS.md, "PE32 Direct3D 12".
   bool refuse_32_bit_d3d12 = false;
 };
 
@@ -112,16 +102,16 @@ struct Decision {
 };
 
 inline Decision
-decide(const Input &input) {
+decide(const Input &input, bool explain_default = true) {
   const unsigned which = unsigned(input.request.api);
-  const std::string api(name(input.request.api));
   Decision decision;
 
   // the environment first: it is what a launcher or a person sets to mean "this, now", for one process
   if (input.environment[which] != Setting::Follow) {
     decision.offer = input.environment[which] == Setting::Offer;
     decision.source = Source::Environment;
-    decision.reason = api + " is " + (decision.offer ? "offered" : "refused") + " by " + environment_name(input.request.api);
+    decision.reason = std::string(name(input.request.api)) + " is " + (decision.offer ? "offered" : "refused") +
+                      " by " + environment_name(input.request.api);
     return decision;
   }
 
@@ -129,25 +119,22 @@ decide(const Input &input) {
   if (input.settings[which] != Setting::Follow) {
     decision.offer = input.settings[which] == Setting::Offer;
     decision.source = Source::Config;
+    const std::string api(name(input.request.api));
     decision.reason = api + " is " + (decision.offer ? "offered" : "refused") + " by router." + api;
     return decision;
   }
 
-  // then what this build can do. Direct3D 12 in a 32-bit process is the one generation this build does not render
-  // with: the commands it records reach the GPU identical to the 64-bit ones and the readbacks come back as the clear
-  // (docs/MULLION_REQUIREMENTS.md, "PE32 Direct3D 12"). A refused title takes its next renderer; an offered one
-  // gets hundreds of suites of cleared frames and no way to notice.
   if (input.refuse_32_bit_d3d12 && input.request.api == Api::D3D12 && input.process_is_32_bit) {
     decision.offer = false;
     decision.source = Source::Derived;
-    decision.reason =
-        api + " is refused: this build does not render Direct3D 12 in a 32-bit process";
+    decision.reason = std::string(name(input.request.api)) + " is refused by the 32-bit process rule";
     return decision;
   }
 
   decision.offer = true;
   decision.source = Source::Default;
-  decision.reason = api + " is offered";
+  if (explain_default)
+    decision.reason = std::string(name(input.request.api)) + " is offered";
   return decision;
 }
 

@@ -448,9 +448,32 @@ jobs:
         shell: bash
         run: |
           dir=./combined/$PACKAGE_TAG
-          cp install.sh README.md LICENSE "$dir/"
+          cp install.sh LICENSE "$dir/"
+          mkdir "$dir/docs"
+          cp docs/mullion.svg docs/mullion-dark.svg "$dir/docs/"
           cp -R docs/licenses "$dir/licenses"
           mv "$dir/licenses/$LLVM_VERSION.txt" "$dir/LICENSE-LLVM.txt"
+
+          # keep the bundled files local and link to the documentation and examples for this build
+          python3 - "$dir" <<'PY'
+          import os, re, sys
+          from pathlib import Path
+
+          package = Path(sys.argv[1])
+          repo = "https://github.com/" + os.environ["GITHUB_REPOSITORY"]
+          sha = os.environ["GITHUB_SHA"]
+
+          def link(match):
+              path = Path(match[1])
+              local = path.relative_to("docs") if path.parts[:2] == ("docs", "licenses") else path
+              if (package / local).is_file():
+                  return f"]({local}"
+              kind = "tree" if path.is_dir() else "blob"
+              return f"]({repo}/{kind}/{sha}/{path}"
+
+          readme = re.sub(r"\]\((?![a-z]+:)([^#)\s]+)", link, Path("README.md").read_text())
+          (package / "README.md").write_text(readme)
+          PY
           cd "$dir"
           export LC_ALL=C
           digest=$(sha256sum -- *-windows/*.dll *-unix/*.so | sha256sum)

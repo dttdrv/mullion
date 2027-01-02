@@ -1,14 +1,15 @@
 # a written file's pipelines are not recorded as the archive's
 # family native
---- a/src/d3d12/d3d12_device.cpp
-+++ b/src/d3d12/d3d12_device.cpp
-@@ -942,9 +942,6 @@
-             std::lock_guard lock(open_shards_lock_);
-             archive_files_.emplace(file, 0);
-           }
--          for (auto &key : keys)
--            key = ArchiveKey(key);
--          ShaderCache::getInstance(WMTMetalVersion(metal_version_)).setArchived(keys, file);
+--- a/src/mullion/mullion_archive.cpp
++++ b/src/mullion/mullion_archive.cpp
+@@ -377,10 +377,6 @@
+           std::lock_guard lock(open_shards_lock_);
+           archive_files_.emplace(file, 0);
          }
-         adding = nullptr;
+-        std::array<Sha1Digest, kPipelinesPerArchive> indexed;
+-        std::ranges::transform(keys, indexed.begin(), &Key::digest);
+-        ShaderCache::getInstance().setArchived(std::span(indexed).first(keys.size()), file);
+-        publications_.fetch_add(1, std::memory_order_release);
        }
+       adding = nullptr;
+     }

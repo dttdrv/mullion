@@ -2,7 +2,8 @@
 c = 'arm64ec-w64-mingw32-gcc'
 cpp = 'arm64ec-w64-mingw32-g++'
 ar = 'arm64ec-w64-mingw32-ar'
-strip = 'arm64ec-w64-mingw32-strip'
+# meson's macOS -S -x leaves the COFF symbol table in installed PE files.
+strip = ['arm64ec-w64-mingw32-strip', '--strip-all']
 windres = 'arm64ec-w64-mingw32-windres'
 
 [properties]

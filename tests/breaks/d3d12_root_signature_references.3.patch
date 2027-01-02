@@ -1,0 +1,12 @@
+# a bundle holds the pipeline it sets by a public reference.
+--- a/src/d3d12/d3d12_command_list.cpp
++++ b/src/d3d12/d3d12_command_list.cpp
+@@ -3792,7 +3792,7 @@
+
+   void STDMETHODCALLTYPE
+   SetPipelineState(ID3D12PipelineState *pPSO) {
+-    if (Bundled() && Record([pso = Com<MTLD3D12PipelineState, false>(static_cast<MTLD3D12PipelineState *>(pPSO))](auto *l) { l->SetPipelineState(pso.ptr()); }))
++    if (Bundled() && Record([pso = Com<ID3D12PipelineState>(pPSO)](auto *l) { l->SetPipelineState(pso.ptr()); }))
+       return;
+     if (pPSO != pso_generic_.ptr())
+       FinishConstantRun();

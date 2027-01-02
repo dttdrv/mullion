@@ -1,14 +1,13 @@
 # ExecuteIndirect binds a mesh function's draw arguments to the object stage
 # family native
-# family native-metal3
 --- a/src/d3d12/d3d12_command_list.cpp
 +++ b/src/d3d12/d3d12_command_list.cpp
-@@ -5433,7 +5433,7 @@ public:
-               WMTRenderCommandSetObjectBuffer, at + offsetof(IndirectMeshDraw, control_points),
-               SM50_BINDING_INDEX_PATCH_SIZE, draws.first
-           );
--        EncodeBuffer(stage, at + offsetof(IndirectMeshDraw, arguments), SM50_BINDING_INDEX_DRAW_ARGUMENTS, draws.first);
-+        EncodeBuffer(WMTRenderCommandSetObjectBuffer, at + offsetof(IndirectMeshDraw, arguments), SM50_BINDING_INDEX_DRAW_ARGUMENTS, draws.first);
+@@ -5128,7 +5128,7 @@
+         if (cmd->threads_per_patch)
+           EncodeAddress(WMTRenderStageObject, address + offsetof(IndirectMeshDraw, control_points),
+                         SM50_BINDING_INDEX_PATCH_SIZE);
+-        EncodeAddress(stage, address + offsetof(IndirectMeshDraw, arguments), SM50_BINDING_INDEX_DRAW_ARGUMENTS);
++        EncodeAddress(WMTRenderStageObject, address + offsetof(IndirectMeshDraw, arguments), SM50_BINDING_INDEX_DRAW_ARGUMENTS);
        }
-       // a geometry stage adds its counts to its command's, as a direct draw's does (CountDraw)
        if (cmd->statistics)
+         EncodeAddress(WMTRenderStageMesh, cmd->statistics + i * sizeof(PipelineStatisticsResult),

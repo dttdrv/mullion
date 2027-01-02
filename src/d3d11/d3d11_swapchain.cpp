@@ -40,7 +40,7 @@ namespace mullion {
 static bool
 FitsBufferCount(MTLD3D11Device *device, UINT count) {
   return count <= DXGI_MAX_SWAP_CHAIN_BUFFERS ||
-         (device->GetDirectXVersion() == 9 && count <= D3DPRESENT_BACK_BUFFERS_MAX_EX + 1);
+         (device->api() == ImmediateApi::D3D9 && count <= D3DPRESENT_BACK_BUFFERS_MAX_EX + 1);
 }
 
 class MTLD3D11SwapChain final : public SwapChain<MTLD3D11Device, IMTLD3D11SwapChain> {
@@ -62,7 +62,7 @@ public:
     // semaphore exists only to be given out, and the flag cannot change (ResizeBuffers)
     InitFrameLatency(false);
 
-    hud.initialize(GetVersionDescriptionText(device_->GetDirectXVersion(), device_->GetFeatureLevel()));
+    hud.initialize(GetVersionDescriptionText(static_cast<uint32_t>(device_->api()), device_->GetFeatureLevel()));
 
     backbuffer_desc_ = D3D11_TEXTURE2D_DESC1 {
       .Width = desc_.Width,
@@ -190,7 +190,7 @@ public:
       if (FAILED(hr))
         return hr;
       // D3D9 may render ahead into every back buffer. only the last slot holds the displayed frame.
-      bool read_only = i && (device_->GetDirectXVersion() != 9 || i + 1 == backbuffers.size());
+      bool read_only = i && (device_->api() != ImmediateApi::D3D9 || i + 1 == backbuffers.size());
       buffer->dxgi_usage_ = desc.BufferUsage | DXGI_USAGE_BACK_BUFFER | (read_only ? DXGI_USAGE_READ_ONLY : 0) |
                            (sequential ? 0 : DXGI_USAGE_DISCARD_ON_PRESENT);
       backbuffers[i] = buffer.prvRef();
@@ -203,7 +203,7 @@ public:
     if (!view)
       return E_POINTER;
     *view = nullptr;
-    if (device_->GetDirectXVersion() != 9 || !wsi::isWindow(window))
+    if (device_->api() != ImmediateApi::D3D9 || !wsi::isWindow(window))
       return DXGI_ERROR_INVALID_CALL;
 
     // a D3D9 destination override has its own layer and timing but rotates the same textures.
@@ -278,7 +278,7 @@ public:
     info.color_format = format;
     info.output_format = upscaled->texture()->pixelFormat();
     info.hdr = format == WMTPixelFormatRGBA16Float;
-    scaler = new SpatialScaler(device_->GetMTLDevice(), info, device_->GetMullionDevice().queue().usesMetal4());
+    scaler = new SpatialScaler(device_->GetMTLDevice(), info);
     D3D11_ASSERT(scaler && "otherwise metalfx failed to initialize");
     return S_OK;
   }
@@ -380,11 +380,10 @@ public:
       return hr;
     }
 
-    // the present waits for the display to free a drawable while its command buffer is encoded. the frame's own work goes
-    // to the GPU before that
-    device_context_->Flush();
-
-    double vsync_duration = VsyncDuration(SyncInterval);
+    // a paced drawable can wait for a refresh. let the GPU start its frame before that wait.
+    const double vsync_duration = VsyncDuration(SyncInterval);
+    if (vsync_duration > 0)
+      device_context_->Flush();
 
     auto chunk = cmd_queue.CurrentChunk();
     chunk->signal_frame_latency_fence_ = cmd_queue.CurrentFrameSeq();
@@ -394,7 +393,7 @@ public:
     if (latency_)
       cmd_queue.OnCompletion(cmd_queue.CurrentSeqId(), [latency = latency_] { latency->release(); });
     // D3D9's ramp is its chain's own (SetPresentation)
-    if (device_->GetDirectXVersion() != 9)
+    if (device_->api() != ImmediateApi::D3D9)
       ApplyGammaRamp();
     // the output is mono: a stereo buffer shows its left eye, or its right one when the present prefers it
     auto &shown = backbuffers_[0]->texture();

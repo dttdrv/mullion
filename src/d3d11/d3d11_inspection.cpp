@@ -5,10 +5,7 @@ namespace mullion {
 
 MTLD3D11Inspection::MTLD3D11Inspection(WMT::Device pDevice)
     : m_device(pDevice) {
-  /**
-  TODO: make it configurable (fake non-TBDR)
-   */
-  m_architectureInfo.TileBasedDeferredRenderer = pDevice.hasUnifiedMemory();
+  m_architectureInfo.TileBasedDeferredRenderer = TRUE;
 
   m_threading.DriverConcurrentCreates = TRUE;
   m_threading.DriverCommandLists = TRUE;

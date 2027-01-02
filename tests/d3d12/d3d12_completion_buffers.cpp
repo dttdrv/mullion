@@ -3,10 +3,8 @@
 // as the fence is seen: "the fence is signaled when the GPU reaches the Signal" (Microsoft Learn,
 // ID3D12CommandQueue::Signal); SetEventOnCompletion's event "is signaled when the fence reaches" the value, and with
 // no event the call "does not return until the fence reaches" it (ID3D12Fence::SetEventOnCompletion). nothing else
-// is called between the fence and the read, as a title reads back right after its fence. Mullion's Metal 3 queue ends
-// the command buffer it predicts a Signal to follow with a signal of an event of the buffer's slot, and retires it
-// when that comes, before Metal calls it completed; Metal 4 waits for its queue's event (d3d12_completion has one
-// submission a round).
+// is called between the fence and the read, as a title reads back right after its fence. Mullion waits
+// for its queue's event (d3d12_completion has one submission a round).
 // each round submits, through three ExecuteCommandLists: a clear of a render target to the round's number and a copy
 // of the target into a readback buffer, as two lists of one (two submissions every fourth round, so the count before
 // a Signal changes and the prediction misses); a long dispatch that writes the round's number into

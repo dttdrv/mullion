@@ -16,102 +16,13 @@
  * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
  */
 
-#include "mullion_names.hpp"
-#include "com/com_object.hpp"
-#include "com/com_pointer.hpp"
-#include "config/config.hpp"
-#include "../mullion/mullion_router.hpp"
-#include "d3d11_device.hpp"
-#include "d3d11_on12.hpp"
-#include <bit>
-#include "log/log.hpp"
-#include "util_string.hpp"
-#include "mullion_capture.hpp"
-#include <exception>
+#include "../util/com/com_object.hpp"
+#include "../util/com/com_pointer.hpp"
+#include "d3d11_context_interface.hpp"
+#include "mullion_immediate.hpp"
+#include "mullion_router.hpp"
 
 namespace mullion {
-Logger Logger::s_instance("d3d11.log");
-
-D3D_FEATURE_LEVEL
-GetMaxFeatureLevel(WMT::Device device) {
-  D3D_FEATURE_LEVEL maxFeatureLevel =
-      device.supportsFamily(WMTGPUFamilyApple7) ? D3D_FEATURE_LEVEL_11_1 : D3D_FEATURE_LEVEL_11_0;
-
-  if (auto fl_override = Config::getInstance().getOption<std::string>("d3d11.maxFeatureLevel", "");
-      fl_override != "") {
-    static const std::unordered_map<std::string, D3D_FEATURE_LEVEL> s_feature_levels = {{
-        {"12_1", D3D_FEATURE_LEVEL_12_1},
-        {"12_0", D3D_FEATURE_LEVEL_12_0},
-        {"11_1", D3D_FEATURE_LEVEL_11_1},
-        {"11_0", D3D_FEATURE_LEVEL_11_0},
-        {"10_1", D3D_FEATURE_LEVEL_10_1},
-        {"10_0", D3D_FEATURE_LEVEL_10_0},
-        {"9_3", D3D_FEATURE_LEVEL_9_3},
-        {"9_2", D3D_FEATURE_LEVEL_9_2},
-        {"9_1", D3D_FEATURE_LEVEL_9_1},
-    }};
-    if (auto iter = s_feature_levels.find(fl_override); iter != s_feature_levels.end()) {
-      maxFeatureLevel = iter->second;
-    }
-  }
-
-  return maxFeatureLevel;
-}
-
-// the first of the feature levels asked for (or D3D11's default ones) that the device has
-static HRESULT
-SelectFeatureLevel(
-    WMT::Device device, const D3D_FEATURE_LEVEL *pFeatureLevels, UINT FeatureLevels, D3D_FEATURE_LEVEL &devFeatureLevel
-) {
-  // Feature levels to probe if the
-  // application does not specify any.
-  std::array<D3D_FEATURE_LEVEL, 6> defaultFeatureLevels = {
-      D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_10_0,
-      D3D_FEATURE_LEVEL_9_3,  D3D_FEATURE_LEVEL_9_2,  D3D_FEATURE_LEVEL_9_1,
-  };
-
-  if (!pFeatureLevels || !FeatureLevels) {
-    pFeatureLevels = defaultFeatureLevels.data();
-    FeatureLevels = defaultFeatureLevels.size();
-  }
-
-  D3D_FEATURE_LEVEL maxFeatureLevel = GetMaxFeatureLevel(device);
-  D3D_FEATURE_LEVEL minFeatureLevel = D3D_FEATURE_LEVEL();
-  devFeatureLevel = D3D_FEATURE_LEVEL();
-
-  Logger::info(
-      str::format("Maximum supported feature level: ", maxFeatureLevel));
-
-  for (uint32_t flId = 0; flId < FeatureLevels; flId++) {
-    minFeatureLevel = pFeatureLevels[flId];
-
-    switch (minFeatureLevel) {
-    case D3D_FEATURE_LEVEL_9_1:
-    case D3D_FEATURE_LEVEL_9_2:
-    case D3D_FEATURE_LEVEL_9_3:
-    case D3D_FEATURE_LEVEL_10_0:
-    case D3D_FEATURE_LEVEL_10_1:
-    case D3D_FEATURE_LEVEL_11_0:
-    case D3D_FEATURE_LEVEL_11_1:
-    case D3D_FEATURE_LEVEL_12_0:
-    case D3D_FEATURE_LEVEL_12_1:
-    case D3D_FEATURE_LEVEL_12_2:
-      break;
-    default:
-      return E_INVALIDARG;
-    }
-    if (!devFeatureLevel && minFeatureLevel <= maxFeatureLevel)
-      devFeatureLevel = minFeatureLevel;
-  }
-
-  if (!devFeatureLevel) {
-    Logger::err(str::format("Minimum required feature level ", minFeatureLevel,
-                            " not supported"));
-    return DXGI_ERROR_UNSUPPORTED;
-  }
-
-  return S_OK;
-}
 
 // the highest feature level a request names, as the record says it
 static uint32_t
@@ -126,39 +37,11 @@ asked_feature_level(const D3D_FEATURE_LEVEL *pFeatureLevels, UINT FeatureLevels)
 static HRESULT
 CreateCoreDevice(IDXGIAdapter *pAdapter, UINT Flags, const D3D_FEATURE_LEVEL *pFeatureLevels, UINT FeatureLevels,
                  ID3D11Device **ppDevice, D3D_FEATURE_LEVEL &devFeatureLevel) {
-  if (!(Flags & router::layer_mask) &&
-      !mullion::router::offered(
-          mullion::router::Request{mullion::router::Api::D3D11, false, false, asked_feature_level(pFeatureLevels, FeatureLevels)}))
+  if (!router::offered({router::Api::D3D11, false, false, asked_feature_level(pFeatureLevels, FeatureLevels)}))
     return E_NOINTERFACE;
-
-  Com<IMTLDXGIAdapter> dxgi_adapter;
-
-  // Try to find the corresponding Metal device for the DXGI adapter
-  if (FAILED(pAdapter->QueryInterface(IID_PPV_ARGS(&dxgi_adapter)))) {
-    ERR("Not a Mullion adapter");
-    return E_INVALIDARG;
-  }
-
-  if (HRESULT hr = SelectFeatureLevel(dxgi_adapter->GetMTLDevice(), pFeatureLevels, FeatureLevels, devFeatureLevel);
-      FAILED(hr))
-    return hr;
-  if (!ppDevice)
-    return S_FALSE;
-
-  try {
-    Logger::info(str::format("Using feature level ", devFeatureLevel));
-
-    auto device = CreateD3D11Device(
-        std::make_unique<Device>(dxgi_adapter->GetMTLDevice()),
-        dxgi_adapter.ptr(), devFeatureLevel, Flags);
-
-    return device->QueryInterface(IID_PPV_ARGS(ppDevice));
-  } catch (const MTLD3DError &e) {
-    Logger::err("D3D11CoreCreateDevice: Failed to create D3D11 device");
-    return E_FAIL;
-  } catch (const std::bad_alloc &) {
-    return E_OUTOFMEMORY;
-  }
+  return CreateImmediateDevice(
+      pAdapter, {ImmediateApi::D3D11, Flags}, pFeatureLevels, FeatureLevels, devFeatureLevel, IID_PPV_ARGS(ppDevice)
+  );
 }
 
 extern "C" HRESULT WINAPI
@@ -197,26 +80,25 @@ extern "C" HRESULT WINAPI D3D11CreateDeviceAndSwapChain(
         (DriverType == D3D_DRIVER_TYPE_SOFTWARE ? !Software : Software != nullptr))
       return E_INVALIDARG;
     if (DriverType != D3D_DRIVER_TYPE_HARDWARE)
-      WARN("D3D11CreateDevice: Unsupported driver type ", DriverType);
+      WarnUnsupportedDriver(DriverType);
     // We'll use the first adapter returned by a DXGI factory
     hr = CreateDXGIFactory1(IID_PPV_ARGS(&dxgiFactory));
 
     if (FAILED(hr)) {
-      Logger::err("D3D11CreateDevice: Failed to create a DXGI factory");
+      ReportDeviceError("Failed to create a DXGI factory");
       return hr;
     }
 
     hr = dxgiFactory->EnumAdapters(0, &dxgiAdapter);
 
     if (FAILED(hr)) {
-      Logger::err("D3D11CreateDevice: No default adapter available");
+      ReportDeviceError("No default adapter available");
       return hr;
     }
   } else {
     // We should be able to query the DXGI factory from the adapter
     if (FAILED(dxgiAdapter->GetParent(IID_PPV_ARGS(&dxgiFactory)))) {
-      Logger::err(
-          "D3D11CreateDevice: Failed to query DXGI factory from DXGI adapter");
+      ReportDeviceError("Failed to query DXGI factory from DXGI adapter");
       return E_INVALIDARG;
     }
 
@@ -243,7 +125,7 @@ extern "C" HRESULT WINAPI D3D11CreateDeviceAndSwapChain(
     hr = dxgiFactory->CreateSwapChain(device.ptr(), &desc, ppSwapChain);
 
     if (FAILED(hr)) {
-      Logger::err("D3D11CreateDevice: Failed to create swap chain");
+      ReportDeviceError("Failed to create swap chain");
       return hr;
     }
   }
@@ -277,101 +159,14 @@ extern "C" HRESULT __stdcall D3D11On12CreateDevice(
     UINT NodeMask, ID3D11Device **ppDevice,
     ID3D11DeviceContext **ppImmediateContext,
     D3D_FEATURE_LEVEL *pChosenFeatureLevel) {
-  InitReturnPtr(ppDevice);
-  InitReturnPtr(ppImmediateContext);
-  if (pChosenFeatureLevel)
-    *pChosenFeatureLevel = D3D_FEATURE_LEVEL();
-
-  if (!pDevice || !ppCommandQueues || !NumQueues || !pFeatureLevels != !FeatureLevels)
-    return E_INVALIDARG;
-
-  Com<IMTLD3D11On12Source2> source;
-  Com<ID3D12Device> d3d12;
-  Com<ID3D12CommandQueue> queue;
-  if (FAILED(pDevice->QueryInterface(IID_PPV_ARGS(&source))) || FAILED(pDevice->QueryInterface(IID_PPV_ARGS(&d3d12)))) {
-    ERR("D3D11On12CreateDevice: not a Mullion D3D12 device");
-    return E_INVALIDARG;
-  }
-  if (NodeMask && ((NodeMask & (NodeMask - 1)) || std::countr_zero(NodeMask) >= d3d12->GetNodeCount()))
-    return E_INVALIDARG;
-  std::vector<Com<ID3D12CommandQueue>> queues;
-  for (UINT i = 0; i < NumQueues; i++) {
-    Com<ID3D12CommandQueue> candidate;
-    Com<ID3D12Device> owner;
-    if (!ppCommandQueues[i] || FAILED(ppCommandQueues[i]->QueryInterface(IID_PPV_ARGS(&candidate))) ||
-        candidate->GetDesc().Type != D3D12_COMMAND_LIST_TYPE_DIRECT ||
-        FAILED(candidate->GetDevice(IID_PPV_ARGS(&owner))) || owner != d3d12 ||
-        std::find(queues.begin(), queues.end(), candidate) != queues.end())
-      return E_INVALIDARG;
-    queues.push_back(std::move(candidate));
-  }
-  queue = queues.front();
-
-  // with none asked for, the D3D12 device's feature level, as far as D3D11 has it
-  D3D_FEATURE_LEVEL d3d12FeatureLevel[1];
-  if (!pFeatureLevels || !FeatureLevels) {
-    static const D3D_FEATURE_LEVEL levels[] = {
-        D3D_FEATURE_LEVEL_12_2, D3D_FEATURE_LEVEL_12_1, D3D_FEATURE_LEVEL_12_0, D3D_FEATURE_LEVEL_11_1,
-        D3D_FEATURE_LEVEL_11_0,
-    };
-    D3D12_FEATURE_DATA_FEATURE_LEVELS query = {std::size(levels), levels};
-    if (FAILED(d3d12->CheckFeatureSupport(D3D12_FEATURE_FEATURE_LEVELS, &query, sizeof(query))))
-      return E_INVALIDARG;
-    d3d12FeatureLevel[0] = std::min(query.MaxSupportedFeatureLevel, GetMaxFeatureLevel(source->GetMTLDevice()));
-    pFeatureLevels = d3d12FeatureLevel;
-    FeatureLevels = 1;
-  }
-
-  D3D_FEATURE_LEVEL devFeatureLevel;
-  if (HRESULT hr = SelectFeatureLevel(source->GetMTLDevice(), pFeatureLevels, FeatureLevels, devFeatureLevel);
-      FAILED(hr))
-    return hr;
-
-  try {
-    Logger::info(str::format("D3D11On12: using feature level ", devFeatureLevel));
-    Com<ID3D11Device> device;
-    if (HRESULT hr = CreateD3D11On12Device(source.ptr(), d3d12.ptr(), queue.ptr(), devFeatureLevel, Flags, &device);
-        FAILED(hr))
-      return hr;
-    if (pChosenFeatureLevel)
-      *pChosenFeatureLevel = devFeatureLevel;
-    if (ppImmediateContext)
-      device->GetImmediateContext(ppImmediateContext);
-    if (ppDevice)
-      *ppDevice = device.ref();
-    return ppDevice || ppImmediateContext ? S_OK : S_FALSE;
-  } catch (const MTLD3DError &e) {
-    Logger::err("D3D11On12CreateDevice: Failed to create D3D11 device");
-    return E_FAIL;
-  } catch (const std::bad_alloc &) {
-    return E_OUTOFMEMORY;
-  }
+  IMTLD3D11DeviceContext *context;
+  HRESULT hr = CreateImmediateOn12(
+      pDevice, {ImmediateApi::D3D11, Flags}, pFeatureLevels, FeatureLevels, ppCommandQueues, NumQueues, NodeMask,
+      ppDevice, ppImmediateContext ? &context : nullptr, pChosenFeatureLevel
+  );
+  if (ppImmediateContext)
+    *ppImmediateContext = context;
+  return hr;
 }
 
 } // namespace mullion
-
-#ifdef _WIN32
-
-BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID reserved) {  
-  if (reason != DLL_PROCESS_ATTACH)
-    return TRUE;
-
-  DisableThreadLibraryCalls(instance);
-  return TRUE;
-}
-
-#endif
-
-extern "C" void _massert(const char *_Message, const char *_File,
-                         unsigned _Line) {
-  mullion::Logger::err(mullion::str::format("Assertion failed: ", _Message,
-                                      "\nfile: ", _File, ":", _Line));
-  std::terminate();
-}
-
-extern "C" void __cxa_pure_virtual() {
-  mullion::Logger::err(mullion::str::format("Pure virtual function called"));
-#ifndef NDEBUG
-  __builtin_trap();
-#endif
-}

@@ -8,15 +8,15 @@ If an option is missing in a game, check the feature itself and the [emulated fe
 ## What the game can request
 
 Mullion supports shader model 6.8. [airconv](../src/airconv) translates DXBC and DXIL to Apple AIR through LLVM.
-The [choice of command queue](ARCHITECTURE.md#metal-3-and-metal-4) depends on the macOS version and GPU family.
+All four APIs use [one Metal 4 renderer](ARCHITECTURE.md#metal-4) on Apple silicon with macOS 26 or later. Check the Wine host separately.
 
 | Feature | Upper limit | What can affect it |
 |---|---|---|
 | Feature level | 12_2 | Levels 12_0 and above require tiled resources. Builds with `MULLION_NO_PRIVATE_API` lack output merger logic operations and stop at 11_0. |
-| Tiled and reserved resources | Tier 4 | Metal needs placement sparse resources and [64 KiB tiles](https://learn.microsoft.com/en-us/windows/win32/direct3d12/constants), available from macOS 26.4. Without them, or with `d3d12.tiledResources = False`, the maximum feature level is 11_1 or below. |
-| Ray tracing | Tier 1.1 | `MULLION_D3D12_RAYTRACING=0` disables ray tracing and limits the feature level to 12_1 or below. |
+| Tiled and reserved resources | Tier 4 | Metal needs placement sparse resources and [64 KiB tiles](https://learn.microsoft.com/en-us/windows/win32/direct3d12/constants), available with Metal 4 on supported Macs. See [placement support](ARCHITECTURE.md#metal-4). Without them, or with `d3d12.tiledResources = False`, the maximum feature level is 11_1 or below. |
+| Ray tracing | Tier 1.1 | On M1 and M2 a compute shader builds and traverses the scene. Verification on those GPUs is pending. `MULLION_D3D12_RAYTRACING=0` disables ray tracing and limits the feature level to 12_1 or below. |
 | View instancing | Tier 1 | Mullion issues one draw per view. |
-| Depth bounds test | Supported | Apple10 and later GPUs use hardware depth bounds. Earlier families use a pixel shader. |
+| Depth bounds test | Supported | Native depth bounds need Metal 4 and Apple10 or later. The pixel shader path is enabled by default through `d3d12.emulateDepthBounds`. |
 | Writable multisample textures | [Eight hardware samples](../src/mullion/mullion_format.hpp) required | Shader writes use an array texture synchronized at barriers. Four hardware samples cannot preserve eight distinct writes. |
 | Relaxed format casting | Supported | A game can declare a [list of view formats](#texture-views). The separate `CastingFullyTypedFormatSupported` query requires Apple10 or later. |
 
@@ -55,6 +55,10 @@ Frame Generation each have their own requirements for game libraries, macOS and 
 For a 64-bit game, set `dxgi.customVendorId = 10de` in its section of [mullion.conf](../mullion.conf) to present
 an NVIDIA adapter and enable the extensions. You can also set `MULLION_ENABLE_NVEXT=1` for the process.
 The environment variable takes precedence over the vendor setting for enabling extensions.
+
+In a 32-bit process, `MULLION_ENABLE_NVEXT=1` selects the NVIDIA adapter identity unless you choose a
+different vendor in the configuration. The 64-bit NGX library stays unloaded and the process leaves
+the prefix's shared driver settings alone.
 
 With the extensions enabled, [DXGI](../src/dxgi/dxgi.cpp) writes the NGX library paths to the Wine prefix's
 registry and adds Mullion's NGX signing certificate to that prefix's Local Machine root certificate store.

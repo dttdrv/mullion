@@ -1,9 +1,11 @@
 #pragma once
 #include "d3d9_common.hpp"
+#include "mullion_immediate.hpp"
 #include <array>
 #include <bit>
 #include <bitset>
 #include <limits>
+#include <unordered_map>
 
 namespace mullion::d3d9 {
 
@@ -124,7 +126,7 @@ public:
 
   HRESULT set(D3DRENDERSTATETYPE state, DWORD value);
   HRESULT get(D3DRENDERSTATETYPE state, DWORD *out) const;
-  HRESULT apply(ID3D11Device *device, ID3D11DeviceContext *context);
+  HRESULT apply(ID3D11Device *device, IMTLD3D11DeviceContext *context);
   bool changed() const { return dirty_.any(); }
   bool changed(Binding binding) const { return dirty_[size_t(binding)]; }
   void invalidate(Binding binding) { dirty_.set(size_t(binding)); }
@@ -173,7 +175,6 @@ public:
   void set_depth_bias_scale(float scale) {
     if (depth_bias_scale_ != scale) {
       depth_bias_scale_ = scale;
-      rasterizer_.Reset();
       invalidate(Binding::Rasterizer);
     }
   }
@@ -181,14 +182,12 @@ public:
   void set_multisampled(bool multisampled) {
     if (multisampled_ != multisampled) {
       multisampled_ = multisampled;
-      blend_.Reset();
       invalidate(Binding::Blend);
     }
   }
   void set_depth_clip(bool enabled) {
     if (depth_clip_ != enabled) {
       depth_clip_ = enabled;
-      rasterizer_.Reset();
       invalidate(Binding::Rasterizer);
     }
   }
@@ -217,9 +216,11 @@ private:
   bool depth_clip_ = true;
   bool multisampled_ = false;
   float depth_bias_scale_ = 16777216.0f;
-  ComPtr<ID3D11RasterizerState> rasterizer_;
-  ComPtr<ID3D11DepthStencilState> depth_stencil_;
-  ComPtr<ID3D11BlendState> blend_;
+  // borrowed from the device
+  template <typename Object, size_t Values>
+  using Objects = std::unordered_map<std::array<DWORD, Values>, Object, FixedKeyHash<std::array<DWORD, Values>>>;
+  Objects<DepthStencilBinding, 15> depth_stencils_;
+  Objects<const BlendBinding *, 14> blends_;
 };
 
 } // namespace mullion::d3d9

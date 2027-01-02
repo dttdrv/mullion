@@ -182,7 +182,7 @@ class MTLD3D9Direct3D9 final : private Object9, public IDirect3D9Ex {
     FormatCapabilities formats;
     std::vector<D3DDISPLAYMODEEX> modes;
 
-    bool query_level() { return level || SUCCEEDED(source.native(nullptr, &level)); }
+    bool query_level() { return level || SUCCEEDED(source.native(nullptr, level)); }
   };
 
 public:
@@ -351,8 +351,7 @@ public:
         return {};
       // the factory owns the DXGI adapter and its Metal device for the lifetime of the table.
       auto metal = dxgi->GetMTLDevice();
-      if (!info.formats.Inspect(metal))
-        return {};
+      info.formats = FormatCapabilities(metal);
       info.metal = metal;
     }
     return D3D11FormatQueries{info.metal, info.level, info.formats};

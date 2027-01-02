@@ -31,14 +31,14 @@ namespace mullion {
 
 struct ComputeKernel {
   const char *name;
-  WMT::Reference<WMT::ComputePipelineState> pipeline{};
+  WMT::ComputePipelineState pipeline{};
 };
 
 template <typename Context> struct PassRecorder {
   Context &ctx;
   static constexpr CommandModel command_model = Context::command_model;
 
-  WMT::Reference<WMT::ComputePipelineState> getComputePipeline(std::string name);
+  WMT::ComputePipelineState getComputePipeline(std::string name);
   void startComputePass();
   void endPass();
   void startBlitPass();
@@ -65,20 +65,35 @@ template <typename Context> struct PassRecorder {
   }
 
   void
+  waitForPreviousPass() {
+    if constexpr (Context::command_model == CommandModel::Implicit) {
+      assert(ctx.encoder_last->id != ~0ull);
+      ctx.encoder_current->fence_wait.set(ctx.encoder_last->id);
+    }
+  }
+
+  void
   setComputeBuffer(
       uint32_t index, WMT::Buffer buffer, uint64_t offset, WMTComputeCommandType type = WMTComputeCommandSetBuffer
   ) {
-    if constexpr (Context::command_model == CommandModel::Implicit)
-      ctx.encoder_current->fence_wait.set(ctx.encoder_last->id);
     auto &cmd = RecordCommand<wmtcmd_compute_setbuffer>(ctx, type);
     cmd.buffer = buffer;
     cmd.offset = offset;
     cmd.index = index;
   }
 
+  template <typename Type>
+  Type
+  pipelineCommand(Type resident, Type local) const {
+    if constexpr (Context::command_model == CommandModel::Implicit)
+      return ctx.uses_residency_set ? resident : local;
+    return resident;
+  }
+
   void
   setComputePSO(WMT::ComputePipelineState pso, WMTSize tgsize) {
-    auto &setpso = RecordCommand<wmtcmd_compute_setpso>(ctx, WMTComputeCommandSetPSO);
+    auto type = pipelineCommand(WMTComputeCommandSetPSO, WMTComputeCommandSetLocalPSO);
+    auto &setpso = RecordCommand<wmtcmd_compute_setpso>(ctx, type);
     setpso.pso = pso;
     setpso.threadgroup_size = tgsize;
   }
@@ -185,10 +200,12 @@ template <typename Context> struct PassRecorder {
     encoder->default_raster_sample_count = texture->sampleCount();
   }
 
-  void
+  wmtcmd_render_setpso &
   setRenderPSO(WMT::RenderPipelineState pso) {
-    auto &cmd = RecordCommand<wmtcmd_render_setpso>(ctx, WMTRenderCommandSetPSO);
+    auto type = pipelineCommand(WMTRenderCommandSetPSO, WMTRenderCommandSetLocalPSO);
+    auto &cmd = RecordCommand<wmtcmd_render_setpso>(ctx, type);
     cmd.pso = pso;
+    return cmd;
   }
 
   void
@@ -217,9 +234,19 @@ template <typename Context> struct PassRecorder {
   }
 
   void
-  setStencilReference(uint8_t stencil_ref) {
+  setBlendFactor(std::span<const float, 4> factor) {
+    auto &cmd = RecordCommand<wmtcmd_render_setblendcolor>(ctx, WMTRenderCommandSetBlendFactor);
+    cmd.red = factor[0];
+    cmd.green = factor[1];
+    cmd.blue = factor[2];
+    cmd.alpha = factor[3];
+  }
+
+  void
+  setStencilReference(uint8_t front, uint8_t back) {
     auto &cmd = RecordCommand<wmtcmd_render_setstencilref>(ctx, WMTRenderCommandSetStencilRef);
-    cmd.stencil_ref = cmd.back_stencil_ref = stencil_ref;
+    cmd.stencil_ref = front;
+    cmd.back_stencil_ref = back;
   }
 
   void
@@ -279,6 +306,7 @@ public:
     }
     ctx_.endPass();
     ctx_.startComputePass();
+    ctx_.waitForPreviousPass();
     ctx_.setComputePSO(pso, {pso.threadExecutionWidth(), 1, 1});
     ctx_.setComputeBuffer(0, src, src_offset, expand ? WMTComputeCommandSetBuffer : Staging);
     ctx_.setComputeBuffer(1, dst, dst_offset, expand ? Staging : WMTComputeCommandSetBuffer);
@@ -286,11 +314,12 @@ public:
     ctx_.dispatch(size);
     ctx_.endPass();
     ctx_.startBlitPass();
+    ctx_.waitForPreviousPass();
   }
 
 private:
   PassRecorder<Context> ctx_;
-  WMT::Reference<WMT::ComputePipelineState> pipelines_[2];
+  WMT::ComputePipelineState pipelines_[2];
 };
 
 } // namespace mullion

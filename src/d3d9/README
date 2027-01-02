@@ -1,6 +1,8 @@
-Direct3D 9 on this build's Direct3D 11 device.
+Direct3D 9 and 9Ex in Mullion
 
-Wine builds include `d3d9.dll` for PE32 and PE32+ by default. Use `-Denable_d3d9=false` to leave it out. The device is a HAL over the in tree Direct3D 11 device. Chains present through DXGI. Draws go through airconv, the same road a Direct3D 11 draw takes to Metal. The caps in `d3d9_direct3d.cpp` (`caps_of`) are what `GetDeviceCaps` returns, and `tests/d3d9/d3d9_caps.cpp` holds them to the calls.
+Wine builds include `d3d9.dll` for PE32 and PE32+ by default. Use `-Denable_d3d9=false` to leave it out.
+
+The device translates Direct3D 9 state and records draws for Mullion's shared Metal backend. Swap chains present through DXGI. See `docs/ARCHITECTURE.md` for the path from a game call to a Metal draw. `GetDeviceCaps` returns the capabilities from `caps_of` in `d3d9_direct3d.cpp`. `tests/d3d9/d3d9_caps.cpp` checks them against the calls.
 
 # How the source is organised
 
@@ -25,13 +27,13 @@ Wine builds include `d3d9.dll` for PE32 and PE32+ by default. Use `-Denable_d3d9
   * `Direct3DCreate9` @37, `Direct3DCreate9Ex` @38, `Direct3DCreate9On12` @20, `Direct3DCreate9On12Ex` @21
   * `Direct3D9ForceHybridEnumeration` @16 `NONAME`
 
-`Direct3DCreate9` and `Direct3DCreate9Ex` return the same object (`IDirect3D9` or `IDirect3D9Ex`). Versions 31 and 32 are taken, with or without the high bit that asks for the debug runtime. Any other is a null `Create9` and `D3DERR_NOTAVAILABLE` from `Create9Ex`. `Create9On12` and `Create9On12Ex` return that ordinary object: this device already sits on the in tree Direct3D 11 device, so there is no second 9On12 Metal path (`d3d9.cpp`).
+`Direct3DCreate9` and `Direct3DCreate9Ex` return the same object (`IDirect3D9` or `IDirect3D9Ex`). Versions 31 and 32 are taken, with or without the high bit that asks for the debug runtime. Any other is a null `Create9` and `D3DERR_NOTAVAILABLE` from `Create9Ex`. `Direct3DCreate9On12` and `Direct3DCreate9On12Ex` select overrides by adapter in `d3d9_on12.cpp`. A matching enabled override uses the requested Direct3D 12 device and queue, creating either when absent. Other adapters use the immediate recorder directly.
 
 The `D3DPERF_*` calls do nothing a frame can observe. `BeginEvent` and `EndEvent` return -1, as with no capture tool attached, `GetStatus` returns 0, `QueryRepeatFrame` returns `FALSE`, and `SetMarker`, `SetOptions`, and `SetRegion` return without writing state. `tests/d3d9/d3d9_exports.cpp` resolves every name and calls them, including `D3DPERF_SetOptions` before `Direct3DCreate9`, and `D3DPERF_BeginEvent` / `SetMarker` / `EndEvent`.
 
 # Presentation
 
-`CreateDevice` of `D3DDEVTYPE_HAL` makes a Direct3D 11 device on the adapter and a flip model discard chain of at least two buffers. `Windowed` `FALSE` is not refused. `create_chain` passes a `DXGI_SWAP_CHAIN_FULLSCREEN_DESC` with `Windowed` `FALSE`, and `Reset` calls `SetFullscreenState` to enter and to leave. `tests/d3d9/d3d9_extra.cpp` resets to fullscreen and back to windowed.
+`CreateDevice` of `D3DDEVTYPE_HAL` requests a Mullion immediate device on the adapter and a flip model discard chain of at least two buffers. `Windowed` `FALSE` is not refused. `create_chain` passes a `DXGI_SWAP_CHAIN_FULLSCREEN_DESC` with `Windowed` `FALSE`, and `Reset` calls `SetFullscreenState` to enter and to leave. `tests/d3d9/d3d9_extra.cpp` resets to fullscreen and back to windowed.
 
 `Reset` accepts `D3DSWAPEFFECT_DISCARD`, `D3DSWAPEFFECT_FLIP`, `D3DSWAPEFFECT_COPY`, and `D3DSWAPEFFECT_FLIPEX` (value 5). `FLIP` presents as `DISCARD` does. `COPY` keeps the presented frame in the back buffer. A width or height of 0 is the window client area. `D3DFMT_UNKNOWN` is `D3DFMT_X8R8G8B8`. On return, `BackBufferCount`, `BackBufferWidth`, `BackBufferHeight` and `BackBufferFormat` are those of the chain, as Windows writes them. A live reference on the implicit back buffer or on a depth stencil surface is `D3DERR_INVALIDCALL` and the chain is unchanged. State is lost. Managed textures are put back. `tests/d3d9/d3d9_reset.cpp`, `tests/d3d9/d3d9_chain.cpp`, `tests/d3d9/d3d9_lifecycle.cpp`.
 
@@ -41,7 +43,7 @@ A multisampled chain is `D3DSWAPEFFECT_DISCARD` only, at a count from 2 to 16 th
 
 `CreateRenderTarget` with `Lockable` `TRUE` keeps a staging texture. `LockRect` copies the target into it. An unlock of a write copies it back. `CreateAdditionalSwapChain` makes another windowed `DISCARD` chain without multisampling. The device keeps it: `GetNumberOfSwapChains` counts it after the implicit chain, and `GetSwapChain`, `GetBackBuffer`, `GetDisplayMode`, `GetRasterStatus`, `GetFrontBufferData` and `WaitForVBlank` take its index (`tests/d3d9/d3d9_extra.cpp`, `tests/d3d9/d3d9_topology.cpp`). `WaitForVBlank` waits through `IDXGIOutput::WaitForVBlank` where the adapter has an output, and `GetRasterStatus` counts the blank and scan line from the display's refresh.
 
-`TestCooperativeLevel` is `D3DERR_DEVICENOTRESET` once the Direct3D 11 device was removed, and `Reset` makes a new one. Drawing calls until then are `D3DERR_DEVICELOST`. `tests/d3d9/d3d9_lifecycle.cpp`.
+`TestCooperativeLevel` is `D3DERR_DEVICENOTRESET` once the immediate device was removed, and `Reset` makes a new one. Drawing calls until then are `D3DERR_DEVICELOST`. `tests/d3d9/d3d9_lifecycle.cpp`.
 
 # Draws
 
@@ -89,13 +91,15 @@ The alpha test is a discard against `D3DRS_ALPHAREF` at the end of the pixel pro
 
 `CreateVertexShader` reads vs_1_1, vs_2_0, and vs_3_0. `CreatePixelShader` reads ps_1_1 through ps_1_4, ps_2_0, and ps_3_0. Caps report `D3DVS_VERSION(3, 0)` and `D3DPS_VERSION(3, 0)` with flow control depth 24. `MaxVertexShaderConst` is 256 for adapters and devices created with hardware or mixed vertex processing. Software vertex processing devices report 8192 (see `tests/d3d9/d3d9_shader_inputs.cpp`). A device made with software or mixed vertex processing also reads vs_2_sw and vs_3_sw, and has 8192 float, 2048 integer, and 2048 boolean vertex constants. The GPU runs those programs too. On a mixed device in hardware mode, the first draw with a program that needs them returns `D3DERR_INVALIDCALL`, and the draws after it run the fixed function. `if` / `else` / `ifc`, `loop` / `rep`, and `call` are translated. A pixel shader samples `dcl_2d`, `dcl_cube`, and `dcl_volume` on samplers `s0` through `s15`. A vertex shader samples through `D3DVERTEXTEXTURESAMPLER0` through `3`, the public sampler ids 257 through 260, translated to the device's compact slots 16 through 19 and bound to its own `s0` through `s3` rather than the pixel shader's; its `texldl` and `texldd` sample those stages (`sample_l` and `sample_d`; a plain vertex `texld` is `sample_l` at lod 0, which is the fetch a Direct3D 11 vertex shader can express). `tests/d3d9/d3d9_caps.cpp` creates a vs_3_0, a ps_3_0, and a ps_1_1, and draws the ps_1_1. `tests/d3d9/d3d9_ff_extra.cpp` draws a vs_3_0 / ps_3_0 pair and a `rep` loop. `tests/d3d9/d3d9_shader_draw.cpp`, `tests/d3d9/d3d9_shader_opcodes.cpp`, `tests/d3d9/d3d9_texture_draw.cpp`.
 
+A vertex shader's `def` and `defi` values apply only inside that shader. Direct reads use the immediate value. Indexed reads use a copy in the buffer for that draw. `GetVertexShaderConstantF` and state blocks still see the application's values. See [constant register lifetime](https://learn.microsoft.com/en-us/windows/win32/direct3dhlsl/dx9-graphics-reference-asm-vs-registers-constant-float) and `tests/d3d9/d3d9_shader_inputs.cpp`.
+
 ps_1_x `texbem`, `texbeml`, `texm3x2tex`, `texm3x3tex`, and `texdp3tex` sample the destination stage. With the default zero bump matrix and without a preceding `texm3x*pad`, the sample uses the stage's interpolator (`tests/d3d9/d3d9_caps.cpp`).
 
 Event queries, occlusion is not answered with an unmeasured number, state blocks, and `DrawIndexedPrimitiveUP` are `tests/d3d9/d3d9_device_calls.cpp`.
 
 # Specification
 
-These calls fail because the specification, or the Direct3D 11 device under this one, has no behaviour to perform. Fullscreen chains are not in this list.
+These calls fail because their behavior is undefined by the specification or unsupported by the immediate device. Fullscreen chains are not in this list.
 
   * `D3DSHADE_PHONG` is `D3DERR_INVALIDCALL`. Microsoft Learn, `D3DSHADEMODE`: "Phong shading is not supported." `tests/d3d9/d3d9_states.cpp`.
   * A multisampled chain whose swap effect is not `D3DSWAPEFFECT_DISCARD` is `D3DERR_INVALIDCALL`. Microsoft Learn, `D3DPRESENT_PARAMETERS::MultiSampleType`: multisampling is valid only with `D3DSWAPEFFECT_DISCARD`.
@@ -109,4 +113,4 @@ These calls fail because the specification, or the Direct3D 11 device under this
 
 # Logs
 
-A refused call is logged once, with the format, the shader version, the state, or the call. `MULLION_LOG_PATH` writes `<executable>_mullion.log`. Without it the lines go to Wine's console. `MULLION_LOG_LEVEL` selects how much is kept (`info` by default, `warn` for refusals).
+A refused call is logged once, with the format, the shader version, the state, or the call. With `MULLION_LOG_PATH` set, look for `<executable>_d3d9.log` and the shared renderer's `<executable>_d3d11.log`. Without it the lines go to Wine's console. `MULLION_LOG_LEVEL` selects how much is kept (`info` by default, `warn` for refusals).

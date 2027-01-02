@@ -8,8 +8,7 @@ them is left out of it. Being wrong is fine here, and being told so is not an at
 Not accepted: harassment, slurs, personal attacks, publishing someone's private information, and going after people
 for who they are.
 
-The same goes for how other projects are treated. Mullion is built on DXMT and runs in Wine and CrossOver, whose
-developers owe it nothing. Problems with Mullion are reported to Mullion.
+Treat people working on other projects with the same respect. Report problems with Mullion here.
 
 Someone who breaks this is told once, and removed from the project's spaces if it goes on. Something that should not
 be discussed in public can be sent to the maintainer, at the address on [this profile](https://github.com/dttdrv).

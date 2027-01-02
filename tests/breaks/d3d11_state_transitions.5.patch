@@ -1,12 +1,12 @@
 # resource uploads ignore dirty SRVs in the high mask word
 --- a/src/d3d11/d3d11_context_impl.cpp
 +++ b/src/d3d11/d3d11_context_impl.cpp
-@@ -3460,7 +3460,7 @@ public:
-     bool dirty_cbuffer = ShaderStage.ConstantBuffers.any_dirty_masked(reflection->ConstantBufferSlotMask);
-     bool dirty_sampler = ShaderStage.Samplers.any_dirty_masked(reflection->SamplerSlotMask);
+@@ -3545,7 +3545,7 @@ public:
+           UseWrappedView(entry.View.ptr(), (managed_shader->uav_writes() >> slot) & 1);
+     }
+ 
 -    auto [lo, hi] = ShaderStage.SRVs.dirty_slots({reflection->SRVSlotMaskLo, reflection->SRVSlotMaskHi});
 +    auto [lo, hi] = ShaderStage.SRVs.dirty_slots({reflection->SRVSlotMaskLo, 0});
-     bool dirty_srv = lo || hi;
-     bool dirty_uav = uavs.any_dirty_masked(reflection->UAVSlotMask);
-     if (!dirty_cbuffer && !dirty_sampler && !dirty_srv && !dirty_uav)
-       return {};
+     const TableChanges changed{
+         .uavs = uavs.dirty_slots({reflection->UAVSlotMask})[0],
+         .constants = uint16_t(ShaderStage.ConstantBuffers.dirty_slots({reflection->ConstantBufferSlotMask})[0]),

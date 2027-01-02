@@ -1,6 +1,5 @@
 # the vertex shader takes a cull distance of 0 or -0 as behind it
 # family native
-# family native-metal3
 diff --git a/src/airconv/dxbc_converter.cpp b/src/airconv/dxbc_converter.cpp
 index 3d9a354..c604031 100644
 --- a/src/airconv/dxbc_converter.cpp

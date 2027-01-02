@@ -2,8 +2,8 @@
 # family native
 --- a/src/airconv/nt/dxbc_converter_base.cpp
 +++ b/src/airconv/nt/dxbc_converter_base.cpp
-@@ -1992,7 +1992,6 @@
-     auto skip = getenv("MULLION_AIRCONV_SKIP") ?: getenv("DXMT_AIRCONV_SKIP");
+@@ -1977,7 +1977,6 @@
+     auto skip = getenv("MULLION_AIRCONV_SKIP");
      return skip && strstr(skip, "sample-status");
    }();
 -  if (!Feedback && !skip_sample_status)

@@ -2,12 +2,12 @@
 # family native
 --- a/src/airconv/nt/dxbc_converter_base.cpp
 +++ b/src/airconv/nt/dxbc_converter_base.cpp
-@@ -3028,15 +3028,7 @@
+@@ -2995,15 +2995,7 @@
    // the minimum and maximum filter emulation and no custom border branch: a pipeline with the border emulation left
    // out keeps the branch where the minimum and maximum filter emulation is in the shader
    // (MULLION_AIRCONV_SKIP=minmax-border leaves the branch out as before)
 -  static const bool skip_minmax_border = [] {
--    auto Skip = getenv("MULLION_AIRCONV_SKIP") ?: getenv("DXMT_AIRCONV_SKIP");
+-    auto Skip = getenv("MULLION_AIRCONV_SKIP");
 -    return Skip && strstr(Skip, "minmax-border");
 -  }();
 -  bool ReducingStatic = false;

@@ -367,10 +367,6 @@ static NSMutableData *
 new_store_key(const void *bytes, uint64_t length) {
   NSMutableData *key = [[NSMutableData alloc] initWithBytes:&length length:sizeof(length)];
   [key appendBytes:bytes length:length];
-  // airconv reads the Unix environment, which Windows environment changes do not update
-  const char *skip = (getenv("MULLION_AIRCONV_SKIP") ?: getenv("DXMT_AIRCONV_SKIP"));
-  if (skip)
-    [key appendBytes:skip length:strlen(skip)];
   return key;
 }
 

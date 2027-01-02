@@ -8,16 +8,9 @@
 #include "d3d11_state_object.hpp"
 #include "sha1/sha1_util.hpp"
 #include "log/log.hpp"
-#include "mullion_tasks.hpp"
+#include "mullion_compile.hpp"
 #include "mullion_shader_cache.hpp"
 #include <variant>
-
-struct MTL_COMPILED_SHADER {
-  /**
-  NOTE: it's not retained by design
-  */
-  WMT::Function Function;
-};
 
 namespace mullion {
 class Shader;
@@ -139,7 +132,7 @@ struct ShaderVariantStreamOutput {
   bool pass_through;
   bool quad_lines;
   bool diamond_lines;
-  bool depth_bias;
+  SM50_TRIANGLE_BIAS depth_bias;
   bool operator==(const this_type &rhs) const = default;
 };
 
@@ -156,6 +149,7 @@ struct ShaderVariantTessellationVertexHull {
   uint32_t max_mesh_threadgroups;
   // stream output's layout and pass, which the geometry shader or its place has (dxbc::tessellation_geometry)
   ShaderVariantStreamOutput stream_output;
+  bool draw_origin;
   bool operator==(const this_type &rhs) const = default;
 };
 
@@ -219,13 +213,24 @@ using ShaderVariant =
                  ShaderVariantTessellationDomain,
                  ShaderVariantGeometryVertex, ShaderVariantGeometry>;
 
-class CompiledShader : public ThreadpoolWork {
+// a variant of a shader. its cache owns it
+class CompiledShader {
+  WMT::Reference<WMT::Function> function_;
+
 public:
-  virtual ~CompiledShader() {};
-  /**
-  return false if it's not ready
-   */
-  virtual bool GetShader(MTL_COMPILED_SHADER *pShaderData) = 0;
+  // written by the compile job and read after Get(), just like function_
+  Sha1Digest archive_key{};
+  const OwnedCompile compile;
+
+  explicit CompiledShader(std::function<WMT::Reference<WMT::Function>(Sha1Digest &)> convert)
+      : compile{std::make_shared<CompileJob>([this, convert = std::move(convert)] { function_ = convert(archive_key); })} {}
+
+  // converts it here if no compile thread has begun to. null for an invalid shader
+  WMT::Function
+  Get() {
+    compile.job->Wait();
+    return function_;
+  }
 };
 
 // the converter handle stays 64 bits even in a 32-bit guest

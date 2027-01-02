@@ -8,5 +8,5 @@ index d87c767c..13700612 100644
      RegSetValueExW(key4, L"NGXPath", 0, REG_SZ, (const BYTE *)folder, size);
 +    TrustNGXCertificate();
      Logger::info("Vendor extension enabled: NVEXT");
-     g_extension_enabled = VendorExtension::Nvidia;
+     nvidia_mode = NvidiaMode::Extensions;
    }

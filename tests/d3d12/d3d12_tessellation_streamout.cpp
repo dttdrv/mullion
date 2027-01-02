@@ -67,18 +67,19 @@ void gs(PRIMITIVE DSO v[CORNERS], uint i : SV_GSInstanceID, inout STREAM<DSO> s)
     s.RestartStrip();
   }
 }
-uint ps() : SV_Target { return 1; }
+uint ps(nointerpolation uint4 id : ID) : SV_Target { return 1 + id.x + PATCHES * id.y; }
 )hlsl";
 
 using reference::Domain;
 
 namespace {
 
-const uint32_t patches = 40, instances = 2, stride = 28, sentinel = 0xa5a5a5a5u, target_size = 16;
+// patch 41 covers the whole triangle in one primitive, after patch 40 covers it in many (11.7.9)
+const uint32_t patches = 42, instances = 2, stride = 28, sentinel = 0xa5a5a5a5u, target_size = 16;
 // a patch's factors, the edges' then the inside's, from the patch's row: 1, several workloads, mixed, and culled
 const float rows[][6] = {
-    {1, 1, 1, 1, 1, 1},   {2, 2, 2, 2, 2, 2},       {3, 1, 2, 3, 2, 1}, {0, 1, 1, 1, 1, 1},  {4, 4, 4, 4, 4, 4},
-    {1, 1, 1, 5, 5, 5},   {7, 3, 5, 2, 6, 3},       {16, 9, 12, 11, 10, 13}, {33, 2, 1, 1, 1, 1},
+    {1, 1, 1, 5, 5, 5},   {2, 2, 2, 2, 2, 2},       {3, 1, 2, 3, 2, 1}, {0, 1, 1, 1, 1, 1},  {4, 4, 4, 4, 4, 4},
+    {1, 1, 1, 1, 1, 1},   {7, 3, 5, 2, 6, 3},       {16, 9, 12, 11, 10, 13}, {33, 2, 1, 1, 1, 1},
 };
 
 struct Case {
@@ -304,7 +305,8 @@ main(int argc, char **argv) {
     return 1;
 
   // the factors, a cbuffer for each case's domain
-  const UINT64 factors_bytes = 2 * patches * 16;
+  const UINT64 alignment = D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT;
+  const UINT64 factors_bytes = (2 * patches * 16 + alignment - 1) & ~(alignment - 1);
   auto factors = buffer(device.Get(), D3D12_HEAP_TYPE_UPLOAD, 3 * factors_bytes, D3D12_RESOURCE_STATE_GENERIC_READ);
   uint8_t *mapped;
   CHECK(factors->Map(0, nullptr, (void **)&mapped));
@@ -316,7 +318,7 @@ main(int argc, char **argv) {
   factors->Unmap(0, nullptr);
 
   // a region for each case (the first one's two draws), the overflow's, the indirect draw's and the rasterized
-  // draw's, then the filled sizes, a word and a guard each
+  // draws', then the filled sizes, a word and a guard each
   std::vector<uint64_t> totals;
   for (auto &c : cases)
     totals.push_back(draw_primitives(c));
@@ -330,8 +332,9 @@ main(int argc, char **argv) {
   };
   for (size_t i = 0; i < std::size(cases); i++)
     region(stride * corners_of(cases[i]) * totals[i] * (i ? 1 : 2));
-  enum { Overflow = std::size(cases), Indirect, Raster };
+  enum { Overflow = std::size(cases), Indirect, Raster, RasterIndirect };
   region(stride * 3 * fits + 8);
+  region(stride * 3 * first);
   region(stride * 3 * first);
   region(stride * 3 * first);
   const uint64_t filled_at = (end + 7) & ~7ull, regions = at.size(), total = filled_at + 8 * regions;
@@ -366,7 +369,7 @@ main(int argc, char **argv) {
   CHECK(device->CreateCommandSignature(&signature_desc, nullptr, IID_PPV_ARGS(&signature)));
   ComPtr<ID3D12Resource> target;
   D3D12_HEAP_PROPERTIES default_heap{D3D12_HEAP_TYPE_DEFAULT};
-  D3D12_RESOURCE_DESC target_desc{D3D12_RESOURCE_DIMENSION_TEXTURE2D, 0, target_size, target_size, 1, 1,
+  D3D12_RESOURCE_DESC target_desc{D3D12_RESOURCE_DIMENSION_TEXTURE2D, 0, 2 * target_size, target_size, 1, 1,
                                   DXGI_FORMAT_R32_UINT, {1, 0}, D3D12_TEXTURE_LAYOUT_UNKNOWN,
                                   D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET};
   CHECK(device->CreateCommittedResource(
@@ -393,13 +396,15 @@ main(int argc, char **argv) {
   const float clear[4] = {};
   list->ClearRenderTargetView(rtv, clear, 0, nullptr);
   D3D12_VIEWPORT viewport{0, 0, (float)target_size, (float)target_size, 0, 1};
-  D3D12_RECT scissor{0, 0, (LONG)target_size, (LONG)target_size};
+  D3D12_RECT scissor{0, 0, (LONG)(2 * target_size), (LONG)target_size};
   list->RSSetViewports(1, &viewport);
   list->RSSetScissorRects(1, &scissor);
   list->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
   list->SetGraphicsRootSignature(rs.Get());
   list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_3_CONTROL_POINT_PATCHLIST);
-  auto draw = [&] { list->DrawInstanced(arguments.VertexCountPerInstance, arguments.InstanceCount, 0, 0); };
+  auto draw = [&](uint32_t start = 0) {
+    list->DrawInstanced(arguments.VertexCountPerInstance, arguments.InstanceCount, 0, start);
+  };
   for (size_t i = 0; i < std::size(cases); i++) {
     step("stream output of %s", cases[i].name);
     list->SetPipelineState(psos[i].Get());
@@ -409,7 +414,8 @@ main(int argc, char **argv) {
     if (i == 0) {
       list->BeginQuery(statistics.Get(), D3D12_QUERY_TYPE_SO_STATISTICS_STREAM0, 0);
       draw();
-      draw();
+      // the start only offsets attribute fetch. SV_InstanceID still starts at zero
+      draw(5);
       list->EndQuery(statistics.Get(), D3D12_QUERY_TYPE_SO_STATISTICS_STREAM0, 0);
     } else {
       draw();
@@ -429,6 +435,10 @@ main(int argc, char **argv) {
   list->SetPipelineState(raster_pso.Get());
   targets(Raster);
   draw();
+  viewport.TopLeftX = target_size;
+  list->RSSetViewports(1, &viewport);
+  targets(RasterIndirect);
+  list->ExecuteIndirect(signature.Get(), 1, argument_buffer.Get(), 0, nullptr, 0);
   list->ResolveQueryData(statistics.Get(), D3D12_QUERY_TYPE_SO_STATISTICS_STREAM0, 0, 2, statistics_out.Get(), 0);
   transition(list.Get(), out.Get(), D3D12_RESOURCE_STATE_STREAM_OUT, D3D12_RESOURCE_STATE_COPY_SOURCE);
   list->CopyBufferRegion(readback.Get(), 0, out.Get(), 0, total);
@@ -437,7 +447,7 @@ main(int argc, char **argv) {
       buffer(device.Get(), D3D12_HEAP_TYPE_READBACK, D3D12_TEXTURE_DATA_PITCH_ALIGNMENT * target_size, D3D12_RESOURCE_STATE_COPY_DEST);
   D3D12_TEXTURE_COPY_LOCATION pixels_dst{pixels.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT},
       pixels_src{target.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
-  pixels_dst.PlacedFootprint = {0, {DXGI_FORMAT_R32_UINT, target_size, target_size, 1, D3D12_TEXTURE_DATA_PITCH_ALIGNMENT}};
+  pixels_dst.PlacedFootprint = {0, {DXGI_FORMAT_R32_UINT, 2 * target_size, target_size, 1, D3D12_TEXTURE_DATA_PITCH_ALIGNMENT}};
   list->CopyTextureRegion(&pixels_dst, 0, 0, 0, &pixels_src, nullptr);
   transition(list.Get(), target.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
   CHECK(list->Close());
@@ -469,8 +479,10 @@ main(int argc, char **argv) {
     expect("the second draw as the first", memcmp(got + at[0], got + at[0] + first_bytes, first_bytes), 0);
     expect("indirect filled size", filled(Indirect), first_bytes);
     expect("indirect as direct", memcmp(got + at[Indirect], got + at[0], first_bytes), 0);
-    expect("rasterized filled size", filled(Raster), first_bytes);
-    expect("rasterized as not", memcmp(got + at[Raster], got + at[0], first_bytes), 0);
+    for (auto r : {Raster, RasterIndirect}) {
+      expect("rasterized filled size", filled(r), first_bytes);
+      expect("rasterized as not", memcmp(got + at[r], got + at[0], first_bytes), 0);
+    }
     // the overflow: the first `fits` whole primitives, then nothing
     expect("overflow filled size", filled(Overflow), stride * 3 * fits);
     expect("overflow's primitives", memcmp(got + at[Overflow], got + at[0], stride * 3 * fits), 0);
@@ -484,7 +496,7 @@ main(int argc, char **argv) {
     expect("overflow's primitives written", counted[1].NumPrimitivesWritten, fits);
     expect("overflow's primitives needed", counted[1].PrimitivesStorageNeeded, first);
     statistics_out->Unmap(0, nullptr);
-    // the rasterized draw covers the domain's triangle, the target's upper left half: pixels clear of its edge
+    // the last patch of the last instance wins in each viewport, away from the triangle edge
     uint8_t *drawn;
     CHECK(pixels->Map(0, nullptr, (void **)&drawn));
     for (uint32_t y = 0; y < target_size; y++)
@@ -492,7 +504,10 @@ main(int argc, char **argv) {
         int32_t side = int32_t(x + y + 1) - int32_t(target_size);
         if (side == 0 || side == -1 || side == 1)
           continue;
-        expect("drawn pixel", reinterpret_cast<const uint32_t *>(drawn + D3D12_TEXTURE_DATA_PITCH_ALIGNMENT * y)[x], side < 0);
+        auto row = reinterpret_cast<const uint32_t *>(drawn + D3D12_TEXTURE_DATA_PITCH_ALIGNMENT * y);
+        uint32_t want = side < 0 ? instances * patches : 0;
+        expect("direct patch", row[x], want);
+        expect("indirect patch", row[x + target_size], want);
       }
     pixels->Unmap(0, nullptr);
     readback->Unmap(0, nullptr);

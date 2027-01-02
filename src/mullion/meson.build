@@ -1,11 +1,19 @@
 mullion_src = [
+  '../dxgi/dxgi.cpp',
+  '../dxgi/dxgi_adapter.cpp',
+  '../dxgi/dxgi_factory.cpp',
+  '../dxgi/dxgi_options.cpp',
+  '../dxgi/dxgi_output.cpp',
   'mullion_format.cpp',
   'mullion_names.cpp',
   'mullion_command_queue.cpp',
   'mullion_command.cpp',
   'mullion_capture.cpp',
   'mullion_info.cpp',
+  'mullion_router.cpp',
+  'mullion_archive.cpp',
   'mullion_device.cpp',
+  'mullion_compile.cpp',
   'mullion_buffer.cpp',
   'mullion_texture.cpp',
   'mullion_texture_info.cpp',
@@ -26,6 +34,7 @@ mullion_src = [
   'mullion_counter.cpp',
   'mullion_memory.cpp',
   'mullion_heartbeat.cpp',
+  'mullion_resident.cpp',
   'mullion_fence.cpp',
   'mullion_keyed_mutex.cpp',
   'mullion_shared_texture.cpp',
@@ -33,23 +42,82 @@ mullion_src = [
   'mullion_tessellation_templates.cpp',
 ]
 
-mullion_shaders = [
-  'mullion_command.metal'
+compiler = [xcrun, '-sdk', 'macosx', 'metal', '-std=metal4.0', macos_min]
+command_ir = custom_target('mullion_command',
+  input: 'mullion_command.metal',
+  depend_files: 'mullion_command_constants.hpp',
+  output: 'mullion_command.air',
+  command: compiler + ['-c', '@INPUT@', '-o', '@OUTPUT@'],
+)
+# empty bounds and watertight edge tests depend on infinities and precise arithmetic.
+ray_ir = custom_target('mullion_ray',
+  input: 'mullion_ray.metal',
+  depend_files: ['mullion_command_constants.hpp', 'mullion_bvh.h', '../airconv/airconv_ray_query.h',
+                 '../airconv/airconv_bvh_read.h', '../airconv/airconv_bvh.h', '../airconv/airconv_ray.h'],
+  output: 'mullion_ray.air',
+  command: compiler + ['-fno-fast-math', '-c', '@INPUT@', '-o', '@OUTPUT@'],
+)
+mullion_shaders = custom_target('mullion_library',
+  input: [command_ir, ray_ir],
+  output: 'mullion_command.metallib',
+  command: [xcrun, '-sdk', 'macosx', 'metallib', '-o', '@OUTPUT@', '@INPUT@'],
+)
+mullion_shaders_header = hexdump_generator.process(mullion_shaders)
+
+immediate_src = [
+  '../d3d11/d3d11_class_linkage.cpp',
+  '../d3d11/d3d11_device.cpp',
+  '../d3d11/d3d11_input_layout.cpp',
+  '../d3d11/d3d11_inspection.cpp',
+  '../d3d11/d3d11_query.cpp',
+  '../d3d11/d3d11_shader.cpp',
+  '../d3d11/d3d11_state_object.cpp',
+  '../d3d11/d3d11_swapchain.cpp',
+  '../d3d11/d3d11_buffer.cpp',
+  'mullion_immediate.cpp',
+  '../d3d11/d3d11_resource_helper.cpp',
+  '../d3d11/d3d11_resource_view_helper.cpp',
+  '../d3d11/d3d11_texture_device.cpp',
+  '../d3d11/d3d11_texture_linear.cpp',
+  '../d3d11/d3d11_texture_dynamic.cpp',
+  '../d3d11/d3d11_resource_staging.cpp',
+  '../d3d11/d3d11_pipeline.cpp',
+  '../d3d11/d3d11_pipeline_cache.cpp',
+  '../d3d11/d3d11_context_imm.cpp',
+  '../d3d11/d3d11_context_def.cpp',
+  '../d3d11/d3d11_multithread.cpp',
+  '../d3d11/d3d11_fence.cpp',
+  '../d3d11/d3d11_on12.cpp',
+
+  '../d3d10/d3d10_buffer.cpp',
+  '../d3d10/d3d10_device.cpp',
+  '../d3d10/d3d10_state_object.cpp',
+  '../d3d10/d3d10_texture.cpp',
+  '../d3d10/d3d10_util.cpp',
+  '../d3d10/d3d10_view.cpp',
 ]
 
-mullion_shaders_ir = metalir_generator.process(mullion_shaders, extra_args: macos_min)
-
-mullion_shaders_lib = metallib_generator.process(mullion_shaders_ir)
-
-mullion_shaders_header = hexdump_generator.process(mullion_shaders_lib)
-
-mullion_lib = static_library('mullion', mullion_src, mullion_shaders_header, mullion_version,
-  dependencies        : [ util_dep, airconv_forward_dep, winemetal_dep ],
-  # the tessellator's Metal source, built for the host as the host tests build it (mullion_tessellation_templates.cpp)
-  include_directories : [ mullion_include_path, include_directories('../../tests/host/metal', '../airconv/shaders') ],
+mullion_lib = shared_library('mullion', mullion_src, immediate_src, mullion_shaders_header, mullion_version,
+  name_prefix         : '',
+  dependencies        : [ util_dep, airconv_forward_dep, winemetal_dep, dxbc_parser_dep ],
+  cpp_args            : mullion_crossbuild ? ['-DMULLION_BUILD'] : [],
+  include_directories : [ mullion_include_path, include_directories('../dxgi', '../../tests/host/metal', '../airconv/shaders') ],
+  install             : true,
+  install_dir         : windows_native_install_dir,
 )
 
 mullion_dep = declare_dependency(
   link_with           : [ mullion_lib ],
+  compile_args        : mullion_crossbuild ? ['-DMULLION_IMPORT'] : [],
   include_directories : [ mullion_include_path, include_directories('.') ],
 )
+
+if wine_builtin_dll
+mullion_builtin = custom_target('postprocess_libmullion',
+  input : mullion_lib,
+  output: 'mullion.dll.postproc',
+  command : [ winebuild, '--builtin', '@INPUT@' ],
+  depends : winemetal_builtin,
+  build_by_default : true
+)
+endif

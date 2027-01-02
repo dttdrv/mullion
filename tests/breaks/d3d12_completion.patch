@@ -2,19 +2,15 @@
 # family native
 --- a/src/d3d12/d3d12_command_queue.cpp
 +++ b/src/d3d12/d3d12_command_queue.cpp
-@@ -1093,11 +1093,10 @@
-       // profile, for its GPU times, and a dumped frame, for its status
-       // Metal 3: the slot's event likewise, unless what is read now needs Metal to have completed the buffer: the
-       // profile's GPU times, its counter samples (resolveCounterRange), or a dumped frame's status
--      if constexpr (Metal4)
--        profile_ || inflight.settles || completion_->signaled.load(std::memory_order_acquire) < internal_seq
--            ? inflight.cmdbuf.waitUntilCompleted()
--            : inflight.cmdbuf.waitForGPU();
--      else if (inflight.cmdbuf.status() <= WMTCommandBufferStatusScheduled) {
-+      if constexpr (Metal4) {
-+        if (profile_ || inflight.settles)
-+          inflight.cmdbuf.waitUntilCompleted();
-+      } else if (inflight.cmdbuf.status() <= WMTCommandBufferStatusScheduled) {
-         if (profile_ || !inflight.signals || inflight.samples || inflight.settles)
-           inflight.cmdbuf.waitUntilCompleted();
-         else
+@@ -1334,9 +1334,8 @@
+       // a later Signal lets the completion thread wait on the queue's event. a present reaches its own
+       // value before the next frame, even when the Signal comes after that frame. the profile and a
+       // dumped frame still need feedback for the GPU times and status.
+-      profile_ || inflight.settles || completion_->signaled.load(std::memory_order_acquire) < internal_seq
+-          ? inflight.cmdbuf.waitUntilCompleted()
+-          : inflight.cmdbuf.waitForGPU();
++      if (profile_ || inflight.settles)
++        inflight.cmdbuf.waitUntilCompleted();
+       auto completed = profile_ ? diag::Now() : 0;
+       Watched(0);
+       Trace("command buffer ", internal_seq, " completed");

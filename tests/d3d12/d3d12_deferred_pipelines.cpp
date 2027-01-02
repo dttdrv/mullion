@@ -1,6 +1,6 @@
 // contract: a pipeline draws as soon as it is created, whatever is still compiling. A D3D12 pipeline is ready once
 // CreateGraphicsPipelineState returns (ID3D12Device::CreateGraphicsPipelineState); Mullion leaves Metal's compile of
-// it to compile threads (DeferredPipeline), and a draw of it waits for that compile or does it itself.
+// it to compile threads (CompileJob), and a draw of it waits for that compile or does it itself.
 // - pipelines created on several threads at once, each drawn at once in one command list, draw what they write;
 // - pipelines released before their compile has run take nothing down with them, and later pipelines still draw;
 // - a pipeline created again from the same description, while the first is still compiling, draws too;
@@ -65,7 +65,7 @@ template <D3D12_PIPELINE_STATE_SUBOBJECT_TYPE Type, typename T> struct alignas(v
 
 int
 main(int argc, char **argv) {
-  // no compile threads (DeferredPipeline): each pipeline is made by its draw, or never when it is released first,
+  // no compile threads (CompileJob): each pipeline is made by its draw, or never when it is released first,
   // whatever the threads would have finished by the time the list is recorded
   SetEnvironmentVariableA("MULLION_D3D12_DEFER_PIPELINES", "draw");
   Compiler compiler;

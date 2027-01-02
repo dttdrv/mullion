@@ -1,0 +1,12 @@
+# the check for a globally coherent texture looks at buffers
+--- a/src/airconv/dxbc_converter.cpp
++++ b/src/airconv/dxbc_converter.cpp
+@@ -1515,7 +1515,7 @@
+   // Metal 3.2. decided before any code is made, since code takes the forms of its module's version
+   const bool coherent_texture = llvm::any_of(shader_info->uavMap, [](auto &uav) {
+     return uav.second.global_coherent && (uav.second.read || uav.second.written) &&
+-           uav.second.resource_type != shader::common::ResourceType::NonApplicable;
++           uav.second.resource_type == shader::common::ResourceType::NonApplicable;
+   });
+   auto rootsig = argument<SM50_SHADER_ROOT_SIGNATURE>(pArgs);
+ 

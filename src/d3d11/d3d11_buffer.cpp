@@ -190,11 +190,9 @@ public:
     auto allocation = buffer_->allocate(flags);
     if (!allocation->buffer())
       throw std::bad_alloc();
-    auto &initializer = device->GetMullionDevice().queue().initializer;
+    // a fresh private buffer from MTLDevice is already zeroed
     if (pInitialData) {
       allocation->updateContents(0, pInitialData->pSysMem, pDesc->ByteWidth);
-    } else if (flags.test(BufferAllocationFlag::GpuPrivate)) {
-      initializer.initWithZero(allocation.ptr(), 0, buffer_->length());
     }
 #ifdef __i386__
     else if (mappable_default_) {

@@ -17,11 +17,15 @@
  */
 
 #pragma once
+#include "mullion_api.hpp"
 #include "Metal.hpp"
 #include "mullion_buffer.hpp"
 #include "mullion_context.hpp"
 #include "mullion_ring_bump_allocator.hpp"
+#include "mullion_submission.hpp"
 #include "mullion_texture.hpp"
+#include <cstddef>
+#include <memory>
 #include <new>
 
 namespace mullion {
@@ -29,19 +33,14 @@ namespace mullion {
 constexpr size_t kResourceInitializerCpuCommandHeapSize = 0x100000; // 1MB
 constexpr size_t kResourceInitializerGpuUploadHeapSize = 0x2000000; // 32MB
 constexpr size_t kResourceInitializerGpuUploadHeapAlignment = 256;
-constexpr size_t kResourceInitializerChunks = 2;
-
-static_assert(kResourceInitializerChunks > 1);
 
 class ResourceInitializer {
 public:
-  ResourceInitializer(WMT::Device device);
-  ~ResourceInitializer();
+  MULLION_API ResourceInitializer(WMT::Device device);
+  MULLION_API ~ResourceInitializer();
 
-  uint64_t initWithZero(BufferAllocation *buffer, uint64_t offset, uint64_t length);
-
-  uint64_t initWithZero(const Texture *texture, TextureAllocation *allocation, uint32_t slice, uint32_t level);
-  uint64_t initWithData(
+  MULLION_API uint64_t initWithZero(const Texture *texture, TextureAllocation *allocation, uint32_t slice, uint32_t level);
+  MULLION_API uint64_t initWithData(
       const Texture *texture, TextureAllocation *allocation, uint32_t slice, uint32_t level, const void *data,
       size_t row_pitch, size_t depth_pitch, uint32_t format_flags
   );
@@ -50,20 +49,28 @@ public:
    * Flush pending works and return the event id to wait
    * 0 may be returned, meaning no work to wait
    */
-  uint64_t flushToWait();
+  MULLION_API uint64_t flushToWait();
 
-  bool
-  wait(uint64_t seq_id) {
-    return !seq_id || upload_queue_event_.waitUntilSignaledValue(seq_id, ~0ull);
-  }
+  MULLION_API bool wait(uint64_t seq_id);
 
   WMT::Event
   event() {
-    return upload_queue_event_;
+    return upload_->event;
   }
 
 private:
+  struct UploadQueue {
+    explicit UploadQueue(WMT::Device device);
+    WMT::Reference<WMT::Fence> fence;
+    WMT::Reference<WMT::SharedEvent> event;
+    SubmissionQueue submit;
+    std::array<WMT::Reference<WMT::Metal4CommandBuffer>, kCommandChunkCount> pending{};
+    RingBumpState<StagingBufferBlockAllocator, kResourceInitializerGpuUploadHeapSize, null_mutex> staging;
+    alignas(std::max_align_t) std::byte commands[kResourceInitializerCpuCommandHeapSize];
+  };
+
   uint64_t flushInternal();
+  void retire(uint64_t through);
 
   uint64_t initDepthStencilWithData(
       const Texture *texture, TextureAllocation *allocation, uint32_t slice, uint32_t level, const void *data,
@@ -106,8 +113,8 @@ private:
   template <typename Fn>
   uint64_t retryWithFlush(Fn &&fn) {
     std::lock_guard<mullion::mutex> lock(mutex_);
-    if (!cpu_command_heap || !upload_queue_ || !upload_queue_event_)
-      throw std::bad_alloc();
+    if (!upload_)
+      upload_ = std::make_unique<UploadQueue>(device_);
     if (!fn()) {
       flushInternal();
       if (!fn())
@@ -127,7 +134,7 @@ private:
 
   void reset();
 
-  void encode(WMT::CommandBuffer cmdbuf);
+  void encode(WMT::Metal4CommandBuffer cmdbuf);
 
   template <typename T>
   T *
@@ -139,7 +146,7 @@ private:
     if (aligned + size > kResourceInitializerCpuCommandHeapSize)
       return nullptr;
     cpu_command_heap_offset = aligned + size;
-    return reinterpret_cast<T *>(ptr_add(cpu_command_heap, aligned));
+    return reinterpret_cast<T *>(upload_->commands + aligned);
   }
 
   template <typename T>
@@ -171,23 +178,25 @@ private:
 
   void *allocateUpload(wmtcmd_blit_copy_from_buffer_to_texture &copy, size_t size);
 
-  WMT::Buffer allocateZeroBuffer(size_t size);
+  void allocateZeroBuffer(size_t size);
 
   bool retainAllocation(Allocation *allocation);
 
   uint64_t current_seq_id_ = 1;
-  uint64_t cached_coherent_seq_id = 0;
+  uint64_t retired_ = 0;
+  bool failed_ = false;
   WMT::Device device_;
-  WMT::Reference<WMT::CommandQueue> upload_queue_;
-  WMT::Reference<WMT::SharedEvent> upload_queue_event_;
+  std::unique_ptr<UploadQueue> upload_;
+  struct ZeroCopy {
+    wmtcmd_blit_copy_from_buffer_to_texture copy;
+    ZeroCopy *previous;
+  };
+  ZeroCopy *zero_copies_;
   WMT::Reference<WMT::Buffer> zero_buffer_;
   size_t zero_buffer_size_ = 0;
   mullion::mutex mutex_;
 
-  void *cpu_command_heap;
   size_t cpu_command_heap_offset;
-
-  RingBumpState<StagingBufferBlockAllocator, kResourceInitializerGpuUploadHeapSize, null_mutex> uploads_;
 
   wmtcmd_blit_nop blit_cmd_head;
   wmtcmd_base *blit_cmd_tail;

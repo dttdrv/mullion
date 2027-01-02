@@ -1,6 +1,5 @@
 # a draw after a vertex barrier in a late pass leaves the pass late
 # family native
-# family native-metal3
 --- a/src/d3d12/d3d12_command_list.cpp
 +++ b/src/d3d12/d3d12_command_list.cpp
 @@ -1653,7 +1653,7 @@ public:

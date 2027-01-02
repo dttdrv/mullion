@@ -1,9 +1,11 @@
 // contract: redundant consecutive color/depth-stencil clears fold into one clear pass; cross-view
 // UNORM/sRGB clears on the same subresource fold into a following render pass only when the RGB clear
 // values are [0, 1] endpoints (bit-identical in linear and sRGB), and never corrupt non-endpoint linear
-// clears; render followed by a color clear preserves the cleared result.
+// clears. this holds for XRGB too: the attachment stores BGR, regardless of the alpha read from the view.
+// render followed by a color clear preserves the cleared result.
 #include "d3d11_encoder_trace.hpp"
 #include <array>
+#include <cmath>
 #include <cstdlib>
 
 static constexpr UINT kWidth = 8, kHeight = 4;
@@ -20,13 +22,23 @@ require(HRESULT hr, const char *what) {
 }
 
 static int
-child(const ComPtr<ID3DBlob> &vs_code, const ComPtr<ID3DBlob> &ps_code) {
+child(const ComPtr<ID3DBlob> &vs_code, const ComPtr<ID3DBlob> &ps_code, D3D_DRIVER_TYPE driver) {
   ComPtr<ID3D11Device> device;
   ComPtr<ID3D11DeviceContext> context;
-  if (!require(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, nullptr, 0, D3D11_SDK_VERSION, &device,
-                                 nullptr, &context),
+  if (!require(D3D11CreateDevice(nullptr, driver, nullptr, 0, nullptr, 0, D3D11_SDK_VERSION, &device, nullptr, &context),
                "D3D11CreateDevice"))
     return verdict();
+  if (driver == D3D_DRIVER_TYPE_WARP) {
+    ComPtr<IDXGIDevice> dxgi;
+    ComPtr<IDXGIAdapter> adapter;
+    ComPtr<IDXGIAdapter1> adapter1;
+    DXGI_ADAPTER_DESC1 desc{};
+    if (!require(device.As(&dxgi), "IDXGIDevice") || !require(dxgi->GetAdapter(&adapter), "GetAdapter") ||
+        !require(adapter.As(&adapter1), "IDXGIAdapter1") || !require(adapter1->GetDesc1(&desc), "GetDesc1") ||
+        !expect((desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) != 0, "requested WARP, got hardware"))
+      return verdict();
+    printf("adapter %ls\n", desc.Description);
+  }
   ComPtr<ID3D11VertexShader> vs;
   ComPtr<ID3D11PixelShader> ps;
   if (!require(device->CreateVertexShader(vs_code->GetBufferPointer(), vs_code->GetBufferSize(), nullptr, &vs),
@@ -160,21 +172,60 @@ child(const ComPtr<ID3DBlob> &vs_code, const ComPtr<ID3DBlob> &ps_code) {
 
   context->RSSetState(raster.Get());
   draw_then_clear(true);
+
+  step("XRGB clear and scissored draw through linear and sRGB views");
+  typeless_desc.Format = DXGI_FORMAT_B8G8R8X8_TYPELESS;
+  staging_desc.Format = unorm_desc.Format = DXGI_FORMAT_B8G8R8X8_UNORM;
+  srgb_desc.Format = DXGI_FORMAT_B8G8R8X8_UNORM_SRGB;
+  ComPtr<ID3D11Texture2D> xrgb, copy;
+  ComPtr<ID3D11RenderTargetView> linear, srgb;
+  if (!require(device->CreateTexture2D(&typeless_desc, nullptr, &xrgb), "create XRGB texture") ||
+      !require(device->CreateTexture2D(&staging_desc, nullptr, &copy), "create XRGB readback") ||
+      !require(device->CreateRenderTargetView(xrgb.Get(), &unorm_desc, &linear), "create XRGB view") ||
+      !require(device->CreateRenderTargetView(xrgb.Get(), &srgb_desc, &srgb), "create sRGB view"))
+    return verdict();
+  context->RSSetState(scissored.Get());
+  const auto draw = [&](const std::array<float, 4> &clear, ID3D11RenderTargetView *view) {
+    context->ClearRenderTargetView(linear.Get(), clear.data());
+    context->OMSetRenderTargets(1, &view, nullptr);
+    context->Draw(3, 0);
+    context->CopyResource(copy.Get(), xrgb.Get());
+    if (!require(context->Map(copy.Get(), 0, D3D11_MAP_READ, 0, &mapped), "map XRGB readback"))
+      return;
+    for (UINT y = 0; y < kHeight; y++)
+      for (UINT x = 0; x < kWidth; x++) {
+        const auto *px = static_cast<const BYTE *>(mapped.pData) + y * mapped.RowPitch + x * 4;
+        const auto &rgb = x || y ? clear : kRedClear;
+        // D3D11.3 3.2.3.6 allows 0.6 ULP on UNORM conversion. X is unused.
+        for (UINT c = 0; c < 3; c++)
+          expect(std::abs(px[2 - c] - 255 * rgb[c]) <= 0.6f, "XRGB pixel %u,%u channel %u: got %u, want %g",
+                 x, y, c, px[2 - c], 255 * rgb[c]);
+      }
+    context->Unmap(copy.Get(), 0);
+  };
+  draw(kMidClear, linear.Get());
+  draw(kGreenClear, srgb.Get());
+  draw(kMidClear, srgb.Get());
   return verdict();
 }
 
 int
-main(int argc, char ** /*argv*/) {
+main(int argc, char **argv) {
   auto vs = compile(kHlsl, "vs", "vs");
   auto ps = compile(kHlsl, "ps", "ps");
   if (!expect(vs && ps, "HLSL did not compile"))
     return verdict();
-  if (argc > 1)
-    return child(vs, ps);
+  if (argc == 2 && std::string_view(argv[1]) == "--warp")
+    return child(vs, ps, D3D_DRIVER_TYPE_WARP);
+  if (argc == 2 && std::string_view(argv[1]) == "child")
+    return child(vs, ps, D3D_DRIVER_TYPE_HARDWARE);
+  if (argc != 1)
+    return 1;
 
   constexpr ExpectedEncoder expected[] = {
       {"render", 0, 1}, {"clear", 1, 0}, {"clear", 0, 0}, {"clear", 0, 0}, {"render", 0, 1},
       {"clear", 0, 0}, {"render", 1, 1}, {"render", 0, 1}, {"clear", 0, 0},
+      {"render", 0, 1}, {"render", 0, 1}, {"clear", 0, 0}, {"render", 1, 1},
   };
   check_encoder_trace(kWidth, kHeight, expected);
   return verdict();

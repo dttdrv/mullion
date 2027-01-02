@@ -27,6 +27,7 @@
 #include "mullion_submission.hpp"
 #include "mullion_context.hpp"
 #include "mullion_diag.hpp"
+#include "mullion_fence.hpp"
 #include "mullion_counter.hpp"
 #include "mullion_query.hpp"
 #include "mullion_resource_initializer.hpp"
@@ -41,7 +42,6 @@
 #include <cstdint>
 #include <cstdlib>
 #include <span>
-#include <variant>
 
 namespace mullion {
 
@@ -92,8 +92,6 @@ private:
   size_t size_;
 };
 
-constexpr uint32_t kCommandChunkCount = 32;
-
 class CommandQueue;
 
 class CommandChunk {
@@ -109,10 +107,9 @@ public:
     list_enc.record(*this, std::forward<F>(func));
   }
 
-  template <typename CommandBuffer>
   void
   encode(
-      const WMT::Reference<CommandBuffer> &buffer, ArgumentEncodingContext &enc, const bool &cancelled,
+      const WMT::Reference<WMT::Metal4CommandBuffer> &buffer, ArgumentEncodingContext &enc, const bool &cancelled,
       AsyncPresenter::Write &present
   ) {
     enc.$$setEncodingContext(chunk_id);
@@ -125,7 +122,7 @@ public:
 #ifdef MULLION_DEBUG
     auto t1 = clock::now();
 #endif
-    CommandBuffer cmdbuf = buffer;
+    WMT::Metal4CommandBuffer cmdbuf = buffer;
     readback = diag::profile ? enc.flushCommands<true>(cmdbuf, chunk_id, present)
                              : enc.flushCommands<false>(cmdbuf, chunk_id, present);
 #ifdef MULLION_DEBUG
@@ -172,11 +169,9 @@ public:
 class CommandQueue {
 
 private:
-  template <typename Backend>
-  void EncodingThread(Backend &backend);
+  void EncodingThread();
 
-  template <typename Backend>
-  void WaitForFinishThread(Backend &backend);
+  void WaitForFinishThread();
 
   CpuFence ready_for_encode{1}; // we start from 1, so 0 is always coherent
   CpuFence ready_for_commit{1};
@@ -207,19 +202,14 @@ private:
   mullion::thread encodeThread;
   mullion::thread finishThread;
   WMT::Device device;
-  struct Metal3 : SubmissionQueue<false> {
-    static constexpr uint64_t frequency = 1'000'000'000;
-    std::array<WMT::Reference<Buffer>, kCommandChunkCount> buffers;
-  };
-  struct Metal4 : SubmissionQueue<true> {
-    WMT::Reference<WMT::Fence> fence;
-    uint64_t frequency;
-    std::array<WMT::Reference<Buffer>, kCommandChunkCount> buffers;
-  };
-  std::variant<Metal3, Metal4> backend_;
+  SubmissionQueue submit_;
+  WMT::ResidencySet device_set_;
+  WMT::Reference<WMT::Fence> submit_fence_;
+  // MTLDevice.h queryTimestampFrequency: "the frequency of the GPU timestamp in ticks per second"
+  uint64_t timestamp_frequency_;
+  std::array<WMT::Reference<WMT::Metal4CommandBuffer>, kCommandChunkCount> buffers_;
 
-  obj_handle_t shared_event_listener;
-  mullion::thread event_listener_thread;
+  EventListener listener_;
 
   friend class CommandChunk;
 
@@ -231,7 +221,7 @@ private:
   CaptureState capture_state;
 
 public:
-  InternalCommandLibrary cmd_library;
+  InternalCommandLibrary &cmd_library;
   ArgumentEncodingContext argument_encoding_ctx;
   WMT::Reference<WMT::SharedEvent> event;
   std::uint64_t current_event_seq_id = 0;
@@ -242,25 +232,21 @@ public:
   CounterPool counter_pool;
   diag::TimestampSamples timestamp_samples;
 
-  CommandQueue(WMT::Device device);
-
-  bool
-  usesMetal4() const {
-    return std::holds_alternative<Metal4>(backend_);
-  }
+  CommandQueue(WMT::Device device, InternalCommandLibrary &commands);
+  bool WaitForUpload(uint64_t seq);
 
   WMT::MTL4CommandQueue
-  metal4Queue() {
-    return std::get<Metal4>(backend_).queue;
+  submission() {
+    return submit_.queue;
   }
 
   uint64_t
-  metal4Frequency() const {
-    return std::get<Metal4>(backend_).frequency;
+  timestampFrequency() const {
+    return timestamp_frequency_;
   }
 
   // commits what the chunk being encoded has so far, and begins the command buffer of the rest
-  WMT::Metal4CommandBuffer SplitMetal4(uint64_t seq, AsyncPresenter::Write &present);
+  WMT::Metal4CommandBuffer Split(uint64_t seq, AsyncPresenter::Write &present);
 
   ~CommandQueue();
 
@@ -327,7 +313,7 @@ public:
   }
 
   obj_handle_t GetSharedEventListener() {
-    return shared_event_listener;
+    return listener_.Get();
   }
 
   /**
@@ -422,17 +408,10 @@ public:
     return {block.buffer, offset, block.gpu_address};
   }
 
-  UploadSlice
+  ArgumentSlice
   AllocateArgumentBuffer(uint64_t seq, size_t size) {
     auto [block, offset] = argbuf_allocator.allocate(seq, cpu_coherent.signaledValue(), size, 64);
-    return block.slice(offset);
-  }
-
-  // an argument buffer the GPU reaches by address too: its mapping, buffer, offset and GPU address
-  std::tuple<void *, WMT::Buffer, uint64_t, uint64_t>
-  AllocateAddressedArgumentBuffer(uint64_t seq, size_t size) {
-    auto [block, offset] = argbuf_allocator.allocate(seq, cpu_coherent.signaledValue(), size, 64);
-    return {ptr_add(block.pages.get(), offset), block.buffer, offset, block.gpu_address + offset};
+    return {ptr_add(block.memory, offset), block.buffer, offset, block.gpu_address + offset};
   }
 
   void *

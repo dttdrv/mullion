@@ -59,7 +59,7 @@ Send(const std::string &lines, const Mask &mask) {
     HMODULE winemetal = GetModuleHandleA("winemetal.dll");
     return winemetal ? reinterpret_cast<WriteFunction>(GetProcAddress(winemetal, "WMTTraceWrite")) : nullptr;
   }();
-  if (write && write(Directory().c_str(), lines.data(), lines.size(), mask.heavy & Gpu, mask.on & Memory))
+  if (write && write(Directory().c_str(), lines.data(), lines.size(), false, mask.on & Memory))
     return;
 #endif
   std::cerr << lines;

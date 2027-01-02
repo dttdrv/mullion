@@ -4,8 +4,10 @@
 // format a render target can have, its channels in the order its SDK name stores them, every texel checked.
 // https://learn.microsoft.com/windows/win32/api/d3d12/nf-d3d12-id3d12graphicscommandlist-clearrendertargetview
 #include "d3d12_test.hpp"
+#include "d3d12_heap_bytes.hpp"
 #include "../copy_formats.hpp"
 #include "../clear_values.hpp"
+#include "../clear_view_calls.hpp"
 
 int
 main() {
@@ -93,5 +95,77 @@ main() {
     }
   }
   expect(exercised != 0, "no clear conversion was exercised");
+  if (auto bridge = GetModuleHandleA("winemetal.dll")) {
+    constexpr UINT slices = D3D12_REQ_TEXTURE2D_ARRAY_AXIS_DIMENSION;
+    const D3D12_HEAP_PROPERTIES props{D3D12_HEAP_TYPE_DEFAULT};
+    const D3D12_RESOURCE_DESC desc{D3D12_RESOURCE_DIMENSION_TEXTURE2D, 0, 1, 1, slices, 1, DXGI_FORMAT_R32_FLOAT,
+                                   {1, 0}, D3D12_TEXTURE_LAYOUT_UNKNOWN, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET};
+    // the explicit queue has no implicit dependencies to remember. compare equal live resource counts.
+    std::array<ComPtr<ID3D12Resource>, 8> arrays;
+    INT64 single = 0;
+    for (UINT layers : {1u, slices}) {
+      auto shape = desc;
+      shape.DepthOrArraySize = UINT16(layers);
+      INT64 start, end;
+      CHECK(heap_bytes(start));
+      for (auto &item : arrays)
+        CHECK(device->CreateCommittedResource(&props, D3D12_HEAP_FLAG_NONE, &shape, D3D12_RESOURCE_STATE_RENDER_TARGET,
+                                              nullptr, IID_PPV_ARGS(&item)));
+      CHECK(heap_bytes(end));
+      printf("%zu textures with %u slices took %lld heap bytes\n", arrays.size(), layers, end - start);
+      if (layers == 1) {
+        single = end - start;
+        arrays = {};
+      } else {
+        expect(end - start - single < INT64(arrays.size() * (layers - 1) * sizeof(void *)),
+               "extra slices took a pointer or more each on the heap");
+      }
+    }
+    auto &array = arrays.front();
+    D3D12_TEXTURE_COPY_LOCATION to{nullptr, D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT};
+    UINT64 size;
+    device->GetCopyableFootprints(&desc, 0, 1, 0, &to.PlacedFootprint, nullptr, nullptr, &size);
+    auto read = buffer(device.Get(), D3D12_HEAP_TYPE_READBACK, size, D3D12_RESOURCE_STATE_COPY_DEST);
+    CHECK(read ? S_OK : E_FAIL);
+    to.pResource = read.Get();
+    clear_values::ViewCalls calls(bridge);
+    auto select = [&](UINT i) {
+      D3D12_RENDER_TARGET_VIEW_DESC view{desc.Format, D3D12_RTV_DIMENSION_TEXTURE2DARRAY};
+      view.Texture2DArray = {0, i, 1, 0};
+      device->CreateRenderTargetView(array.Get(), &view, rtv);
+    };
+    // every write replaces the same CPU handle. only its current view is live.
+    INT64 before, repeated, distinct;
+    CHECK(heap_bytes(before));
+    for (UINT i = 0; i < slices; ++i)
+      select(0);
+    CHECK(heap_bytes(repeated));
+    for (UINT i = 0; i < slices; ++i)
+      select(i);
+    CHECK(heap_bytes(distinct));
+    printf("%u writes to one RTV took %lld heap bytes for one slice, %lld for distinct slices\n", slices,
+           repeated - before, distinct - repeated);
+    expect((distinct - repeated) - (repeated - before) < INT64(slices * sizeof(void *)),
+           "overwritten render-target views retained a pointer or more per slice");
+    calls.check(slices, 0, 0);
+    for (auto [i, red, used, added] : clear_values::selected(slices)) {
+      select(i);
+      const float color[4] = {red};
+      CHECK(allocator->Reset());
+      CHECK(list->Reset(allocator.Get(), nullptr));
+      list->ClearRenderTargetView(rtv, color, 0, nullptr);
+      transition(list.Get(), array.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE);
+      D3D12_TEXTURE_COPY_LOCATION from{array.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
+      from.SubresourceIndex = i;
+      list->CopyTextureRegion(&to, 0, 0, 0, &from, nullptr);
+      transition(list.Get(), array.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
+      CHECK(submit(device.Get(), queue.Get(), list.Get()));
+      void *mapped;
+      CHECK(read->Map(0, nullptr, &mapped));
+      expect(*static_cast<float *>(mapped) == color[0], "wrong clear on slice %u", i);
+      read->Unmap(0, nullptr);
+      calls.check(slices, used, added);
+    }
+  }
   return verdict();
 }

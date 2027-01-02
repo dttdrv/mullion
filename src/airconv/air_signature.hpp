@@ -553,8 +553,6 @@ struct InputThreadgroupPositionInGrid {};   // uint3
 
 struct InputThreadgroupsPerGrid {};         // uint3
 struct InputThreadsPerThreadgroup {};       // uint3
-// uint3: the origin the encoder's stage-in region has when the kernel is dispatched
-struct InputStageInGridOrigin {};
 
 struct OutputRenderTarget {
   bool dual_source_blending;
@@ -621,7 +619,7 @@ using FunctionInput = template_concat_t<
     /* kernel */
     InputThreadIndexInThreadgroup, InputThreadPositionInThreadgroup,
     InputThreadPositionInGrid, InputThreadgroupPositionInGrid,
-    InputThreadgroupsPerGrid, InputStageInGridOrigin, InputThreadIndexInSIMDGroup, InputThreadsPerSIMDGroup,
+    InputThreadgroupsPerGrid, InputThreadIndexInSIMDGroup, InputThreadsPerSIMDGroup,
     InputThreadsPerThreadgroup>>;
 
 using FunctionOutput = std::variant<
@@ -654,6 +652,7 @@ public:
   const std::vector<FunctionInput> &Inputs() const { return inputs; }
   const std::vector<FunctionOutput> &Outputs() const { return outputs; }
   bool EarlyFragmentTests() const { return early_fragment_tests; }
+  void UsePostDepthCoverage() { post_depth_coverage = true; }
   void UseLateFragmentTests() { early_fragment_tests = false; }
   // a fragment function's inputs at the centroid at the center instead
   void CenterCentroids();
@@ -671,6 +670,7 @@ private:
   std::vector<MeshVertexOutput> mesh_vertex_outputs;
   std::vector<MeshPrimitiveOutput> mesh_primitive_outputs;
   bool early_fragment_tests = false;
+  bool post_depth_coverage = false;
   uint32_t max_work_group_size = 0;
   uint32_t max_mesh_work_group_size = 0;
 };

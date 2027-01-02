@@ -1,6 +1,5 @@
 # a pixel shader whose depth test comes first culls by its cull distances too, its discards leaving the depth written
 # family native
-# family native-metal3
 --- a/src/d3d12/d3d12_pipeline_graphics.cpp
 +++ b/src/d3d12/d3d12_pipeline_graphics.cpp
 @@ -1506,7 +1506,7 @@

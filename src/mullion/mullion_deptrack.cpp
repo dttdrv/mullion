@@ -34,7 +34,7 @@ GenericAccessTracker::accessExclusive(
   if (shared_.isLastAccess(id)) {
     barrier_state.barrierSet |= kBarrierTypeRW;
   }
-  shared_.enumerate(id, [&](EncoderId id) { wait_fences.set(id); });
+  shared_.waitBefore(id, wait_fences);
   shared_.clear();
   if (id - exclusive_ < kLane)
     wait_fences.set(exclusive_);
@@ -120,7 +120,7 @@ GenericAccessTracker::accessExclusivePreRaster(
     }
     return;
   }
-  shared_.enumerate(id, [&](EncoderId id) { wait_fences.set(id); });
+  shared_.waitBefore(id, wait_fences);
   if (id - last_exclusive < kLane)
     wait_fences.set(last_exclusive);
 
@@ -218,7 +218,7 @@ GenericAccessTracker::accessExclusiveFragment(
     }
     return;
   }
-  shared_.enumerate(id, [&](EncoderId id) { wait_fences.set(id); });
+  shared_.waitBefore(id, wait_fences);
   if (id - last_exclusive < kLane)
     wait_fences.set(last_exclusive);
   if (shared_.isLastAccess(id) || shared_.isLastAccess(id - 1)) {
@@ -238,58 +238,37 @@ GenericAccessTracker::accessExclusiveFragment(
   isSharedPreRaster = 0;
 }
 
-class WeakFenceMaskLTO {
-public:
-  constexpr WeakFenceMaskLTO() {
-    int i = 0;
-    for (int p = 0; p < kParity; ++p) {
-      for (int l = 0; l < kLane; ++l) {
-        weak_fences_lto[i++].fillGenerationBefore(p, l);
-      }
-    }
-  }
-
-  const FenceSet &
-  operator[](EncoderId i) const {
-    return weak_fences_lto[i % kParityLane];
-  }
-
-private:
-  FenceSet weak_fences_lto[kParityLane];
-};
-
-constexpr auto WEAK_FENCE_MASK = WeakFenceMaskLTO();
-
 FenceSet
-FenceLocalityCheck::collectAndSimplifyWaits(FenceSet strong_fences, EncoderId id, bool implicit_pre_raster_wait) {
+FenceLocalityCheck::collectAndSimplifyWaits(const FenceSet &strong_fences, EncoderId id, bool implicit_pre_raster_wait) {
+  constexpr LaneStorage self = LaneStorage(1) << kLaneMask;
+  const int shift = kLaneMask - int(LANE(id));
+  auto direct = std::rotl(strong_fences.laneMask(), shift);
+  assert(!(direct & self));
   if (implicit_pre_raster_wait)
-    strong_fences.set(id - 1);
+    direct |= self >> 1;
 
-  FenceSet full_fences(strong_fences);
-  full_fences.mergeWithLaneMaskOff(WEAK_FENCE_MASK[id], strong_fences.laneMask());
+  // all work at least one full window old must finish first. only the last users of that prefix need a wait.
+  auto &current = history_[LANE(id)];
+  auto older = current.frontier;
+  current.frontier = ((history_[LANE(id - 1)].frontier >> 1) & ~direct) | self;
+  current.ancestors = self;
 
-  FenceSet minimal_fences;
-  FenceSet accessible_fences;
-
-  constexpr auto start_offset = kParityLane == 1 ? 0 : 1;
-
-  for (auto offset = start_offset; offset < kParityLane; offset++) {
-    EncoderId prev_encoder_id = id - offset;
-
-    if (full_fences.test(prev_encoder_id) && !accessible_fences.testAndSet(prev_encoder_id))
-      minimal_fences.set(prev_encoder_id);
-    if (accessible_fences.test(prev_encoder_id))
-      accessible_fences.merge(summary_[prev_encoder_id % kParityLane]);
-    if (accessible_fences.contains(full_fences))
-      break;
+  FenceSet waits;
+  while (direct) {
+    auto distance = std::countl_zero(direct);
+    auto previous = id - distance;
+    auto ancestors = history_[LANE(previous)].ancestors;
+    assert(ancestors & self);
+    auto reached = ancestors >> distance;
+    current.ancestors |= reached;
+    direct &= ~reached;
+    // this predecessor covers its own ancestors plus the entire prefix a full window behind it.
+    older &= ~ancestors << (kLane - distance);
+    if (!implicit_pre_raster_wait || distance != 1)
+      waits.set(previous);
   }
-
-  summary_[id % kParityLane] = full_fences;
-
-  if (implicit_pre_raster_wait)
-    minimal_fences.unset(id - 1);
-
-  return minimal_fences;
+  waits.includeOlder(id, std::rotr(older, shift));
+  return waits;
 }
 
 } // namespace mullion

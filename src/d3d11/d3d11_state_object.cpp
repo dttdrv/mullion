@@ -60,11 +60,16 @@ public:
 
 private:
   Rc<Sampler> sampler_;
-  const D3D11_SAMPLER_DESC desc_;
+  const D3D11_SAMPLER_DESC &desc_;
   MTLD3D10SamplerState d3d10_;
 };
 
 // BlendState
+
+const BlendBinding *
+ResolveBlend(ID3D11Device *device, const D3D11_BLEND_DESC1 &desc) {
+  return static_cast<MTLD3D11Device *>(device)->GetMullionDevice().blend(desc);
+}
 
 class MTLD3D11BlendState : public ManagedDeviceChild<IMTLD3D11BlendState> {
 
@@ -72,44 +77,14 @@ public:
   friend class MTLD3D11DeviceContext;
   MTLD3D11BlendState(MTLD3D11Device *device, const D3D11_BLEND_DESC1 &desc)
       : ManagedDeviceChild<IMTLD3D11BlendState>(device), desc_(desc), d3d10_(this) {
-    dual_source_blending_ = DualSourceBlend(desc_.RenderTarget[0]);
-    // each target's fields a pipeline compares, those of blending only where it blends and the logic op only where
-    // it has one: two targets blend alike exactly where their words are equal
-    for (unsigned i = 0; i < 8; i++) {
-      auto t = desc_.RenderTarget[i];
-      NormalizeBlendWeights(t);
-      uint64_t word = uint64_t(t.RenderTargetWriteMask) | uint64_t(!!t.BlendEnable) << 8 |
-                      uint64_t(!!t.LogicOpEnable) << 9;
-      if (t.BlendEnable)
-        word |= uint64_t(t.BlendOp) << 10 | uint64_t(t.BlendOpAlpha) << 16 | uint64_t(t.SrcBlend) << 22 |
-                uint64_t(t.SrcBlendAlpha) << 30 | uint64_t(t.DestBlend) << 38 | uint64_t(t.DestBlendAlpha) << 46;
-      if (t.LogicOpEnable)
-        word |= uint64_t(t.LogicOp) << 54;
-      target_words_[i] = word;
-    }
-    flags_word_ = uint64_t(!!desc_.IndependentBlendEnable) | uint64_t(!!desc_.AlphaToCoverageEnable) << 1;
+    binding = ResolveBlend(device, desc);
+    if (!binding)
+      throw std::bad_alloc();
   }
 
-  uint64_t
-  PipelineHash(uint32_t num_rt) final {
-    HashState state;
-    state.add(flags_word_);
-    for (uint32_t i = 0, n = desc_.IndependentBlendEnable ? std::min(num_rt, 8u) : 1; i < n; i++)
-      state.add(target_words_[i]);
-    return state;
-  }
-
-  bool
-  PipelineEqual(IMTLD3D11BlendState *other, uint32_t num_rt) final {
-    auto that = static_cast<MTLD3D11BlendState *>(other);
-    if (that == this)
-      return true;
-    if (that->flags_word_ != flags_word_)
-      return false;
-    for (uint32_t i = 0, n = desc_.IndependentBlendEnable ? std::min(num_rt, 8u) : 1; i < n; i++)
-      if (that->target_words_[i] != target_words_[i])
-        return false;
-    return true;
+  uint64_t PipelineHash(uint32_t num_rt) final { return binding->PipelineHash(num_rt); }
+  bool PipelineEqual(IMTLD3D11BlendState *other, uint32_t num_rt) final {
+    return binding->PipelineEqual(other->binding, num_rt);
   }
   ~MTLD3D11BlendState() {}
 
@@ -140,36 +115,16 @@ public:
     *pDesc = desc_;
   }
 
-  bool IsDualSourceBlending() { return dual_source_blending_; }
-  bool IsAlphaToCoverage() { return desc_.AlphaToCoverageEnable; }
+  bool IsDualSourceBlending() final { return binding->dual_source; }
+  bool IsAlphaToCoverage() final { return binding->alpha_to_coverage; }
 
   SM50_SHADER_BLEND
-  SetupMetalPipelineDescriptor(WMTRenderPipelineBlendInfo *info, uint32_t num_rt, uint32_t valid_rt) {
-    SM50_SHADER_BLEND blend{};
-    for (unsigned rt = 0; rt < num_rt; rt++) {
-      if (!(valid_rt & (1 << rt)))
-        continue;
-      auto i = desc_.IndependentBlendEnable ? rt : 0;
-      auto &renderTarget = desc_.RenderTarget[i];
-      auto &attachment_desc = info->colors[rt];
-      attachment_desc.write_mask = RenderTargetWriteMask(attachment_desc.pixel_format, renderTarget.RenderTargetWriteMask);
-      if (attachment_desc.pixel_format == WMTPixelFormatInvalid)
-        continue;
-      if (renderTarget.BlendEnable &&
-          !any_bit_set(m_parent->format_caps[attachment_desc.pixel_format] & FormatCapability::Blend)) {
-        WARN("Blending is enabled on RTV of non-blendable format ", attachment_desc.pixel_format);
-        continue;
-      }
-      SetRenderTargetBlend(attachment_desc, renderTarget, blend, rt);
-    }
-    return blend;
+  SetupMetalPipelineDescriptor(WMTRenderPipelineBlendInfo *info, uint32_t num_rt, uint32_t valid_rt) final {
+    return binding->Apply(info->colors, num_rt, valid_rt, m_parent->format_caps);
   }
 
 private:
-  const D3D11_BLEND_DESC1 desc_;
-  bool dual_source_blending_;
-  uint64_t target_words_[8]{};
-  uint64_t flags_word_ = 0;
+  const D3D11_BLEND_DESC1 &desc_;
   MTLD3D10BlendState d3d10_;
 };
 
@@ -184,13 +139,15 @@ public:
                           const D3D11_RASTERIZER_DESC2 *desc)
       : ManagedDeviceChild<IMTLD3D11RasterizerState>(device), desc_(*desc), d3d10_(this) {
     auto forced = desc_.ForcedSampleCount;
+    uint32_t samples = 1;
     if (forced > 1) {
       auto gpu = device->GetMTLDevice();
       if (gpu.supportsTextureSampleCount(forced))
-        raster_samples_ = forced;
+        samples = forced;
       else if (gpu.supportsTextureSampleCount(forced / 2))
-        raster_samples_ = forced / 2;
+        samples = forced / 2;
     }
+    binding = RasterizerBinding(desc_, forced, samples);
   }
   ~MTLD3D11RasterizerState() {};
 
@@ -213,12 +170,6 @@ public:
 
   void SetupRasterizerState(wmtcmd_render_setrasterizerstate& cmd) {
     SetRasterizer(cmd, desc_);
-
-    // desc_.AntialiasedLineEnable : not supported
-
-    // desc_.ScissorEnable : handled outside
-
-    // desc_.ForcedSampleCount : handled outside
   }
 
   mullion::MetalDepthBias DepthBias(mullion::DepthBiasFormat format, bool biased) {
@@ -229,7 +180,7 @@ public:
   bool IsScissorEnabled() { return desc_.ScissorEnable; }
 
   uint32_t ForcedSampleCount() { return desc_.ForcedSampleCount; }
-  uint32_t ForcedRasterSamples() { return raster_samples_; }
+  uint32_t ForcedRasterSamples() { return binding.raster_samples; }
 
   bool QuadrilateralLines() { return desc_.MultisampleEnable; }
 
@@ -239,22 +190,30 @@ public:
   bool HasReferences() const { return m_refPrivate.load() != 0; }
 
 private:
-  const D3D11_RASTERIZER_DESC2 desc_;
-  uint32_t raster_samples_ = 1;
+  const D3D11_RASTERIZER_DESC2 &desc_;
   MTLD3D10RasterizerState d3d10_;
 };
 
 // DepthStencilState
+
+DepthStencilBinding
+ResolveDepthStencil(ID3D11Device *device, const D3D11_DEPTH_STENCIL_DESC &desc) {
+  auto &renderer = static_cast<MTLD3D11Device *>(device)->GetMullionDevice();
+  auto info = ToMetalDepthStencil(desc, desc.StencilReadMask, desc.StencilWriteMask);
+  return {renderer.depthStencil(info), desc.DepthEnable || desc.StencilEnable};
+}
 
 class MTLD3D11DepthStencilState
     : public ManagedDeviceChild<IMTLD3D11DepthStencilState> {
 
 public:
   friend class MTLD3D11DeviceContext;
-  MTLD3D11DepthStencilState(MTLD3D11Device *device, const WMTDepthStencilInfo &info,
-                            const D3D11_DEPTH_STENCIL_DESC &desc)
-      : ManagedDeviceChild<IMTLD3D11DepthStencilState>(device), desc_(desc), d3d10_(this),
-        states_(device->GetMTLDevice(), info) {}
+  MTLD3D11DepthStencilState(MTLD3D11Device *device, const D3D11_DEPTH_STENCIL_DESC &desc)
+      : ManagedDeviceChild<IMTLD3D11DepthStencilState>(device), desc_(desc), d3d10_(this) {
+    binding = ResolveDepthStencil(device, desc);
+    if (!binding.states)
+      throw std::bad_alloc();
+  }
   ~MTLD3D11DepthStencilState() {};
 
   HRESULT STDMETHODCALLTYPE
@@ -270,17 +229,16 @@ public:
   }
 
   virtual WMT::DepthStencilState GetDepthStencilState(uint32_t planar_flags, uint32_t readonly_flags) {
-    return states_.Get(planar_flags, readonly_flags);
+    return binding.states->Get(planar_flags, readonly_flags);
   }
 
   virtual bool IsEnabled() {
-    return desc_.DepthEnable || desc_.StencilEnable;
+    return binding.enabled;
   }
 
 private:
-  const D3D11_DEPTH_STENCIL_DESC desc_;
+  const D3D11_DEPTH_STENCIL_DESC &desc_;
   MTLD3D10DepthStencilState d3d10_;
-  DepthStencilStates states_;
 };
 
 template <>
@@ -309,9 +267,8 @@ HRESULT StateObjectCache<D3D11_DEPTH_STENCIL_DESC, IMTLD3D11DepthStencilState>::
   desc.FrontFace = desc.StencilEnable ? pDesc->FrontFace : kDefaultDepthStencilDesc.FrontFace;
   desc.BackFace = desc.StencilEnable ? pDesc->BackFace : kDefaultDepthStencilDesc.BackFace;
 
-  return Find(desc, ppDepthStencilState, [&] {
-    auto info = ToMetalDepthStencil(desc, desc.StencilReadMask, desc.StencilWriteMask);
-    return std::make_unique<MTLD3D11DepthStencilState>(device, info, desc);
+  return Find(desc, ppDepthStencilState, [&](const auto &desc) {
+    return std::make_unique<MTLD3D11DepthStencilState>(device, desc);
   });
 }
 
@@ -346,8 +303,8 @@ HRESULT StateObjectCache<D3D11_RASTERIZER_DESC2, IMTLD3D11RasterizerState>::
       }) >= D3D11_REQ_RASTERIZER_OBJECT_COUNT_PER_DEVICE)
     return D3D11_ERROR_TOO_MANY_UNIQUE_STATE_OBJECTS;
 
-  return Find(*pRasterizerDesc, ppRasterizerState, [&] {
-    return std::make_unique<MTLD3D11RasterizerState>(device, pRasterizerDesc);
+  return Find(*pRasterizerDesc, ppRasterizerState, [&](const auto &desc) {
+    return std::make_unique<MTLD3D11RasterizerState>(device, &desc);
   });
 }
 
@@ -380,7 +337,7 @@ StateObjectCache<D3D11_SAMPLER_DESC, D3D11SamplerState>::CreateStateObject(
   if (!ppSamplerState)
     return S_FALSE;
 
-  return Find(desc, ppSamplerState, [&]() -> std::unique_ptr<MTLD3D11SamplerState> {
+  return Find(desc, ppSamplerState, [&](const auto &desc) -> std::unique_ptr<MTLD3D11SamplerState> {
     WMTSamplerInfo info{};
     bool border = FillMetalSamplerInfo(
         info, desc, D3D11_DECODE_MIN_FILTER(desc.Filter) != 0, D3D11_DECODE_MAG_FILTER(desc.Filter) != 0,
@@ -464,8 +421,8 @@ StateObjectCache<D3D11_BLEND_DESC1, IMTLD3D11BlendState>::CreateStateObject(
       target = desc_normalized.RenderTarget[0];
   }
 
-  return Find(desc_normalized, ppBlendState, [&] {
-    return std::make_unique<MTLD3D11BlendState>(device, desc_normalized);
+  return Find(desc_normalized, ppBlendState, [&](const auto &desc) {
+    return std::make_unique<MTLD3D11BlendState>(device, desc);
   });
 }
 

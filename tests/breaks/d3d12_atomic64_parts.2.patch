@@ -1,12 +1,9 @@
-# SV_GroupID omits the part origin
---- a/src/airconv/dxbc_signature.cpp
-+++ b/src/airconv/dxbc_signature.cpp
-@@ -1340,8 +1340,6 @@
-     ctx.prologue.push_back([=](struct context ctx) {
-       auto origin = ctx.function->getArg(index);
-       auto &res = ctx.resource;
--      if (res.thread_group_id_arg)
--        res.thread_group_id_arg = ctx.builder.CreateAdd(res.thread_group_id_arg, origin);
-       if (res.thread_id_arg)
-         res.thread_id_arg = ctx.builder.CreateAdd(
-             res.thread_id_arg,
+# SV_GroupID reports the physical worker instead of the dispatch group
+--- a/src/airconv/dxbc_converter.cpp
++++ b/src/airconv/dxbc_converter.cpp
+@@ -1482,5 +1482,4 @@
+   for (auto &argument : kernel->args())
+     arguments.push_back(&argument);
+-  arguments[inputs.worker] = group_id;
+   arguments[inputs.thread] = builder.CreateAdd(
+     builder.CreateMul(group_id, llvm::ConstantDataVector::get(context, llvm::ArrayRef<uint32_t>(group_size))),

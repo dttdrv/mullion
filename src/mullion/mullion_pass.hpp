@@ -48,7 +48,6 @@ enum class EncoderType {
   Later,
   // the work so far completes before what follows starts
   Settle,
-  ComputeParts,
   AccelerationStructure,
   // MetalFX (IMTLD3D12CommandListExt)
   Upscale,
@@ -210,6 +209,8 @@ struct RenderEncoderData : EncoderData {
   // a pixel in size: one that is 16384 by 16384 costs the GPU most of a millisecond. a draw that rasterizes begins
   // another
   bool rasterless = false;
+  // the GPU must finish writing grid dimensions before the native reader can issue direct mesh draws.
+  bool resolve_mesh_grids = false;
   std::vector<Marshal<DrawAutoTask>> draw_auto_marshals;
   std::vector<Marshal<MeshDispatchTask>> mesh_dispatch_marshals;
   // a pass D3D12 makes appends to these as they are (PreDraw); D3D11 sets both itself
@@ -235,14 +236,11 @@ struct RenderEncoderData : EncoderData {
     Omitted *next;
     bool scratch = false;
   } *omitted = nullptr;
-  WMT::Buffer allocated_argbuf;
-  uint64_t allocated_argbuf_offset;
   uint64_t encoder_id_vertex;
   FenceSet fence_wait_vertex;
   FenceSet fence_update_vertex;
   // the part of fence_wait that fragment shaders need, not the attachments, whose order a merged pass keeps
   FenceSet fence_wait_shader;
-  void *allocated_argbuf_mapping;
   uint8_t dsv_planar_flags;
   uint8_t dsv_readonly_flags;
   uint8_t render_target_count;
@@ -252,8 +250,6 @@ struct RenderEncoderData : EncoderData {
   uint64_t visibility_result_count = 0;
   // of WMT::kPassRectangles
   uint32_t scissors = 0, viewports = 0;
-  bool use_tessellation = 0;
-  bool use_geometry = 0;
   // D3D12: the depth bounds test is on where the pass ends
   bool depth_bounds = false;
   TileBarrierPSOKey tile_barrier_pso_key = {};
@@ -284,9 +280,6 @@ struct RenderEncoderData : EncoderData {
 struct ComputeEncoderData : EncoderData {
   wmtcmd_compute_nop cmd_head;
   wmtcmd_base *cmd_tail;
-  WMT::Buffer allocated_argbuf;
-  uint64_t allocated_argbuf_offset;
-  void *allocated_argbuf_mapping;
   WMT::ComputePipelineState last_pso = {};
   WMTSize threadgroup_size = {};
   // it dispatches rays, whose kernel reads the sparse buffer table even when there is none
@@ -336,8 +329,25 @@ AppendCommand(wmtcmd_base *&tail, auto &heap) {
   return *cmd;
 }
 
-// the implicit context consumes its passes once. reusable lists also count work for the submission scheduler.
-enum class CommandModel { Implicit, Explicit };
+inline void
+AppendAddress(auto &heap, EncoderData *current, WMTRenderStages stage, uint8_t index, uint64_t address) {
+  assert(current->type == EncoderType::Render);
+  auto pass = static_cast<RenderEncoderData *>(current);
+  auto tail = pass->cmd_tail;
+  auto moves = tail->type == WMTRenderCommandSetAddresses
+                   ? reinterpret_cast<wmtcmd_render_setaddresses *>(tail)
+                   : nullptr;
+  if (!moves || moves->count == std::size(moves->slots)) {
+    moves = &AppendCommand<wmtcmd_render_setaddresses>(pass->cmd_tail, heap);
+    moves->type = WMTRenderCommandSetAddresses;
+    moves->count = 0;
+    ++pass->commands;
+  }
+  moves->slots[moves->count] = {stage, index};
+  moves->addresses[moves->count++] = address;
+}
+
+template <typename Context> struct PassRecorder;
 
 template <typename Command, typename Context>
 Command &
@@ -362,6 +372,19 @@ RecordCommand(Context &ctx, decltype(Command::type) type) {
   if constexpr (Context::command_model == CommandModel::Explicit)
     ++pass->commands;
   return command;
+}
+
+inline wmtcmd_render_setrasterizerstate &
+RecordRasterizer(auto &context, const MetalRasterizer &state) {
+  auto &cmd = RecordCommand<wmtcmd_render_setrasterizerstate>(context, WMTRenderCommandSetRasterizerState);
+  cmd.cull_mode = state.cull_mode;
+  cmd.depth_clip_mode = state.depth_clip_mode;
+  cmd.fill_mode = state.fill_mode;
+  cmd.winding = state.winding;
+  cmd.depth_bias = state.bias.bias;
+  cmd.depth_bias_clamp = state.bias.clamp;
+  cmd.scole_scale = state.bias.slope;
+  return cmd;
 }
 
 // bytes of a buffer from `offset`
@@ -450,13 +473,11 @@ RecordCopy(Context &ctx, const TexturePlace &src, const TexturePlace &dst, const
   return cmd;
 }
 
-// binds a draw's counters, which a kernel zeroed before the pass; the first draw of a block makes the buffer resident.
-// `bind(type, buffer, offset)` sets a buffer at SM50_BINDING_INDEX_PIPELINE_STATISTICS, and the mesh stage gets it only
-// where the pipeline has one (`mesh`): a draw's counters cost a command less without
-template <typename Context, typename Bind>
+// the first draw of a block makes its counters resident
+template <typename Context>
 void
 EncodePipelineStatisticsBinding(
-    Context &ctx, Bind bind, obj_handle_t buffer, uint64_t offset, bool first_in_block, bool mesh
+    Context &ctx, EncoderData *pass, obj_handle_t buffer, uint64_t address, bool first_in_block, bool mesh
 ) {
   if (first_in_block) {
     auto &resource = RecordCommand<wmtcmd_render_useresource>(ctx, WMTRenderCommandUseResource);
@@ -464,9 +485,9 @@ EncodePipelineStatisticsBinding(
     resource.usage = WMTResourceUsageRead | WMTResourceUsageWrite;
     resource.stages = WMTRenderStageVertex | WMTRenderStageMesh | WMTRenderStageFragment;
   }
-  bind(WMTRenderCommandSetFragmentBuffer, buffer, offset);
+  AppendAddress(ctx, pass, WMTRenderStageFragment, SM50_BINDING_INDEX_PIPELINE_STATISTICS, address);
   if (mesh)
-    bind(WMTRenderCommandSetMeshBuffer, buffer, offset);
+    AppendAddress(ctx, pass, WMTRenderStageMesh, SM50_BINDING_INDEX_PIPELINE_STATISTICS, address);
 }
 
 // returns the command that binds `restore` again
@@ -481,8 +502,8 @@ EncodePipelineStatisticsDraw(
   resource.resource = result;
   resource.usage = WMTResourceUsageRead | WMTResourceUsageWrite;
   resource.stages = WMTRenderStageVertex | WMTRenderStageMesh | WMTRenderStageFragment;
-  auto &pipeline = RecordCommand<wmtcmd_render_setpso>(ctx, WMTRenderCommandSetPSO);
-  pipeline.pso = count;
+  PassRecorder<Context> pass{ctx};
+  pass.setRenderPSO(count);
   auto &input = RecordCommand<wmtcmd_render_setbuffer>(ctx, WMTRenderCommandSetVertexBuffer);
   input.buffer = arguments;
   input.offset = offset;
@@ -496,8 +517,7 @@ EncodePipelineStatisticsDraw(
   zeroed.stages_after = WMTRenderStageVertex;
   zeroed.stages_before = WMTRenderStageVertex | WMTRenderStageMesh | WMTRenderStageFragment;
   if (scan) {
-    auto &strip_pipeline = RecordCommand<wmtcmd_render_setpso>(ctx, WMTRenderCommandSetPSO);
-    strip_pipeline.pso = scan;
+    pass.setRenderPSO(scan);
     auto &strips = RecordCommand<wmtcmd_render_draw>(ctx, WMTRenderCommandDraw);
     strips.primitive_type = WMTPrimitiveTypePoint;
     strips.vertex_start = strips.base_instance = 0;
@@ -512,9 +532,7 @@ EncodePipelineStatisticsDraw(
   geometry.buffer = result;
   geometry.offset = result_offset;
   geometry.index = SM50_BINDING_INDEX_PIPELINE_STATISTICS;
-  auto &previous = RecordCommand<wmtcmd_render_setpso>(ctx, WMTRenderCommandSetPSO);
-  previous.pso = restore;
-  return previous;
+  return pass.setRenderPSO(restore);
 }
 
 } // namespace mullion

@@ -1,12 +1,12 @@
 # tessellation vertex size is left out of the key
 --- a/src/d3d12/d3d12_pipeline_graphics.cpp
 +++ b/src/d3d12/d3d12_pipeline_graphics.cpp
-@@ -606,7 +606,7 @@
-       auto &[next, type, factor, size, groups, geometry, conservative, flat, noperspective, barycentrics] =
+@@ -446,7 +446,7 @@
+       auto &[next, type, factor, size, groups, geometry, conservative, flat, noperspective, barycentrics, origin] =
            *(SM50_SHADER_PSO_TESSELLATOR_DATA *)arg;
        // `geometry` is the conversion state of a shader among `shaders`, which tell whether there is one
--      hash(factor, size, groups, conservative, flat, noperspective, barycentrics);
-+      hash(factor, groups, conservative, flat, noperspective, barycentrics);
+-      hash(factor, size, groups, conservative, flat, noperspective, barycentrics, origin);
++      hash(factor, groups, conservative, flat, noperspective, barycentrics, origin);
        break;
      }
      case SM50_SHADER_ROOT_SIGNATURE:

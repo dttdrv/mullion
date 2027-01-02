@@ -342,7 +342,7 @@ public:
     const std::array<float, 4> color = {depth, depth, depth, depth};
     auto temp = ctx_.setFragmentBytes(kCustomBufferArgumentIndex0, sizeof(color));
     memcpy(temp, color.data(), sizeof(color));
-    ctx_.setStencilReference(stencil);
+    ctx_.setStencilReference(stencil, stencil);
     ctx_.draw(WMTPrimitiveTypeTriangle, 0, 3, 0, std::max(clearing_texture_->arrayLength(clearing_texture_view_), 1u));
   }
 

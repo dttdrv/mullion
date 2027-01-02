@@ -1,4 +1,5 @@
 #pragma once
+#include "mullion_api.hpp"
 
 #include <cassert>
 #include <cstdint>
@@ -61,7 +62,7 @@ public:
   }
 
   // D3D11.3 5.3.11 makes video-plane views conflict; their color formats share the same plane mask.
-  ResourceSubsetState(const TextureViewDescriptor *desc, uint32_t total_mip_count, uint32_t total_array_size, uint32_t ignore_planar_mask = 0);
+  MULLION_API ResourceSubsetState(const TextureViewDescriptor *desc, uint32_t total_mip_count, uint32_t total_array_size, uint32_t ignore_planar_mask = 0);
 
 private:
   union {

@@ -5,6 +5,7 @@
 #include "d3d11_input_layout.hpp"
 #include "d3d11_shader.hpp"
 #include "mullion_raster.hpp"
+#include "mullion_resident.hpp"
 #include "mullion_tessellation.hpp"
 #include "d3d11_state_object.hpp"
 #include "util_hash.hpp"
@@ -17,7 +18,7 @@ struct MTL_GRAPHICS_PIPELINE_DESC {
   ManagedShader DomainShader;
   ManagedShader GeometryShader;
   ManagedShader PixelShader;
-  IMTLD3D11BlendState *BlendState;
+  const mullion::BlendBinding *BlendState;
   ManagedInputLayout InputLayout;
   IMTLD3D11StreamOutputLayout *SOLayout;
   UINT NumColorAttachments;
@@ -75,7 +76,7 @@ template <> struct hash<MTL_GRAPHICS_PIPELINE_DESC> {
     state.add((size_t)v.DomainShader);
     state.add((size_t)v.GeometryShader);
     state.add((size_t)v.InputLayout);
-    // the blending the pipeline takes of its state, which states made apart share (IMTLD3D11BlendState::PipelineHash)
+    // the blending the pipeline takes of its state, which states made apart share (BlendBinding::PipelineHash)
     state.add(v.BlendState ? v.BlendState->PipelineHash(v.NumColorAttachments) : 0);
     state.add((size_t)v.DepthStencilFormat);
     state.add(v.DepthUnorm24);
@@ -153,13 +154,13 @@ struct CompiledGraphicsPipeline {
     uint32_t mesh_invocations;
   };
   // null where Metal made none: the draws with it are left out
-  WMT::Reference<WMT::RenderPipelineState> state;
+  Resident<WMT::RenderPipelineState> state;
   // with stream output, the pass that counts before `state` writes
-  WMT::Reference<WMT::RenderPipelineState> counting;
+  Resident<WMT::RenderPipelineState> counting;
   std::variant<std::monostate, Geometry, Tessellation> primitives;
 };
 
-class MTLCompiledGraphicsPipeline final : public ThreadpoolWork {
+class MTLCompiledGraphicsPipeline {
 public:
   // the cache's key, which outlives the pipeline
   const MTL_GRAPHICS_PIPELINE_DESC &description;
@@ -169,9 +170,9 @@ public:
   // waits until it is made. `statistics`: the pipeline whose shaders count for a pipeline statistics query
   const CompiledGraphicsPipeline &Get(bool statistics);
 
-  ThreadpoolWork *RunThreadpoolWork() final;
-
 private:
+  void Make();
+
   // a stage's shader, and with stream output its counting pass's
   using Shaders = std::array<CompiledShader *, 2>;
 
@@ -189,21 +190,27 @@ private:
   UINT targets_;
   bool rasterizes_;
   CompiledGraphicsPipeline compiled_;
+
+public:
+  const OwnedCompile compile{std::make_shared<CompileJob>([this] { Make(); })};
 };
 
-class MTLCompiledComputePipeline final : public ThreadpoolWork {
+class MTLCompiledComputePipeline {
 public:
   MTLCompiledComputePipeline(MTLD3D11Device *device, ManagedShader shader);
 
   WMT::ComputePipelineState Get();
 
-  ThreadpoolWork *RunThreadpoolWork() final;
-
 private:
+  void Make();
+
   MTLD3D11Device *device_;
   CompiledShader *shader_;
   bool whole_simd_groups_;
-  WMT::Reference<WMT::ComputePipelineState> state_;
+  Resident<WMT::ComputePipelineState> state_;
+
+public:
+  const OwnedCompile compile{std::make_shared<CompileJob>([this] { Make(); })};
 };
 
 } // namespace mullion

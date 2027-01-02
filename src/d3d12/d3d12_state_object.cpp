@@ -306,7 +306,7 @@ struct RayExport {
 // the most shaders of one kind a dispatcher calls directly; it calls any more through the table
 constexpr size_t kMaxDirectRayCalls = 256;
 
-// a pipeline's dispatchers (mullion_command.metal, kRayFCIndex_DirectCalls), one for each kind of shader the runtime
+// a pipeline's dispatchers (mullion_ray.metal, kRayFCIndex_DirectCalls), one for each kind of shader the runtime
 // calls: a switch of direct calls of the shaders of that kind, by their slots (SM50CompileRayDispatcher), each a
 // library of its one function. a closest hit or miss shader that may trace, and a callable shader that may trace or
 // call one, is called through the table: a direct call would make the dispatcher reach itself. a dispatcher of no
@@ -348,8 +348,7 @@ RayDispatchers(
     SM50ShaderBitcode bitcode;
     SM50Error conversion_error;
     if (SM50CompileRayDispatcher(
-            SM50_RAY_DISPATCHER(dispatcher), direct.data(), direct.size(), table, device->GetMetalVersion(), &bitcode,
-            &conversion_error
+            SM50_RAY_DISPATCHER(dispatcher), direct.data(), direct.size(), table, &bitcode, &conversion_error
         )) {
       error = SM50GetErrorMessageString(conversion_error);
       return false;
@@ -399,8 +398,8 @@ class MTLD3D12StateObjectImpl : public MTLD3D12DeviceChild<MTLD3D12StateObject, 
   std::unordered_set<std::wstring> library_names_;
 
   struct Pipeline {
-    WMT::Reference<WMT::ComputePipelineState> pipeline;
-    WMT::Reference<WMT::VisibleFunctionTable> table;
+    Resident<WMT::ComputePipelineState> pipeline;
+    Resident<WMT::VisibleFunctionTable> table;
   };
   // by call depth, made when the state object is and when its stack size changes: a dispatch only binds one, and
   // commands in flight keep using the one they were recorded with. one Metal could not make has no pipeline
@@ -448,7 +447,7 @@ class MTLD3D12StateObjectImpl : public MTLD3D12DeviceChild<MTLD3D12StateObject, 
       return FAIL(E_INVALIDARG);
     auto library = std::make_shared<RayLibrary>(desc.DXILLibrary);
     // its shaders, which a library that was parsed before has stored: such a library was usable
-    auto &cache = ShaderCache::getInstance(WMTMetalVersion(device_->GetMetalVersion()));
+    auto &cache = ShaderCache::getInstance();
     RayShaderList listed;
     if (!StoredRayShaders(cache, library->digest, listed)) {
       SM50Error error;
@@ -523,7 +522,7 @@ class MTLD3D12StateObjectImpl : public MTLD3D12DeviceChild<MTLD3D12StateObject, 
     hash("d3d12 ray", uint32_t(AIRCONV_VERSION), device_->GetGPUModel(), shader.library->digest);
     hash(uint64_t(shader.function.size()));
     h.update(shader.function.data(), shader.function.size());
-    hash(uint32_t(device_->GetMetalVersion()), uint32_t(device_->GetShaderFlags()), uint32_t(device_->GetSIMDWidth()));
+    hash(uint32_t(device_->GetShaderFlags()), uint32_t(device_->GetSIMDWidth()));
     hash(bool(global_root), bool(local_root));
     if (global_root)
       hash(global_root->Digest);
@@ -571,7 +570,7 @@ class MTLD3D12StateObjectImpl : public MTLD3D12DeviceChild<MTLD3D12StateObject, 
         arguments = &(local = blob(local_root, SM50_SHADER_ROOT_SIGNATURE2, arguments));
       if (global_root)
         arguments = &(global = blob(global_root, SM50_SHADER_ROOT_SIGNATURE, arguments));
-      SM50_SHADER_COMMON_DATA common{arguments, SM50_SHADER_COMMON, device_->GetMetalVersion()};
+      SM50_SHADER_COMMON_DATA common{arguments, SM50_SHADER_COMMON};
       common.flags = device_->GetShaderFlags();
       common.simd_width = device_->GetSIMDWidth();
 
@@ -590,7 +589,7 @@ class MTLD3D12StateObjectImpl : public MTLD3D12DeviceChild<MTLD3D12StateObject, 
     auto metal = device_->GetMTLDevice();
     WMT::Reference<WMT::Function> function;
     if (!local_samplers) {
-      auto &cache = ShaderCache::getInstance(WMTMetalVersion(device_->GetMetalVersion()));
+      auto &cache = ShaderCache::getInstance();
       function = cache.getFunction(metal, key, name.c_str(), convert).function;
     } else if (auto library = convert()) {
       // an address in the code is this process's, so such a shader is not stored
@@ -604,6 +603,11 @@ class MTLD3D12StateObjectImpl : public MTLD3D12DeviceChild<MTLD3D12StateObject, 
 public:
   MTLD3D12StateObjectImpl(MTLD3D12Device *pDevice) :
       MTLD3D12DeviceChild<MTLD3D12StateObject, ID3D12StateObjectProperties>(pDevice) {}
+
+  ~MTLD3D12StateObjectImpl() {
+    if (!pipelines_.empty())
+      ReleaseAfterWorkInFlight(device_, std::move(pipelines_));
+  }
 
   // `pParent` is the state object an addition grows from (AddToStateObject): it keeps its exports and their
   // identifiers
@@ -1053,6 +1057,8 @@ public:
       return S_OK;
     // a state object that is made can dispatch rays: its pipeline is compiled here, where Direct3D 12 compiles one
     // and reports what cannot be, and not in the first DispatchRays
+    if (HRESULT hr = device_->EnsureNullScene(); FAILED(hr))
+      return hr;
     if (!MakePipeline(CallDepth()).pipeline)
       return FAIL(E_FAIL);
     if (device_->NamesPasses())
@@ -1183,7 +1189,8 @@ public:
           return library.newFunctionWithConstants(name, constants, std::size(constants), err);
         };
         WMT::Reference<WMT::Function> runtime[] = {
-            function("mullion_ray_trace"), function("mullion_ray_report_hit"), function("mullion_ray_call")
+            function(device_->ComputeRays() ? "mullion_compute_trace" : "mullion_ray_trace"),
+            function("mullion_ray_report_hit"), function("mullion_ray_call")
         };
         slots[SM50_RAY_FUNCTION_TRACE] = runtime[0];
         slots[SM50_RAY_FUNCTION_REPORT_HIT] = runtime[1];

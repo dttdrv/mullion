@@ -22,6 +22,7 @@
 #include "mullion_residency.hpp"
 #include "wsi_platform.hpp"
 #include <atomic>
+#include <bit>
 #include <cassert>
 #include <iterator>
 
@@ -37,28 +38,16 @@ TextureView::TextureView(TextureAllocation *allocation) :
     texture(allocation->texture()),
     gpuResourceID(allocation->gpuResourceID),
     allocation(allocation),
-    key(allocation->descriptor->fullView),
-    isArray(IsArrayTexture(allocation->descriptor->textureType())) {}
+    key(allocation->descriptor->fullView) {}
 
-TextureView::TextureView(TextureAllocation *allocation, unsigned index, TextureViewDescriptor descriptor) :
-    gpuResourceID(0),
-    allocation(allocation),
-    key(descriptor, index, allocation->descriptor->miplevelCount()),
-    isArray(IsArrayTexture(descriptor.type)) {
-  auto parent = allocation->texture();
-  texture = parent.newTextureView(
-      descriptor.format, descriptor.type, descriptor.firstMiplevel, descriptor.miplevelCount,
-      descriptor.firstArraySlice, descriptor.arraySize,
+TextureView::TextureView(TextureAllocation *allocation, TextureViewKey key) :
+    gpuResourceID(0), allocation(allocation), key(key) {
+  texture = allocation->texture().newTextureView(
+      WMTPixelFormat(key.format), WMTTextureType(key.type), key.mip_start, key.mip_end - key.mip_start,
+      key.array_start, key.array_end - key.array_start,
       {WMTTextureSwizzleRed, WMTTextureSwizzleGreen, WMTTextureSwizzleBlue, WMTTextureSwizzleAlpha}, gpuResourceID
   );
 }
-
-TextureView::TextureView(TextureAllocation *allocation, unsigned index, TextureViewDescriptor descriptor, std::nullptr_t) :
-    gpuResourceID(0),
-    allocation(allocation),
-    key(descriptor, index, allocation->descriptor->miplevelCount()),
-    awaitsMove(true),
-    isArray(IsArrayTexture(descriptor.type)) {}
 
 TextureAllocation::TextureAllocation(
     Texture *descriptor, WMT::Device device, const WMTTextureInfo &info, unsigned bytes_per_row,
@@ -69,17 +58,17 @@ TextureAllocation::TextureAllocation(
     gpuResourceID(0),
     machPort(0),
     formatView(info.usage & WMTTextureUsagePixelFormatView),
-    fenceTrackers(
-        flags.test(TextureAllocationFlag::ShaderReadonly) ? 1 : descriptor->arrayLength() * descriptor->miplevelCount()
-    ),
+    fenceTrackers(descriptor->trackedSubresources(flags)),
     flags_(flags) {
   WMTBufferInfo backing{.length = bytes_per_image, .options = info.options};
 #ifdef __i386__
-  pages_ = AllocateBufferPages(backing);
-  if (!pages_)
+  auto pages = AllocateBufferPages(backing);
+  if (!pages)
     throw std::bad_alloc();
-#endif
+  buffer_ = residency::WrapBuffer(device, backing, std::move(pages));
+#else
   buffer_ = device.newBuffer(backing);
+#endif
   if (!buffer_)
     throw std::bad_alloc();
   mappedMemory = backing.memory.get();
@@ -98,9 +87,7 @@ TextureAllocation::TextureAllocation(
     gpuResourceID(textureDescriptor.gpu_resource_id),
     machPort(textureDescriptor.mach_port),
     formatView(textureDescriptor.usage & WMTTextureUsagePixelFormatView),
-    fenceTrackers(
-        flags.test(TextureAllocationFlag::ShaderReadonly) ? 1 : descriptor->arrayLength() * descriptor->miplevelCount()
-    ),
+    fenceTrackers(descriptor->trackedSubresources(flags)),
     obj_(std::move(texture)),
     flags_(flags) {
   // left to the encoders to name: a placed texture, whose whole heap the set would wire, a sparse one, which no set
@@ -121,83 +108,79 @@ TextureAllocation::free(){
 
 void
 TextureAllocation::rebind(Texture &owner) noexcept {
-  published_count_.store(0, std::memory_order_release);
+  assert(fenceTrackers.size() == owner.trackedSubresources(flags_));
+  for (auto &slot : first_)
+    slot.store(nullptr, std::memory_order_relaxed);
+  extra_.store(nullptr, std::memory_order_relaxed);
+  tables_.clear();
   cached_view_.clear();
   descriptor = &owner;
 }
 
-// under the texture's lock: the views added since are counted for Texture::view's readers
+// read a slot once. another writer can publish a different key in an empty slot after that load.
+std::pair<TextureAllocation::ViewSlot *, TextureView *>
+TextureAllocation::findSlot(ViewTable &table, TextureViewKey key) {
+  // put the first slice in the low bits before Fibonacci hashing.
+  uint64_t hash = std::rotr(uint64_t(key), 36) * 0x9e3779b97f4a7c15ull;
+  auto mask = table.size() - 1;
+  size_t index = hash >> (64 - std::countr_zero(table.size()));
+  for (;;) {
+    auto &slot = table[index];
+    auto view = slot.load(std::memory_order_acquire);
+    if (!view || view->key == key)
+      return {&slot, view};
+    index = (index + 1) & mask;
+  }
+}
+
+TextureView *
+TextureAllocation::findView(TextureViewKey key) const {
+  if (auto table = extra_.load(std::memory_order_acquire))
+    return findSlot(*table, key).second;
+  for (auto &slot : first_) {
+    auto view = slot.load(std::memory_order_acquire);
+    if (!view || view->key == key)
+      return view;
+  }
+  return nullptr;
+}
+
 void
-TextureAllocation::publishViews() {
-  uint32_t count = cached_view_.size(), published = published_count_.load(std::memory_order_relaxed);
-  if (count == published)
+TextureAllocation::publishView(TextureView &view) {
+  auto count = cached_view_.size();
+  if (count <= inline_views) {
+    first_[count - 1].store(&view, std::memory_order_release);
     return;
-  if (count > published_capacity_) {
-    auto capacity = std::max<uint32_t>(8, count * 2);
-    auto array = std::make_unique<TextureView *[]>(capacity);
-    for (uint32_t i = 0; i < published; i++)
-      array[i] = cached_view_[i].ptr();
-    published_arrays_.push_back(std::move(array));
-    published_capacity_ = capacity;
-    published_views_.store(published_arrays_.back().get(), std::memory_order_release);
   }
-  auto array = const_cast<TextureView **>(published_views_.load(std::memory_order_relaxed));
-  for (uint32_t i = published; i < count; i++)
-    array[i] = cached_view_[i].ptr();
-  published_count_.store(count, std::memory_order_release);
-}
-
-void
-Texture::prepareAllocationViews(TextureAllocation *allocation) {
-  std::unique_lock<mullion::shared_mutex> lock(mutex_);
-  auto &views = allocation->cached_view_;
-  views.reserve(viewDescriptors_.size());
-  if (views.empty())
-    views.emplace_back(new TextureView(allocation));
-  bool deferred = format_view_.load(std::memory_order_acquire) != FormatView::Fixed && !allocation->formatView;
-  for (unsigned i = views.size(); i < viewDescriptors_.size(); i++) {
-    auto &descriptor = viewDescriptors_[i];
-    views.emplace_back(
-        deferred && castsLayout(descriptor.format) ? new TextureView(allocation, i, descriptor, nullptr)
-                                                   : new TextureView(allocation, i, descriptor)
-    );
+  auto table = extra_.load(std::memory_order_relaxed);
+  if (!table || count * 2 > table->size()) {
+    auto &larger = tables_.emplace_front(std::bit_ceil(count * 2));
+    for (auto &entry : cached_view_)
+      findSlot(larger, entry->key).first->store(entry.ptr(), std::memory_order_relaxed);
+    extra_.store(&larger, std::memory_order_release);
+    return;
   }
-  allocation->publishViews();
+  findSlot(*table, view.key).first->store(&view, std::memory_order_release);
 }
 
-// a view's fields, which fill 64 bits between them
-static uint64_t
-ViewWord(const TextureViewDescriptor &descriptor) {
-  return uint64_t(descriptor.format) | uint64_t(descriptor.type) << 24 | uint64_t(descriptor.firstMiplevel) << 32 |
-         uint64_t(descriptor.miplevelCount) << 36 | uint64_t(descriptor.firstArraySlice) << 40 |
-         uint64_t(descriptor.arraySize) << 52;
-}
-
-// every descriptor an application writes for the texture asks for its view, and nearly always for one the texture
-// has: that is found under the shared lock, so threads writing descriptors of one texture do not wait for each other,
-// and only a new view takes the lock alone
 TextureViewKey
 Texture::createView(TextureViewDescriptor const &descriptor) {
-  auto word = ViewWord(descriptor);
-  {
-    std::shared_lock<mullion::shared_mutex> lock(mutex_);
-    if (auto found = viewIndices_.find(word); found != viewIndices_.end())
-      return TextureViewKey(descriptor, found->second, info_.mipmap_level_count);
-  }
-  std::unique_lock<mullion::shared_mutex> lock(mutex_);
-  // reserve before adding the index so an allocation failure cannot leave a key without its descriptor
-  viewDescriptors_.reserve(viewDescriptors_.size() + 1);
-  auto [view, added] = viewIndices_.try_emplace(word, viewDescriptors_.size());
-  if (added)
-    viewDescriptors_.push_back(descriptor);
-  return TextureViewKey(descriptor, view->second, info_.mipmap_level_count);
+  return TextureViewKey(descriptor, miplevelCount());
 }
 
-Texture::Texture(const WMTTextureInfo &descriptor, WMT::Device device) :
+unsigned
+Texture::trackedSubresources(Flags<TextureAllocationFlag> flags) const {
+  if (model_ == CommandModel::Explicit)
+    return 0;
+  return flags.test(TextureAllocationFlag::ShaderReadonly) ? 1 : arrayLength() * miplevelCount();
+}
+
+Texture::Texture(const WMTTextureInfo &descriptor, WMT::Device device, CommandModel model) :
+    model_(model),
     info_(descriptor),
     device_(device) {
 
-  viewDescriptors_.push_back({
+  fullView = createView({
       .format = ORIGINAL_FORMAT(info_.pixel_format),
       .type = info_.type,
       .firstMiplevel = 0,
@@ -205,8 +188,6 @@ Texture::Texture(const WMTTextureInfo &descriptor, WMT::Device device) :
       .firstArraySlice = 0,
       .arraySize = arrayLength(),
   });
-  viewIndices_.emplace(ViewWord(viewDescriptors_[0]), 0);
-  fullView = TextureViewKey(viewDescriptors_[0], 0, info_.mipmap_level_count);
 }
 
 Texture::Texture(
@@ -291,58 +272,57 @@ Texture::view(TextureViewKey key) {
 }
 
 TextureView &
-Texture::view(TextureViewKey key, TextureAllocation* allocation) {
-  // a view the allocation has is read without the lock (TextureAllocation::publishViews)
-  if (unlikely(key.index >= allocation->published_count_.load(std::memory_order_acquire)))
-    prepareAllocationViews(allocation);
-  auto &view = *allocation->published_views_.load(std::memory_order_acquire)[key.index];
-  assert(!view.awaitsMove && "a view in another layout used before its texture moved to Metal's format view");
-  return view;
+Texture::view(TextureViewKey key, TextureAllocation *allocation) {
+  if (auto view = allocation->findView(key))
+    return *view;
+  return makeAllocationView(key, allocation);
+}
+
+TextureView &
+Texture::makeAllocationView(TextureViewKey key, TextureAllocation *allocation) {
+  std::unique_lock lock(mutex_);
+  if (auto view = allocation->findView(key))
+    return *view;
+  assert(allocation->formatView || !castsWithoutFormatView(WMTPixelFormat(key.format)));
+  auto &view = allocation->cached_view_.emplace_back(TextureViewRef(
+      key == fullView ? new TextureView(allocation) : new TextureView(allocation, key)
+  ));
+  allocation->publishView(*view);
+  return *view;
 }
 
 TextureView &
 Texture::shaderView(TextureViewKey key, bool array) {
-  auto &original = view(key);
-  if (likely(original.isArray == array))
-    return original;
-
-  std::shared_lock lock(mutex_);
-  auto descriptor = viewDescriptors_[key.index];
-  lock.unlock();
-  descriptor.arraySize = 1;
-  switch (descriptor.type) {
+  auto type = WMTTextureType(key.type);
+  if (likely(IsArrayTexture(type) == array))
+    return view(key);
+  switch (type) {
   case WMTTextureType1D:
   case WMTTextureType1DArray:
-    descriptor.type = array ? WMTTextureType1DArray : WMTTextureType1D;
+    key.type = array ? WMTTextureType1DArray : WMTTextureType1D;
     break;
   case WMTTextureType2D:
   case WMTTextureType2DArray:
-    descriptor.type = array ? WMTTextureType2DArray : WMTTextureType2D;
+    key.type = array ? WMTTextureType2DArray : WMTTextureType2D;
     break;
   case WMTTextureType2DMultisample:
   case WMTTextureType2DMultisampleArray:
-    descriptor.type = array ? WMTTextureType2DMultisampleArray : WMTTextureType2DMultisample;
+    key.type = array ? WMTTextureType2DMultisampleArray : WMTTextureType2DMultisample;
     break;
   case WMTTextureTypeCube:
   case WMTTextureTypeCubeArray:
-    descriptor.type = array ? WMTTextureTypeCubeArray : WMTTextureTypeCube;
-    descriptor.arraySize = 6;
+    key.type = array ? WMTTextureTypeCubeArray : WMTTextureTypeCube;
     break;
   default:
-    return original;
+    return view(key);
   }
-  return view(createView(descriptor));
+  key.array_end = key.array_start + (type == WMTTextureTypeCube || type == WMTTextureTypeCubeArray ? 6 : 1);
+  return view(key);
 }
 
-TextureViewKey Texture::checkViewUseFormat(TextureViewKey key, WMTPixelFormat format) {
-  std::shared_lock<mullion::shared_mutex> shared_lock(mutex_);
-  auto view = viewDescriptors_[key.index];
-  shared_lock = {};
-  if (unlikely(view.format != format)) {
-    auto new_view_desc = view;
-    new_view_desc.format = format;
-    return createView(new_view_desc);
-  }
+TextureViewKey
+Texture::checkViewUseFormat(TextureViewKey key, WMTPixelFormat format) {
+  key.format = format;
   return key;
 }
 

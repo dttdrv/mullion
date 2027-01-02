@@ -1,5 +1,6 @@
 #pragma once
-#include "mullion_heartbeat.hpp"
+#include "mullion_api.hpp"
+#include "mullion_resident.hpp"
 #include "mullion_texture.hpp"
 #include "thread.hpp"
 #include <functional>
@@ -13,24 +14,21 @@ namespace mullion {
 // memory::kTexturePoolAge, left out of QueryVideoMemoryInfo's usage
 class TexturePool final : public TextureRecycler {
 public:
-  // `count` takes each change of the bytes held, `let_go` ends what the API keeps of a texture the pool frees
-  TexturePool(
-      WMT::Device device, std::function<void(int64_t)> count, std::function<void(TextureAllocation &)> let_go
-  ) :
-      device_(device), count_(std::move(count)), let_go_(std::move(let_go)) {}
+  TexturePool(WMT::Device device, std::function<void(int64_t)> count) :
+      device_(device), count_(std::move(count)) {}
   // describes a new allocation for the pool, where it is large enough: the kernel wires a small one quickly, and Metal
   // suballocates it where the device's count shows nothing
-  static bool describe(TextureAllocation &allocation, const WMTTextureInfo &info);
+  static MULLION_API bool describe(TextureAllocation &allocation, const WMTTextureInfo &info);
   // keeps a described allocation, with a reference of its own. false where it does not
-  bool recycle(TextureAllocation *allocation) override;
+  MULLION_API bool recycle(TextureAllocation *allocation) override;
   // the latest given back of this description, or none
-  Rc<TextureAllocation> take(const WMTTextureInfo &info);
+  MULLION_API Rc<TextureAllocation> take(const WMTTextureInfo &info);
   // frees what was kept long enough: a cheap check, made with each frame or submission
-  void age();
+  MULLION_API void age();
   // frees everything. false where there was nothing
   bool drain() { return release(UINT64_MAX); }
   // the device goes: nothing more is kept
-  void close();
+  MULLION_API void close();
   // the working set counts pooled textures too: what runs out of memory is made again without them
   template <typename Make>
   HRESULT
@@ -47,7 +45,7 @@ public:
       return hr;
     // pressure may already have emptied the pool while Metal still holds its removals
     const bool drained = drain();
-    if (!heartbeat::CommitRemovals() && !drained)
+    if (!residency::CommitRemovals() && !drained)
       return hr;
     return attempt();
   }
@@ -60,12 +58,11 @@ private:
   };
   // counts the bytes entries_ has now, under the lock
   void holds(uint64_t bytes);
-  bool release(uint64_t before);
+  MULLION_API bool release(uint64_t before);
   void letGo(std::list<Entry> &freed);
 
   WMT::Device device_;
   std::function<void(int64_t)> count_;
-  std::function<void(TextureAllocation &)> let_go_;
   mullion::mutex mutex_;
   // the oldest first. a list, as moving entries out of it to free them allocates nothing
   std::list<Entry> entries_;

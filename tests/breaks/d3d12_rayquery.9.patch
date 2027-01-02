@@ -1,12 +1,11 @@
 # discard the query and scene pointer types when declaring the AIR intrinsics
 # validate Invalid Metal usage: Invalid Acceleration Structure type MTLInstanceAccelerationStructure bound to shader, expected Unknown
-# family native-metal3
 --- a/src/airconv/dxil_converter.cpp
 +++ b/src/airconv/dxil_converter.cpp
 @@ -2055,23 +2055,12 @@
-   std::vector<RayQuery> ray_queries;
-   auto ray_query_ty = PointerType::get(ctx.llvm, 0);
-   auto ray_query_call = [&](const std::string &name, Type *ret, ArrayRef<Value *> args) {
+       auto callee = ctx.module.getOrInsertFunction("mullion.ray_query." + name, FunctionType::get(ret, types, false));
+       return ctx.builder.CreateCall(callee, args);
+     }
 -    // AIR query intrinsics use a thread pointer for the query and a device pointer for its scene.
 -    auto signature_type = [&](Type *type) {
 -      if (!type->isPointerTy())

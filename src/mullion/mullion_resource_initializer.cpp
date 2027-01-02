@@ -26,40 +26,25 @@
 
 namespace mullion {
 
-ResourceInitializer::ResourceInitializer(WMT::Device device) : device_(device), uploads_(device) {
-  upload_queue_ = device.newCommandQueue(kResourceInitializerChunks);
-  upload_queue_event_ = device.newSharedEvent();
+ResourceInitializer::UploadQueue::UploadQueue(WMT::Device device) :
+    fence(device.newFence()), event(device.newSharedEvent()), staging(device) {
+  if (!fence || !event)
+    throw std::bad_alloc();
+  submit.Create(device, fence, event, {});
+  if (!submit.queue)
+    throw std::bad_alloc();
+}
 
-  cpu_command_heap = malloc(kResourceInitializerCpuCommandHeapSize);
+ResourceInitializer::ResourceInitializer(WMT::Device device) : device_(device) {
   reset();
 }
 
 ResourceInitializer::~ResourceInitializer() {
   // a committed blit retains its Metal buffer, but not the pages the upload ring owns.
   const auto submitted = current_seq_id_ - 1;
-  if (cached_coherent_seq_id < submitted && !wait(submitted))
+  if (retired_ < submitted && !wait(submitted))
     ERR("Texture upload ", submitted, " did not complete before device teardown");
   ref_tracker.clear();
-  free(cpu_command_heap);
-}
-
-uint64_t
-ResourceInitializer::initWithZero(BufferAllocation *buffer, uint64_t offset, uint64_t length) {
-  return retryWithFlush([&] {
-    CommandTransaction tx(*this);
-    if (!retainAllocation(buffer))
-      return false;
-    wmtcmd_blit_fillbuffer *fill = nullptr;
-    if (!allocateBlit(&fill))
-      return false;
-    fill->type = WMTBlitCommandFillBuffer;
-    fill->buffer = buffer->buffer();
-    fill->offset = offset;
-    fill->length = length;
-    fill->value = 0;
-    tx.commit();
-    return true;
-  });
 }
 
 // a texture's level, its texels packed: rows of texels or of a compressed format's blocks, a multisampled texel its
@@ -133,20 +118,19 @@ ResourceInitializer::initWithZero(
     });
 
   return retryWithFlush([&] {
-    WMT::Buffer zero = allocateZeroBuffer(packed.bytes);
-    if (!zero)
-      return false;
+    allocateZeroBuffer(packed.bytes);
     CommandTransaction tx(*this);
     if (!retainAllocation(allocation))
       return false;
-    wmtcmd_blit_copy_from_buffer_to_texture *copy = nullptr;
-    if (!allocateBlit(&copy))
+    ZeroCopy *zero = nullptr;
+    if (!allocateBlit(&zero))
       return false;
-    copy->src = zero;
-    copy->src_offset = 0;
+    zero->copy.src_offset = 0;
     CopyToLevel(
-        *copy, allocation, slice, level, packed.size, packed.bytes_per_row, is_3d ? packed.bytes_per_image : 0
+        zero->copy, allocation, slice, level, packed.size, packed.bytes_per_row, is_3d ? packed.bytes_per_image : 0
     );
+    zero->previous = zero_copies_;
+    zero_copies_ = zero;
     tx.commit();
     return true;
   });
@@ -256,38 +240,67 @@ ResourceInitializer::initDepthStencilWithData(
 std::uint64_t
 ResourceInitializer::flushInternal() {
   auto pool = WMT::MakeAutoreleasePool();
-
-  auto seq_id = current_seq_id_++;
-  auto cmdbuf = upload_queue_.commandBuffer();
-  encode(cmdbuf);
-  cmdbuf.encodeSignalEvent(upload_queue_event_, seq_id);
-  cmdbuf.commit();
+  auto &pending = upload_->pending;
+  retire(current_seq_id_ > pending.size() ? current_seq_id_ - pending.size() : 0);
+  const auto seq = current_seq_id_++;
+  auto &commands = pending[seq % pending.size()];
+  commands = upload_->submit.Begin(seq);
+  if (commands) {
+    encode(commands);
+    MTL4CommandBuffer_commitAndSignal(commands);
+  } else {
+    // release dependent queues even when there is no buffer to commit
+    upload_->submit.queue.signalEvent(upload_->event, seq);
+  }
   reset();
-  cached_coherent_seq_id = upload_queue_event_.signaledValue();
-  uploads_.free_blocks(cached_coherent_seq_id);
-  return seq_id;
+  return seq;
+}
+
+// an event orders the GPU queues. only feedback distinguishes a successful upload from a rejected one.
+void
+ResourceInitializer::retire(uint64_t through) {
+  if (!upload_)
+    return;
+  auto &pending = upload_->pending;
+  while (retired_ + 1 < current_seq_id_) {
+    const auto seq = retired_ + 1;
+    auto &commands = pending[seq % pending.size()];
+    auto status = commands ? commands.status() : WMTCommandBufferStatusError;
+    if (status <= WMTCommandBufferStatusScheduled) {
+      if (seq > through)
+        break;
+      commands.waitUntilCompleted();
+      status = commands.status();
+    }
+    if (status != WMTCommandBufferStatusCompleted)
+      failed_ = true;
+    commands = nullptr;
+    retired_ = seq;
+  }
+  upload_->staging.free_blocks(retired_);
 }
 
 uint64_t
 ResourceInitializer::flushToWait() {
   std::lock_guard<mullion::mutex> lock(mutex_);
+  if (!idle())
+    return flushInternal();
+  retire(0);
+  const auto submitted = current_seq_id_ - 1;
+  return !failed_ && retired_ == submitted ? 0 : submitted;
+}
 
-  if (idle()) {
-    uploads_.free_blocks(cached_coherent_seq_id);
-    if (cached_coherent_seq_id == current_seq_id_ - 1)
-      return 0;
-    cached_coherent_seq_id = upload_queue_event_.signaledValue();
-    if (cached_coherent_seq_id == current_seq_id_ - 1)
-      return 0;
-    return current_seq_id_ - 1;
-  }
-
-  return flushInternal();
+bool
+ResourceInitializer::wait(uint64_t seq_id) {
+  std::lock_guard<mullion::mutex> lock(mutex_);
+  retire(seq_id);
+  return !failed_ && seq_id <= retired_;
 }
 
 void
 ResourceInitializer::reset() {
   cpu_command_heap_offset = 0;
+  zero_copies_ = nullptr;
 
   clear_render_pass_head.next = nullptr;
   clear_render_pass_tail = &clear_render_pass_head;
@@ -300,16 +313,14 @@ ResourceInitializer::reset() {
 }
 
 void
-ResourceInitializer::encode(WMT::CommandBuffer cmdbuf) {
-
-  auto clear_pass = clear_render_pass_head.next;
-  while (clear_pass) {
-    auto r = cmdbuf.renderCommandEncoder(clear_pass->info);
-    r.endEncoding();
-    clear_pass = clear_pass->next;
-  }
+ResourceInitializer::encode(WMT::Metal4CommandBuffer cmdbuf) {
+  for (auto pass = clear_render_pass_head.next; pass; pass = pass->next)
+    MTL4CommandBuffer_encodeRenderPass(cmdbuf, &pass->info, nullptr, nullptr, 0);
 
   if (blit_cmd_head.next.ptr) {
+    // a larger texture can replace the source while earlier copies are still queued
+    for (auto zero = zero_copies_; zero; zero = zero->previous)
+      zero->copy.src = zero_buffer_;
     auto b = cmdbuf.blitCommandEncoder();
     b.encodeCommands(&blit_cmd_head);
     b.endEncoding();
@@ -319,7 +330,7 @@ ResourceInitializer::encode(WMT::CommandBuffer cmdbuf) {
 void *
 ResourceInitializer::allocateUpload(wmtcmd_blit_copy_from_buffer_to_texture &copy, size_t size) {
   auto [block, offset] =
-      uploads_.allocate(current_seq_id_, cached_coherent_seq_id, size, kResourceInitializerGpuUploadHeapAlignment);
+      upload_->staging.allocate(current_seq_id_, retired_, size, kResourceInitializerGpuUploadHeapAlignment);
   auto slice = block.slice(offset);
   copy.src = slice.buffer;
   copy.src_offset = slice.offset;
@@ -338,19 +349,10 @@ ResourceInitializer::retainAllocation(Allocation *allocation) {
   return true;
 }
 
-WMT::Buffer
+void
 ResourceInitializer::allocateZeroBuffer(size_t size) {
   if (zero_buffer_size_ < size) {
-    // queued copies hold the old buffer's handle until the blits have been submitted
-    if (zero_buffer_ && blit_cmd_head.next.ptr)
-      return {};
-
-    CommandTransaction tx(*this);
-    wmtcmd_blit_fillbuffer *fill = nullptr;
-    if (!allocateBlit(&fill)) {
-      return {};
-    }
-
+    // Metal makes a buffer filled with zeros (MTLDevice, makeBuffer(length:options:))
     WMTBufferInfo buffer_info;
     buffer_info.gpu_address = 0;
     buffer_info.length = size;
@@ -361,15 +363,7 @@ ResourceInitializer::allocateZeroBuffer(size_t size) {
       throw std::bad_alloc();
     zero_buffer_ = std::move(buffer);
     zero_buffer_size_ = size;
-
-    fill->type = WMTBlitCommandFillBuffer;
-    fill->buffer = zero_buffer_;
-    fill->length = size;
-    fill->offset = 0;
-    fill->value = 0;
-    tx.commit();
   }
-  return zero_buffer_;
 }
 
 } // namespace mullion

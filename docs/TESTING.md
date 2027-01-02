@@ -89,16 +89,6 @@ installed into the Wine installation as well as the prefix, so a fresh prefix al
 `tests/run.py` installs the build's libraries into the Wine it is given before it runs anything (`--no-install` leaves
 that Wine as it is), and makes the prefix when it is missing (`--prefix`, by default `tests-prefix` in the build).
 
-The runner takes each library from the first `--build` that supplies it. Keep the bridge and its callers compatible
-when combining builds. Each library update stages the selected files together. If a replacement fails, the runner
-restores the prior files and reports any backup it could not restore. Recreate the isolated Wine and prefix before
-reusing them after a failed restore or forced quit.
-
-The runner reads the prefix's native machine from `system32/ntdll.dll` or `system32/kernel32.dll`. Before those
-files exist it recognizes the `#arch=win32` header in `system.reg`. A 32-bit prefix
-uses `system32` even if an old `syswow64` directory remains. In a 64-bit prefix, finish Wine's WoW64 setup before
-installing i386 libraries. An absent `syswow64` must never redirect them into the native directory.
-
 Use [stock ARM64 Wine](../README.md) with its signed loader and matching provisioning profile. Building the DLLs
 and running host checks do not require a working Wine loader. A successful build alone says nothing about whether
 Wine starts or which DLLs it loads. Use `tests/run.py --clone` to install into a separate copy.
@@ -173,6 +163,14 @@ limit, and a test of the `timing` suite never runs beside another. `d3d12_test.h
 `front_end` gives the compiler of its variant, `step` names what it is doing, `expect` makes each check and `verdict`
 prints its last line. Every registered variant appears when the tests are listed.
 
+The D3D11 and D3D12 `tessellation_streamout_parts` variants run the same stream output checks with a lower draw
+budget (`MULLION_MAX_MESH_THREADGROUPS=1024`). They check patch and instance numbering across splits, including a
+nonzero start instance, append and overflow. Direct and indirect draws each cover a viewport. The pixels record
+the final patch and instance, even when earlier patches generate more triangles. The D3D12 `tessellation_mesh_output_wide` variant draws the same
+2,560 patches as the regular test in one instance instead of 40. Splitting only between instances leaves that draw
+too large. A smaller budget exercises the split path on newer GPUs. Only a run on Apple7 or Apple8 can check its
+driver’s limit on payload and mesh output.
+
 ## 6. Running tests and reading results
 
 A run lists the tests and configurations it needs, runs them, and accounts for each one: `tests/run.py --build <build>
@@ -208,10 +206,9 @@ validation](https://developer.apple.com/documentation/xcode/validating-your-apps
 [DEBUGGING.md](DEBUGGING.md) describes captures and other tools for reading a failure.
 Tests that use `ExecuteIndirect` can hang under `--validate` on Metal 4, at 100% CPU with no error: Metal's shader
 validation faults while decoding a report ([#165](https://github.com/dttdrv/mullion/issues/165)). Such a test is not
-slow, and more time does not help. `--family native-metal3 --validate` validates its Metal 3 path, and
-`MTL_DEBUG_LAYER=1` alone validates API use on Metal 4.
+slow, and more time does not help. `MTL_DEBUG_LAYER=1` alone validates its API use.
 On macOS 27.2, shader validation also zeroes a shader's program-scope constants in a pipeline that supports indirect
-command buffers, on either Metal version, so a test can fail only under validation: look for `Invalid load` at an
+command buffers, so a test can fail only under validation: look for `Invalid load` at an
 address it never bound. `MTL_SHADER_VALIDATION_GLOBAL_MEMORY=0` avoids it, and turns off the checks of memory loads.
 
 **6.2 Give every skip its reason.** A skip names what is missing and where. An optional capability the configuration
@@ -244,19 +241,33 @@ against the expected inputs. [`d3d12_steady`](../tests/d3d12/d3d12_steady.cpp) c
 the scene and later frames against frame zero. A stable wrong picture fails too.
 
 For a change to pass submission, [`d3d11_profile`](../tests/d3d11/d3d11_profile.cpp) checks that two
-draws reach the bridge in one render pass and reads back the result. Run it with
-`MULLION_D3D11_METAL4=0` and again with `MULLION_D3D11_METAL4=1` on a Metal 4 device.
+draws reach the bridge in one render pass and reads back the result.
 [`d3d12_recorded`](../tests/d3d12/d3d12_recorded.cpp) replays each recording twice and checks
 pixels, dispatch results, queries and stream output. [`host_render_pass_descriptor`](../tests/host/render_pass_descriptor.cpp)
 reuses a color slot after a multisample resolve and then removes the attachment. Check both the slot
 and its resolve target.
 
-These are starting cases. For a change to how offsets and draws share a record, also exercise the last allocation
-in a block and a draw that crosses into the next block. Check the bound data and the pixels in both cases.
+For [render target clears](../tests/d3d11/d3d11_clear_coalesce.cpp), run `d3d11_clear_coalesce` on both paths.
+It checks each XRGB pixel after a clear and a one-pixel draw. A linear clear of the same view can share the
+draw's pass. With an sRGB draw, green can still share it, but a midtone clear needs its own pass to keep the
+stored bytes. The [Windows reference](../.github/workflows/windows-reference.yml) runs the same pixel checks
+with `--warp`. Only the Mullion run checks which passes were submitted.
+
+Build the Windows DLLs and Unix bridge together after any record layout change. Exercise both a combined
+address batch and draw at the end of a block and a draw that spills into the next block. Check the bound
+data and pixels in both cases.
+
+For indirect draws, run `d3d11_geometry_indirect_parts`, `d3d11_tessellation_streamout`, `d3d12_indirect_many`,
+`d3d12_streamout_arguments`, `d3d12_cull_mesh` and `d3d12_pipeline_statistics`. On Direct3D 12 check both
+shader formats where available. Exercise a list recorded before the argument arena grew, then replay it
+after growth. With validation on, alternate ray dispatch and ordinary compute on a reused table. Check
+the output and confirm that the old visible function table has been cleared. Repeat the draw checks
+under memory pressure with the device residency set detached.
+
 An input test alone can miss this path. [`d3d11_ia_draws`](../tests/d3d11/d3d11_ia_draws.cpp) checks the
 values by stream output and disables rasterization on Direct3D 11. For vertex or instance starts near
 `UINT_MAX`, run [`d3d11_primitiveid`](../tests/d3d11/d3d11_primitiveid.cpp) and `d3d12_instances` with
-`--family native-metal3 --validate`. Both check the pixels. A draw can produce the expected pixels
+`--validate`. Both check the pixels. A draw can produce the expected pixels
 and still fail Metal's range checks.
 
 Use a [failing control](#7-failing-controls-and-repeats) to show that a wrong offset is detected. Cover the
@@ -301,11 +312,11 @@ memory, timing or driver behaviour, and cannot measure its performance. A change
 on that GPU.
 
 Fault patches use `# family native` by default. A numbered `# family 7`, `8` or `9` selects that physical
-Apple GPU generation. The optional `-metal3` suffix selects the D3D12 backend. Metal can report support for several
+Apple GPU generation. Metal can report support for several
 generations, so the fault runner checks the highest supported generation through Metal before it copies or builds
 anything. A newer GPU cannot exercise a missing capability by taking the older generation's name. If no requested
-mode applies, the fault gives no answer. An explicit native mode still runs on the current GPU. Faults without
-numbered targets need no GPU query.
+generation applies, the fault gives no answer. An explicit native mode accepts the current GPU without probing.
+Unknown or duplicate selections fail before a build.
 
 ## 9. Conformance, coverage and faults
 
@@ -332,7 +343,7 @@ different results.
 revisions, with any patches kept and explained: `tests/conformance.py` builds Wine's tests from a Wine source tree and
 its build (`--wine-source`, `--wine-build`) and vkd3d-proton's from a checkout (`--vkd3d-proton`), runs each test
 function in a process of its own, and prints every verdict that differs from the one `tests/conformance` records.
-`--update` records the run, and `--conformance-family` selects `native` or `native-metal3`. Each upstream check keeps
+`--update` records the run. The only supported family is `native`. Each upstream check keeps
 its own result, a test that ran only partly is reported as partial, and an absent or empty suite fails the run.
 Wine splits Direct3D 9 across several files. Include the entry point when selecting a function, for example
 `--only wine-d3d9:device/test_reset` or `--only wine-d3d9:d3d9ex/test_reset`. They exercise different devices.
@@ -390,6 +401,12 @@ every frame serializes a pipeline that would otherwise overlap frames. Divide th
 the changed build's elapsed time for the same work. Keep CPU recording time, process CPU time, GPU time and
 elapsed time separate. They can overlap. A fence confirms completion of work on a queue. Use presentation
 timestamps for the times frames reached the screen.
+
+In `d3d12_metal4_passes`, 4,097 consecutive timestamps between two draws require exactly two render passes.
+The first ends before the second draw. All the intervening queries can use the same end sample, even across a
+counter heap boundary. A single pass can include the second draw in the first measurement. The
+[timestamp reproducer from #846](https://github.com/athei/mullion/commit/77537370b670b9c9ea405d2226d8b811e234cf44)
+checks the intervals themselves.
 
 `tests/run.py --benchmark` runs the registered benchmarks. `tests/perf/perf_probe.py run` measures individual
 scenes and `compare` reads the saved results. Keep each launch's output, the median and range, the slowest

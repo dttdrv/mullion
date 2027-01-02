@@ -1,12 +1,10 @@
 # each notification of a shared fence sets an event of its own, which nothing closes
 --- a/src/d3d12/d3d12_fence.cpp
 +++ b/src/d3d12/d3d12_fence.cpp
-@@ -99,7 +99,7 @@
-     auto &watcher = Watcher::Get();
-     if (!watch)
+@@ -109,5 +109,5 @@
        watch = watcher.Watch(weak_from_this());
--    listener->setEventOnValue(event, watcher.reached, expected);
-+    listener->setEventOnValue(event, CreateEventW(nullptr, FALSE, FALSE, nullptr), expected);
+     // the watcher keeps its event open for the life of the process
+-    MTLSharedEvent_setWin32EventAtValue(event.handle, listener, watcher.reached, expected, false);
++    MTLSharedEvent_setWin32EventAtValue(event.handle, listener, CreateEventW(nullptr, FALSE, FALSE, nullptr), expected, false);
      return false;
    }
- };

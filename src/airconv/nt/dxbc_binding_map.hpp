@@ -35,6 +35,7 @@ struct TextureDescirptor {
   llvm::air::Texture::SampleType SampleType;
   llvm::Value *Range = nullptr; // where its format range is (SM50_SAMPLER_BORDER), when the binding has one
   bool IsUAV = false;
+  bool StoresOnly = false; // llvm::air::Texture::StoresOnly
 };
 
 struct BufferDescriptor {

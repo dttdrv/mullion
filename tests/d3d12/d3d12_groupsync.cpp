@@ -3,12 +3,14 @@
 // entire GPU such that other groups can see writes"
 // (https://learn.microsoft.com/en-us/windows/win32/direct3dhlsl/sm5-object-rwstructuredbuffer).
 // independent groups and memory barriers without sync keep identical compiled bytes with the correction on or
-// off (SM50_SHADER_FLAG_COHERENT_GROUP_SYNC). a device barrier already has the required scope. both Metal versions
-// are checked: 3.1 lowers to a barrier, 3.2 to a fence and a barrier. persistent checks the communicating groups'
-// written nodes and leaves; this checks selection without using timing to detect an unnecessary device fence.
+// off (SM50_SHADER_FLAG_COHERENT_GROUP_SYNC). a device barrier already has the required scope. persistent checks the
+// communicating groups' written nodes and leaves; this checks selection without using timing to detect an unnecessary
+// device fence.
 #include "d3d12_test.hpp"
 #include "../../src/airconv/airconv_public.h"
+#include "../../src/winemetal/winemetal.h"
 #include <optional>
+#include <utility>
 
 static const char hlsl[] = R"hlsl(
 #if COHERENT
@@ -74,13 +76,16 @@ main(int argc, char **argv) {
   CHECK(bridge ? S_OK : E_FAIL);
   auto initialize = reinterpret_cast<decltype(&SM50Initialize)>(GetProcAddress(bridge, "SM50Initialize"));
   auto compile = reinterpret_cast<decltype(&SM50Compile)>(GetProcAddress(bridge, "SM50Compile"));
-  auto get_bytes =
-      reinterpret_cast<decltype(&SM50GetCompiledBitcode)>(GetProcAddress(bridge, "SM50GetCompiledBitcode"));
+  auto take = reinterpret_cast<decltype(&DispatchData_takeBitcode)>(GetProcAddress(bridge, "DispatchData_takeBitcode"));
+  auto fetch = reinterpret_cast<decltype(&DispatchData_getBytes)>(GetProcAddress(bridge, "DispatchData_getBytes"));
+  auto release = reinterpret_cast<decltype(&NSObject_release)>(GetProcAddress(bridge, "NSObject_release"));
   auto destroy = reinterpret_cast<decltype(&SM50Destroy)>(GetProcAddress(bridge, "SM50Destroy"));
   auto free_bitcode = reinterpret_cast<decltype(&SM50DestroyBitcode)>(GetProcAddress(bridge, "SM50DestroyBitcode"));
   auto get_error = reinterpret_cast<decltype(&SM50GetErrorMessage)>(GetProcAddress(bridge, "SM50GetErrorMessage"));
   auto free_error = reinterpret_cast<decltype(&SM50FreeError)>(GetProcAddress(bridge, "SM50FreeError"));
-  CHECK(initialize && compile && get_bytes && destroy && free_bitcode && get_error && free_error ? S_OK : E_FAIL);
+  CHECK(initialize && compile && take && fetch && release && destroy && free_bitcode && get_error && free_error
+            ? S_OK
+            : E_FAIL);
   // an unavailable correction must still reach the positive case's byte comparison
   constexpr auto correction = []<typename Flag>() {
     if constexpr (requires { Flag::SM50_SHADER_FLAG_COHERENT_GROUP_SYNC; })
@@ -100,60 +105,66 @@ main(int argc, char **argv) {
   };
   for (UINT coherent = 0; coherent < 2; coherent++)
     for (UINT reads = 0; reads < 2; reads++)
-      for (UINT sync = 0; sync < Barriers; sync++)
-        for (auto version : {SM50_SHADER_METAL_310, SM50_SHADER_METAL_320}) {
-          step("coherent %u, loop read %u, barrier %u, Metal %u", coherent, reads, sync, (UINT)version);
-          sm50_shader_t shader{};
-          sm50_error_t error{};
-          MTL_SHADER_REFLECTION reflection{};
-          const auto &code = shaders[coherent][reads][sync];
-          auto status = initialize(code.data(), code.size(), &shader, &reflection, &error);
+      for (UINT sync = 0; sync < Barriers; sync++) {
+        step("coherent %u, loop read %u, barrier %u", coherent, reads, sync);
+        sm50_shader_t shader{};
+        sm50_error_t error{};
+        MTL_SHADER_REFLECTION reflection{};
+        const auto &code = shaders[coherent][reads][sync];
+        auto status = initialize(code.data(), code.size(), &shader, &reflection, &error);
+        if (error) {
+          char message[sizeof(trace::doing)];
+          get_error(error, message, sizeof(message));
+          printf("compiler: %s\n", message);
+          free_error(error);
+        }
+        if (!expect(status == 0 && shader, "shader initialized: %d", status)) {
+          if (shader)
+            destroy(shader);
+          return verdict();
+        }
+        expect(bool(reflection.GroupsWorkTogether) == bool(coherent && reads), "wrong group communication selection");
+        const bool barrier_state = coherent && reads && (sync == GroupSync || sync == DeviceSync || sync == AllSync);
+        expect(bool(reflection.GroupsStateAcrossBarrier) == barrier_state, "wrong barrier state selection");
+        std::string compiled[3];
+        for (UINT run = 0; run < std::size(compiled); run++) {
+          SM50_SHADER_COMMON_DATA common{nullptr, SM50_SHADER_COMMON, run == 2 ? correction : SM50_SHADER_FLAG{}};
+          sm50_bitcode_t bitcode{};
+          error = {};
+          status = compile(shader, (SM50_SHADER_COMPILATION_ARGUMENT_DATA *)&common, "cs_main", &bitcode, &error);
           if (error) {
             char message[sizeof(trace::doing)];
             get_error(error, message, sizeof(message));
             printf("compiler: %s\n", message);
             free_error(error);
           }
-          if (!expect(status == 0 && shader, "shader initialized: %d", status)) {
-            if (shader)
-              destroy(shader);
-            return verdict();
-          }
-          expect(bool(reflection.GroupsWorkTogether) == bool(coherent && reads), "wrong group communication selection");
-          const bool barrier_state = coherent && reads && (sync == GroupSync || sync == DeviceSync || sync == AllSync);
-          expect(bool(reflection.GroupsStateAcrossBarrier) == barrier_state, "wrong barrier state selection");
-          std::string compiled[3];
-          for (UINT run = 0; run < std::size(compiled); run++) {
-            SM50_SHADER_COMMON_DATA common{
-                nullptr, SM50_SHADER_COMMON, version, run == 2 ? correction : SM50_SHADER_FLAG{}
-            };
-            sm50_bitcode_t bitcode{};
-            error = {};
-            status = compile(shader, (SM50_SHADER_COMPILATION_ARGUMENT_DATA *)&common, "cs_main", &bitcode, &error);
-            if (error) {
-              char message[sizeof(trace::doing)];
-              get_error(error, message, sizeof(message));
-              printf("compiler: %s\n", message);
-              free_error(error);
+          if (expect(status == 0 && bitcode, "shader converted: %d", status)) {
+            // the converter's bytes can be outside the guest's address space
+            auto data = take(uint64_t(std::exchange(bitcode, {})));
+            if (expect(data != 0, "converted data returned")) {
+              auto size = fetch(data, nullptr, 0);
+              auto &bytes = compiled[run];
+              if (expect(size && size <= bytes.max_size(), "compiled byte count fits the guest")) {
+                bytes.resize(size);
+                expect(fetch(data, bytes.data(), bytes.size()) == size, "compiled bytes copied");
+              }
+              release(data);
             }
-            if (expect(status == 0 && bitcode, "shader converted: %d", status)) {
-              SM50_COMPILED_BITCODE bytes{};
-              get_bytes(bitcode, &bytes);
-              if (expect(bytes.Data && bytes.Size, "compiled bytes returned"))
-                compiled[run].assign((const char *)bytes.Data, bytes.Size);
-            }
-            if (bitcode)
-              free_bitcode(bitcode);
           }
-          destroy(shader);
-          expect(compiled[0] == compiled[1], "identical conversions produced different bytes");
-          auto instruction = compiler.dxc ? std::optional<std::string>("DXIL") : disassembled_sync(code);
-          if (!instruction)
-            return verdict();
-          const bool promoted = coherent && reads && sync == GroupSync && !instruction->empty() &&
-                                instruction->find("_uglobal") == std::string::npos;
-          expect((compiled[0] != compiled[2]) == promoted, "device fence selection disagrees with shader and barrier (%s)",
-                 instruction->c_str());
+          if (bitcode)
+            free_bitcode(bitcode);
         }
+        destroy(shader);
+        expect(compiled[0] == compiled[1], "identical conversions produced different bytes");
+        auto instruction = compiler.dxc ? std::optional<std::string>("DXIL") : disassembled_sync(code);
+        if (!instruction)
+          return verdict();
+        const bool promoted = coherent && reads && sync == GroupSync && !instruction->empty() &&
+                              instruction->find("_uglobal") == std::string::npos;
+        expect(
+            (compiled[0] != compiled[2]) == promoted, "device fence selection disagrees with shader and barrier (%s)",
+            instruction->c_str()
+        );
+      }
   return verdict();
 }

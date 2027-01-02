@@ -2,15 +2,15 @@
 # family native
 --- a/src/d3d12/d3d12_command_queue.cpp
 +++ b/src/d3d12/d3d12_command_queue.cpp
-@@ -1512,10 +1512,7 @@
+@@ -1570,10 +1570,7 @@
+     // visibility, which does not wait on the CPU (d3d12_sparse_remap, d3d12_alias_submissions)
      void
      OrderAliases() {
-       if constexpr (Metal4) {
--        inflight->cmdbuf.orderAliases(true);
--        // and again at each command buffer after it, until a pass has taken it: one that ends first, or that is only a
--        // queue's wait, has no encoder to begin with the barrier
--        queue->order_aliases_ = true;
-+        queue->order_aliases_ = false;
-       } else {
-         auto value = ++queue->alias_value_;
-         inflight->cmdbuf.encodeSignalEvent(queue->alias_event_, value);
+-      inflight->cmdbuf.orderAliases(true);
+-      // and again at each command buffer after it, until a pass has taken it: one that ends first, or that is only a
+-      // queue's wait, has no encoder to begin with the barrier
+-      queue->order_aliases_ = true;
++      queue->order_aliases_ = false;
+     }
+
+     // ends the command buffer and waits for it, past the fence a Wait before it names: what the work so far leaves

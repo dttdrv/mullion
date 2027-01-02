@@ -1,12 +1,12 @@
 # indirect draws omit the current storage offset
 --- a/src/d3d11/d3d11_context_impl.cpp
 +++ b/src/d3d11/d3d11_context_impl.cpp
-@@ -1345,7 +1345,7 @@
-             // the count's vertex function reads the arguments by address
-             if (enc.pipelineStatisticsActive())
-               enc.makeResident<PipelineStage::Vertex, PipelineKind::Ordinary>(args.ptr());
--            return {buffer->buffer(), offset + args_offset, buffer->gpuAddress() + offset + args_offset};
-+            return {buffer->buffer(), args_offset, buffer->gpuAddress() + offset + args_offset};
+@@ -1317,7 +1317,7 @@
+                 args, args_offset, sizeof(DrawArguments<Indexed>), ResourceAccess::Read
+             );
+             enc.makeResident<PipelineStage::Vertex, PipelineKind::Ordinary>(args.ptr());
+-            return {buffer->buffer(), buffer->gpuAddress() + offset + args_offset};
++            return {buffer->buffer(), buffer->gpuAddress() + args_offset};
            }
        );
      });

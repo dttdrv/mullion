@@ -75,8 +75,13 @@ public:
       if (length > device_->max_buffer_length)
         return FAIL(E_INVALIDARG);
       memory = std::shared_ptr<void>(
-          VirtualAlloc(nullptr, length, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE),
-          [](void *address) { if (address) VirtualFree(address, 0, MEM_RELEASE); }
+          residency::AllocatePages([&] {
+            return VirtualAlloc(nullptr, length, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE);
+          }),
+          [](void *address) {
+            if (address)
+              VirtualFree(address, 0, MEM_RELEASE);
+          }
       );
       if (!memory)
         return FAIL(E_OUTOFMEMORY);
@@ -94,7 +99,7 @@ public:
       buffer->rename(buffer->allocate(flags));
     if (!buffer->current()->buffer())
       return FAIL(E_OUTOFMEMORY);
-    device_->RegisterResidencyAndVA(buffer->current());
+    device_->RegisterVA(buffer->current());
     if ((imported_ = pHeap && pHeap->memory))
       device_->ImportedBuffer(true);
 
@@ -109,9 +114,7 @@ public:
     if (!buffer || !buffer->current()->buffer())
       return;
     device_->UnregisterVA(buffer->current());
-    EndAfterWorkInFlight(device_, [device = device_, buffer = std::move(buffer)] {
-      device->UnregisterResidency(buffer->current()->buffer());
-    });
+    ReleaseAfterWorkInFlight(device_, std::move(buffer));
   }
 
   HRESULT STDMETHODCALLTYPE
@@ -127,14 +130,15 @@ public:
       return FAIL(E_INVALIDARG);
     if (!IsCpuVisibleHeap(&heap_props_))
       return FAIL(E_INVALIDARG);
+    auto memory = buffer->current()->mappedMemory(0);
+    if (!memory)
+      return FAIL(E_OUTOFMEMORY);
     if (ppData)
-      *ppData = buffer->current()->mappedMemory(0);
+      *ppData = memory;
     return S_OK;
   };
 
-  virtual void STDMETHODCALLTYPE Unmap(UINT Subresource, const D3D12_RANGE *pWrittenRange) {
-    // no-op
-  };
+  virtual void STDMETHODCALLTYPE Unmap(UINT, const D3D12_RANGE *) {};
 
   virtual D3D12_RESOURCE_DESC *STDMETHODCALLTYPE
   GetDesc(D3D12_RESOURCE_DESC *__ret) {
@@ -196,7 +200,7 @@ public:
       Slice.elementCount = ViewDesc.Buffer.NumElements;
       Slice.byteOffset = ViewDesc.Buffer.FirstElement * Stride;
       Slice.byteLength = BufferViewBytes(ViewDesc.Buffer.NumElements, Stride);
-      return Heap->AddShaderResourceView(Index, buffer.ptr(), Slice);
+      return Heap->AddShaderResourceView(Index, buffer.ptr(), Slice, Stride);
     }
 
     MTL_DXGI_FORMAT_DESC Format;

@@ -1,6 +1,5 @@
 # the pixel shader culls where a cull varying is 0, not also its derivatives: pixels on the edge across from the one vertex in front go
 # family native
-# family native-metal3
 --- a/src/airconv/dxbc_converter.cpp
 +++ b/src/airconv/dxbc_converter.cpp
 @@ -892,13 +892,7 @@ llvm::Error convert_dxbc_pixel_shader(

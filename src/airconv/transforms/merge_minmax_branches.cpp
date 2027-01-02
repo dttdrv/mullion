@@ -80,7 +80,7 @@ Join(Diamond &First, const Diamond &Second) {
 
 PreservedAnalyses
 MergeMinMaxBranchesPass::run(Function &F, FunctionAnalysisManager &AM) {
-  return RunBranchMerge(F, MinMaxBranchMetadata, Merge, Match, Join);
+  return RunBranchMerge(F, MinMaxBranchMetadata, Match, Join);
 }
 
 } // namespace llvm::air

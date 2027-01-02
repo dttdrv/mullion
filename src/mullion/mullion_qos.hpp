@@ -32,7 +32,7 @@ Compile() {
   Set(1);
 }
 
-// a compile nothing waits for (DeferredPipeline's background queue): background, below the compiles draws wait for
+// a compile nothing waits for (CompileJob's background queue): background, below the compiles draws wait for
 inline void
 Background() {
   Set(0);
@@ -50,9 +50,9 @@ Render() {
 
 namespace mullion::pipeline_waits {
 
-// MULLION_PIPELINE_WAITS=1 counts the draws and dispatches that wait for their pipeline's compile (D3D12's
-// DeferredPipeline, D3D11's compile threads), and every 10 s writes how many waited, for how long in all and at most,
-// to the log: the measure of compile stutter, a cold cache against a warm one
+// MULLION_PIPELINE_WAITS=1 counts the draws and dispatches that wait for their pipeline's compile (CompileJob), and
+// every 10 s writes how many waited, for how long in all and at most, to the log: the measure of compile stutter, a cold
+// cache against a warm one
 inline bool
 Enabled() {
   static const bool on = env::getEnvVar("MULLION_PIPELINE_WAITS") == "1";

@@ -249,14 +249,14 @@ public:
   MB_METHODS(MB_COMMANDENCODER_CALLS)
 };
 
-class VisibleFunctionTable : public Object {};
+class VisibleFunctionTable : public Resource {};
 
-class ComputePipelineState : public Object {
+class ComputePipelineState : public Allocation {
 public:
   MB_METHODS(MB_COMPUTEPIPELINESTATE_CALLS)
 };
 
-class RenderPipelineState : public Object {
+class RenderPipelineState : public Allocation {
 public:
   // of a mesh pipeline whose object function does not say: the most the device's grids have
   MB_METHODS(MB_RENDERPIPELINESTATE_CALLS)
@@ -267,19 +267,11 @@ public:
 // set come to somewhat more (tests/native/pass_arrays.swift and .txt)
 constexpr uint32_t kPassRectangles = 65535;
 
-template <bool Metal4> class RenderCommandEncoderBase : public CommandEncoder {
+class Metal4RenderCommandEncoder : public CommandEncoder {
 public:
-  void endEncoding() const {
-    if constexpr (Metal4)
-      MTL4CommandEncoder_endEncoding(handle, false);
-    else
-      CommandEncoder::endEncoding();
-  }
+  void endEncoding() const { MTL4CommandEncoder_endEncoding(handle, false); }
   void encodeCommands(const wmtcmd_render_nop *cmd_head) const {
-    if constexpr (Metal4)
-      MTL4CommandEncoder_encodeCommands(handle, WMTMetal4Render, (const wmtcmd_base *)cmd_head);
-    else
-      MTLRenderCommandEncoder_encodeCommands(handle, (const wmtcmd_base *)cmd_head);
+    MTL4CommandEncoder_encodeCommands(handle, WMTMetal4Render, (const wmtcmd_base *)cmd_head);
   }
   void waitForFence(Fence fence, WMTRenderStages before) const {
     wmtcmd_render_fence_op cmd{};
@@ -296,9 +288,6 @@ public:
     encodeCommands(reinterpret_cast<const wmtcmd_render_nop *>(&cmd));
   }
 };
-
-using RenderCommandEncoder = RenderCommandEncoderBase<false>;
-using Metal4RenderCommandEncoder = RenderCommandEncoderBase<true>;
 
 // an encoder whose commands run as one stage: `Commands` names its command types and its way to Metal
 template <typename Commands> class StageCommandEncoder : public CommandEncoder {
@@ -329,50 +318,6 @@ public:
   }
 };
 
-struct BlitCommands {
-  using Nop = wmtcmd_blit_nop;
-  using FenceOp = wmtcmd_blit_fence_op;
-  static constexpr auto wait = WMTBlitCommandWaitForFence, update = WMTBlitCommandUpdateFence;
-  static void encode(obj_handle_t encoder, const wmtcmd_base *commands) {
-    MTLBlitCommandEncoder_encodeCommands(encoder, commands);
-  }
-};
-
-class BlitCommandEncoder : public StageCommandEncoder<BlitCommands> {
-public:
-  void copyFromBuffer(Buffer src, uint64_t src_offset, Buffer dst, uint64_t dst_offset, uint64_t length) const {
-    wmtcmd_blit_copy_from_buffer_to_buffer cmd{};
-    cmd.type = WMTBlitCommandCopyFromBufferToBuffer;
-    cmd.src = src.handle;
-    cmd.src_offset = src_offset;
-    cmd.dst = dst.handle;
-    cmd.dst_offset = dst_offset;
-    cmd.copy_length = length;
-    MTLBlitCommandEncoder_encodeCommands(handle, reinterpret_cast<const wmtcmd_base *>(&cmd));
-  }
-};
-
-struct AccelerationStructureCommands {
-  using Nop = wmtcmd_accelerationstructure_nop;
-  using FenceOp = wmtcmd_accelerationstructure_fence_op;
-  static constexpr auto wait = WMTAccelerationStructureCommandWaitForFence,
-                        update = WMTAccelerationStructureCommandUpdateFence;
-  static void encode(obj_handle_t encoder, const wmtcmd_base *commands) {
-    MTLAccelerationStructureCommandEncoder_encodeCommands(encoder, commands);
-  }
-};
-using AccelerationStructureCommandEncoder = StageCommandEncoder<AccelerationStructureCommands>;
-
-struct ComputeCommands {
-  using Nop = wmtcmd_compute_nop;
-  using FenceOp = wmtcmd_compute_fence_op;
-  static constexpr auto wait = WMTComputeCommandWaitForFence, update = WMTComputeCommandUpdateFence;
-  static void encode(obj_handle_t encoder, const wmtcmd_base *commands) {
-    MTLComputeCommandEncoder_encodeCommands(encoder, commands);
-  }
-};
-using ComputeCommandEncoder = StageCommandEncoder<ComputeCommands>;
-
 // what a presenter's frames did on screen
 class PresentStatistics : public Object {
 public:
@@ -398,21 +343,6 @@ class FXSpatialScaler : public Object {};
 class FXDenoisedScaler : public Object {};
 class FXFrameInterpolator : public Object {};
 
-class LogContainer : public Object {
-public:
-  std::vector<Object> elements() const {
-    std::vector<Object> ret;
-    uint64_t read = 0, start;
-    do {
-      start = ret.size();
-      ret.resize(start + 4);
-      read = MTLLogContainer_enumerate(handle, start, 4, reinterpret_cast<obj_handle_t *>(ret.data()) + start);
-    } while (read == 4);
-    ret.resize(start + read);
-    return ret;
-  }
-};
-
 class ResidencySet : public Object {
 public:
   MB_METHODS(MB_RESIDENCYSET_CALLS)
@@ -425,55 +355,10 @@ public:
   }
 };
 
-// what MetalFX encodes into a command buffer of either kind
-template <bool metal4> class ScalingCommandBuffer : public Object {
-public:
-  void encodeSpatialScale(
-      FXSpatialScaler scaler, Texture color, Texture output, Fence fence, uint32_t content_width = 0,
-      uint32_t content_height = 0
-  ) const {
-    MTLCommandBuffer_encodeSpatialScale(handle, scaler, color, output, fence, content_width, content_height, metal4);
-  }
-  void encodeTemporalScale(
-      FXTemporalScaler scaler, Texture color, Texture output, Texture depth, Texture motion, Texture exposure,
-      Texture reactive, Fence fence, const WMTFXTemporalScalerProps &props
-  ) const {
-    MTLCommandBuffer_encodeTemporalScale(
-        handle, scaler, color, output, depth, motion, exposure, reactive, fence, &props, metal4
-    );
-  }
-  void encodeDenoisedScale(FXDenoisedScaler scaler, const WMTFXDenoisedScaleArgs &args) const {
-    MTLCommandBuffer_encodeDenoisedScale(handle, scaler, &args, metal4);
-  }
-  void encodeFrameInterpolation(FXFrameInterpolator interpolator, const WMTFXFrameInterpolateArgs &args) const {
-    MTLCommandBuffer_encodeFrameInterpolation(handle, interpolator, &args, metal4);
-  }
-};
-
-class CommandBuffer : public ScalingCommandBuffer<false> {
-public:
-  MB_METHODS(MB_COMMANDBUFFER_CALLS)
-
-  uint64_t gpuStartTime() const { return MTLCommandBuffer_property(handle, WMTCommandBufferPropertyGPUStartTime); }
-  uint64_t gpuEndTime() const { return MTLCommandBuffer_property(handle, WMTCommandBufferPropertyGPUEndTime); }
-
-  RenderCommandEncoder renderCommandEncoder(WMTRenderPassInfo &info, const WMTSampleBufferAttachmentInfo &samples) const {
-    return RenderCommandEncoder{MTLCommandBuffer_sampledCommandEncoder(handle, WMTSampledRender, &samples, &info)};
-  }
-  ComputeCommandEncoder computeCommandEncoder(const WMTSampleBufferAttachmentInfo &samples, bool concurrent = false) const {
-    return ComputeCommandEncoder{MTLCommandBuffer_sampledCommandEncoder(
-        handle, concurrent ? WMTSampledConcurrentCompute : WMTSampledCompute, &samples, nullptr
-    )};
-  }
-  AccelerationStructureCommandEncoder
-  accelerationStructureCommandEncoder(const WMTSampleBufferAttachmentInfo &samples) const {
-    return AccelerationStructureCommandEncoder{
-        MTLCommandBuffer_sampledCommandEncoder(handle, WMTSampledAccelerationStructure, &samples, nullptr)
-    };
-  }
-};
-
-struct Metal4ComputeCommands : ComputeCommands {
+struct Metal4ComputeCommands {
+  using Nop = wmtcmd_compute_nop;
+  using FenceOp = wmtcmd_compute_fence_op;
+  static constexpr auto wait = WMTComputeCommandWaitForFence, update = WMTComputeCommandUpdateFence;
   static void encode(obj_handle_t encoder, const wmtcmd_base *commands) {
     MTL4CommandEncoder_encodeCommands(encoder, WMTMetal4Compute, commands);
   }
@@ -508,7 +393,7 @@ public:
   }
 };
 
-class Metal4CommandBuffer : public ScalingCommandBuffer<true> {
+class Metal4CommandBuffer : public Object {
 public:
   MB_METHODS(MB_MTL4COMMANDBUFFER_CALLS)
 
@@ -531,13 +416,36 @@ public:
   Metal4ComputeCommandEncoder computeCommandEncoder(WMTSampleBufferAttachmentInfo &sample, bool = false) const {
     return Metal4ComputeCommandEncoder{MTL4CommandBuffer_encoder(handle, WMTMetal4Compute, nullptr, &sample)};
   }
-  Metal4ComputeCommandEncoder blitCommandEncoder() const { return computeCommandEncoder(false); }
-  Metal4ComputeCommandEncoder blitCommandEncoderWithSampleBuffers(WMTSampleBufferAttachmentInfo *sample, uint64_t) const {
-    return computeCommandEncoder(*sample);
+  Metal4ComputeCommandEncoder blitCommandEncoder(WMTSampleBufferAttachmentInfo *sample = nullptr) const {
+    return Metal4ComputeCommandEncoder{MTL4CommandBuffer_encoder(handle, WMTMetal4Blit, nullptr, sample)};
   }
   Metal4ComputeCommandEncoder accelerationStructureCommandEncoder() const { return computeCommandEncoder(false); }
   Metal4ComputeCommandEncoder accelerationStructureCommandEncoder(WMTSampleBufferAttachmentInfo &sample) const {
     return computeCommandEncoder(sample);
+  }
+  void
+  encodeSpatialScale(
+      FXSpatialScaler scaler, Texture color, Texture output, Fence fence, uint32_t content_width = 0,
+      uint32_t content_height = 0
+  ) const {
+    MTL4CommandBuffer_encodeSpatialScale(handle, scaler, color, output, fence, content_width, content_height);
+  }
+  void
+  encodeTemporalScale(
+      FXTemporalScaler scaler, Texture color, Texture output, Texture depth, Texture motion, Texture exposure,
+      Texture reactive, Fence fence, const WMTFXTemporalScalerProps &props
+  ) const {
+    MTL4CommandBuffer_encodeTemporalScale(
+        handle, scaler, color, output, depth, motion, exposure, reactive, fence, &props
+    );
+  }
+  void
+  encodeDenoisedScale(FXDenoisedScaler scaler, const WMTFXDenoisedScaleArgs &args) const {
+    MTL4CommandBuffer_encodeDenoisedScale(handle, scaler, &args);
+  }
+  void
+  encodeFrameInterpolation(FXFrameInterpolator interpolator, const WMTFXFrameInterpolateArgs &args) const {
+    MTL4CommandBuffer_encodeFrameInterpolation(handle, interpolator, &args);
   }
   void presentDrawable(MetalDrawable drawable) const { MTL4CommandBuffer_present(handle, drawable, 0); }
   void presentDrawableAfterMinimumDuration(MetalDrawable drawable, double after) const {
@@ -561,11 +469,6 @@ public:
   }
   void signalEvent(Event event, uint64_t value) const { MTL4CommandQueue_event(handle, event.handle, value, false); }
   void waitForEvent(Event event, uint64_t value) const { MTL4CommandQueue_event(handle, event.handle, value, true); }
-};
-
-class CommandQueue : public Object {
-public:
-  MB_METHODS(MB_COMMANDQUEUE_CALLS)
 };
 
 class Function : public Object {};
@@ -747,10 +650,6 @@ inline void InitializeRenderPipelineInfo(WMTRenderPipelineInfo &info) {
   info = {};
   InitializeRasterInfo(info);
   info.input_primitive_topology = WMTPrimitiveTopologyClassUnspecified;
-  info.max_tessellation_factor = 16.0f;
-  info.tessellation_factor_step = WMTTessellationFactorStepFunctionConstant;
-  info.tessellation_partition_mode = WMTTessellationPartitionModePow2;
-  info.tessellation_output_winding_order = WMTWindingClockwise;
 }
 
 inline void InitializeComputePipelineInfo(WMTComputePipelineInfo &info) {

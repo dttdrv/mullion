@@ -17,6 +17,7 @@
  */
 
 #pragma once
+#include "mullion_api.hpp"
 
 #include "rc/util_rc.hpp"
 #include <atomic>
@@ -26,7 +27,7 @@ namespace mullion {
 
 class Allocation : public RcObject<Allocation> {
 public:
-  void decRef();
+  MULLION_API void decRef();
 
   bool
   checkRetained(uint64_t seq_id) {

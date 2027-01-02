@@ -345,7 +345,6 @@ main() {
   llvm::LLVMContext context;
   SM50_SHADER_COMMON_DATA common{};
   common.type = SM50_SHADER_COMMON;
-  common.metal_version = SM50_SHADER_METAL_320;
   if (auto vs = parse(vertex_shader())) {
     sm50_bitcode_t bitcode = nullptr;
     sm50_error_t error = nullptr;

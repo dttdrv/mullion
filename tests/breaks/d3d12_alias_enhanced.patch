@@ -1,7 +1,7 @@
 # Barrier orders nothing more for an access from NO_ACCESS once a reserved buffer exists.
 --- a/src/d3d12/d3d12_command_list.cpp
 +++ b/src/d3d12/d3d12_command_list.cpp
-@@ -6617,7 +6617,7 @@
+@@ -6730,7 +6730,7 @@
      allocator_->unnamed_writes += aliasing || unordered;
      if (aliasing)
        clear_joinable_ = false, va_found_ = nullptr;

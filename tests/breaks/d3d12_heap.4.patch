@@ -1,34 +1,28 @@
 # keeps the first sampler descriptor written to a heap slot.
 --- a/src/d3d12/d3d12_descriptor_heap.cpp
 +++ b/src/d3d12/d3d12_descriptor_heap.cpp
-@@ -624,7 +624,8 @@ public:
-
+@@ -660,6 +660,7 @@
    D3D12_DESCRIPTOR_HEAP_DESC desc_;
 
--  std::vector<Rc<Sampler>> samplers_;
-+  std::vector<Rc<Sampler>> samplers_;
+   std::vector<Rc<Sampler>> samplers_;
 +  std::vector<uint8_t> written_;
    std::vector<uint32_t> slot_emulations_;
 
-   Rc<Buffer> buffer_;
-@@ -704,7 +705,8 @@ public:
-       std::fill_n(mapped_argument_buffer_ + 1, samplers_.size() - 1, mapped_argument_buffer_[0]);
+   // the descriptors of a heap no shader reads
+@@ -714,6 +715,7 @@
+       return FAIL(E_INVALIDARG);
      }
-
--    return S_OK;
+     samplers_.resize(pDesc->NumDescriptors);
 +    written_.resize(samplers_.size());
-+    return S_OK;
-   };
+     slot_emulations_.resize(pDesc->NumDescriptors);
 
-   ~MTLD3D12SamplerDescriptorHeapImpl() {
-@@ -757,7 +759,9 @@ public:
+     if (pDesc->Flags & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE) {
+@@ -803,6 +805,8 @@
      // Metal made no sampler state: the descriptor keeps the sampler it had
      if (FAILED(hr))
        return hr;
--    auto &sampler = cached.sampler;
 +    if (!written_.empty() && std::exchange(written_[Index], 1))
 +      return S_OK;
-+    auto &sampler = cached.sampler;
+     auto &sampler = cached.sampler;
      device_->NeedSamplerEmulations(cached.emulations);
      if (trace::On(trace::Shader) &&
-         (cached.emulations || (D3D12_DECODE_IS_ANISOTROPIC_FILTER(pDesc->Filter) && pDesc->MipLODBias != 0)))

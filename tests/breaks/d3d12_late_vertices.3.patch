@@ -1,6 +1,5 @@
 # an enhanced barrier's SyncAfter is taken as pixel shading alone
 # family native
-# family native-metal3
 --- a/src/d3d12/d3d12_command_list.cpp
 +++ b/src/d3d12/d3d12_command_list.cpp
 @@ -6575,7 +6575,7 @@

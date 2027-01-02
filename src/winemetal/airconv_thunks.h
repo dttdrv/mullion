@@ -84,7 +84,6 @@ struct sm50_compile_ray_dispatcher_params {
   _Alignas(8) uint32_t dispatcher;
   _Alignas(8) uint32_t shader_count;
   _Alignas(8) uint32_t table;
-  _Alignas(8) uint32_t metal_version;
   _Alignas(8) int32_t ret;
 };
 

@@ -1,5 +1,5 @@
 # contract: run.py keeps a test's pass under a key that changes with everything the result depends on and with nothing
-# else (kept, outside): the program, the settings by name and value (MULLION_, the DXMT_ names they had, MTL_), the
+# else (kept, outside): the program, the settings by name and value (MULLION_, MTL_), the
 # build's libraries the program reaches, also through Wine's own (Wine's d3d10_1.dll loads the build's d3d10core.dll)
 # and by a UTF-16 name, the Wine but for the build's libraries installed in it, and the configuration file of the
 # directory the tests run in. the files are made here: PE headers that name the libraries they load.
@@ -150,7 +150,7 @@ def main():
         if run.loaded(build / "tests/d3d11.exe", libraries, wine) != {"d3d11.dll", "dxgi.dll", "winemetal.dll"}:
             failures.append("d3d11.exe does not reach d3d11.dll by its UTF-16 name")
         check("two settings of the same value", key("d3d11.exe", {"MULLION_A": "1"}), key("d3d11.exe", {"MULLION_B": "1"}), False)
-        check("a setting by its DXMT_ name", key("d3d11.exe", {"DXMT_GPU_FAMILY": "7"}), d3d11, False)
+        check("a shader setting", key("d3d11.exe", {"MULLION_AIRCONV_SKIP": "sample-status"}), d3d11, False)
         check("a setting of Metal's", key("d3d11.exe", {"MTL_DEBUG_LAYER": "1"}), d3d11, False)
         check("where a test writes its log", key("d3d11.exe", {"MULLION_LOG_PATH": "x"}), d3d11, True)
         check("a setting of no library", key("d3d11.exe", {"HOME": "x"}), d3d11, True)

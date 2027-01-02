@@ -73,27 +73,16 @@ class ShaderParseCache {
     }
   };
 
-  static bool
-  DefaultEnabled() {
-    auto skip = std::getenv("MULLION_AIRCONV_SKIP");
-    if (!skip)
-      skip = std::getenv("DXMT_AIRCONV_SKIP");
-    return !skip || !std::strstr(skip, "init-cache");
-  }
-
   std::mutex mutex_;
   std::list<Entry> lru_;
   std::unordered_map<Sha1Digest, std::list<Entry>::iterator> by_key_;
   size_t max_bytes_;
   size_t bytes_ = 0;
-  bool enabled_;
 
 public:
   static constexpr size_t kDefaultMaxBytes = 8ull << 20;
 
-  explicit ShaderParseCache(size_t max_bytes = kDefaultMaxBytes) :
-      max_bytes_(max_bytes),
-      enabled_(max_bytes > 0 && DefaultEnabled()) {}
+  explicit ShaderParseCache(size_t max_bytes = kDefaultMaxBytes) : max_bytes_(max_bytes) {}
 
   ShaderParseCache(const ShaderParseCache &) = delete;
   ShaderParseCache &operator=(const ShaderParseCache &) = delete;
@@ -102,7 +91,7 @@ public:
   void
   Retain(const Sha1Digest &key, size_t estimated_bytes, sm50_shader_t shader) {
     Entry incoming(key, estimated_bytes ? estimated_bytes : 1, shader);
-    if (!shader || !enabled_ || incoming.bytes > max_bytes_)
+    if (!shader || incoming.bytes > max_bytes_)
       return;
     // duplicate and evicted references go to airconv after the lock
     try {

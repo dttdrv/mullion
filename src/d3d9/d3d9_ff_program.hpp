@@ -4,9 +4,6 @@
 // that moves or a factor that changes keeps the program.
 #pragma once
 #include "d3d9_common.hpp"
-#include <functional>
-#include <string_view>
-#include <type_traits>
 #include <vector>
 
 namespace mullion::d3d9 {
@@ -35,15 +32,6 @@ struct FixedInputs {
 // what a change of state leaves out of date in a program of the fixed function's, each with those before it: the
 // matrices, the rest of its constants, or which program it is
 enum class Stale : uint8_t { No, Matrices, Constants, Program };
-
-// a program's key is hashed by its bytes
-template <typename Key> struct FixedKeyHash {
-  static_assert(std::has_unique_object_representations_v<Key>);
-  size_t
-  operator()(const Key &key) const {
-    return std::hash<std::string_view>{}({reinterpret_cast<const char *>(&key), sizeof(key)});
-  }
-};
 
 struct FixedVertexKey {
   // which world matrices place a vertex: the state's one, the first of the palette by weight, or those the vertex names

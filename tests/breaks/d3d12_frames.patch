@@ -1,11 +1,12 @@
 # a dumped frame's command buffer is retired at the GPU's event, so its status is read before Metal calls it completed
 # family native
-# family native-metal3
 --- a/src/d3d12/d3d12_command_queue.cpp
 +++ b/src/d3d12/d3d12_command_queue.cpp
-@@ -3087,5 +3087,4 @@
+@@ -3294,7 +3294,6 @@
+       EncodePresent(scope, present, g->texture->view(present.view).texture, surface);
      if (!dump_frames.empty()) {
-       DumpFrame(backbuffer, *scope.inflight, id, number);
+       DumpFrame(present.backbuffer.ptr(), *scope.inflight, present.id, present.number);
 -      scope.inflight->settles = true;
      }
-     scope.inflight->latency = latency;
+     scope.inflight->latency = present.latency;
+ 

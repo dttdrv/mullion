@@ -4,6 +4,12 @@
 
 namespace mullion {
 
+template <typename Impl, typename Interface>
+auto
+GetD3D11Interface(Interface *ptr) {
+  return ptr ? static_cast<Impl *>(ptr)->d3d11 : nullptr;
+}
+
 void GetD3D10Device(ID3D11DeviceChild *d3d11, ID3D10Device **ppDevice);
 
 void GetD3D10Resource(ID3D11View *d3d11, ID3D10Resource **ppResource);

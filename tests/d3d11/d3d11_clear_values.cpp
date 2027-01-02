@@ -13,7 +13,9 @@
 #include "d3d11_test.hpp"
 #include "../copy_formats.hpp"
 #include "../clear_values.hpp"
+#include "../clear_view_calls.hpp"
 #include <d3d11_1.h>
+#include <algorithm>
 
 int
 main() {
@@ -33,6 +35,11 @@ main() {
   constexpr UINT width = 3, height = 2;
   const UINT bit_values[] = {0, 1, UINT_MAX, UINT(1) << (sizeof(UINT) * CHAR_BIT - 1), 0xa53c19e7};
   UINT exercised = 0, buffer_views = 0;
+  // one independently visible slot per supported unsigned format, all on the same underlying buffer
+  constexpr UINT slot = sizeof(UINT[4]);
+  auto common = buffer(device.Get(), slot * std::size(copy_formats), D3D11_BIND_UNORDERED_ACCESS);
+  CHECK(common ? S_OK : E_FAIL);
+  std::vector<ComPtr<ID3D11UnorderedAccessView>> typed_views;
   for (const auto &format : copy_formats) {
     const auto kind = clear_values::kind(format);
     const bool snorm = kind.snorm, unorm = kind.unorm, sint = kind.sint, uint = kind.uint, floating = kind.floating;
@@ -135,6 +142,11 @@ main() {
     // a typed view of a buffer takes the same bits, in its own elements only (Wine's
     // test_clear_buffer_unordered_access_view clears an R8G8B8A8_SINT one with values past a signed byte)
     if ((support & D3D11_FORMAT_SUPPORT_BUFFER) && (support & D3D11_FORMAT_SUPPORT_TYPED_UNORDERED_ACCESS_VIEW)) {
+      if (uint && slot % format.bytes == 0) {
+        D3D11_UNORDERED_ACCESS_VIEW_DESC view{format.id, D3D11_UAV_DIMENSION_BUFFER};
+        view.Buffer = {UINT(typed_views.size()) * slot / format.bytes, slot / format.bytes};
+        CHECK(device->CreateUnorderedAccessView(common.Get(), &view, &typed_views.emplace_back()));
+      }
       constexpr UINT elements = 16, first = 5, count = 6;
       const std::vector<unsigned char> seed(elements * format.bytes, 0x5a);
       D3D11_BUFFER_DESC desc{UINT(seed.size()), D3D11_USAGE_DEFAULT, D3D11_BIND_UNORDERED_ACCESS};
@@ -191,5 +203,47 @@ main() {
   }
   expect(exercised != 0, "no clear conversion was exercised");
   expect(buffer_views != 0, "no typed buffer view was cleared");
+  if (auto bridge = GetModuleHandleA("winemetal.dll")) {
+    constexpr UINT slices = D3D11_REQ_TEXTURE2D_ARRAY_AXIS_DIMENSION;
+    D3D11_TEXTURE2D_DESC desc{1, 1, 1, slices, DXGI_FORMAT_R32_FLOAT, {1, 0}, D3D11_USAGE_DEFAULT,
+                              D3D11_BIND_RENDER_TARGET};
+    ComPtr<ID3D11Texture2D> array, staging;
+    CHECK(device->CreateTexture2D(&desc, nullptr, &array));
+    desc.ArraySize = 1;
+    desc.Usage = D3D11_USAGE_STAGING;
+    desc.BindFlags = 0;
+    desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    CHECK(device->CreateTexture2D(&desc, nullptr, &staging));
+    std::vector<ComPtr<ID3D11RenderTargetView>> views(slices);
+    clear_values::ViewCalls calls(bridge);
+    for (UINT i = 0; i < slices; ++i) {
+      D3D11_RENDER_TARGET_VIEW_DESC view{desc.Format, D3D11_RTV_DIMENSION_TEXTURE2DARRAY};
+      view.Texture2DArray = {0, i, 1};
+      CHECK(device->CreateRenderTargetView(array.Get(), &view, &views[i]));
+    }
+    calls.check(slices, 0, 0);
+    for (auto [i, red, used, added] : clear_values::selected(slices)) {
+      const float color[4] = {red};
+      immediate->ClearRenderTargetView(views[i].Get(), color);
+      immediate->CopySubresourceRegion(staging.Get(), 0, 0, 0, 0, array.Get(), i, nullptr);
+      D3D11_MAPPED_SUBRESOURCE mapped;
+      CHECK(immediate->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &mapped));
+      expect(*static_cast<float *>(mapped.pData) == color[0], "wrong clear on slice %u", i);
+      immediate->Unmap(staging.Get(), 0);
+      calls.check(slices, used, added);
+    }
+  }
+  expect(typed_views.size() > 1, "multiple typed formats required");
+  clear_values::ViewCalls calls(GetModuleHandleA("winemetal.dll"));
+  std::vector<UINT> expected(std::size(copy_formats) * slot / sizeof(UINT));
+  for (auto value : {~0u, 0u}) {
+    const UINT color[] = {value, value, value, value};
+    for (size_t i = typed_views.size(); i--;) {
+      immediate->ClearUnorderedAccessViewUint(typed_views[i].Get(), color);
+      std::copy_n(color, std::size(color), expected.begin() + i * std::size(color));
+      expect(read(device.Get(), immediate.Get(), common.Get()) == expected, "typed view %zu value %#x", i, value);
+      calls.buffer(value ? 1 : 0);
+    }
+  }
   return verdict();
 }

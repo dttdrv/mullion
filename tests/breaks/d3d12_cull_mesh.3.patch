@@ -1,6 +1,5 @@
 # the mesh stage culls a triangle whose first two vertices are behind a distance
 # family native
-# family native-metal3
 diff --git a/src/airconv/dxbc_converter_gs.cpp b/src/airconv/dxbc_converter_gs.cpp
 index f4db9e0..354f181 100644
 --- a/src/airconv/dxbc_converter_gs.cpp

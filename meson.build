@@ -1,4 +1,4 @@
-project('mullion', ['c', 'cpp'], version : 'v0.1', meson_version: '>=1.3.0', default_options : [ 
+project('mullion', ['c', 'cpp'], version : 'v0.7', meson_version: '>=1.3.0', default_options : [
   'cpp_std=c++20', 
   'warning_level=2', 
   'build.cpp_std=c++20',
@@ -169,12 +169,12 @@ add_project_arguments('-DMULLION_PAGE_SIZE=4096', language: 'cpp')
 # a build of a changed tree is numbered by the line of build_log that holds its commit and the hash of its diff (a new
 # file counts once meson.build or another tracked file names it); a clean tree's build is its commit
 mullion_version = vcs_tag(
-  command: ['sh', '-c', '''v=$(git -C "$1" describe --always --dirty)
+  command: ['sh', '-c', '''v=$(git -C "$1" describe --always --dirty --match "$3" --match "$3-*" --match "$3.*")
 case $v in *-dirty) [ -n "$2" ] || { echo "$v"; exit; }
   k="$v $(git -C "$1" diff HEAD | git hash-object --stdin)"
   grep -qxF "$k" "$2" 2>/dev/null || echo "$k" >> "$2"
   echo "${v%-dirty} dev $(grep -nxF "$k" "$2" | cut -d: -f1)";;
-*) echo "$v";; esac''', 'version', meson.project_source_root(), get_option('build_log')],
+*) echo "$v";; esac''', 'version', meson.project_source_root(), get_option('build_log'), meson.project_version()],
   input:  'version.h.in',
   output: 'version.h',
 )
@@ -215,10 +215,8 @@ foreach lang : ['cpp', 'c']
   add_project_link_arguments(flags, language: lang)
 endforeach
 
-# the oldest macOS Mullion runs on: the Metal bridge uses its APIs without asking whether they are there (residency
-# sets, row-major matrices in acceleration structures) and asks for what is newer. a Metal library made for a newer
-# macOS does not load on it, and the SDK's own version is the metal compiler's default
-macos_min = '-mmacosx-version-min=15.0'
+# the bridge can run on an older macOS than the Metal 4 kernels. each Metal library has its own target.
+macos_min = '-mmacosx-version-min=' + fs.read('macos-min.txt').strip()
 if mullion_crossbuild
   add_project_arguments(['-arch', native_compiler_arch], language: 'c',  native: true)
   add_project_arguments(['-arch', native_compiler_arch], language: 'cpp',  native: true)

@@ -8,5 +8,5 @@
 -    bool other_dsv = DSVPlanar && !dsv_any_format && DSVFormat != dsv_format_;
 +    bool other_dsv = false;
      uint32_t other_encoding = 0;
-     for (unsigned i = 0; i < std::size(Colors); i++) {
-       auto view = WMTPixelFormat(ORIGINAL_FORMAT(Colors[i])), own = WMTPixelFormat(ORIGINAL_FORMAT(color_formats_[i]));
+     for (unsigned i = 0; Colors != color_formats_ && i < std::size(Colors); i++) {
+       auto view = Colors[i], own = WMTPixelFormat(ORIGINAL_FORMAT(color_formats_[i]));

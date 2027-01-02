@@ -70,9 +70,17 @@ Sampler::createSampler(
     WMT::Device device, const WMTSamplerInfo &info, float lod_bias, const float *border_color, unsigned reduction
 ) {
   Rc<Sampler> ret = new Sampler();
+  // Metal's nearest mip filter takes the lower of two equally near mips, D3D's the upper one (D3D11.3 7.18.10), which a
+  // step more of LOD gives, in the bias and in the clamps after it. the step also ends magnification earlier, so both
+  // filters have to be the same, and a bias makes an anisotropic sample take gradients (SampleImplicit): those samplers
+  // keep Metal's mip
+  bool up = info.mip_filter == WMTSamplerMipFilterNearest && info.min_filter == info.mag_filter &&
+            info.max_anisotroy <= 1;
   // the GPU keeps LOD clamps as 0 to 14 in steps of 1/64, rounded down, and anisotropy as a power of two: samplers
   // that differ only within one step share one Metal sampler
-  auto step = [](float lod) { return std::floor(std::clamp(lod, 0.0f, 14.0f) * 64.0f) / 64.0f; };
+  auto step = [up](float lod) {
+    return std::min(std::floor(std::clamp(lod, 0.0f, 14.0f) * 64.0f) + (up ? 1.0f : 0.0f), 14.0f * 64.0f) / 64.0f;
+  };
   WMTSamplerInfo capped = info;
   capped.lod_min_clamp = step(capped.lod_min_clamp);
   capped.lod_max_clamp = step(capped.lod_max_clamp);
@@ -137,9 +145,10 @@ Sampler::createSampler(
   auto address = [](WMTSamplerAddressMode mode) {
     return mode == WMTSamplerAddressModeClampToBorderColor ? SM50_SAMPLER_ADDRESS_BORDER : (uint64_t)mode;
   };
-  auto bias = (uint16_t)(int16_t)std::lround(
-      std::clamp(std::ldexp(lod_bias, SM50_SAMPLER_METADATA_LOD_FRACTION_BITS), (float)INT16_MIN, (float)INT16_MAX)
-  );
+  auto bias = (uint16_t)(int16_t)std::lround(std::clamp(
+      std::ldexp(lod_bias, SM50_SAMPLER_METADATA_LOD_FRACTION_BITS) + (up ? SM50_SAMPLER_LOD_STEP : 0),
+      (float)INT16_MIN, (float)INT16_MAX
+  ));
   if (!native && reduction != SM50_SAMPLER_REDUCTION_NONE)
     ret->emulations |= SM50_SHADER_FLAG_NO_MINMAX_FILTER;
   if (info.min_filter != WMTSamplerMinMagFilterLinear && info.mag_filter != WMTSamplerMinMagFilterLinear &&
@@ -156,6 +165,7 @@ Sampler::createSampler(
                   (uint64_t)info.max_anisotroy << SM50_SAMPLER_METADATA_ANISOTROPY |
                   uint64_t(native ? SM50_SAMPLER_REDUCTION_NONE : reduction) << SM50_SAMPLER_METADATA_REDUCTION |
                   (uint64_t)address(info.r_address_mode) << SM50_SAMPLER_METADATA_ADDRESS_W |
+                  uint64_t(up) << SM50_SAMPLER_METADATA_ROUNDS_MIPS_UP |
                   field(info.lod_min_clamp) << SM50_SAMPLER_METADATA_MIN_LOD |
                   (field_max - field(info.lod_max_clamp)) << SM50_SAMPLER_METADATA_MAX_LOD |
                   (uint64_t)info.compare_function << SM50_SAMPLER_METADATA_COMPARE |

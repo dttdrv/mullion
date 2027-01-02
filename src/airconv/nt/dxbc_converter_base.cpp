@@ -97,12 +97,7 @@ Converter::LoadConstantBuffer(const ConstantBufferDescriptor &Buffer, llvm::Valu
   // times the GPU time of a shader that reads hundreds of constant rows (tests/perf cbv_rows, dttdrv/mullion#32).
   // for ICB compute pipelines (SM50_SHADER_FLAG_GUARD_CBUFFER_LOADS), GuardOutOfBoundsPass lowers the zero-row select
   // to a guarded load so Metal shader validation does not report an invalid read of the shader-global zero row.
-  // MULLION_AIRCONV_SKIP=cbuffer-bounds leaves the check out, to measure what it costs (it is in the shader cache's key)
-  static const bool skip = [] {
-    auto names = getenv("MULLION_AIRCONV_SKIP") ?: getenv("DXMT_AIRCONV_SKIP");
-    return names && strstr(names, "cbuffer-bounds");
-  }();
-  if (Buffer.Metadata && Row != Buffer.ResidentRow && !skip) {
+  if (Buffer.Metadata && Row != Buffer.ResidentRow) {
     auto InBounds = ir.CreateICmpULT(Row, ir.CreateTrunc(ir.CreateLShr(Buffer.Metadata, 4), air.getIntTy()));
     RowPointer = ir.CreateSelect(InBounds, RowPointer, ZeroRow());
   }
@@ -886,28 +881,12 @@ Converter::Fraction(llvm::Value *Value) {
   // D3D's own definition, "dest = src0 - round_ni(src0)" (D3D11.3 22.10.7), as a subtraction that may not assume a
   // finite operand: an infinity less itself, and a NaN, are NaN, as TableFrc asks. On an Apple M4 it gives, bit for bit,
   // what Metal's fast fract with a NaN selected for a non-finite operand gives, for every 32-bit and 16-bit input,
-  // without the bit test and the select (4-7% of the perf probe's math shaders). MULLION_AIRCONV_SKIP=frac-floor (in
-  // the shader cache's key) takes the select instead
+  // without the bit test and the select (4-7% of the perf probe's math shaders)
   using llvm::air::AIRBuilder;
-  static const bool Select = [] {
-    auto Skip = getenv("MULLION_AIRCONV_SKIP") ?: getenv("DXMT_AIRCONV_SKIP");
-    return Skip && strstr(Skip, "frac-floor");
-  }();
-  auto Type = Value->getType();
-  if (!Select) {
-    auto Floor = air.CreateFPUnOp(AIRBuilder::floor, Value, false);
-    llvm::IRBuilder<>::FastMathFlagGuard Strict(ir);
-    ir.clearFastMathFlags();
-    return ir.CreateFSub(Value, Floor);
-  }
-  // integer selection survives fast math's cancellation
-  auto Scalar = Type->getScalarType();
-  auto Bits = ir.CreateBitCast(Value, Type->getWithNewType(ir.getIntNTy(Scalar->getScalarSizeInBits())));
-  auto Inf = llvm::APFloat::getInf(Scalar->getFltSemantics()).bitcastToAPInt();
-  auto NonFinite = ir.CreateICmpEQ(ir.CreateAnd(Bits, Inf), llvm::ConstantInt::get(Bits->getType(), Inf));
-  auto Fraction = ir.CreateBitCast(air.CreateFPUnOp(AIRBuilder::fract, Value), Bits->getType());
-  auto NaN = llvm::APFloat::getQNaN(Scalar->getFltSemantics()).bitcastToAPInt();
-  return ir.CreateBitCast(ir.CreateSelect(NonFinite, llvm::ConstantInt::get(Bits->getType(), NaN), Fraction), Type);
+  auto Floor = air.CreateFPUnOp(AIRBuilder::floor, Value, false);
+  llvm::IRBuilder<>::FastMathFlagGuard Strict(ir);
+  ir.clearFastMathFlags();
+  return ir.CreateFSub(Value, Floor);
 }
 
 llvm::Value *
@@ -1382,7 +1361,7 @@ Converter::operator()(const InstLoad &load) {
   auto Coord = LoadOperand(load.src_address, kMaskAll);
   auto SampleIndex = load.src_sample_index ? LoadOperand(load.src_sample_index.value(), kMaskComponentX) : nullptr;
   auto LOD = ir.CreateExtractElement(Coord, 3);
-  auto [Address, ArrayIndex] = TexelAddress(*Tex, Coord, load.offsets, SampleIndex ? nullptr : LOD);
+  auto [Address, ArrayIndex] = TexelAddress(*Tex, Coord, load.offsets, SampleIndex ? nullptr : LOD, nullptr, true);
 
   mask_t Used = 0;
   for (uint8_t i = 0; i < 4; i++)
@@ -1584,19 +1563,56 @@ Converter::SparseTexel(const TextureResourceHandle &Tex, llvm::Value *Address, l
 }
 
 void
-Converter::WriteTexel(
+Converter::WriteTextureTexel(
     const TextureResourceHandle &Tex, llvm::Value *Address, llvm::Value *ArrayIndex, llvm::Value *Value
 ) {
+  using llvm::air::Texture;
   auto Write = [&] {
     air.CreateWrite(Tex.Texture, Tex.Handle, Address, ArrayIndex, nullptr, ir.getInt32(0), Value, Tex.GlobalCoherent);
   };
+  bool Integer = Tex.Texture.sample_type == Texture::sample_uint || Tex.Texture.sample_type == Texture::sample_int;
+  if (!ctx.pso_early_stores || !Integer || !Tex.Range || air.DiscardWrites)
+    return Write();
+  auto I64 = ir.getInt64Ty();
+  auto Word = ir.CreateLoad(I64, ir.CreateConstGEP1_32(I64, Tex.Range, Tex.Logical == Texture::texture_buffer ? 0 : 1));
+  auto Atomic = ir.CreateICmpNE(ir.CreateAnd(Word, SM50_UAV_ATOMIC_STORE), ir.getInt64(0));
+  auto From = ir.GetInsertBlock();
+  auto Done = SplitAtInsertPoint(ir, From);
+  auto Store = llvm::BasicBlock::Create(ctx.llvm, "store_atomic", From->getParent(), Done);
+  auto Plain = llvm::BasicBlock::Create(ctx.llvm, "store_write", From->getParent(), Done);
+  ir.SetInsertPoint(From);
+  ir.CreateCondBr(Atomic, Store, Plain);
+
+  ir.SetInsertPoint(Store);
+  air.CreateAtomicStore(Tex.Texture, Tex.Handle, Address, ArrayIndex, Value);
+  ir.CreateBr(Done);
+
+  ir.SetInsertPoint(Plain);
+  Write();
+  ir.CreateBr(Done);
+
+  Done->empty() ? ir.SetInsertPoint(Done) : ir.SetInsertPoint(Done, Done->getFirstInsertionPt());
+}
+
+void
+Converter::WriteTexel(
+    const TextureResourceHandle &Tex, llvm::Value *Address, llvm::Value *ArrayIndex, llvm::Value *Value
+) {
+  auto Write = [&] { WriteTextureTexel(Tex, Address, ArrayIndex, Value); };
   if (air.DiscardWrites || Tex.Logical != llvm::air::Texture::texture_buffer || !Tex.Range)
     return Write();
   auto From = ir.GetInsertBlock();
   auto Done = SplitAtInsertPoint(ir, From);
+  auto Raw = llvm::BasicBlock::Create(ctx.llvm, "", From->getParent(), Done);
+  auto Typed = llvm::BasicBlock::Create(ctx.llvm, "", From->getParent(), Done);
+  ir.SetInsertPoint(From);
+  ir.CreateCondBr(DecodeTextureBufferRaw(Tex), Raw, Typed);
+  ir.SetInsertPoint(Raw);
+  WriteRawTexel(Tex, Address, Value);
+  ir.CreateBr(Done);
   auto Sparse = llvm::BasicBlock::Create(ctx.llvm, "", From->getParent(), Done);
   auto Native = llvm::BasicBlock::Create(ctx.llvm, "", From->getParent(), Done);
-  ir.SetInsertPoint(From);
+  ir.SetInsertPoint(Typed);
   ir.CreateCondBr(DecodeTextureBufferSparse(Tex.Metadata), Sparse, Native);
   ir.SetInsertPoint(Sparse);
   SparseTexel(Tex, Address, Value);
@@ -1621,9 +1637,18 @@ Converter::ReadTexel(
       return Native();
     auto From = ir.GetInsertBlock();
     auto Done = SplitAtInsertPoint(ir, From);
+    auto RawBlock = llvm::BasicBlock::Create(ctx.llvm, "", From->getParent(), Done);
+    auto TypedBlock = llvm::BasicBlock::Create(ctx.llvm, "", From->getParent(), Done);
+    ir.SetInsertPoint(From);
+    ir.CreateCondBr(DecodeTextureBufferRaw(Tex), RawBlock, TypedBlock);
+    ir.SetInsertPoint(RawBlock);
+    auto Raw = ReadRawTexel(Tex, Address, Feedback);
+    RawBlock = ir.GetInsertBlock();
+    ir.CreateBr(Done);
+
     auto SparseBlock = llvm::BasicBlock::Create(ctx.llvm, "", From->getParent(), Done);
     auto NativeBlock = llvm::BasicBlock::Create(ctx.llvm, "", From->getParent(), Done);
-    ir.SetInsertPoint(From);
+    ir.SetInsertPoint(TypedBlock);
     ir.CreateCondBr(DecodeTextureBufferSparse(Tex.Metadata), SparseBlock, NativeBlock);
 
     ir.SetInsertPoint(SparseBlock);
@@ -1654,14 +1679,15 @@ Converter::ReadTexel(
     ir.CreateBr(Done);
 
     ir.SetInsertPoint(Done, Done->begin());
-    auto Merge = [&](llvm::Value *FromSparse, llvm::Value *FromNative) {
-      auto Merged = ir.CreatePHI(FromNative->getType(), 2);
+    auto Merge = [&](llvm::Value *FromRaw, llvm::Value *FromSparse, llvm::Value *FromNative) {
+      auto Merged = ir.CreatePHI(FromNative->getType(), 3);
+      Merged->addIncoming(FromRaw, RawBlock);
       Merged->addIncoming(FromSparse, SparseBlock);
       Merged->addIncoming(FromNative, NativeBlock);
       return Merged;
     };
-    auto Value = Merge(Sparse.first, Texel.first);
-    return {Value, Feedback ? Merge(Sparse.second, Texel.second) : nullptr};
+    auto Value = Merge(Raw.first, Sparse.first, Texel.first);
+    return {Value, Feedback ? Merge(Raw.second, Sparse.second, Texel.second) : nullptr};
   };
   auto [Value, Residency] = Read(Address, Feedback);
   if (Tex.Range && Residency && !Tex.IsUAV && !SampleIndex && Address->getType()->isVectorTy())
@@ -1701,7 +1727,7 @@ Converter::operator()(const InstLoadUAVTyped &load) {
   if (!Tex)
     return;
   const int32_t NoOffset[3] = {};
-  auto [Address, ArrayIndex] = TexelAddress(*Tex, LoadOperand(load.src_address, kMaskAll), NoOffset, nullptr);
+  auto [Address, ArrayIndex] = TexelAddress(*Tex, LoadOperand(load.src_address, kMaskAll), NoOffset, nullptr, nullptr, true);
 
   auto [Value, Residency] =
       ReadTexel(*Tex, Address, ArrayIndex, nullptr, air.getInt(0), load.feedback.has_value());
@@ -1716,7 +1742,7 @@ Converter::operator()(const InstStoreUAVTyped &store) {
   if (!Tex.has_value())
     return;
   const int32_t NoOffset[3] = {};
-  auto [Address, ArrayIndex] = TexelAddress(*Tex, LoadOperand(store.src_address, kMaskAll), NoOffset, nullptr);
+  auto [Address, ArrayIndex] = TexelAddress(*Tex, LoadOperand(store.src_address, kMaskAll), NoOffset, nullptr, nullptr, true);
 
   auto Value = LoadOperand(store.src, kMaskAll);
 
@@ -1726,7 +1752,7 @@ Converter::operator()(const InstStoreUAVTyped &store) {
 std::pair<llvm::Value *, llvm::Value *>
 Converter::TexelAddress(
     const TextureResourceHandle &Tex, llvm::Value *Coord, const int32_t Offset[3], llvm::Value *Level,
-    llvm::Value *Sample
+    llvm::Value *Sample, bool RawView
 ) {
   auto &Info = llvm::air::AIRBuilder::getTextureInfo(Tex.Logical);
   unsigned Dimension = Info.coord_dimension;
@@ -1748,8 +1774,19 @@ Converter::TexelAddress(
                                       : (llvm::Constant *)air.getInt(Offsets[0]);
   llvm::Value *OOB = nullptr;
   if (Tex.Logical == llvm::air::Texture::texture_buffer) {
-    OOB = ir.CreateICmpUGE(ir.CreateAdd(Address, OffsetValue), DecodeTextureBufferElement(Tex.Metadata));
+    auto Element = ir.CreateAdd(Address, OffsetValue);
+    OOB = ir.CreateICmpUGE(Element, DecodeTextureBufferElement(Tex.Metadata));
     auto Sparse = DecodeTextureBufferSparse(Tex.Metadata);
+    if (Tex.Range && RawView) {
+      // a raw or structured view's descriptor holds its byte length, of texels read from its address
+      // (SM50_TEXEL_BUFFER_RAW_COMPONENTS): the texel is past it when its end is, in 64 bits as the end can pass 2^32
+      auto Raw = DecodeTextureBufferRaw(Tex);
+      auto TexelBytes = ir.CreateZExt(ir.CreateShl(DecodeTextureBufferRawComponents(Tex), 2), ir.getInt64Ty());
+      auto End = ir.CreateMul(ir.CreateAdd(ir.CreateZExt(Element, ir.getInt64Ty()), ir.getInt64(1)), TexelBytes);
+      auto Bytes = ir.CreateZExt(DecodeRawBufferByteLength(Tex.Metadata), ir.getInt64Ty());
+      OOB = ir.CreateSelect(Raw, ir.CreateICmpUGT(End, Bytes), OOB);
+      Sparse = ir.CreateOr(Sparse, Raw);
+    }
     auto Texels = ir.CreateSelect(DecodeTextureBufferRGB32(Tex.Metadata), air.getInt(3), air.getInt(1));
     // a sparse one is addressed from the view's own start
     auto First = ir.CreateSelect(Sparse, air.getInt(0), DecodeTextureBufferOffset(Tex.Metadata));
@@ -1792,6 +1829,111 @@ Converter::TexelAddress(
   if (OOB)
     Address = ir.CreateSelect(OOB, llvm::ConstantInt::getAllOnesValue(Address->getType()), Address);
   return {Address, ArrayIndex};
+}
+
+std::pair<llvm::Value *, llvm::Value *>
+Converter::ReadRawTexel(const TextureResourceHandle &Tex, llvm::Value *Address, bool Feedback) {
+  auto I32 = ir.getInt32Ty(), I64 = ir.getInt64Ty();
+  auto Texel = llvm::FixedVectorType::get(I32, 4);
+  // the texel, and the address of the element it was read from: 0 where nothing was read
+  auto ResultTy = llvm::StructType::get(ctx.llvm, {Texel, I64});
+  auto Module = air.getModule();
+  auto Function = Module->getFunction("mullion.raw_texel_read");
+  if (!Function) {
+    // the view's address, the texel, its components
+    Function = llvm::Function::Create(
+        llvm::FunctionType::get(ResultTy, {I64, I32, I32}, false), llvm::GlobalValue::InternalLinkage,
+        "mullion.raw_texel_read", Module
+    );
+    auto Entry = llvm::BasicBlock::Create(ctx.llvm, "entry", Function);
+    auto Dispatch = llvm::BasicBlock::Create(ctx.llvm, "dispatch", Function);
+    auto Past = llvm::BasicBlock::Create(ctx.llvm, "past", Function);
+    llvm::IRBuilder<> B(Entry);
+    auto Base = Function->getArg(0), Index = Function->getArg(1), Components = Function->getArg(2);
+    B.CreateCondBr(
+        B.CreateOr(B.CreateICmpEQ(Index, B.getInt32(~0u)), B.CreateICmpEQ(Base, B.getInt64(0))), Past, Dispatch
+    );
+    // components past the format's read as 0, and alpha as 1, as does a texel past the view, as a Vulkan texel
+    // buffer's robust access gives it (VKD3D-Proton's test_undefined_structured_raw_read_typed)
+    auto Default = llvm::ConstantDataVector::get(ctx.llvm, llvm::ArrayRef<uint32_t>({0, 0, 0, 1}));
+    B.SetInsertPoint(Past);
+    B.CreateRet(llvm::ConstantStruct::get(ResultTy, {Default, B.getInt64(0)}));
+    B.SetInsertPoint(Dispatch);
+    auto Element = B.CreateAdd(
+        Base, B.CreateMul(B.CreateZExt(Index, I64), B.CreateShl(B.CreateZExt(Components, I64), uint64_t(2)))
+    );
+    auto Read = [&](unsigned Count) {
+      auto BB = llvm::BasicBlock::Create(ctx.llvm, "", Function);
+      llvm::IRBuilder<> C(BB);
+      llvm::Value *Value = Default;
+      for (unsigned i = 0; i < Count; i++) {
+        auto Pointer = C.CreateIntToPtr(C.CreateAdd(Element, C.getInt64(i * 4)), llvm::PointerType::get(ctx.llvm, 1));
+        Value = C.CreateInsertElement(Value, C.CreateAlignedLoad(I32, Pointer, llvm::Align(4)), uint64_t(i));
+      }
+      llvm::Value *Result = C.CreateInsertValue(llvm::UndefValue::get(ResultTy), Value, {0u});
+      C.CreateRet(C.CreateInsertValue(Result, Element, {1u}));
+      return BB;
+    };
+    auto Switch = B.CreateSwitch(Components, Read(1), 3);
+    for (unsigned Count = 2; Count <= 4; Count++)
+      Switch->addCase(B.getInt32(Count), Read(Count));
+  }
+  auto View = ir.CreateLoad(I64, ir.CreateConstGEP1_32(I64, Tex.Range, -2));
+  auto Result = ir.CreateCall(Function, {View, Address, DecodeTextureBufferRawComponents(Tex)});
+  // a float slot reads the texel's bits, as an R32_UINT view of the memory gives them (VKD3D-Proton's
+  // test_undefined_structured_raw_read_typed)
+  auto Value = ir.CreateBitCast(ir.CreateExtractValue(Result, {0u}), air.getTexelType(Tex.Texture));
+  if (!Feedback)
+    return {Value, nullptr};
+  auto Element = ir.CreateIntToPtr(ir.CreateExtractValue(Result, {1u}), llvm::PointerType::get(ctx.llvm, 1));
+  return {Value, BufferResidency(Element)};
+}
+
+void
+Converter::WriteRawTexel(const TextureResourceHandle &Tex, llvm::Value *Address, llvm::Value *Value) {
+  if (air.DiscardWrites)
+    return;
+  auto I32 = ir.getInt32Ty(), I64 = ir.getInt64Ty();
+  auto Texel = llvm::FixedVectorType::get(I32, 4);
+  auto Module = air.getModule();
+  auto Function = Module->getFunction("mullion.raw_texel_write");
+  if (!Function) {
+    // the view's address, the texel, its components, its value
+    Function = llvm::Function::Create(
+        llvm::FunctionType::get(ir.getVoidTy(), {I64, I32, I32, Texel}, false), llvm::GlobalValue::InternalLinkage,
+        "mullion.raw_texel_write", Module
+    );
+    auto Entry = llvm::BasicBlock::Create(ctx.llvm, "entry", Function);
+    auto Dispatch = llvm::BasicBlock::Create(ctx.llvm, "dispatch", Function);
+    auto Past = llvm::BasicBlock::Create(ctx.llvm, "past", Function);
+    llvm::IRBuilder<> B(Entry);
+    auto Base = Function->getArg(0), Index = Function->getArg(1), Components = Function->getArg(2);
+    auto Value = Function->getArg(3);
+    B.CreateCondBr(
+        B.CreateOr(B.CreateICmpEQ(Index, B.getInt32(~0u)), B.CreateICmpEQ(Base, B.getInt64(0))), Past, Dispatch
+    );
+    B.SetInsertPoint(Past);
+    B.CreateRetVoid();
+    B.SetInsertPoint(Dispatch);
+    auto Element = B.CreateAdd(
+        Base, B.CreateMul(B.CreateZExt(Index, I64), B.CreateShl(B.CreateZExt(Components, I64), uint64_t(2)))
+    );
+    auto Write = [&](unsigned Count) {
+      auto BB = llvm::BasicBlock::Create(ctx.llvm, "", Function);
+      llvm::IRBuilder<> C(BB);
+      for (unsigned i = 0; i < Count; i++) {
+        auto Pointer = C.CreateIntToPtr(C.CreateAdd(Element, C.getInt64(i * 4)), llvm::PointerType::get(ctx.llvm, 1));
+        C.CreateAlignedStore(C.CreateExtractElement(Value, uint64_t(i)), Pointer, llvm::Align(4));
+      }
+      C.CreateRetVoid();
+      return BB;
+    };
+    auto Switch = B.CreateSwitch(Components, Write(1), 3);
+    for (unsigned Count = 2; Count <= 4; Count++)
+      Switch->addCase(B.getInt32(Count), Write(Count));
+  }
+  auto View = ir.CreateLoad(I64, ir.CreateConstGEP1_32(I64, Tex.Range, -2));
+  ir.CreateCall(Function, {View, Address, DecodeTextureBufferRawComponents(Tex), ir.CreateBitCast(Value, Texel)});
 }
 
 llvm::Value *
@@ -1995,7 +2137,7 @@ Converter::Sample(const SampleAccess &S, const SampleLOD &LOD, llvm::Value *Refe
     Sampled = MinMaxFilter(S, LOD, Sampled);
   // a shader that asks for no feedback still needs the status live for Metal's non-indirect-command-buffer pipelines
   static const bool skip_sample_status = [] {
-    auto skip = getenv("MULLION_AIRCONV_SKIP") ?: getenv("DXMT_AIRCONV_SKIP");
+    auto skip = getenv("MULLION_AIRCONV_SKIP");
     return skip && strstr(skip, "sample-status");
   }();
   if (!Feedback && !skip_sample_status)
@@ -2037,6 +2179,19 @@ Converter::operator()(const InstCalcLOD &lod) {
   );
 }
 
+// A LOD that has the sampler's bias, without the step in it that rounds Metal's mips up, which is not D3D's.
+static llvm::Value *
+WithoutMipStep(llvm::IRBuilderBase &ir, llvm::air::AIRBuilder &air, llvm::Value *SamplerMetadata, llvm::Value *LOD) {
+  auto Up = ir.CreateAnd(ir.CreateLShr(SamplerMetadata, SM50_SAMPLER_METADATA_ROUNDS_MIPS_UP), 1);
+  auto Step = ir.CreateFMul(
+      air.CreateConvertToFloat(ir.CreateTrunc(Up, air.getIntTy())),
+      llvm::ConstantFP::get(
+          air.getFloatTy(), std::ldexp(double(SM50_SAMPLER_LOD_STEP), -SM50_SAMPLER_METADATA_LOD_FRACTION_BITS)
+      )
+  );
+  return ir.CreateFSub(LOD, Step);
+}
+
 // The sampler selects the minification or magnification filter before the view runs out of mips.
 static llvm::Value *
 SamplerLOD(
@@ -2071,7 +2226,8 @@ Converter::CalculateLOD(const SampleAccess &S, llvm::Value *Level, bool Conserva
   using namespace llvm::air;
   if (!Level)
     Level = air.CreateCalculateLOD(Tex.Texture, Tex.Handle, Sampler, Coord).second;
-  auto Unclamped = ir.CreateFAdd(Level, DecodeSamplerBias(SamplerMetadata));
+  auto Unclamped =
+      WithoutMipStep(ir, air, SamplerMetadata, ir.CreateFAdd(Level, DecodeSamplerBias(SamplerMetadata)));
   auto Mips = air.CreateTextureQuery(Tex.Texture, Tex.Handle, Texture::num_mip_levels, ir.getInt32(0));
   auto Last = air.CreateConvertToFloat(ir.CreateSub(Mips, ir.getInt32(1)), Signedness::Unsigned);
   // the sampler's clamp first, MinLOD over MaxLOD where they cross (D3D11.3 7.18.11), within the mips there are; then
@@ -2099,15 +2255,9 @@ Converter::SampleImplicit(
   // only 2D textures filter anisotropically (7.18.11), and only pixel shaders have derivatives
   bool Planar = Tex.Logical == Texture::texture2d || Tex.Logical == Texture::texture2d_array ||
                 Tex.Logical == Texture::depth2d || Tex.Logical == Texture::depth2d_array;
-  // MULLION_AIRCONV_SKIP=anisotropic-gradients: every sample reads Metal's own LOD, whose bias Metal drops once the
-  // footprint passes the sampler's anisotropy, to measure what the gradients below cost
-  static const bool Exact = [] {
-    auto Skip = getenv("MULLION_AIRCONV_SKIP") ?: getenv("DXMT_AIRCONV_SKIP");
-    return !Skip || !strstr(Skip, "anisotropic-gradients");
-  }();
   auto Own = SamplerBiases.find(Bias);
   bool OwnBiasOnly = Own != SamplerBiases.end() && Own->second == SamplerMetadata;
-  if (!Planar || ctx.shader_type != microsoft::D3D10_SB_PIXEL_SHADER || !Exact ||
+  if (!Planar || ctx.shader_type != microsoft::D3D10_SB_PIXEL_SHADER ||
       air.Has(SM50_SHADER_FLAG_NO_ANISO_BIAS) || (OwnBiasOnly && air.Has(SM50_SHADER_FLAG_NO_BIASED_ANISO)))
     return Biased();
   // a static sampler is known when the pipeline is made: one that is not anisotropic, or a sample whose only bias is
@@ -2126,11 +2276,6 @@ Converter::SampleImplicit(
   if (OwnBiasOnly)
     Isotropic =
         ir.CreateOr(Isotropic, ir.CreateICmpEQ(ir.CreateTrunc(SamplerMetadata, ir.getInt16Ty()), ir.getInt16(0)));
-  // MULLION_AIRCONV_SKIP=table-sampler-implicit: a sampler not known here always takes the gradients
-  static const bool Selects = [] {
-    auto Skip = getenv("MULLION_AIRCONV_SKIP") ?: getenv("DXMT_AIRCONV_SKIP");
-    return !Skip || !strstr(Skip, "table-sampler-implicit");
-  }();
   auto &Context = air.getContext();
   auto QuadAll = air.getModule()->getOrInsertFunction(
       "air.quad_all", FunctionType::get(ir.getInt1Ty(), {ir.getInt1Ty()}, false),
@@ -2180,8 +2325,6 @@ Converter::SampleImplicit(
       return air.CreateSampleGrad(Tex.Texture, Tex.Handle, Sampler, Coord, ArrayIndex, Reference, Offset,
                                   BiasGradient(DDX, Bias), BiasGradient(DDY, Bias), MinLOD);
     };
-    if (!Selects)
-      return Gradients();
     auto Float = air.getFloatTy();
     auto Size = [&](Texture::Query Axis) {
       return ir.CreateUIToFP(air.CreateTextureQuery(Tex.Texture, Tex.Handle, Axis, ir.getInt32(0)), Float);
@@ -2211,7 +2354,7 @@ Converter::SampleImplicit(
     );
     return Choose(ir.CreateOr(Isotropic, Within), Gradients, false);
   };
-  if (!Selects || isa<Constant>(Isotropic))
+  if (isa<Constant>(Isotropic))
     return Footprint();
   // what a descriptor's sampler is is known only when the shader runs, from its metadata: one that is not anisotropic,
   // or is unbiased as above, reads Metal's own LOD too, at several times the gradients' speed (#32: 2.23 against 8.29
@@ -2328,13 +2471,8 @@ Converter::MinMaxFilter(
   auto &[Tex, Sampler, SamplerMetadata, SamplerBias, Border, Coord, ArrayIndex, Offset] = S;
   using namespace llvm;
   using namespace llvm::air;
-  // MULLION_AIRCONV_SKIP=minmax-filters: every sampler averages, as Metal's do
-  static const bool Emulates = [] {
-    auto Skip = getenv("MULLION_AIRCONV_SKIP") ?: getenv("DXMT_AIRCONV_SKIP");
-    return !Skip || !strstr(Skip, "minmax-filters");
-  }();
   auto &Info = AIRBuilder::getTextureInfo(Tex.Logical);
-  if (!Emulates || !Filtered.first || Tex.Logical == Texture::texture_buffer || Info.is_ms)
+  if (!Filtered.first || Tex.Logical == Texture::texture_buffer || Info.is_ms)
     return Filtered;
   // a static sampler is known when the pipeline is made. one that reduces still asks its metadata, which says whether
   // Metal's sampler reduces for it (mullion::Sampler). a descriptor's emulates only once a sampler of the device
@@ -2418,7 +2556,9 @@ Converter::MinMaxFilter(
     Level = Derivatives ? air.CreateCalculateLOD(Tex.Texture, Tex.Handle, Sampler, Coord).second : Real(0);
     std::tie(Bias, MinLOD) = std::tie(std::get<QuadLOD>(How).Bias, std::get<QuadLOD>(How).MinLOD);
   }
-  auto Sampled = SamplerLOD(ir, air, SamplerMetadata, ir.CreateFAdd(Level, Bias), false);
+  auto Sampled = SamplerLOD(
+      ir, air, SamplerMetadata, WithoutMipStep(ir, air, SamplerMetadata, ir.CreateFAdd(Level, Bias)), false
+  );
   auto LOD = FilterFixed(ir, air, FMax(Sampled, MinLOD));
 
   // the texels and their reduction are one function per kind of texture, border and offset, which every sample of
@@ -2734,7 +2874,7 @@ Converter::SamplingResidency(
     } else if (Implicit) {
       Level = ir.CreateFAdd(Level, Bias);
     }
-    auto LOD = SamplerLOD(ir, air, SamplerMetadata, Level, false);
+    auto LOD = SamplerLOD(ir, air, SamplerMetadata, WithoutMipStep(ir, air, SamplerMetadata, Level), false);
     LOD = air.CreateFPBinOp(AIRBuilder::fmax, LOD, MinLOD ? MinLOD : DecodeTextureMinLODClamp(Tex.Metadata));
     LOD = FilterFixed(ir, air, LOD);
     auto Shift = air.TexelOffsets ? ir.CreateShuffleVector(air.TexelOffsets, {0, 1}) : air.getInt2(Offset[0], Offset[1]);
@@ -3035,7 +3175,7 @@ Converter::CustomBorder(
   // out keeps the branch where the minimum and maximum filter emulation is in the shader
   // (MULLION_AIRCONV_SKIP=minmax-border leaves the branch out as before)
   static const bool skip_minmax_border = [] {
-    auto Skip = getenv("MULLION_AIRCONV_SKIP") ?: getenv("DXMT_AIRCONV_SKIP");
+    auto Skip = getenv("MULLION_AIRCONV_SKIP");
     return Skip && strstr(Skip, "minmax-border");
   }();
   bool ReducingStatic = false;
@@ -3904,16 +4044,6 @@ Converter::UseFastMath(bool OptOut) {
   FMF.setNoSignedZeros();
   ir.setFastMathFlags(FMF);
   return Guard;
-}
-
-bool
-Converter::SupportsMemoryCoherency() const {
-  return ctx.metal_version >= SM50_SHADER_METAL_320;
-}
-
-bool
-Converter::SupportsNonExecutionBarrier() const {
-  return ctx.metal_version >= SM50_SHADER_METAL_320;
 }
 
 bool

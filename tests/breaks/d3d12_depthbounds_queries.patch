@@ -5,6 +5,6 @@
      active_queries_.push_back({heap, Index, (uint32_t)visibility_slots_.size()});
 -    // a pipeline that emulates the depth bounds test has a variant for draws an occlusion query counts
 -    // (MTLD3D12GraphicsPipelineState::RenderTargets)
--    if (active_queries_.size() == 1 && pso_graphics_ && pso_graphics_->depth_bounds_emulated)
+-    if (active_queries_.size() == 1 && pso_graphics_ && pso_graphics_->depth_bounds == DepthBoundsMode::Shader)
 -      dirty_state_.set(DirtyState::GraphicsPipelineState);
    };

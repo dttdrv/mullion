@@ -21,55 +21,39 @@
 #include "mullion_buffer.hpp"
 #include "mullion_clear_regions.hpp"
 #include "mullion_texture.hpp"
+#include "util_math.hpp"
+#include <algorithm>
 #include <bit>
 #include <cstdint>
 
 namespace mullion {
 
-struct EMBEDDED_DESCRIPTOR_HANDLE {
-  // a heap is aligned to a page and a user address has 47 bits, which leaves the heap's bits; consecutive
-  // descriptors' handles differ in the bits above the low ones, and the descriptor's index has the rest
-  static constexpr unsigned kIncrementBits = 5, kAddressBits = 47,
-                            kHeapBits = kAddressBits - std::countr_zero(size_t(MULLION_PAGE_SIZE)),
-                            kDescriptorBits = sizeof(SIZE_T) * 8 - kIncrementBits - kHeapBits;
-  SIZE_T Increment  : kIncrementBits;
-  SIZE_T Descriptor : kDescriptorBits;
-  SIZE_T Heap       : kHeapBits;
+// what a CPU descriptor handle says: the heap and the descriptor's index in it. a step of kDescriptorStep is the next one
+constexpr unsigned kDescriptorStepBits = 5;
+constexpr UINT kDescriptorStep = 1u << kDescriptorStepBits;
 
-  template <typename T>
-  T *
-  extract() {
-    return reinterpret_cast<T *>(Heap << (kAddressBits - kHeapBits));
+// a heap is aligned to a page and a user address has 47 bits, which leaves the heap's bits; consecutive descriptors'
+// handles differ in the bits above the low ones, and the descriptor's index has the rest
+constexpr unsigned kDescriptorAddressBits = 47,
+                   kDescriptorHeapBits = kDescriptorAddressBits - std::countr_zero(unsigned(MULLION_PAGE_SIZE)),
+                   kDescriptorIndexBits = 64 - kDescriptorStepBits - kDescriptorHeapBits;
+
+class alignas(MULLION_PAGE_SIZE) DescriptorHandles : public ID3D12DescriptorHeap {
+public:
+  D3D12_CPU_DESCRIPTOR_HANDLE
+  FirstHandle() const {
+    return {reinterpret_cast<SIZE_T>(this) >> (kDescriptorAddressBits - kDescriptorHeapBits)
+            << (kDescriptorStepBits + kDescriptorIndexBits)};
   }
 
-  EMBEDDED_DESCRIPTOR_HANDLE(const void *heap, SIZE_T index) {
-    Increment = 0;
-    Heap = (SIZE_T)heap >> (kAddressBits - kHeapBits);
-    Descriptor = index;
+  static std::pair<DescriptorHandles *, UINT>
+  Find(D3D12_CPU_DESCRIPTOR_HANDLE handle) {
+    auto heap = handle.ptr >> (kDescriptorStepBits + kDescriptorIndexBits)
+                                  << (kDescriptorAddressBits - kDescriptorHeapBits);
+    return {reinterpret_cast<DescriptorHandles *>(heap),
+            UINT(handle.ptr >> kDescriptorStepBits & ((SIZE_T(1) << kDescriptorIndexBits) - 1))};
   }
-
-  EMBEDDED_DESCRIPTOR_HANDLE(D3D12_CPU_DESCRIPTOR_HANDLE Handle) {
-    union {
-      D3D12_CPU_DESCRIPTOR_HANDLE d3d12;
-      EMBEDDED_DESCRIPTOR_HANDLE impl;
-    } _;
-    _.d3d12 = Handle;
-    *this = _.impl;
-  }
-
-  operator D3D12_CPU_DESCRIPTOR_HANDLE() const {
-    union {
-      D3D12_CPU_DESCRIPTOR_HANDLE d3d12;
-      EMBEDDED_DESCRIPTOR_HANDLE impl;
-    } _;
-    _.impl = *this;
-    return _.d3d12;
-  };
-
-  EMBEDDED_DESCRIPTOR_HANDLE() = default;
 };
-
-static_assert(sizeof(EMBEDDED_DESCRIPTOR_HANDLE) == sizeof(D3D12_CPU_DESCRIPTOR_HANDLE));
 
 enum class ShaderVisibleDescriptorType {
   Null,
@@ -93,13 +77,7 @@ struct UAVTexelBufferCPUStorage {
   Buffer *buffer;
   uint64_t firstElement;
   UINT elementCount;
-  uint32_t viewIndex;
-
-  // typed buffer descriptors always come from Buffer::createView
-  BufferViewKey
-  view() const {
-    return {viewIndex, std::nullopt};
-  }
+  BufferViewKey view;
 };
 
 struct UAVBufferCPUStorage {
@@ -119,7 +97,7 @@ struct ShaderVisibleDescriptorCPUStorage {
   ShaderVisibleDescriptorCPUStorage() : type(ShaderVisibleDescriptorType::Null) {}
 };
 
-class alignas(MULLION_PAGE_SIZE) MTLD3D12DescriptorHeap : public ID3D12DescriptorHeap {
+class MTLD3D12DescriptorHeap : public DescriptorHandles {
 public:
   virtual HRESULT AddShaderResourceView(
       UINT Index, Texture *Texture, TextureViewKey View, FLOAT ResourceMinLODClamp, std::array<float, 2> BorderRange,
@@ -145,7 +123,8 @@ public:
 
   virtual HRESULT AddShaderResourceView(UINT Index, Buffer *Buffer, BufferViewKey View, BufferSlice Slice) = 0;
 
-  virtual HRESULT AddShaderResourceView(UINT Index, Buffer *Buffer, BufferSlice Slice) = 0;
+  // Stride: a structured view's, 4 for a raw view
+  virtual HRESULT AddShaderResourceView(UINT Index, Buffer *Buffer, BufferSlice Slice, UINT Stride) = 0;
 
   virtual HRESULT AddShaderResourceView(UINT Index, D3D12_SHADER_RESOURCE_VIEW_DESC const *pDesc) = 0;
 
@@ -154,7 +133,7 @@ public:
   virtual ShaderVisibleDescriptorCPUStorage const &GetDescriptor(UINT Index) = 0;
 };
 
-class alignas(MULLION_PAGE_SIZE) MTLD3D12SamplerDescriptorHeap : public ID3D12DescriptorHeap {
+class MTLD3D12SamplerDescriptorHeap : public DescriptorHandles {
 public:
   // `IntegerBorder`: as GetSampler takes it
   virtual HRESULT AddSampler(UINT Index, const D3D12_SAMPLER_DESC *Desc, bool IntegerBorder = false) = 0;
@@ -175,7 +154,7 @@ struct MTL_RENDER_TARGET_DESC {
   bool operator==(const MTL_RENDER_TARGET_DESC &) const = default;
 };
 
-class alignas(MULLION_PAGE_SIZE) MTLD3D12RenderTargetDescriptorHeap : public ID3D12DescriptorHeap {
+class MTLD3D12RenderTargetDescriptorHeap : public DescriptorHandles {
 public:
   virtual HRESULT AddRenderTarget(UINT Index, MTL_RENDER_TARGET_DESC const *pDesc) = 0;
   virtual MTL_RENDER_TARGET_DESC GetRenderTarget(UINT Index) = 0;

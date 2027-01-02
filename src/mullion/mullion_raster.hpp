@@ -3,6 +3,7 @@
 // shader tests them (SM50_SHADER_PSO_GEOMETRY_SHADER_DATA): which draws need it, in Direct3D 11 and 12 alike
 #include "airconv_public.h"
 #include "d3dcommon.h"
+#include "dxgiformat.h"
 #include <algorithm>
 #include <cstdint>
 
@@ -16,10 +17,25 @@ struct RasterDraw {
   // of the vertex shader's vertices. undefined where another stage gives the rasterizer its primitives
   uint32_t primitive = D3D_PRIMITIVE_UNDEFINED;
   uint32_t samples = 1, forced_samples = 0;
-  // the rasterizer state's: wireframe fill, MultisampleEnable and a depth bias
-  bool wireframe = false, multisample = false, biased = false;
-  bool depth_view = false;
+  bool wireframe = false, multisample = false;
+  SM50_TRIANGLE_BIAS bias = SM50_TRIANGLE_BIAS_NATIVE;
 };
+
+// with depth clip off, moving a D24 viewport also moves Metal's clamp. Metal's float unit misses a primitive
+// behind the near plane where the largest absolute z still counts (D3D11.3 15.10).
+inline SM50_TRIANGLE_BIAS
+MeshDepthBias(bool depth_clip, bool depth_bias, bool slope_bias, DXGI_FORMAT depth, bool dynamic = false) {
+  if (depth == DXGI_FORMAT_UNKNOWN)
+    return dynamic || depth_bias || slope_bias ? SM50_TRIANGLE_BIAS_PIXEL : SM50_TRIANGLE_BIAS_NATIVE;
+  if (!depth_clip && (depth_bias || dynamic) && depth != DXGI_FORMAT_D16_UNORM)
+    return SM50_TRIANGLE_BIAS_POSITION;
+  return SM50_TRIANGLE_BIAS_NATIVE;
+}
+template <typename Rasterizer>
+inline SM50_TRIANGLE_BIAS
+MeshDepthBias(const Rasterizer &rs, DXGI_FORMAT depth, bool dynamic = false) {
+  return MeshDepthBias(rs.DepthClipEnable, rs.DepthBias, rs.SlopeScaledDepthBias != 0, depth, dynamic);
+}
 
 struct MeshRaster {
   // MultisampleEnable's lines are quadrilaterals (D3D11.3 15.14.1) on a target of more than one sample: the rasterizer
@@ -29,9 +45,7 @@ struct MeshRaster {
   // break their ties and interpolate otherwise. the pixel shader tests the rule and writes the depth, so one that
   // forces early tests keeps Metal's lines
   bool diamond_lines = false;
-  // a triangle's depth bias reaches the pixel shader's z only through a depth attachment in Metal: without a depth
-  // stencil view the mesh stage adds it, where the pixel shader reads z
-  bool biased_triangles = false;
+  SM50_TRIANGLE_BIAS biased_triangles = SM50_TRIANGLE_BIAS_NATIVE;
   bool operator==(const MeshRaster &) const = default;
 };
 
@@ -43,12 +57,16 @@ ChooseMeshRaster(const RasterDraw &draw) {
   const bool triangles = gs ? gs->OutputTopology == uint32_t(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP)
                             : draw.primitive == D3D_PRIMITIVE_TRIANGLE || draw.primitive == D3D_PRIMITIVE_TRIANGLE_ADJ;
   const bool multisampled = draw.multisample && std::max(draw.samples, draw.forced_samples) > 1;
+  auto bias = draw.bias;
+  if (!triangles || draw.wireframe || (gs && !gs->ConservativeFits) ||
+      (bias == SM50_TRIANGLE_BIAS_PIXEL && (!draw.pixel || !draw.pixel->PositionDepth)) ||
+      (bias == SM50_TRIANGLE_BIAS_POSITION && draw.pixel && draw.pixel->DepthOutput && !draw.pixel->PositionDepth))
+    bias = SM50_TRIANGLE_BIAS_NATIVE;
   return {
       .quad_lines = !gs && lines && multisampled,
       .diamond_lines = draw.pixel && !draw.pixel->EarlyTests && (!gs || gs->DiamondFits) &&
                        ((lines && !multisampled) || (triangles && draw.wireframe)),
-      .biased_triangles = draw.pixel && draw.pixel->PositionDepth && triangles && draw.biased && !draw.wireframe &&
-                          !draw.depth_view && (!gs || gs->ConservativeFits)
+      .biased_triangles = bias
   };
 }
 

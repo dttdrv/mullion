@@ -23,7 +23,9 @@
 #include "util_likely.hpp"
 #include "util_math.hpp"
 #include "wsi_platform.hpp"
+#include <algorithm>
 #include <cassert>
+#include <cstring>
 #include <mutex>
 
 namespace mullion {
@@ -41,16 +43,34 @@ AllocateBufferPages(WMTBufferInfo &info) {
   if (info.length > alignDown(SIZE_MAX - page - sizeof(void *), page))
     return {};
   info.length = align(info.length, page);
-  BufferPages pages(wsi::aligned_malloc(info.length, page));
-  info.memory.set(pages.get());
-  return pages;
+  return residency::AllocatePages([&] { return BufferPages(wsi::aligned_malloc(info.length, page)); });
+}
+
+HostBuffer::HostBuffer(
+    WMT::Device device, uint64_t length, WMTResourceOptions options, [[maybe_unused]] Initial initial
+) {
+  WMTBufferInfo info{.length = length, .options = options};
+#ifdef __i386__
+  if (!(options & WMTResourceStorageModePrivate)) {
+    auto pages = AllocateBufferPages(info);
+    if (!pages)
+      return;
+    if (initial == Initial::Zero)
+      std::memset(pages.get(), 0, info.length);
+    buffer = residency::WrapBuffer(device, info, std::move(pages));
+  } else
+#endif
+    buffer = device.newBuffer(info);
+  if (!buffer)
+    return;
+  memory = info.memory.get();
+  gpu_address = info.gpu_address;
 }
 
 BufferAllocation::BufferAllocation(
     WMT::Device device, const WMTBufferInfo &info, Flags<BufferAllocationFlag> flags, uint32_t names,
     std::shared_ptr<void> memory
 ) :
-    memory_(std::move(memory)),
     info_(info),
     flags_(flags) {
   // (sub)allocate a minimum of 256B buffer so that texture can be created, and whole rows, which a shader loads at once
@@ -61,16 +81,19 @@ BufferAllocation::BufferAllocation(
     info_.length = std::max<uint64_t>(MULLION_PAGE_SIZE, uint64_t(names) * suballocation_size_);
     suballocation_count_ = info_.length / suballocation_size_;
   }
-#ifdef __i386__
-  // Metal's own shared mappings can lie outside the guest. Keep existing application-owned mappings intact.
-  if (!memory_ && !flags.test(BufferAllocationFlag::CpuInvisible) && !flags.test(BufferAllocationFlag::GpuManaged)) {
-    pages_ = AllocateBufferPages(info_);
-    if (!pages_)
-      throw std::bad_alloc();
-  }
-#endif
   fenceTrackers.resize(suballocation_count_);
-  obj_ = device.newBuffer(info_);
+  if (memory) {
+    obj_ = residency::WrapBuffer(device, info_, std::move(memory));
+#ifdef __i386__
+  } else if (!flags.test(BufferAllocationFlag::CpuInvisible) && !flags.test(BufferAllocationFlag::GpuManaged)) {
+    auto pages = AllocateBufferPages(info_);
+    if (!pages)
+      throw std::bad_alloc();
+    obj_ = residency::WrapBuffer(device, info_, std::move(pages));
+#endif
+  } else {
+    obj_ = device.newBuffer(info_);
+  }
   if (diag::profile && obj_)
     diag::Write(diag::Line("buffer", diag::Now(), obj_.handle, info_.length));
   gpuAddress_ = info_.gpu_address;
@@ -87,6 +110,7 @@ BufferAllocation::BufferAllocation(uint64_t length, WMT::Heap heap, uint64_t off
     diag::Write(diag::Line("buffer", diag::Now(), obj_.handle, info_.length));
   gpuAddress_ = info_.gpu_address;
   mappedMemory_ = info_.memory.get();
+  kept_.Keep(obj_);
 }
 
 BufferAllocation::BufferAllocation(
@@ -105,6 +129,7 @@ BufferAllocation::BufferAllocation(
   if (diag::profile && obj_)
     diag::Write(diag::Line("buffer", diag::Now(), obj_.handle, info_.length));
   mappedMemory_ = nullptr;
+  kept_.Keep(obj_);
 }
 
 BufferAllocation::BufferAllocation(
@@ -141,90 +166,67 @@ Buffer::view_(BufferViewKey key) {
 
 BufferView const &
 Buffer::view_(BufferViewKey key, BufferAllocation *allocation) {
-  return cachedView(key, allocation);
+  return cachedView(key, allocation, 0);
 };
 
 std::pair<BufferView &, uint64_t>
 Buffer::view_(BufferViewKey key, BufferAllocation *allocation, uint64_t texel) {
-  auto &view = cachedView(key, allocation);
-  auto window = std::min<uint64_t>(texel / kTextureBufferStep, view.windows.size());
-  return {window ? *view.windows[window - 1] : view, texel - window * kTextureBufferStep};
-}
-
-// views are made on any thread while others read them (Texture::view): the list is read under the lock too, as adding
-// a view may move it, though not the views it points to
-BufferView &
-Buffer::cachedView(BufferViewKey key, BufferAllocation *allocation) {
-  std::shared_lock<mullion::shared_mutex> lock(mutex_);
-  if (unlikely(allocation->version_ != version_)) {
-    lock.unlock();
-    prepareAllocationViews(allocation);
-    lock.lock();
+  uint64_t start = 0;
+  if (unlikely(texel >= kTextureBufferStep && !allocation->sparse_tile_bytes)) {
+    const auto texels = allocation->suballocation_size_ * allocation->suballocation_count_ / MTLGetTexelSize(key.format());
+    // the final partial window overlaps the preceding one. prefer the one that already covers the tail.
+    if (texels > kTextureBufferWidth)
+      start = std::min(texel / kTextureBufferStep, (texels - 1 - kTextureBufferStep) / kTextureBufferStep) *
+              kTextureBufferStep;
   }
-  return *allocation->cached_view_[key.index];
+  return {cachedView(key, allocation, start), texel - start};
 }
 
-void
-Buffer::prepareAllocationViews(BufferAllocation *allocation) {
-  std::unique_lock<mullion::shared_mutex> lock(mutex_);
-  for (unsigned version = allocation->version_; version < version_; version++) {
-    auto format = viewDescriptors_[version].format;
-    auto texel_size = MTLGetTexelSize(format);
-    assert(texel_size);
-    assert(!(allocation->suballocation_size_ & (texel_size - 1)));
-    uint64_t texels = (uint64_t)allocation->suballocation_size_ * allocation->suballocation_count_ / texel_size;
+BufferView &
+Buffer::cachedView(BufferViewKey key, BufferAllocation *allocation, uint64_t start) {
+  auto view = allocation->last_view_.load(std::memory_order_acquire);
+  if (likely(view && view->key.bits == key.bits && view->start == start))
+    return *view;
+  std::lock_guard lock(allocation->views_mutex_);
+  auto &views = allocation->cached_view_;
+  auto found = std::find_if(views.begin(), views.end(), [&](const auto &v) {
+    return v->key.bits == key.bits && v->start == start;
+  });
+  auto &result = found != views.end() ? **found : makeView(key, allocation, start);
+  allocation->last_view_.store(&result, std::memory_order_release);
+  return result;
+}
+
+BufferView &
+Buffer::makeView(BufferViewKey key, BufferAllocation *allocation, uint64_t start) {
+  auto format = key.format();
+  auto texel_size = MTLGetTexelSize(format);
+  assert(texel_size && !(allocation->suballocation_size_ & (texel_size - 1)));
+  auto per_name = allocation->suballocation_size_ / texel_size;
+  auto texels = per_name * allocation->suballocation_count_;
+  // Metal cannot make a texture over a placement sparse buffer. its shader uses the device pointer.
+  bool sparse = allocation->sparse_tile_bytes != 0;
+  auto view = std::make_unique<BufferView>(key, start, sparse ? texels : per_name);
+  if (!sparse) {
     WMTTextureInfo info{};
     info.type = WMTTextureTypeTextureBuffer;
-    info.height = 1;
-    info.depth = 1;
-    info.array_length = 1;
-    info.mipmap_level_count = 1;
-    info.sample_count = 1;
+    info.width = std::min(texels - start, kTextureBufferWidth);
+    info.height = info.depth = info.array_length = info.mipmap_level_count = info.sample_count = 1;
     info.pixel_format = format;
     info.options = allocation->info_.options;
     auto usage = WMTTextureUsageShaderRead;
-    if (viewDescriptors_[version].write && !allocation->flags().test(BufferAllocationFlag::GpuReadonly)) {
+    if (key.write() && !allocation->flags().test(BufferAllocationFlag::GpuReadonly)) {
       usage |= WMTTextureUsageShaderWrite;
       if (format == WMTPixelFormatR32Uint || format == WMTPixelFormatR32Sint ||
-          (format == WMTPixelFormatRG32Uint && device_.supportsFamily(WMTGPUFamilyApple8))) {
+          (format == WMTPixelFormatRG32Uint && device_.supportsFamily(WMTGPUFamilyApple8)))
         usage |= WMTTextureUsageShaderAtomic;
-      }
     }
     info.usage = usage;
-
-    std::unique_ptr<BufferView> first;
-    if (allocation->sparse_tile_bytes) {
-      // Metal does not support creating a MTLTextureTypeTextureBuffer on a placement sparse MTLBuffer
-      // (newTextureWithDescriptor returns nil); shaders fall back to raw device-pointer loads/stores.
-      first = std::make_unique<BufferView>(WMT::Reference<WMT::Texture>{}, 0, texels);
-    } else {
-      for (uint64_t start = 0; !first || start + kTextureBufferWidth - kTextureBufferStep < texels;
-           start += kTextureBufferStep) {
-        info.width = std::min(texels - start, kTextureBufferWidth);
-        auto view = allocation->obj_.newTexture(info, start * texel_size, uint64_t(info.width) * texel_size);
-        auto window = std::make_unique<BufferView>(
-            std::move(view), info.gpu_resource_id, allocation->suballocation_size_ / texel_size
-        );
-        first ? (void)first->windows.push_back(std::move(window)) : (void)(first = std::move(window));
-      }
-    }
-    allocation->cached_view_.push_back(std::move(first));
+    view->atomic = usage & WMTTextureUsageShaderAtomic;
+    view->texture = allocation->obj_.newTexture(info, start * texel_size, uint64_t(info.width) * texel_size);
+    view->gpu_resource_id = info.gpu_resource_id;
   }
-  allocation->version_ = version_;
-};
-
-BufferViewKey
-Buffer::createView(BufferViewDescriptor const &descriptor) {
-  std::unique_lock<mullion::shared_mutex> lock(mutex_);
-  unsigned i = 0;
-  for (; i < version_; i++) {
-    if (viewDescriptors_[i].format == descriptor.format && viewDescriptors_[i].write == descriptor.write) {
-      return BufferViewKey(i, std::nullopt);
-    }
-  }
-  viewDescriptors_.push_back(descriptor);
-  version_ = version_ + 1;
-  return BufferViewKey(i, std::nullopt);;
+  return *allocation->cached_view_.emplace_back(std::move(view));
 }
 
 Rc<BufferAllocation>
@@ -239,8 +241,7 @@ Buffer::allocate(Flags<BufferAllocationFlag> flags, uint32_t names, std::shared_
   if (flags.test(BufferAllocationFlag::GpuManaged)) {
     options |= WMTResourceStorageModeManaged;
   }
-  WMTBufferInfo info;
-  info.memory.set(memory.get());
+  WMTBufferInfo info{};
   info.length = length_;
   info.options = options;
   return new BufferAllocation(device_, info, flags, names, std::move(memory));

@@ -34,9 +34,15 @@ Two environment variables control Mullion's logs ([`log.cpp`](../src/util/log/lo
 
 - `MULLION_LOG_LEVEL` is one of `trace`, `debug`, `info`, `warn`, `error` and `none`, in lowercase. Any other value,
   or the variable unset, selects `info`.
-- `MULLION_LOG_PATH` names a directory, which must already exist, as a path the Windows process can open. Each DLL
-  writes its own file there, named after the executable and the DLL, such as `Game_d3d11.log` and `Game_d3d12.log`.
+- `MULLION_LOG_PATH` names a directory, which must already exist, as a path the Windows process can open. For `Game.exe`,
+  look for `Game_d3d9.log`, `Game_d3d11.log` and `Game_d3d12.log`. Direct3D 9, 10 and 11 share the immediate
+  renderer, so a Direct3D 9 or 10 game can also write to `Game_d3d11.log`.
   The value `none` turns files off. Without the variable, Mullion writes to Wine's console output only.
+
+If a D3D11 game keeps running with missing or flashing textures, look for `CreateTexture2D: refused` at
+`warn` or `info`. Include the whole line and the feature level. The format is a DXGI number and the bind,
+CPU access and miscellaneous flags are hexadecimal. A game's own format numbers can differ. The log records
+the first 64 distinct rejections across 1D, 2D and 3D textures once per process.
 
 A file is created at the first message it accepts, and the next run of the same executable replaces it. Each attempt
 therefore gets a directory of its own, and its logs and Wine's console output are kept before the next attempt
@@ -53,18 +59,17 @@ refusal, and a time, process and thread on every line}.
 The options are listed in [`mullion.conf`](../mullion.conf) and read by
 [`config.cpp`](../src/util/config/config.cpp) in this order:
 
-1. the file `MULLION_CONFIG_FILE` names, or else `mullion.conf` in the process's working directory, which is usually
-   but not always the executable's directory, or `dxmt.conf` there when `mullion.conf` cannot be opened
+1. the file named by `MULLION_CONFIG_FILE`. If the variable is empty or unset, Mullion reads `mullion.conf` in the
+   process's working directory, which can differ from the executable's directory
 2. `MULLION_CONFIG`, which holds `option=value` pairs and replaces values from the file
 3. Mullion's built-in settings for known applications, for the options neither of the first two set
 
-A section of the file applies to the executable whose file name it names. The `DXMT_` names of variables still work,
-but empty and unset values are not treated the same way everywhere, so an investigation of an override records both
-names.
+Each section applies to the executable named in its header. Use the `MULLION_` prefix for environment variables.
+To reuse a file from an older setup, point `MULLION_CONFIG_FILE` at it or rename it to `mullion.conf`.
 
 Changing an option is a comparison: it shows that the option changes the result, not that it fixes the defect. The
 options a run used belong in its record, above all those that change generated shaders, such as
-`d3d11.sampleNaNToZero`, `d3d11.defuseFma`, `mullion.preciseReplaceBlend` and `mullion.shaderMetalVersion`. {logging: the effective value and
+`d3d11.sampleNaNToZero`, `d3d11.defuseFma` and `mullion.preciseReplaceBlend`. {logging: the effective value and
 source of every option, written once at start-up, with malformed and unknown options reported}.
 
 
@@ -95,9 +100,8 @@ Validation of the test suite is described in [TESTING.md 6.1](TESTING.md#6-runni
 in each test's log. `--validate-shaders` runs shader validation alone, which costs a fraction of the API validation,
 for the tests of the shader path a change touches.
 
-`MULLION_SHADER_LOG=1` gives every Metal 3 command queue a log state (macOS 15 and later), so what the GPU logs while it
-runs shaders, such as shader validation's reports under `MTL_SHADER_VALIDATION=1`, goes to stderr as
-`mullion: shader log: <message>` as it happens, in a game as in a test. Metal 4 command buffers do not log this way yet.
+`MULLION_SHADER_LOG=1` sends what the GPU logs while it runs shaders, such as shader validation's reports under
+`MTL_SHADER_VALIDATION=1`, to stderr as `mullion: shader log: <message>` as it happens, in a game as in a test.
 
 ## 5. Capture a Metal frame
 
@@ -160,12 +164,8 @@ while a game's come from the device and the configuration, so its output is not 
 Converted IR passes the LLVM verifier before optimization ([CODE.md 4.1](CODE.md#4-shaders)), except with `-O0`,
 whose output is unverified and is checked with the verifier before anything else reads it.
 
-**What the converter leaves out.** `MULLION_AIRCONV_SKIP` holds names, separated by commas, of paths the converter
-leaves out of every shader, to find which one a shader goes wrong with or what one costs; each name is described where
-it is read in the source. It is part of the shader cache's key. `custom-border` leaves out the path that samples a
-border color Metal lacks, so such a sampler reads a border Metal has, and `anisotropic-gradients` lets an anisotropic
-sampler with a bias read Metal's own level of detail, whose bias Metal drops once the footprint passes the sampler's
-anisotropy. `MULLION_TRACE_SHADER=1` names the samplers that need either path.
+**Samplers Metal lacks.** `MULLION_TRACE_SHADER=1` names the samplers whose border color Metal does not have, and the
+anisotropic ones with a bias, which Metal drops once the footprint passes the sampler's anisotropy.
 
 **Caches.** Mullion keeps its converted shaders in a cache of its own
 ([`mullion_shader_cache.cpp`](../src/mullion/mullion_shader_cache.cpp)). `MULLION_SHADER_CACHE=0` turns it off, and
@@ -234,9 +234,10 @@ program was, and a sample of its processes' macOS stacks is written beside the l
 
 Mullion adds its own observations. At `trace`, the D3D12 queue logs each submission with its time and thread, and a
 command buffer still awaited after ten seconds is reported with its Metal status
-([`d3d12_command_queue.cpp`](../src/d3d12/d3d12_command_queue.cpp)). That report shows a long wait, not necessarily a
-deadlock. `MULLION_D3D12_GPU_ERRORS=1` asks Metal for each encoder's execution status, for D3D11 as well despite its
-name ([`metal_device.c`](../src/winemetal/unix/metal_device.c)), and `MULLION_TRACE_ENCODERS=1` logs each D3D11
+([`d3d12_command_queue.cpp`](../src/d3d12/d3d12_command_queue.cpp)). A long wait alone cannot establish a deadlock.
+Metal 4 delivers command buffer errors through [commit feedback](https://developer.apple.com/documentation/metal/mtl4commitfeedback).
+For D3D12, `MULLION_D3D12_GPU_ERRORS=1` adds pass labels and records the largest indirect command counts.
+`MULLION_TRACE_ENCODERS=1` logs each D3D11
 render pass at `info` ([`mullion_diag.hpp`](../src/mullion/mullion_diag.hpp)). `MULLION_D3D12_ISOLATE=1`, with
 `MULLION_LOG_LEVEL=trace`, waits after each pass, which can locate a failing pass but also changes scheduling, and
 can hide the synchronization fault being sought.
@@ -280,9 +281,19 @@ relationships, queue order, reuse and sizes that tell failure from success. A re
 back, and a synchronization reduction keeps the dependency that fails, not a delay that happens to expose it.
 
 `MULLION_D3D12_DUMP_FRAMES=<first>:<count>` writes the back buffers of a run's frames as raw `.frame` files under
-`MULLION_LOG_PATH`, and [`tools/frames.py`](../tools/frames.py) finds regions that change for one frame and change
-back in the next. It does not report corruption that persists, or changes that are small, so empty output does not
-show that rendering was correct. Neither shows the commands that drew a frame.
+`MULLION_LOG_PATH`. [`tools/frames.py`](../tools/frames.py) looks for regions that change for one or two consecutive
+frames and then return. The same pixels must differ from both surrounding frames throughout the interval, and
+those neighbours must agree. A missing capture, resize or format change ends the sequence.
+
+```sh
+python3 tools/frames.py "$MULLION_LOG_PATH" --crops regions
+```
+
+Inspect the PPM strips from left to right, including the frame before and after the reported interval.
+`--max-duration N` checks runs up to N frames long and keeps N + 2 frames for comparison. Use 1 for single-frame
+changes alone. For thin or moving effects, try `--share 0.5 --tolerance 0.08` to require larger changes in fewer
+pixels. Motion can trigger a report, and persistent corruption or a moving effect with no overlapping pixels can
+escape detection. Empty output cannot establish correctness. The captures do not identify the commands responsible.
 
 The reduction becomes a test written as [TESTING.md 5](TESTING.md#5-writing-a-test) describes, seen failing before
 the fix: it is registered in its directory's `meson.build`, and its control is a fault in `tests/breaks` that

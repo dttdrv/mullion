@@ -1,0 +1,12 @@
+# a pipeline a specialization makes holds the device by a public reference.
+--- a/src/d3d12/d3d12_pipeline.hpp
++++ b/src/d3d12/d3d12_pipeline.hpp
+@@ -44,7 +44,7 @@
+   const bool internal_;
+
+ public:
+-  MTLD3D12PipelineObject(MTLD3D12Device *device) : device_(device), internal_(replay::Replaying() || Specializing()) {}
++  MTLD3D12PipelineObject(MTLD3D12Device *device) : device_(device), internal_(replay::Replaying()) {}
+
+   ULONG STDMETHODCALLTYPE
+   AddRef() override {

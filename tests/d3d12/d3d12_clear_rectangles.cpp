@@ -17,7 +17,7 @@ main(int argc, char **argv) {
   std::mt19937 random(seed);
   auto watchdog = CreateThread(
       nullptr, 0,
-      [](void *) -> DWORD {
+      [](void *) WINAPI -> DWORD {
         Sleep(550000);
         printf("failed: clear rectangle test exceeded its deadline\n");
         ExitProcess(1);

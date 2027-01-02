@@ -1,9 +1,15 @@
-// contract: a converted library's header names the macOS its module is for. a metallib's header has its platform
-// word, its file version, its type, the OS (0x81, macOS) and the OS's major and minor version, which Apple's metallib
-// writes from the module's target triple (MetalLibObjectWriter::writeHeader, Triple::getOSVersion), as `xcrun metal
-// -mmacosx-version-min=26.0 -std=metal4.0` and `metallib` do: 26.0. a cs_5_0 kernel of one typed store, written
-// here from the tokenized program format, is converted for each Metal version; each library's header must name the
-// macOS of its module's triple, and Metal 4's AIR (air64_v28) is for macOS 26
+// contract: a converted library's header names the macOS its module is for. a
+// metallib's header has its platform word, its file version, its type, the OS
+// (0x81, macOS) and the OS's major and minor version, which Apple's metallib
+// writes from the module's target triple (MetalLibObjectWriter::writeHeader,
+// Triple::getOSVersion), as `xcrun metal -mmacosx-version-min=26.0
+// -std=metal4.0` and `metallib` do: 26.0. a cs_5_0 kernel of one typed store,
+// written here from the tokenized program format, is converted with and without
+// D3D11_SB_GLOBALLY_COHERENT_ACCESS on its UAV; each library's header must name
+// the macOS of its module's triple. Metal 4's AIR (air64_v28) is for macOS 26,
+// and the device-coherent kernel is Metal 3.2's, for macOS 15: Apple's compiler
+// for the M5 Ultra aborts on that access in Metal 4's AIR and builds it
+// in 3.2's (dttdrv/mullion#238)
 #include "DXBCParser/BlobContainer.h"
 #include "airconv_public.h"
 #include "DXBCParser/d3d12tokenizedprogramformat.hpp"
@@ -19,8 +25,7 @@
 
 using namespace microsoft;
 
-static std::vector<uint32_t>
-kernel() {
+static std::vector<uint32_t> kernel(bool coherent) {
   auto uav = [](unsigned components) {
     return ENCODE_D3D10_SB_OPERAND_TYPE(D3D11_SB_OPERAND_TYPE_UNORDERED_ACCESS_VIEW) |
            ENCODE_D3D10_SB_OPERAND_INDEX_DIMENSION(D3D10_SB_OPERAND_INDEX_1D) | components;
@@ -33,22 +38,46 @@ kernel() {
                ENCODE_D3D10_SB_RESOURCE_RETURN_TYPE(D3D10_SB_RETURN_TYPE_UINT, 3);
   // the token macros give int
   std::initializer_list<long long> tokens{
-      ENCODE_D3D10_SB_TOKENIZED_PROGRAM_VERSION_TOKEN(D3D11_SB_COMPUTE_SHADER, 5, 0), 0,
-      // dcl_uav_typed_texture2d (uint, uint, uint, uint) u0
-      ENCODE_D3D10_SB_OPCODE_TYPE(D3D11_SB_OPCODE_DCL_UNORDERED_ACCESS_VIEW_TYPED) |
-          ENCODE_D3D10_SB_RESOURCE_DIMENSION(D3D10_SB_RESOURCE_DIMENSION_TEXTURE2D) |
+      ENCODE_D3D10_SB_TOKENIZED_PROGRAM_VERSION_TOKEN(D3D11_SB_COMPUTE_SHADER,
+                                                      5, 0),
+      0,
+      // dcl_uav_typed_texture2d (uint, uint, uint, uint) u0, with or without
+      // globallycoherent
+      ENCODE_D3D10_SB_OPCODE_TYPE(
+          D3D11_SB_OPCODE_DCL_UNORDERED_ACCESS_VIEW_TYPED) |
+          ENCODE_D3D10_SB_RESOURCE_DIMENSION(
+              D3D10_SB_RESOURCE_DIMENSION_TEXTURE2D) |
+          (coherent ? D3D11_SB_GLOBALLY_COHERENT_ACCESS : 0) |
           ENCODE_D3D10_SB_TOKENIZED_INSTRUCTION_LENGTH(4),
-      uav(ENCODE_D3D10_SB_OPERAND_NUM_COMPONENTS(D3D10_SB_OPERAND_0_COMPONENT)), 0, uint4,
+      uav(ENCODE_D3D10_SB_OPERAND_NUM_COMPONENTS(D3D10_SB_OPERAND_0_COMPONENT)),
+      0,
+      uint4,
       // dcl_thread_group 1, 1, 1
-      ENCODE_D3D10_SB_OPCODE_TYPE(D3D11_SB_OPCODE_DCL_THREAD_GROUP) | ENCODE_D3D10_SB_TOKENIZED_INSTRUCTION_LENGTH(4),
-      1, 1, 1,
+      ENCODE_D3D10_SB_OPCODE_TYPE(D3D11_SB_OPCODE_DCL_THREAD_GROUP) |
+          ENCODE_D3D10_SB_TOKENIZED_INSTRUCTION_LENGTH(4),
+      1,
+      1,
+      1,
       // store_uav_typed u0.xyzw, l(0, 0, 0, 0), l(1, 2, 3, 4)
-      ENCODE_D3D10_SB_OPCODE_TYPE(D3D11_SB_OPCODE_STORE_UAV_TYPED) | ENCODE_D3D10_SB_TOKENIZED_INSTRUCTION_LENGTH(13),
+      ENCODE_D3D10_SB_OPCODE_TYPE(D3D11_SB_OPCODE_STORE_UAV_TYPED) |
+          ENCODE_D3D10_SB_TOKENIZED_INSTRUCTION_LENGTH(13),
       uav(ENCODE_D3D10_SB_OPERAND_NUM_COMPONENTS(D3D10_SB_OPERAND_4_COMPONENT) |
-          ENCODE_D3D10_SB_OPERAND_4_COMPONENT_SELECTION_MODE(D3D10_SB_OPERAND_4_COMPONENT_MASK_MODE) |
+          ENCODE_D3D10_SB_OPERAND_4_COMPONENT_SELECTION_MODE(
+              D3D10_SB_OPERAND_4_COMPONENT_MASK_MODE) |
           D3D10_SB_OPERAND_4_COMPONENT_MASK_ALL),
-      0, immediate, 0, 0, 0, 0, immediate, 1, 2, 3, 4,
-      ENCODE_D3D10_SB_OPCODE_TYPE(D3D10_SB_OPCODE_RET) | ENCODE_D3D10_SB_TOKENIZED_INSTRUCTION_LENGTH(1),
+      0,
+      immediate,
+      0,
+      0,
+      0,
+      0,
+      immediate,
+      1,
+      2,
+      3,
+      4,
+      ENCODE_D3D10_SB_OPCODE_TYPE(D3D10_SB_OPCODE_RET) |
+          ENCODE_D3D10_SB_TOKENIZED_INSTRUCTION_LENGTH(1),
   };
   std::vector<uint32_t> program(tokens.begin(), tokens.end());
   program[1] = ENCODE_D3D10_SB_TOKENIZED_PROGRAM_LENGTH(program.size());
@@ -87,8 +116,7 @@ container(const std::vector<uint32_t> &program) {
   return out;
 }
 
-static std::string
-convert(const std::vector<uint8_t> &bytecode, SM50_SHADER_METAL_VERSION version) {
+static std::string convert(const std::vector<uint8_t> &bytecode) {
   sm50_shader_t shader = nullptr;
   sm50_error_t error = nullptr;
   char message[512] = "";
@@ -101,7 +129,6 @@ convert(const std::vector<uint8_t> &bytecode, SM50_SHADER_METAL_VERSION version)
   }
   SM50_SHADER_COMMON_DATA data{};
   data.type = SM50_SHADER_COMMON;
-  data.metal_version = version;
   sm50_bitcode_t bitcode = nullptr;
   if (!SM50Compile(shader, (SM50_SHADER_COMPILATION_ARGUMENT_DATA *)&data, "kernel", &bitcode, &error)) {
     SM50_COMPILED_BITCODE compiled;
@@ -120,11 +147,17 @@ convert(const std::vector<uint8_t> &bytecode, SM50_SHADER_METAL_VERSION version)
 int
 main() {
   unsigned wrong = 0;
-  auto bytecode = container(kernel());
-  for (auto version : {SM50_SHADER_METAL_310, SM50_SHADER_METAL_320, SM50_SHADER_METAL_400}) {
-    auto library = convert(bytecode, version);
+  struct Case {
+    const char *name;
+    bool coherent;
+    const char *triple;
+  };
+  for (auto [name, coherent, expected] :
+       {Case{"a plain kernel", false, "air64_v28-apple-macosx26.0.0"},
+        Case{"a device-coherent kernel", true, "air64-apple-macosx15.0.0"}}) {
+    auto library = convert(container(kernel(coherent)));
     if (library.size() < 16 || library.compare(0, 4, "MTLB")) {
-      printf("wrong: Metal %u: no library\n", unsigned(version));
+      printf("wrong: %s: no library\n", name);
       wrong++;
       continue;
     }
@@ -138,7 +171,7 @@ main() {
     auto wrapper = library.find("\xde\xc0\x17\x0b");
     uint32_t bitcode[5];
     if (wrapper == std::string::npos || wrapper + sizeof(bitcode) > library.size()) {
-      printf("wrong: Metal %u: a library without a bitcode wrapper\n", unsigned(version));
+      printf("wrong: %s: a library without a bitcode wrapper\n", name);
       wrong++;
       continue;
     }
@@ -148,22 +181,26 @@ main() {
         llvm::MemoryBufferRef(llvm::StringRef(library.data() + wrapper + bitcode[2], bitcode[3]), "kernel"), context
     );
     if (!module) {
-      printf("wrong: Metal %u: %s\n", unsigned(version), llvm::toString(module.takeError()).c_str());
+      printf("wrong: %s: %s\n", name,
+             llvm::toString(module.takeError()).c_str());
       wrong++;
       continue;
     }
     llvm::Triple triple((*module)->getTargetTriple());
     auto wanted = triple.getOSVersion();
-    printf("Metal %u: %s, header for macOS %u.%u\n", unsigned(version), triple.str().c_str(), unsigned(major),
-           unsigned(minor));
+    printf("%s: %s, header for macOS %u.%u\n", name, triple.str().c_str(),
+           unsigned(major), unsigned(minor));
     if (platform != 0x8001 || os != 0x81 || !triple.isMacOSX() || major != wanted.getMajor() ||
         minor != wanted.getMinor().value_or(0)) {
-      printf("wrong: Metal %u: the header names OS 0x%02x %u.%u on platform 0x%04x, its module's triple %s\n",
-             unsigned(version), os, unsigned(major), unsigned(minor), platform, triple.str().c_str());
+      printf("wrong: %s: the header names OS 0x%02x %u.%u on platform 0x%04x, "
+             "its module's triple %s\n",
+             name, os, unsigned(major), unsigned(minor), platform,
+             triple.str().c_str());
       wrong++;
     }
-    if (version == SM50_SHADER_METAL_400 && major != 26) {
-      printf("wrong: Metal 4's library is for macOS %u.%u\n", unsigned(major), unsigned(minor));
+    if (triple.str() != expected) {
+      printf("wrong: %s is for %s, want %s\n", name, triple.str().c_str(),
+             expected);
       wrong++;
     }
   }

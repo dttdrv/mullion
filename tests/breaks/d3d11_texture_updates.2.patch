@@ -9,4 +9,4 @@
 +    memcpy(dst + y * dst_pitch, src + y * bytes, bytes);
  }
 
- void CopyRGB32(void *dst, const void *src, size_t count, bool expand);
+ MULLION_API void CopyRGB32(void *dst, const void *src, size_t count, bool expand);

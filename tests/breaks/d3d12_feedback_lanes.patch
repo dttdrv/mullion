@@ -1,6 +1,5 @@
 # the lanes of a SIMD group put together their writes to a texel of any slice: the slice is left out of the texel's key
 # family native
-# family native-metal3
 --- a/src/airconv/dxil_converter.cpp
 +++ b/src/airconv/dxil_converter.cpp
 @@ -3306,9 +3306,7 @@

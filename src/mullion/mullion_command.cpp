@@ -2,6 +2,7 @@
 #include "mullion_command_constants.hpp"
 #include "Metal.hpp"
 #include "mullion_context.hpp"
+#include "mullion_command_queue.hpp"
 #include "mullion_format.hpp"
 #include "mullion_tessellation_templates.hpp"
 
@@ -29,23 +30,14 @@ InternalCommandLibrary::InternalCommandLibrary(WMT::Device device) : device_(dev
   }
 };
 
-EmulatedCommandContext::EmulatedCommandContext(WMT::Device device, InternalCommandLibrary &lib, ArgumentEncodingContext &ctx): ctx(ctx) {
-  auto pool = WMT::MakeAutoreleasePool();
+WMT::RenderPipelineState
+InternalCommandLibrary::DrawAutoArguments() {
+  return VertexPipeline(draw_auto_arguments_, "draw_auto_arguments_marshal");
+}
 
-  auto library = lib.getLibrary();
-
-  WMT::Reference<WMT::Error> error;
-
-  auto marshal = [&](const char *name) {
-    auto function = library.newFunction(name);
-    WMTRenderPipelineInfo pipeline;
-    WMT::InitializeRenderPipelineInfo(pipeline);
-    pipeline.vertex_function = function;
-    pipeline.rasterization_enabled = false;
-    return device.newRenderPipelineState(pipeline, error);
-  };
-  mesh_dispatch_marshal = marshal("mesh_dispatch_marshal");
-  draw_auto_arguments_marshal = marshal("draw_auto_arguments_marshal");
+WMT::RenderPipelineState
+InternalCommandLibrary::MeshDispatchArguments() {
+  return VertexPipeline(mesh_dispatch_arguments_, "mesh_dispatch_marshal");
 }
 
 WMT::RenderPipelineState InternalCommandLibrary::PipelineStatistics(bool scan) {
@@ -61,7 +53,7 @@ WMT::RenderPipelineState InternalCommandLibrary::StreamOutputSnapshot() {
 }
 
 WMT::RenderPipelineState
-InternalCommandLibrary::VertexPipeline(WMT::Reference<WMT::RenderPipelineState> &pipeline, const char *name) {
+InternalCommandLibrary::VertexPipeline(Resident<WMT::RenderPipelineState> &pipeline, const char *name) {
   std::lock_guard lock(pipelines_mutex_);
   if (!pipeline) {
     WMTRenderPipelineInfo info;
@@ -79,7 +71,7 @@ InternalCommandLibrary::VertexPipeline(WMT::Reference<WMT::RenderPipelineState> 
   return pipeline;
 }
 
-WMT::Reference<WMT::ComputePipelineState>
+WMT::ComputePipelineState
 InternalCommandLibrary::ComputePipeline(const std::string &name) {
   std::lock_guard lock(pipelines_mutex_);
   auto &pipeline = compute_pipelines_[name];
@@ -260,88 +252,52 @@ InternalCommandLibrary::UnboundTexture(WMTTextureType type, SM50_SAMPLE_TYPE sam
     unbound.id = info.gpu_resource_id;
     unbound.kept.Keep(unbound.backing ? WMT::Allocation(unbound.backing) : WMT::Allocation(unbound.texture));
   }
-  return {unbound.texture, unbound.id, unbound.backing, fresh, bool(unbound.kept)};
+  return {unbound.texture, unbound.id, unbound.backing, bool(unbound.kept)};
 }
 
 void
-EmulatedCommandContext::setComputePipelineState(WMT::ComputePipelineState state, const WMTSize &threadgroup_size) {
-  auto &cmd = RecordCommand<wmtcmd_compute_setpso>(ctx, WMTComputeCommandSetPSO);
-  cmd.pso = state;
-  cmd.threadgroup_size = threadgroup_size;
+ArgumentEncodingContext::copyCounter(WMT::Buffer src, uint64_t src_offset, WMT::Buffer dst, uint64_t dst_offset) {
+  PassRecorder pass{*this};
+  auto pipeline = lib.ComputePipeline("copy_uint");
+  if (!pipeline) {
+    if (auto &failed = queue_.device_failed)
+      failed();
+    return;
+  }
+  pass.setComputePSO(pipeline, {1, 1, 1});
+  // both accesses are already ordered within the open compute pass
+  auto bind = [&](WMT::Buffer buffer, uint64_t offset, uint8_t index) {
+    auto &cmd = RecordCommand<wmtcmd_compute_setbuffer>(*this, WMTComputeCommandSetBuffer);
+    cmd.buffer = buffer;
+    cmd.offset = offset;
+    cmd.index = index;
+  };
+  bind(src, src_offset, kCustomBufferArgumentIndex0);
+  bind(dst, dst_offset, kCustomBufferArgumentIndex1);
+  pass.dispatch({1, 1, 1});
 }
 
-void
-EmulatedCommandContext::CopyUint(WMT::Buffer src, uint64_t src_offset, WMT::Buffer dst, uint64_t dst_offset) {
-  setComputePipelineState(ctx.lib.ComputePipeline("copy_uint"), {1, 1, 1});
-  setComputeBuffer(src, src_offset, kCustomBufferArgumentIndex0);
-  setComputeBuffer(dst, dst_offset, kCustomBufferArgumentIndex1);
-  dispatchThreads({1, 1, 1});
-}
-
-void EmulatedCommandContext::dispatchThreads(const WMTSize &grid_size) {
-  auto &cmd = RecordCommand<wmtcmd_compute_dispatch>(ctx, WMTComputeCommandDispatchThreads);
-  cmd.size = grid_size;
-}
-
-void
-EmulatedCommandContext::setComputeBuffer(WMT::Buffer buffer, uint64_t offset, uint8_t index) {
-  auto &cmd = RecordCommand<wmtcmd_compute_setbuffer>(ctx, WMTComputeCommandSetBuffer);
-  cmd.buffer = buffer;
-  cmd.offset = offset;
-  cmd.index = index;
-}
-
-DepthStencilBlitContext::DepthStencilBlitContext(
-    WMT::Device device, InternalCommandLibrary &lib, ArgumentEncodingContext &ctx
-) :
-    ctx_(ctx),
-    device_(device) {
-  WMT::Reference<WMT::Error> err;
-
-  auto library = lib.getLibrary();
-
-  auto vs_copy = library.newFunction("vs_present_quad");
-  auto fs_copy_d24s8 = library.newFunction("fs_copy_from_buffer_d24s8");
-  auto fs_copy_d32s8 = library.newFunction("fs_copy_from_buffer_d32s8");
-  auto cs_copy_d24s8 = library.newFunction("cs_copy_to_buffer_d24s8");
-  auto cs_copy_d32s8 = library.newFunction("cs_copy_to_buffer_d32s8");
-
-  WMTRenderPipelineInfo pipeline_info;
-  WMT::InitializeRenderPipelineInfo(pipeline_info);
-  pipeline_info.vertex_function = vs_copy;
-  pipeline_info.depth_pixel_format = WMTPixelFormatDepth32Float_Stencil8;
-  pipeline_info.stencil_pixel_format = WMTPixelFormatDepth32Float_Stencil8;
-  pipeline_info.rasterization_enabled = true;
-  pipeline_info.input_primitive_topology = WMTPrimitiveTopologyClassTriangle;
-
-  pipeline_info.fragment_function = fs_copy_d24s8;
-  pso_copy_d24s8_ = device_.newRenderPipelineState(pipeline_info, err);
-
-  pipeline_info.fragment_function = fs_copy_d32s8;
-  pso_copy_d32s8_ = device_.newRenderPipelineState(pipeline_info, err);
-
-  WMTDepthStencilInfo ds_info;
-  ds_info.front_stencil.enabled = true;
-  ds_info.front_stencil.stencil_compare_function = WMTCompareFunctionAlways;
-  ds_info.front_stencil.depth_stencil_pass_op = WMTStencilOperationReplace;
-  ds_info.front_stencil.depth_fail_op = WMTStencilOperationReplace;
-  ds_info.front_stencil.stencil_fail_op = WMTStencilOperationReplace;
-  ds_info.front_stencil.write_mask = 0xFF;
-  ds_info.front_stencil.read_mask = 0;
-  ds_info.back_stencil.enabled = true;
-  ds_info.back_stencil.stencil_compare_function = WMTCompareFunctionAlways;
-  ds_info.back_stencil.depth_stencil_pass_op = WMTStencilOperationReplace;
-  ds_info.back_stencil.depth_fail_op = WMTStencilOperationReplace;
-  ds_info.back_stencil.stencil_fail_op = WMTStencilOperationReplace;
-  ds_info.back_stencil.write_mask = 0xFF;
-  ds_info.back_stencil.read_mask = 0;
-  ds_info.depth_compare_function = WMTCompareFunctionAlways;
-  ds_info.depth_write_enabled = true;
-
-  depth_stencil_state_ = device.newDepthStencilState(ds_info);
-
-  pso_copy_to_buffer_d24s8_ = device_.newComputePipelineState(cs_copy_d24s8, err);
-  pso_copy_to_buffer_d32s8_ = device_.newComputePipelineState(cs_copy_d32s8, err);
+WMT::RenderPipelineState
+InternalCommandLibrary::DepthUpload(bool from_d24s8) {
+  std::lock_guard lock(pipelines_mutex_);
+  auto &pipeline = depth_upload_[from_d24s8];
+  if (!pipeline) {
+    auto vertex = library_.newFunction("vs_present_quad");
+    auto fragment = library_.newFunction(from_d24s8 ? "fs_copy_from_buffer_d24s8" : "fs_copy_from_buffer_d32s8");
+    WMTRenderPipelineInfo info;
+    WMT::InitializeRenderPipelineInfo(info);
+    info.vertex_function = vertex;
+    info.fragment_function = fragment;
+    info.depth_pixel_format = info.stencil_pixel_format = WMTPixelFormatDepth32Float_Stencil8;
+    info.rasterization_enabled = true;
+    info.input_primitive_topology = WMTPrimitiveTopologyClassTriangle;
+    WMT::Reference<WMT::Error> error;
+    if (vertex && fragment)
+      pipeline = device_.newRenderPipelineState(info, error);
+    if (!pipeline)
+      ERR("Failed to create depth upload pipeline: ", error ? error.description().getUTF8String() : "missing shader");
+  }
+  return pipeline;
 }
 
 struct linear_texture_desc {
@@ -350,7 +306,7 @@ struct linear_texture_desc {
 };
 
 void
-DepthStencilBlitContext::copyFromBuffer(
+ArgumentEncodingContext::uploadDepthStencil(
     const Rc<Buffer> &src, uint64_t src_offset, uint64_t src_length, uint32_t bytes_per_row, uint32_t bytes_per_image,
     const Rc<Texture> &depth_stencil, uint32_t level, uint32_t slice, bool from_d24s8
 ) {
@@ -380,64 +336,57 @@ DepthStencilBlitContext::copyFromBuffer(
 
   auto width = depth_stencil->width(view);
   auto height = depth_stencil->height(view);
-  auto &pass_info = *ctx_.startRenderPass(0b11, 0, 0, 0);
+  auto planes = DepthStencilPlanarFlags(view_desc.format);
+  auto pipeline = lib.DepthUpload(from_d24s8);
+  auto state = lib.ClearDepthStencilState(planes);
+  if (!pipeline || !state) {
+    if (auto &failed = queue_.device_failed)
+      failed();
+    return;
+  }
+  auto &pass_info = *startRenderPass(planes, 0, 0, 0);
   auto &depth = pass_info.depth;
   depth.attachment =
-      ctx_.access<PipelineStage::Pixel>(depth_stencil, view, ResourceAccess::Write | ResourceAccess::Attachment);
+      access<PipelineStage::Pixel>(depth_stencil, view, ResourceAccess::Write | ResourceAccess::Attachment);
   depth.depth_plane = 0;
   depth.load_action = WMTLoadActionLoad;
   depth.store_action = WMTStoreActionStore;
 
   auto &stencil = pass_info.stencil;
   stencil.attachment =
-      ctx_.access<PipelineStage::Pixel>(depth_stencil, view, ResourceAccess::Write | ResourceAccess::Attachment);
+      access<PipelineStage::Pixel>(depth_stencil, view, ResourceAccess::Write | ResourceAccess::Attachment);
   stencil.depth_plane = 0;
   stencil.load_action = WMTLoadActionLoad;
   stencil.store_action = WMTStoreActionStore;
 
-  auto [src_, src_sub_offset] =
-      ctx_.access<PipelineStage::Pixel>(src, src_offset, src_length, ResourceAccess::Read);
+  auto [src_, src_sub_offset] = access<PipelineStage::Pixel>(src, src_offset, src_length, ResourceAccess::Read);
 
   pass_info.render_target_width = width;
   pass_info.render_target_height = height;
   pass_info.render_target_array_length = 0;
   pass_info.default_raster_sample_count = depth_stencil->sampleCount();
 
-  auto &setpso = RecordCommand<wmtcmd_render_setpso>(ctx_, WMTRenderCommandSetPSO);
-  setpso.pso = from_d24s8 ? pso_copy_d24s8_: pso_copy_d32s8_;
+  PassRecorder pass{*this};
+  pass.setRenderPSO(pipeline);
+  pass.setViewport({0.0, 0.0, double(width), double(height), 0.0, 1.0});
 
-  auto &setvp = RecordCommand<wmtcmd_render_setviewport>(ctx_, WMTRenderCommandSetViewport);
-  setvp.viewport = {0.0, 0.0, (double)width, (double)height, 0.0, 1.0};
-
-  auto &setdsso = RecordCommand<wmtcmd_render_setdsso>(ctx_, WMTRenderCommandSetDSSO);
-  setdsso.dsso = depth_stencil_state_.handle;
+  auto &setdsso = RecordCommand<wmtcmd_render_setdsso>(*this, WMTRenderCommandSetDSSO);
+  setdsso.dsso = state;
   setdsso.stencil_ref = setdsso.back_stencil_ref = 0;
 
-  auto &setbuf = RecordCommand<wmtcmd_render_setbuffer>(ctx_, WMTRenderCommandSetFragmentBuffer);
+  auto &setbuf = RecordCommand<wmtcmd_render_setbuffer>(*this, WMTRenderCommandSetFragmentBuffer);
   setbuf.buffer = src_->buffer();
   setbuf.index = kCustomBufferArgumentIndex0;
   setbuf.offset = src_offset + src_sub_offset;
 
   linear_texture_desc desc{bytes_per_row, bytes_per_image};
-  auto &setdesc = RecordCommand<wmtcmd_render_setbytes>(ctx_, WMTRenderCommandSetFragmentBytes);
-  void *temp = ctx_.AllocateCPUHeap(sizeof(desc), 16);
-  memcpy(temp, &desc, sizeof(desc));
-  setdesc.bytes.set(temp);
-  setdesc.length = sizeof(desc);
-  setdesc.index = kCustomBufferArgumentIndex1;
-
-  auto &draw = RecordCommand<wmtcmd_render_draw>(ctx_, WMTRenderCommandDraw);
-  draw.primitive_type = WMTPrimitiveTypeTriangle;
-  draw.vertex_start = 0;
-  draw.vertex_count = 3;
-  draw.base_instance = 0;
-  draw.instance_count = 1;
-
-  ctx_.endPass();
+  memcpy(pass.setFragmentBytes(kCustomBufferArgumentIndex1, sizeof(desc)), &desc, sizeof(desc));
+  pass.draw(WMTPrimitiveTypeTriangle, 0, 3, 0, 1);
+  endPass();
 }
 
 void
-DepthStencilBlitContext::copyFromTexture(
+ArgumentEncodingContext::readDepthStencil(
     const Rc<Texture> &depth_stencil, uint32_t level, uint32_t slice, const Rc<Buffer> &dst, uint64_t dst_offset,
     uint64_t dst_length, uint32_t bytes_per_row, uint32_t bytes_per_image, bool to_d24s8
 ) {
@@ -466,46 +415,27 @@ DepthStencilBlitContext::copyFromTexture(
   view_desc.format = WMTPixelFormatX32_Stencil8;
   auto stencil_view = depth_stencil->createView(view_desc);
 
-  ctx_.startComputePass(0);
-  auto tex_depth = ctx_.access(depth_stencil, depth_view, ResourceAccess::Read).texture;
-  auto tex_stencil = ctx_.access(depth_stencil, stencil_view, ResourceAccess::Read).texture;
-  auto [dst_, dst_sub_offset] = ctx_.access(dst, dst_offset, dst_length, ResourceAccess::Write);
+  PassRecorder pass{*this};
+  if (!pass.startComputePass(
+          depth_readback_[to_d24s8],
+          {kDepthReadbackThreadgroup[0], kDepthReadbackThreadgroup[1], kDepthReadbackThreadgroup[2]}
+      ))
+    return;
+  auto tex_depth = access(depth_stencil, depth_view, ResourceAccess::Read).texture;
+  auto tex_stencil = access(depth_stencil, stencil_view, ResourceAccess::Read).texture;
+  auto [dst_, dst_sub_offset] = access(dst, dst_offset, dst_length, ResourceAccess::Write);
 
-  auto &setpso = RecordCommand<wmtcmd_compute_setpso>(ctx_, WMTComputeCommandSetPSO);
-  setpso.pso = to_d24s8 ? pso_copy_to_buffer_d24s8_ : pso_copy_to_buffer_d32s8_;
-  setpso.threadgroup_size = {
-      kDepthReadbackThreadgroup[0],
-      kDepthReadbackThreadgroup[1],
-      kDepthReadbackThreadgroup[2],
-  };
+  pass.setComputeTexture(0, tex_depth);
+  pass.setComputeTexture(1, tex_stencil);
 
-  auto &setdepth = RecordCommand<wmtcmd_compute_settexture>(ctx_, WMTComputeCommandSetTexture);
-  setdepth.texture = tex_depth;
-  setdepth.index = 0;
-
-  auto &setstencil = RecordCommand<wmtcmd_compute_settexture>(ctx_, WMTComputeCommandSetTexture);
-  setstencil.texture = tex_stencil;
-  setstencil.index = 1;
-
-  auto &setbuf = RecordCommand<wmtcmd_compute_setbuffer>(ctx_, WMTComputeCommandSetBuffer);
+  auto &setbuf = RecordCommand<wmtcmd_compute_setbuffer>(*this, WMTComputeCommandSetBuffer);
   setbuf.buffer = dst_->buffer();
   setbuf.index = 0;
   setbuf.offset = dst_offset + dst_sub_offset;
 
-  linear_texture_desc desc{bytes_per_row, bytes_per_image};
-  auto &setdesc = RecordCommand<wmtcmd_compute_setbytes>(ctx_, WMTComputeCommandSetBytes);
-  void *temp = ctx_.AllocateCPUHeap(sizeof(desc), 16);
-  memcpy(temp, &desc, sizeof(desc));
-  setdesc.bytes.set(temp);
-  setdesc.length = sizeof(desc);
-  setdesc.index = 1;
-
-  auto width = depth_stencil->width(depth_view);
-  auto height = depth_stencil->height(depth_view);
-  auto &dispatch = RecordCommand<wmtcmd_compute_dispatch>(ctx_, WMTComputeCommandDispatchThreads);
-  dispatch.size = {width, height, 1};
-
-  ctx_.endPass();
+  pass.setComputeConstants(1, linear_texture_desc{bytes_per_row, bytes_per_image});
+  pass.dispatch({depth_stencil->width(depth_view), depth_stencil->height(depth_view), 1});
+  endPass();
 }
 
 TileBarrierContext::TileBarrierContext(WMT::Device device, InternalCommandLibrary &lib, ArgumentEncodingContext &ctx) :
@@ -517,8 +447,8 @@ TileBarrierContext::TileBarrierContext(WMT::Device device, InternalCommandLibrar
 void
 TileBarrierContext::dispatch() {
   if (auto tile_pso = getPSO(ctx_.currentRenderEncoder()->tile_barrier_pso_key)) {
-    auto &cmd_pso = RecordCommand<wmtcmd_render_setpso>(ctx_, WMTRenderCommandSetPSO);
-    cmd_pso.pso = tile_pso;
+    PassRecorder pass{ctx_};
+    pass.setRenderPSO(tile_pso);
 
     auto &cmd_dispatch =
         RecordCommand<wmtcmd_render_dispatch_threads_per_tile>(ctx_, WMTRenderCommandDispatchThreadsPerTile);
@@ -527,8 +457,7 @@ TileBarrierContext::dispatch() {
     ctx_.currentRenderEncoder()->scissors += kScissors;
 
     // the pass's pipeline again, also when it is none
-    auto &cmd_recover = RecordCommand<wmtcmd_render_setpso>(ctx_, WMTRenderCommandSetPSO);
-    cmd_recover.pso = ctx_.currentRenderEncoder()->last_pso;
+    pass.setRenderPSO(ctx_.currentRenderEncoder()->last_pso);
   }
 }
 

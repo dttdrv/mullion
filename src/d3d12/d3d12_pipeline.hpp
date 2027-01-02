@@ -31,28 +31,44 @@ namespace mullion {
 class MTLD3D12Device;
 class MTLD3D12PipelineState;
 
-// library references must survive the last public reference without retaining the device (test_pipeline_library)
+// whether this thread makes a specialized pipeline (MTLD3D12PipelineState::ObserveConstants)
+bool Specializing();
+
+// what others keep past the application's last reference, which is what retains the device for it: a pipeline, by its
+// library (test_pipeline_library), and a root signature, by its pipelines
 template <typename Base> class MTLD3D12PipelineObject : public MTLD3D12Object<ComObject<Base, ID3DDestructionNotifier>> {
 protected:
   MTLD3D12Device *device_;
+  // made by the pipeline replay or a specialization, which no application reference reaches: it holds the device
+  // privately
+  const bool internal_;
 
 public:
-  MTLD3D12PipelineObject(MTLD3D12Device *device) : device_(device) {}
+  MTLD3D12PipelineObject(MTLD3D12Device *device) : device_(device), internal_(replay::Replaying() || Specializing()) {}
 
   ULONG STDMETHODCALLTYPE
   AddRef() override {
     auto count = ComObject<Base, ID3DDestructionNotifier>::AddRef();
-    if (count == 1)
-      device_->AddRef();
+    if (count == 1) {
+      if (internal_)
+        device_->AddRefPrivate();
+      else
+        device_->AddRef();
+    }
     return count;
   }
 
   ULONG STDMETHODCALLTYPE
   Release() override {
     auto device = device_;
+    bool internal = internal_;
     auto count = ComObject<Base, ID3DDestructionNotifier>::Release();
-    if (!count)
-      device->Release();
+    if (!count) {
+      if (internal)
+        device->ReleasePrivate();
+      else
+        device->Release();
+    }
     return count;
   }
 
@@ -113,11 +129,9 @@ struct SamplerVariant {
 SamplerVariant ChooseSamplerVariant(MTLD3D12Device *device, const Sha1Digest &pipeline, uint32_t unused,
                                     bool specialize = false);
 
-// the sampler emulations a pipeline made now leaves out, and its description with everything it points to, which the
-// application may free once the pipeline is made (MTLD3D12PipelineState::left_out). `signature` is the one it is made
-// with, embedded or given
-void Lean(MTLD3D12PipelineState &pso, const Sha1Digest &metal, MTLD3D12Device *device, const PipelineStateStream &stream,
-          const MTLD3D12RootSignature &signature);
+// return the omissions for this binary. keep the description only if a draw or dispatch can vary it.
+uint32_t Lean(MTLD3D12PipelineState &pso, const Sha1Digest &metal, MTLD3D12Device *device,
+              const PipelineStateStream &stream, const MTLD3D12RootSignature &signature);
 
 // d3d12_pipeline_replay.cpp: what a pipeline is made of, written to the shader cache, and
 // the pipelines a program made in earlier runs, made again on background threads when its first device is created

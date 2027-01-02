@@ -6,10 +6,10 @@
 
 namespace mullion {
 
-SpatialScaler::SpatialScaler(WMT::Device device, const WMTFXSpatialScalerInfo &info, bool metal4) :
+SpatialScaler::SpatialScaler(WMT::Device device, const WMTFXSpatialScalerInfo &info) :
     output_width(info.output_width),
     output_height(info.output_height) {
-  scaler_ = device.newSpatialScaler(info, metal4);
+  scaler_ = device.newSpatialScaler(info);
   fence_ = device.newFence();
 };
 
@@ -99,20 +99,20 @@ UpscaleInputInfo(WMTPixelFormat format, uint32_t width, uint32_t height) {
   return info;
 }
 
-TemporalScaler::Preparation::Preparation(WMT::Device device, const WMTFXTemporalScalerInfo &info, bool metal4)
-    : worker_([this, device = WMT::Reference<WMT::Device>(device), info, metal4] {
-        HRESULT result;
-        try {
-          env::setThreadName("mullion-metalfx-warm");
-          result = create(device, info, metal4, scaler_);
-        } catch (const std::bad_alloc &) {
-          result = E_OUTOFMEMORY;
-        } catch (const std::exception &) {
-          result = E_FAIL;
-        }
-        status_.store(result, std::memory_order_release);
-        status_.notify_all();
-      }) {}
+TemporalScaler::Preparation::Preparation(WMT::Device device, const WMTFXTemporalScalerInfo &info) :
+    worker_([this, device = WMT::Reference<WMT::Device>(device), info] {
+      HRESULT result;
+      try {
+        env::setThreadName("mullion-metalfx-warm");
+        result = create(device, info, scaler_);
+      } catch (const std::bad_alloc &) {
+        result = E_OUTOFMEMORY;
+      } catch (const std::exception &) {
+        result = E_FAIL;
+      }
+      status_.store(result, std::memory_order_release);
+      status_.notify_all();
+    }) {}
 
 TemporalScaler::Preparation::~Preparation() {
   worker_.join();
@@ -134,8 +134,8 @@ TemporalScaler::Preparation::resolve(Rc<TemporalScaler> &out) {
 }
 
 HRESULT
-TemporalScaler::create(WMT::Device device, const WMTFXTemporalScalerInfo &info, bool metal4, Rc<TemporalScaler> &out) {
-  Rc<TemporalScaler> made = new TemporalScaler(device, info, metal4);
+TemporalScaler::create(WMT::Device device, const WMTFXTemporalScalerInfo &info, Rc<TemporalScaler> &out) {
+  Rc<TemporalScaler> made = new TemporalScaler(device, info);
   if (!made->scaler_)
     return E_FAIL;
   if (!made->fence_)
@@ -144,17 +144,17 @@ TemporalScaler::create(WMT::Device device, const WMTFXTemporalScalerInfo &info, 
   return S_OK;
 }
 
-TemporalScaler::TemporalScaler(WMT::Device device, const WMTFXTemporalScalerInfo &info, bool metal4) {
+TemporalScaler::TemporalScaler(WMT::Device device, const WMTFXTemporalScalerInfo &info) {
   // metalfx.jitteredMotionVectors says so for an application that does not: one whose motion vectors carry the jitter
   // and whose DLSS flags leave NVSDK_NGX_DLSS_Feature_Flags_MVJittered out, which shakes what moves. none is known
   static const bool always = Config::getInstance().getOption<bool>("metalfx.jitteredMotionVectors", false);
   auto asked = info;
   asked.jittered_motion_vectors |= always;
-  scaler_ = device.newTemporalScaler(asked, metal4);
+  scaler_ = device.newTemporalScaler(asked);
   if (!scaler_ && asked.jittered_motion_vectors) {
     auto plain = info;
     plain.jittered_motion_vectors = false;
-    if ((scaler_ = device.newTemporalScaler(plain, metal4))) {
+    if ((scaler_ = device.newTemporalScaler(plain))) {
       static std::atomic_flag warned;
       if (!warned.test_and_set())
         WARN("MetalFX: this macOS does not take the jitter out of motion vectors; they are read as they are");
@@ -164,13 +164,13 @@ TemporalScaler::TemporalScaler(WMT::Device device, const WMTFXTemporalScalerInfo
     fence_ = device.newFence();
 }
 
-DenoisedScaler::DenoisedScaler(WMT::Device device, const WMTFXDenoisedScalerInfo &info, bool metal4) {
-  scaler_ = device.newDenoisedScaler(info, metal4);
+DenoisedScaler::DenoisedScaler(WMT::Device device, const WMTFXDenoisedScalerInfo &info) {
+  scaler_ = device.newDenoisedScaler(info);
   fence_ = device.newFence();
 }
 
-FrameInterpolator::FrameInterpolator(WMT::Device device, const WMTFXFrameInterpolatorInfo &info, bool metal4) {
-  interpolator_ = device.newFrameInterpolator(info, metal4);
+FrameInterpolator::FrameInterpolator(WMT::Device device, const WMTFXFrameInterpolatorInfo &info) {
+  interpolator_ = device.newFrameInterpolator(info);
   fence_ = device.newFence();
 }
 

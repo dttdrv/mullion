@@ -24,10 +24,9 @@ class Stages(unittest.TestCase):
         parser = argparse.ArgumentParser()
         conformance.arguments(parser)
         with tempfile.TemporaryDirectory() as home:
-            for family in run.FAMILIES:
-                args = parser.parse_args(["--wine-source", home, "--wine-build", home, "--conformance-family", family])
-                with self.assertRaisesRegex(SystemExit, "no conformance suite matches"):
-                    conformance.conformance(args, [Path(home)], None, {})
+            args = parser.parse_args(["--wine-source", home, "--wine-build", home, "--conformance-family", "native"])
+            with self.assertRaisesRegex(SystemExit, "no conformance suite matches"):
+                conformance.conformance(args, [Path(home)], None, {})
 
     def test_coverage_verdict(self):
         main = runpy.run_path(str(tests / "mullion-test"))["main"]
@@ -60,6 +59,7 @@ class Stages(unittest.TestCase):
             self.assertEqual([t["name"] for t in run.chosen(args)], ["case"])
             for option, value in (("--stage", "conformnace"), ("--stage", "tests,typo"), ("--stage", "coverage"),
                                   ("--stage", "conformance"), ("--conformance-family", "typo"),
+                                  ("--conformance-family", "native-metal3"),
                                   ("--jobs", "0"), ("--repeat", "-1")):
                 with self.subTest(option=option, value=value):
                     result = subprocess.run([sys.executable, "-B", tests / "mullion-test", "--build", build,

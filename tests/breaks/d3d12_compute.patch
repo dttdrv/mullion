@@ -1,9 +1,9 @@
 # a constant row past the view reads the view's first row instead of 0
 --- a/src/airconv/nt/dxbc_converter_base.cpp
 +++ b/src/airconv/nt/dxbc_converter_base.cpp
-@@ -104,7 +104,7 @@
-   }();
-   if (Buffer.Metadata && Row != Buffer.ResidentRow && !skip) {
+@@ -99,7 +99,7 @@
+   // to a guarded load so Metal shader validation does not report an invalid read of the shader-global zero row.
+   if (Buffer.Metadata && Row != Buffer.ResidentRow) {
      auto InBounds = ir.CreateICmpULT(Row, ir.CreateTrunc(ir.CreateLShr(Buffer.Metadata, 4), air.getIntTy()));
 -    RowPointer = ir.CreateSelect(InBounds, RowPointer, ZeroRow());
 +    RowPointer = ir.CreateSelect(InBounds, RowPointer, ir.CreateGEP(TyIntVec4, Buffer.Pointer, ir.getInt32(0)));

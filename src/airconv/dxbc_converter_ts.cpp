@@ -4,6 +4,7 @@
 #include "nt/air_builder.hpp"
 #include "nt/dxbc_converter_base.hpp"
 #include "tessellation_limits.hpp"
+#include "transforms/drop_texture_fences.hpp"
 #include <bit>
 #include <cmath>
 #include "llvm/IR/Constants.h"
@@ -387,7 +388,6 @@ convert_dxbc_vertex_hull_shader(
 
   uint32_t payload_idx = func_signature.DefineInput(air::InputPayload{.size = payload_struct_size});
   uint32_t thread_id_idx = func_signature.DefineInput(air::InputThreadPositionInThreadgroup{});
-  // (batched_patch_id_start, instance_id, 0)
   uint32_t tg_id_idx = func_signature.DefineInput(air::InputThreadgroupPositionInGrid{});
   func_signature.DefineInput(air::InputMeshGridProperties{});
   PulledDraw draw(func_signature, types, index_format);
@@ -405,12 +405,22 @@ convert_dxbc_vertex_hull_shader(
         .raster_order_group = {}
     });
 
-  // the patch size a hull shader without its own control point count reads; with an index buffer view (Direct3D 12)
-  // always, as the word after it is the draw's first instance, which a draw split by instances has past 0
+  uint32_t origin_idx = ~0u;
+  auto origin_type = llvm::StructType::get(context, {types._int, types._int, types._int});
+  if (pso_tess && pso_tess->draw_origin)
+    origin_idx = func_signature.DefineInput(air::ArgumentBindingBuffer{
+        .buffer_size = {},
+        .location_index = SM50_BINDING_INDEX_DRAW_ORIGIN,
+        .array_size = 0,
+        .memory_access = air::MemoryAccess::read,
+        .address_space = air::AddressSpace::constant,
+        .type = air::MSLWhateverStruct{"draw_origin", origin_type},
+        .arg_name = "draw_origin",
+        .raster_order_group = {}
+    });
+
   uint32_t patch_size_idx = ~0u;
-  // only Direct3D 12 binds it with a view (it has a root signature); Direct3D 11's empty index view has no such slot
-  const bool patch_size_bound = index_view && rootsig;
-  if (!pHullStage->input_control_point_count || patch_size_bound)
+  if (!pHullStage->input_control_point_count)
     patch_size_idx = func_signature.DefineInput(air::ArgumentBindingBuffer{
         .buffer_size = {},
         .location_index = SM50_BINDING_INDEX_PATCH_SIZE,
@@ -441,7 +451,7 @@ convert_dxbc_vertex_hull_shader(
   air.DiscardWrites = so && so->counting;
 
   // these values are initialized by vertex stage and accessed by hull stage
-  llvm::Value *instance_id = nullptr;
+  llvm::Value *instance_id = nullptr, *patch_group = nullptr, *part = nullptr;
   llvm::Value *batched_patch_start = nullptr;
   llvm::Value *patch_id = nullptr;
   llvm::Value *patch_count = nullptr;
@@ -497,23 +507,23 @@ convert_dxbc_vertex_hull_shader(
     auto max_output_register = max_vs_output_register;
 
     auto epilogue_bb = llvm::BasicBlock::Create(context, "epilogue_vertex", function);
-    setup_metal_version(module, options.metal_version);
+    setup_metal_version(module);
 
     auto active = llvm::BasicBlock::Create(context, "active_vertex", function);
 
-    auto threadgroup_position_in_grid = function->getArg(tg_id_idx);
-    batched_patch_start = builder.CreateMul(
-        builder.CreateExtractElement(threadgroup_position_in_grid, (uint32_t)0),
-        builder.getInt32(32 / threads_per_patch)
-    );
+    auto position = function->getArg(tg_id_idx);
+    auto origin = origin_idx == ~0u ? nullptr : builder.CreateLoad(origin_type, function->getArg(origin_idx));
+    auto axis = [&](uint32_t i) {
+      auto local = builder.CreateExtractElement(position, i);
+      return origin ? builder.CreateAdd(local, builder.CreateExtractValue(origin, i)) : local;
+    };
+    // finish a patch group's grids before the next patch (Direct3D 11.3, 11.7.9).
+    const uint32_t group_axis = grids.parts > 1 ? 1 : 0;
+    patch_group = axis(group_axis);
+    instance_id = axis(group_axis + 1);
+    part = grids.parts > 1 ? axis(0) : builder.getInt32(0);
+    batched_patch_start = builder.CreateMul(patch_group, builder.getInt32(32 / threads_per_patch));
     patch_id = builder.CreateAdd(batched_patch_start, patch_offset_in_group);
-    instance_id = builder.CreateExtractElement(threadgroup_position_in_grid, (uint32_t)1);
-    if (patch_size_bound)
-      instance_id = builder.CreateAdd(
-          instance_id, builder.CreateLoad(
-                           types._int, builder.CreateConstGEP1_32(types._int, function->getArg(patch_size_idx), 1)
-                       )
-      );
     auto control_point_index = builder.CreateAdd(
         builder.CreateMul(patch_id, builder.getInt32(pHullStage->input_control_point_count)), control_point_id_in_patch
     );
@@ -839,9 +849,8 @@ convert_dxbc_vertex_hull_shader(
 
     // the mesh threadgroups of the workloads that were written: one for each, or with a geometry shader one for
     // each primitive and instance. a grid has no more than the device lets it, so the object threadgroups along the
-    // grid's third axis share them (tessellation_grids): each takes the workloads and instances after those of the
+    // first axis share them (tessellation_grids): each takes the workloads and instances after those of the
     // ones before it
-    auto part = builder.CreateExtractElement(function->getArg(tg_id_idx), 2);
     auto first_workload = builder.CreateMul(
         builder.CreateUDiv(part, builder.getInt32(grids.instance_parts)), builder.getInt32(grids.workloads)
     );
@@ -880,9 +889,7 @@ convert_dxbc_vertex_hull_shader(
       auto warps = builder.CreateLoad(
           types._int, builder.CreateStructGEP(stream_output_targets_type(context, types), targets, 4)
       );
-      auto group = builder.CreateAdd(
-          builder.CreateMul(instance_id, warps), builder.CreateExtractElement(function->getArg(tg_id_idx), (uint64_t)0)
-      );
+      auto group = builder.CreateAdd(builder.CreateMul(instance_id, warps), patch_group);
       builder.CreateStore(
           group, builder.CreateGEP(payload_struct_type, payload, {builder.getInt32(0), builder.getInt32(kTessellationPayloadGroup)})
       );
@@ -1098,7 +1105,7 @@ convert_dxbc_tesselator_domain_shader(
   air.VertexLayers = layers;
   air.VertexViewports = viewports;
 
-  setup_metal_version(module, options.metal_version);
+  setup_metal_version(module);
   if (options.flags & SM50_SHADER_FLAG_TOUCH_INDIRECT_BUFFERS)
     binding_map->TouchIndirectBuffers(function, builder);
   setup_temp_register(shader_info, resource_map, types, module, builder);
@@ -1261,7 +1268,7 @@ convert_dxbc_tesselator_domain_shader(
 
   builder.SetInsertPoint(vertex_end);
   phi_thread_index_base->addIncoming(builder.CreateAdd(phi_thread_index_base, air.getInt(32)), vertex_end);
-  builder.CreateCondBr(iterate, vertex_start, generate_primitive_pre);
+  llvm::air::MarkInvocationLoop(builder.CreateCondBr(iterate, vertex_start, generate_primitive_pre));
 
   builder.SetInsertPoint(generate_primitive_pre);
   if (conservative) {

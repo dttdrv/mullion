@@ -1,12 +1,9 @@
 # A resolve folded into an earlier render pass runs there, before the encoders it waits for.
 --- a/src/mullion/mullion_context.cpp
 +++ b/src/mullion/mullion_context.cpp
-@@ -1098,7 +1098,7 @@
-           break;
-         // a resolve folded into the render pass runs where the resolve was, after the encoders it waits for, which
-         // the render pass moved past
--        if (encoders[i]->type == EncoderType::Null)
-+        if (false)
-           std::swap(encoders[k], encoders[i]), k = i;
-       }
-     }
+@@ -1659,5 +1659,4 @@
+         // the render pass must run at the last resolve it absorbed, after the resolve's dependencies
+         *scan = next;
+-        position = scan;
+         continue;
+       case PassOrder::Independent:

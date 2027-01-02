@@ -6,10 +6,6 @@ per-API keys, built the way src/mullion/mullion_router.hpp builds it from the AP
 src/mullion/mullion_router_policy.hpp. Those are derived from the source rather than listed here, so an API added to
 the router without its configuration line fails this check instead of passing it.
 
-One name is read as a legacy fallback and is deliberately not offered as its own setting: the alias named in
-LEGACY_FALLBACKS below. It is still held to, in the weaker form -- the option it falls back from must document the
-alias, so the old name is findable and not folklore.
-
 The checks then run against made-to-order fixtures, because a guard that has only ever passed has not been shown to
 fail: a name read in code and undocumented, and a documented name nothing reads, each have to be reported."""
 import pathlib
@@ -22,9 +18,6 @@ GET_OPTION = re.compile(r"""getOption(?:<[^>]*>)?\(\s*"([^"]+)\"""")
 CONSTRUCTED = re.compile(r"""getOption(?:<[^>]*>)?\(\s*\(\s*std::string\("([^"]+)"\)\s*\+\s*(\w+)\(""")
 DOCUMENTED = re.compile(r"^[ \t]*#[ \t]*([A-Za-z0-9_]+(?:\.[A-Za-z0-9_]+)+)[ \t]*=", re.M)
 ROUTER_API = re.compile(r'return "([A-Za-z0-9_]+)";')
-
-# read as a fallback from the name before it, and said in that option's comment rather than listed on its own
-LEGACY_FALLBACKS = {"dxmt.shaderMetalVersion": "mullion.shaderMetalVersion"}
 
 
 def names_in_source(root):
@@ -68,13 +61,6 @@ def check(root):
   listed = documented_in(conf)
   reasons = []
   for name in sorted(read - listed):
-    if name in LEGACY_FALLBACKS:
-      falls_back_from = LEGACY_FALLBACKS[name]
-      if name not in conf:
-        reasons.append(f"{name}: read as a fallback, and the alias is not named anywhere in mullion.conf")
-      elif falls_back_from not in listed:
-        reasons.append(f"{name}: the option it falls back from ({falls_back_from}) is not documented either")
-      continue
     reasons.append(f"{name}: read by src/ with getOption, and written nowhere in mullion.conf")
   for name in sorted(listed - read):
     reasons.append(f"{name}: documented in mullion.conf, and no getOption call in src/ asks for it")
@@ -114,8 +100,7 @@ def main():
   read = names_in_source(root)
   listed = documented_in((root / "mullion.conf").read_text(errors="replace"))
   print(
-      f"config keys: {len(read)} read in src/, {len(listed)} documented in mullion.conf, "
-      f"{len(LEGACY_FALLBACKS)} legacy fallback named in prose"
+      f"config keys: {len(read)} read in src/, {len(listed)} documented in mullion.conf"
   )
   for reason in reasons:
     print(f"wrong: {reason}")

@@ -34,7 +34,7 @@ const GUID kWKPDID_D3DDebugObjectNameW = {0x4cca5fd8, 0x921f, 0x42c8, 0x85, 0x66
 namespace mullion {
 template <typename... Base> class MTLD3D12Object : public Base... {
 public:
-  MTLD3D12Object() {}
+  using Base::Base...;
 
   virtual ~MTLD3D12Object() {
     for (auto &callback : callbacks_)

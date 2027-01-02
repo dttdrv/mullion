@@ -13,8 +13,8 @@
 
 // the module's bitcode, out of the library its bitcode wrapper (0x0B17C0DE: magic, version, offset, size, cputype)
 // places it in; empty when the kernel does not convert
-inline std::string
-convert(const std::vector<uint8_t> &bytecode, SM50_SHADER_METAL_VERSION version, std::string &message) {
+inline std::string convert(const std::vector<uint8_t> &bytecode,
+                           std::string &message) {
   sm50_shader_t shader = nullptr;
   sm50_error_t error = nullptr;
   char text[512] = "";
@@ -27,7 +27,6 @@ convert(const std::vector<uint8_t> &bytecode, SM50_SHADER_METAL_VERSION version,
   }
   SM50_SHADER_COMMON_DATA data{};
   data.type = SM50_SHADER_COMMON;
-  data.metal_version = version;
   sm50_bitcode_t bitcode = nullptr;
   if (!SM50Compile(shader, (SM50_SHADER_COMPILATION_ARGUMENT_DATA *)&data, "kernel", &bitcode, &error)) {
     SM50_COMPILED_BITCODE compiled;

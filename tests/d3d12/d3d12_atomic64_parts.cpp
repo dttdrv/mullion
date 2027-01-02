@@ -1,21 +1,23 @@
-// contract: splitting a dispatch preserves its grid and IDs, including under predication and ExecuteIndirect.
+// contract: a dispatch run by fewer threadgroups of Metal's than it has groups keeps its grid and IDs, including under
+// predication and ExecuteIndirect.
 // "The invocation process dispatches the specified number of groups in the array." (D3D11.3 18.6.2).
 // ThreadGroupID is "Current thread group relative to all thread groups in the Compute Shader Dispatch."
 // (23.12). each thread writes both IDs and its atomic's returned value: every grid cell must be written once,
 // and the returned values must be the integers below the thread count, once each. a recording of a large grid
-// must also Close successfully without allocating a command per part; that grid is never submitted.
-// parts share one compute encoder and pipeline binding, ordered by memory barriers (Metal, memoryBarrier(scope:)).
-// a dispatch comes in parts where its 64-bit atomics take locks, whose holders wait behind the other threadgroups' SIMD
-// groups (Metal promises progress only between those of one threadgroup): an add that returns its old value on every
-// GPU, and an unsigned maximum without a result only where the GPU has no native 64-bit min and max (the Metal
-// Shading Language's atomic_ulong max and min return void). an add without a result, the shader's only 64-bit atomic,
-// on a raw buffer, is a 32-bit atomic on each half and takes no lock. a thread whose atomic has no result writes its
-// own index as the returned value.
+// must also Close successfully; that grid is never submitted.
+// a dispatch runs no more threadgroups than the GPU keeps at once where its 64-bit atomics take locks, whose holders
+// wait behind the other threadgroups' SIMD groups (Metal promises progress only between those of one threadgroup): an
+// add that returns its old value on every GPU, and an unsigned maximum without a result only where the GPU has no
+// native 64-bit min and max (the Metal Shading Language's atomic_ulong max and min return void). an add without a
+// result, the shader's only 64-bit atomic, on a raw buffer, is a 32-bit atomic on each half and takes no lock. a thread
+// whose atomic has no result writes its own index as the returned value.
 #include "d3d12_test.hpp"
 #include "../../src/airconv/airconv_public.h"
 #include "../../src/winemetal/winemetal.h"
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <type_traits>
 
 static const char hlsl[] = R"hlsl(
 cbuffer Grid : register(b0) { uint3 groups; };
@@ -44,45 +46,30 @@ void cs(uint3 tid : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint3 local : S
 }
 )hlsl";
 
-static decltype(&MTLComputeCommandEncoder_encodeCommands) original_encode;
-static decltype(&MTL4CommandEncoder_encodeCommands) original_encode4;
-static uint64_t part_groups, largest_part, parts, pipeline_updates, part_pipeline_updates;
-static obj_handle_t part_encoder;
+static decltype(&MTL4CommandBuffer_encodeComputePass) original_encode;
+static std::atomic<uint64_t> threadgroups;
 
 static void
-observe(obj_handle_t encoder, const wmtcmd_base *cmd) {
-  for (auto next = cmd; next; next = static_cast<const wmtcmd_base *>(next->next.ptr)) {
-    if (next->type == WMTComputeCommandSetPSO)
-      pipeline_updates++;
-    if (next->type == WMTComputeCommandDispatchPart) {
-      auto part = reinterpret_cast<const wmtcmd_compute_dispatch_part *>(next);
-      if (!part->origin.x && !part->origin.y && !part->origin.z) {
-        part_encoder = encoder;
-        part_pipeline_updates = pipeline_updates;
-      }
-      expect(encoder == part_encoder && pipeline_updates == part_pipeline_updates,
-             "parts share one compute encoder and pipeline binding");
-      uint64_t groups = uint64_t(part->size.width) * part->size.height * part->size.depth;
-      part_groups += groups;
-      largest_part = std::max(largest_part, groups);
-      parts++;
+observe(const wmtcmd_base *cmd) {
+  for (auto next = cmd; next; next = static_cast<const wmtcmd_base *>(next->next.ptr))
+    if (next->type == WMTComputeCommandDispatch) {
+      auto &size = reinterpret_cast<const wmtcmd_compute_dispatch *>(next)->size;
+      threadgroups += size.width * size.height * size.depth;
     }
-  }
 }
 
+// the queue batches the label, fences, bindings and commands in one pass, including copies.
 static void
-observe_encode(obj_handle_t encoder, const wmtcmd_base *cmd) {
-  observe(encoder, cmd);
-  original_encode(encoder, cmd);
+observe_encode(
+    obj_handle_t buffer, WMTSampleBufferAttachmentInfo *samples, const WMTConstMemoryPointer *heads,
+    const uint32_t *kinds, uint32_t count, bool segment
+) {
+  for (uint32_t i = 0; i < count; ++i)
+    if (kinds[i] == WMTMetal4Compute)
+      observe(static_cast<const wmtcmd_base *>(heads[i].ptr));
+  original_encode(buffer, samples, heads, kinds, count, segment);
 }
-
-// a Metal 4 queue encodes compute work through the encoder of every stream
-static void
-observe_encode4(obj_handle_t encoder, enum WMTMetal4Stream kind, const wmtcmd_base *cmd) {
-  if (kind == WMTMetal4Compute)
-    observe(encoder, cmd);
-  original_encode4(encoder, kind, cmd);
-}
+static_assert(std::is_same_v<decltype(original_encode), decltype(&observe_encode)>);
 
 int
 main(int argc, char **argv) {
@@ -120,7 +107,7 @@ main(int argc, char **argv) {
   auto nt = reinterpret_cast<IMAGE_NT_HEADERS *>(module + dos->e_lfanew);
   auto imports = reinterpret_cast<IMAGE_IMPORT_DESCRIPTOR *>(
       module + nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT].VirtualAddress);
-  ULONG_PTR *import = nullptr, *import4 = nullptr;
+  ULONG_PTR *import = nullptr;
   for (; imports->Name; imports++) {
     auto names = reinterpret_cast<IMAGE_THUNK_DATA *>(module + imports->OriginalFirstThunk);
     auto functions = reinterpret_cast<IMAGE_THUNK_DATA *>(module + imports->FirstThunk);
@@ -128,21 +115,15 @@ main(int argc, char **argv) {
       if (IMAGE_SNAP_BY_ORDINAL(names->u1.Ordinal))
         continue;
       auto name = reinterpret_cast<IMAGE_IMPORT_BY_NAME *>(module + names->u1.AddressOfData);
-      if (!strcmp(reinterpret_cast<const char *>(name->Name), "MTLComputeCommandEncoder_encodeCommands"))
+      if (!strcmp(reinterpret_cast<const char *>(name->Name), "MTL4CommandBuffer_encodeComputePass"))
         import = &functions->u1.Function;
-      if (!strcmp(reinterpret_cast<const char *>(name->Name), "MTL4CommandEncoder_encodeCommands"))
-        import4 = &functions->u1.Function;
     }
   }
   DWORD protection;
-  if (!expect(import && import4 && VirtualProtect(import, sizeof(*import), PAGE_READWRITE, &protection) &&
-                  VirtualProtect(import4, sizeof(*import4), PAGE_READWRITE, &protection),
-              "probe compute imports"))
+  if (!expect(import && VirtualProtect(import, sizeof(*import), PAGE_READWRITE, &protection), "probe compute imports"))
     return verdict();
   original_encode = reinterpret_cast<decltype(original_encode)>(*import);
   *import = reinterpret_cast<ULONG_PTR>(observe_encode);
-  original_encode4 = reinterpret_cast<decltype(original_encode4)>(*import4);
-  *import4 = reinterpret_cast<ULONG_PTR>(observe_encode4);
 
   auto metal = GetModuleHandleA("winemetal.dll");
   auto all = reinterpret_cast<decltype(&WMTCopyAllDevices)>(GetProcAddress(metal, "WMTCopyAllDevices"));
@@ -262,17 +243,15 @@ main(int argc, char **argv) {
             transition(list.Get(), output.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                        D3D12_RESOURCE_STATE_COPY_SOURCE);
             list->CopyResource(readback.Get(), output.Get());
-            part_groups = largest_part = parts = 0;
+            threadgroups = 0;
             CHECK(submit(device.Get(), queue.Get(), list.Get()));
             const bool runs = mode != EqualSkip && mode != NotEqualSkip && mode != CountZero &&
                               mode != IndirectEqualSkip && mode != IndirectNotEqualSkip && mode != NoCommands;
             const UINT draws = mode == TwoCommands ? maximum : 1, executed = runs ? draws * count : 0;
-            if (locks) {
-              expect(part_groups == (runs ? draws * groups : 0), "%llu groups in parts, want %u", part_groups,
-                     runs ? draws * groups : 0);
-              expect(largest_part <= boundary, "part of %llu groups exceeds %u", largest_part, boundary);
-            } else {
-              expect(parts == 0, "ordinary shader was split");
+            if (mode == Direct) {
+              const UINT want = locks ? std::min(groups, boundary) : groups;
+              auto actual = threadgroups.load();
+              expect(actual == want, "%llu threadgroups run the dispatch, want %u", actual, want);
             }
             const char *got;
             CHECK(readback->Map(0, nullptr, (void **)&got));

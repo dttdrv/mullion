@@ -1,12 +1,12 @@
 # the raster scale buffer gives the pass size for every viewport.
 --- a/src/mullion/mullion_viewport.hpp
 +++ b/src/mullion/mullion_viewport.hpp
-@@ -52,7 +52,7 @@
+@@ -71,6 +71,8 @@
    WriteRasterScale(float *words, const ViewportTransform &transform) const {
      words[0] = transform.scale_x;
-     for (uint32_t i = 0; i < SM50_VIEWPORTS; i++)
--      words[1 + 2 * i] = (*this)[i].Width, words[2 + 2 * i] = (*this)[i].Height;
-+      words[1 + 2 * i] = width, words[2 + 2 * i] = (*this)[i].Height;
+     WritePairs(words + 1, &Viewport::Width, &Viewport::Height);
++    for (uint32_t i = 0; i < SM50_VIEWPORTS; i++)
++      words[1 + 2 * i] = width;
      std::ranges::copy(
          std::array{transform.scale_y, transform.bias_x, transform.bias_y}, words + SM50_RASTER_SCALE_TRANSFORM
      );

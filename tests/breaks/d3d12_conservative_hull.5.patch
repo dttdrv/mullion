@@ -1,9 +1,7 @@
 # the hull's points take the second corner's flat inputs
-diff --git a/src/airconv/dxbc_converter_gs.cpp b/src/airconv/dxbc_converter_gs.cpp
-index fff0e4976..05dd5e5d0 100644
 --- a/src/airconv/dxbc_converter_gs.cpp
 +++ b/src/airconv/dxbc_converter_gs.cpp
-@@ -2695,7 +2695,7 @@
+@@ -2720,7 +2720,7 @@
          emit_line(vertex, u);
        return;
      }
@@ -11,4 +9,4 @@ index fff0e4976..05dd5e5d0 100644
 +    uint32_t corner = quads ? u / 2 : hull ? 1 : u;
      if (clip[corner]) {
        pvalue position = triangle ? grown[u] : half_width ? quad_corner(u) : clip[corner];
-       air.CreateSetMeshPosition(vertex, position);
+       if (moved[corner])

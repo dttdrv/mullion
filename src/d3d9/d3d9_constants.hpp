@@ -4,15 +4,24 @@
 #include "d3d9_common.hpp"
 #include <algorithm>
 #include <bit>
+#include <span>
 #include <vector>
 
 namespace mullion::d3d9 {
+
+// direct reads use immediates. an indexed read needs these rows in the uploaded buffer.
+struct LocalConstant {
+  UINT row;
+  DWORD bits[4];
+
+  bool operator==(const LocalConstant &) const = default;
+};
 
 // writes the first `used` of the `size` bytes at `data` into `buffer`, which is made `size` bytes long by the first
 // call
 HRESULT update_constants(
     ID3D11Device *device, ID3D11DeviceContext *context, ComPtr<ID3D11Buffer> &buffer, const void *data, UINT size,
-    UINT used
+    UINT used, std::span<const LocalConstant> local = {}
 );
 
 // the registers of one type a Set*ShaderConstant* call writes and a stage's program reads
@@ -49,7 +58,15 @@ public:
     if (!memcmp(registers, data, bytes))
       return;
     memcpy(registers, data, bytes);
-    current_ = std::min(current_, start);
+    if (start < current_) {
+      // writes under a shader definition affect Get but leave its uploaded value intact.
+      UINT first = start;
+      for (const auto &def : local_)
+        if (def.row == first)
+          ++first;
+      if (first < start + count)
+        current_ = std::min(current_, first);
+    }
     // a state block restores the whole table, most of it registers no one wrote
     const auto zero = [](T value) { return value == T{}; };
     UINT end = start + count;
@@ -70,6 +87,17 @@ public:
     capacity_ = current_ = 0;
   }
 
+  void
+  bind_local(std::span<const LocalConstant> definitions) {
+    if (current_ && !std::ranges::equal(local_, definitions)) {
+      for (const auto rows : {local_, definitions})
+        for (const auto &def : rows)
+          if (def.row < current_ && memcmp(read(def.row), def.bits, sizeof(def.bits)))
+            current_ = def.row;
+    }
+    local_ = definitions;
+  }
+
   // the buffer with its first `registers` registers up to date, which are all the program reads
   HRESULT
   upload(ID3D11Device *device, ID3D11DeviceContext *context, UINT registers) {
@@ -80,14 +108,14 @@ public:
     if (registers > capacity_) {
       const UINT capacity = std::min(this->registers(), std::bit_ceil(registers));
       ComPtr<ID3D11Buffer> next;
-      HRESULT hr = update_constants(device, context, next, values_.data(), capacity * stride, capacity * stride);
+      HRESULT hr = update_constants(device, context, next, values_.data(), capacity * stride, capacity * stride, local_);
       if (FAILED(hr))
         return hr;
       buffer_ = std::move(next);
       capacity_ = current_ = capacity;
       return S_OK;
     }
-    HRESULT hr = update_constants(device, context, buffer_, values_.data(), capacity_ * stride, registers * stride);
+    HRESULT hr = update_constants(device, context, buffer_, values_.data(), capacity_ * stride, registers * stride, local_);
     if (SUCCEEDED(hr))
       current_ = registers;
     return hr;
@@ -100,9 +128,10 @@ public:
 
 private:
   std::vector<T> values_;
+  std::span<const LocalConstant> local_;
   ComPtr<ID3D11Buffer> buffer_;
   UINT capacity_ = 0;
-  // how many registers from the first the buffer holds as the table has them
+  // prefix of the buffer that matches the table with the current shader definitions
   UINT current_ = 0;
   UINT written_ = 0;
 };

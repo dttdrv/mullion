@@ -1,7 +1,11 @@
 --- a/src/d3d11/d3d11_device.cpp
 +++ b/src/d3d11/d3d11_device.cpp
-@@ -657,3 +657,3 @@
-
--    auto maximum = GetMaxFeatureLevel(GetMTLDevice());
+@@ -1031,7 +1031,7 @@
+          EmulatedInterface != __uuidof(ID3D11Device) && EmulatedInterface != __uuidof(ID3D11Device1)))
+       return E_INVALIDARG;
+ 
+-    auto maximum = GetMaxFeatureLevel();
 +    auto maximum = GetFeatureLevel();
      D3D_FEATURE_LEVEL chosen{};
+     for (UINT i = 0; i < FeatureLevels; ++i) {
+       switch (pFeatureLevels[i]) {

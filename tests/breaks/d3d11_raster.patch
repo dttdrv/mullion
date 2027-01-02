@@ -1,7 +1,7 @@
 # front-facing winding is reversed.
 --- a/src/mullion/mullion_state.hpp
 +++ b/src/mullion/mullion_state.hpp
-@@ -187,7 +187,7 @@
+@@ -174,7 +174,7 @@
                                                                         : WMTCullModeNone;
    // Metal clips or clamps where D3D clips or not (https://github.com/gpuweb/gpuweb/issues/2100#issuecomment-924536243)
    state.depth_clip_mode = desc.DepthClipEnable ? WMTDepthClipModeClip : WMTDepthClipModeClamp;
@@ -9,4 +9,4 @@
 +  state.winding = desc.FrontCounterClockwise ? WMTWindingClockwise : WMTWindingCounterClockwise;
  }
 
- // adjacency and patch lists draw points: a geometry or tessellation stage expands them
+ struct RasterizerBinding {

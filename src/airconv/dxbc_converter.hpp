@@ -57,11 +57,19 @@ struct UnorderedAccessViewInfo {
   bool global_coherent = false;
   bool rasterizer_order = false;
   bool with_counter = false;
+  // a texture one thread may store to more than once. Metal can keep the first of two stores to a texel unless a
+  // texture fence is between them (AIRBuilder::CreateWrite), which only a read_write texture has. a typed buffer is a
+  // texture as well. two stores in one loop count only in compute, pixel and ray tracing shaders: the others become
+  // vertex, object and mesh functions, in which long loops of fenced stores hang the GPU (docs/workarounds.md)
+  bool stores_again = false;
 
   uint32_t structure_stride = 0;
   uint32_t arg_index = 0;
   uint32_t arg_metadata_index = 0;
   uint32_t arg_counter_index = 0;
+
+  // the texture is bound read_write rather than write-only
+  bool fenced() const { return read || stores_again; }
 };
 struct ConstantBufferInfo {
   ResourceRange range;
@@ -124,6 +132,7 @@ public:
   bool discards = false;
   // the shader reads SV_InnerCoverage
   bool use_inner_coverage = false;
+  bool evaluates_centroid = false;
 };
 
 Instruction readInstruction(
@@ -318,8 +327,8 @@ struct context {
   bool pso_single_raster_sample = false;
   // the coverage is a target-independent rasterizer's forced samples, which the sample mask does not select
   bool pso_forced_samples = false;
+  bool pso_early_stores = false;
   microsoft::D3D10_SB_TOKENIZED_PROGRAM_TYPE shader_type;
-  SM50_SHADER_METAL_VERSION metal_version;
   uint32_t simd_width = 0; // the device's SIMD-group width, which vertex functions have no input for; 0 when unknown
   // the shader's groups work together through globallycoherent memory, which each group sync makes visible GPU-wide
   // (SM50_SHADER_FLAG_COHERENT_GROUP_SYNC)
@@ -622,18 +631,17 @@ public:
   std::vector<MTL_SM50_SHADER_ARGUMENT> args_reflection_cbuffer;
   std::vector<MTL_SM50_SHADER_ARGUMENT> args_reflection;
   uint32_t threadgroup_size[3] = {0};
-  // a compute shader with a loop that reads globally coherent memory: its threadgroups wait for one another, and its
-  // dispatch comes in parts (MTL_SHADER_REFLECTION::GroupsWorkTogether), each part's groups numbered from the
-  // stage-in grid's origin
+  // a compute shader with a loop that reads globally coherent memory: its threadgroups wait for one another
+  // (MTL_SHADER_REFLECTION::GroupsWorkTogether)
   bool groups_work_together = false;
   // one of them whose loop also has a group barrier (MTL_SHADER_REFLECTION::GroupsStateAcrossBarrier)
   bool groups_meet_in_loop = false;
-  // a shader with 64-bit atomics on resources that take locks, which wait for the threadgroups that hold them: its
-  // dispatch comes in parts too (MTL_SHADER_REFLECTION::DeviceAtomics64), but where each is a `native_extreme`
-  // (device_atomics64_native) on a GPU that has those
+  // a shader with 64-bit atomics on resources that take locks, which wait for the threadgroups that hold them
+  // (MTL_SHADER_REFLECTION::DeviceAtomics64), but where each is a `native_extreme` (device_atomics64_native) on a GPU
+  // that has those
   bool device_atomics64 = false;
   bool device_atomics64_native = true;
-  bool reads_dispatch_position = false;
+  bool uses_ray_query = false;
   uint32_t input_control_point_count = ~0u;
   uint32_t output_control_point_count = ~0u;
   microsoft::D3D11_SB_TESSELLATOR_PARTITIONING tessellation_partition = {};
@@ -734,7 +742,6 @@ public:
   }
 };
 
-void declare_dispatch_origin(SM50ShaderInternal *sm50_shader);
 
 // stands, in a pixel shader, for whether Mullion keeps the lane's writes: the leader of a coarse pixel that has not
 // discarded under coarse shading (CoarseShading::Finish), and every lane otherwise (FinishFeedbackLanes). sampler
@@ -934,10 +941,11 @@ llvm::Error convert_dxil_ray_shader(
 
 llvm::Error convert_ray_dispatcher(
     llvm::LLVMContext &context, llvm::Module &module, SM50_RAY_DISPATCHER dispatcher,
-    llvm::ArrayRef<SM50_RAY_DISPATCHED_SHADER> shaders, bool table, SM50_SHADER_METAL_VERSION metal_version
+    llvm::ArrayRef<SM50_RAY_DISPATCHED_SHADER> shaders, bool table
 );
 
-void setup_metal_version(llvm::Module &module, SM50_SHADER_METAL_VERSION metal_version);
+// the module is Metal 4's, or Metal 3.2's where it accesses a device-coherent texture
+void setup_metal_version(llvm::Module &module, bool coherent_texture = false);
 
 void setup_tgsm(
   const ShaderInfo *shader_info, io_binding_map &resource_map, air::AirType &types, llvm::Module &module
@@ -1025,16 +1033,14 @@ argument(const SM50_SHADER_COMPILATION_ARGUMENT_DATA *arg) {
 }
 
 struct CommonArguments {
-  SM50_SHADER_METAL_VERSION metal_version;
-  SM50_SHADER_FLAG flags;
-  uint32_t simd_width;
+  SM50_SHADER_FLAG flags{};
+  uint32_t simd_width = 0;
 };
 
 inline CommonArguments
 common_arguments(const SM50_SHADER_COMPILATION_ARGUMENT_DATA *args) {
   auto common = argument<SM50_SHADER_COMMON>(args);
-  return common ? CommonArguments{common->metal_version, common->flags, common->simd_width}
-                : CommonArguments{SM50_SHADER_METAL_310, {}, 0};
+  return common ? CommonArguments{common->flags, common->simd_width} : CommonArguments{};
 }
 
 // what the code of `shader` in `function` is made with. a function that runs several shaders has one for each
@@ -1053,7 +1059,6 @@ make_context(
       .resource = resource,
       .types = types,
       .shader_type = shader.shader_type,
-      .metal_version = options.metal_version,
       .simd_width = options.simd_width,
       .coherent_group_sync = shader.groups_work_together && (options.flags & SM50_SHADER_FLAG_COHERENT_GROUP_SYNC),
   };

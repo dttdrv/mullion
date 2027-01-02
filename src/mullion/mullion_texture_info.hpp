@@ -1,4 +1,5 @@
 #pragma once
+#include "mullion_api.hpp"
 // the Metal description of a texture, where Direct3D 11's and Direct3D 12's descriptions mean the same
 #include "mullion_format.hpp"
 #include "d3d12.h"
@@ -10,23 +11,23 @@ class Texture;
 
 // a 1D or 2D texture of `slices` slices: a 1D one is a 2D one, a texel high. its sample count is 0 where Metal has none
 // for `samples`
-void DescribePlanes(
+MULLION_API void DescribePlanes(
     WMTTextureInfo &info, WMT::Device device, uint32_t width, uint32_t height, uint32_t slices, uint32_t samples
 );
 // where the samples of a texture Direct3D describes with `samples` lie, and whether Metal's are half as many
-void DescribeSamples(Texture &texture, const DXGI_SAMPLE_DESC &samples);
-void DescribeVolume(WMTTextureInfo &info, uint32_t width, uint32_t height, uint32_t depth);
+MULLION_API void DescribeSamples(Texture &texture, const DXGI_SAMPLE_DESC &samples);
+MULLION_API void DescribeVolume(WMTTextureInfo &info, uint32_t width, uint32_t height, uint32_t depth);
 
 // the second plane of a planar video format's texture, whose first `info` describes
-WMTTextureInfo ChromaInfo(WMT::Device device, uint32_t format, WMTTextureInfo info);
+MULLION_API WMTTextureInfo ChromaInfo(WMT::Device device, uint32_t format, WMTTextureInfo info);
 
 // the format a texture of `format` with depth stencil views is made in
-WMTPixelFormat DepthFormat(WMTPixelFormat format);
+MULLION_API WMTPixelFormat DepthFormat(WMTPixelFormat format);
 // a stencil view's format is not one Metal makes textures in: the texture is the depth stencil one it is a view of
-WMTPixelFormat StoredFormat(WMTPixelFormat format);
+MULLION_API WMTPixelFormat StoredFormat(WMTPixelFormat format);
 
 // what unordered access to a texture of DXGI `format`, made in `pixel`, needs of Metal
-WMTTextureUsage UnorderedAccessUsage(const FormatCapabilities &capabilities, uint32_t format, WMTPixelFormat pixel);
+MULLION_API WMTTextureUsage UnorderedAccessUsage(const FormatCapabilities &capabilities, uint32_t format, WMTPixelFormat pixel);
 
 // the D3D11 bindings a D3D12 resource's flags allow, and the flags of a D3D12 resource with the D3D11 bindings
 constexpr UINT

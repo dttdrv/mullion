@@ -121,8 +121,8 @@ signature_chunk(const char *semantic, uint32_t sysval, uint32_t mask) {
   return buf;
 }
 
-static std::string
-convert_and_disassemble(const std::vector<uint8_t> &bytecode, SM50_SHADER_METAL_VERSION version, std::string &err) {
+static std::string convert_and_disassemble(const std::vector<uint8_t> &bytecode,
+                                           std::string &err) {
   sm50_shader_t shader = nullptr;
   sm50_error_t error = nullptr;
   char text[512] = "";
@@ -135,7 +135,6 @@ convert_and_disassemble(const std::vector<uint8_t> &bytecode, SM50_SHADER_METAL_
   }
   SM50_SHADER_COMMON_DATA data{};
   data.type = SM50_SHADER_COMMON;
-  data.metal_version = version;
   sm50_bitcode_t bitcode = nullptr;
   if (!SM50Compile(shader, (SM50_SHADER_COMPILATION_ARGUMENT_DATA *)&data, "entry", &bitcode, &error)) {
     SM50_COMPILED_BITCODE compiled;
@@ -319,24 +318,22 @@ main() {
   };
 
   for (auto &c : checks) {
-    for (auto [ver, vname] : {std::pair{SM50_SHADER_METAL_320, "Metal 3.2"}, std::pair{SM50_SHADER_METAL_400, "Metal 4"}}) {
-      std::string err, ir = convert_and_disassemble(c.bc, ver, err);
-      if (ir.empty()) {
-        printf("wrong: %s (%s): %s\n", c.name, vname, err.c_str());
+    std::string err, ir = convert_and_disassemble(c.bc, err);
+    if (ir.empty()) {
+      printf("wrong: %s: %s\n", c.name, err.c_str());
+      wrong++;
+      continue;
+    }
+    for (auto *needle : c.must_have) {
+      if (ir.find(needle) == std::string::npos) {
+        printf("wrong: %s: missing '%s' in AIR IR\n", c.name, needle);
         wrong++;
-        continue;
       }
-      for (auto *needle : c.must_have) {
-        if (ir.find(needle) == std::string::npos) {
-          printf("wrong: %s (%s): missing '%s' in AIR IR\n", c.name, vname, needle);
-          wrong++;
-        }
-      }
-      for (auto *forbid : c.must_not_have) {
-        if (ir.find(forbid) != std::string::npos) {
-          printf("wrong: %s (%s): unexpected '%s' in AIR IR\n", c.name, vname, forbid);
-          wrong++;
-        }
+    }
+    for (auto *forbid : c.must_not_have) {
+      if (ir.find(forbid) != std::string::npos) {
+        printf("wrong: %s: unexpected '%s' in AIR IR\n", c.name, forbid);
+        wrong++;
       }
     }
   }

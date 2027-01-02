@@ -66,8 +66,7 @@ def main():
         notes.mkdir(exist_ok=True)
         for note in notes.iterdir():
             note.unlink()
-        covered = argparse.Namespace(**{**vars(args), "build": [args.coverage] + args.build,
-                                        "family": args.family.split(",")[0], "update": False})
+        covered = argparse.Namespace(**{**vars(args), "build": [args.coverage] + args.build, "update": False})
         with run.session(covered) as (builds, binary, base):
             # a Windows path of the directory, on the drive Wine gives the root
             base["MULLION_COVERAGE"] = "Z:" + str(notes).replace("/", "\\")

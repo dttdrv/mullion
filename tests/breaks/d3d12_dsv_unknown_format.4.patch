@@ -10,4 +10,4 @@ index e58c45b..c285147 100644
 -               !pDesc->RasterizerState.ForcedSampleCount &&
                 ((ds.DepthEnable && (ds.DepthFunc != D3D12_COMPARISON_FUNC_ALWAYS ||
                                      ds.DepthWriteMask != D3D12_DEPTH_WRITE_MASK_ZERO || ds.StencilEnable)) ||
-                 ds.StencilEnable || depth_bounds || depth_bounds_emulated)) {
+                 ds.StencilEnable || depth_bounds != DepthBoundsMode::Off)) {

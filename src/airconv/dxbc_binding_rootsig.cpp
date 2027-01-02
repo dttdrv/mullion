@@ -61,8 +61,8 @@ public:
   // a constant, structured or raw buffer's pointer and metadata (its byte length). `typed`, for a structured or raw
   // SRV or UAV: the descriptor may be a typed view's, which games give to such slots (Hogwarts Legacy reads tile
   // lists written as RWBuffer<uint> through a typed R32_UINT view as StructuredBuffer<uint>), and drivers read it as
-  // the memory it views: one is told by the upper half of its metadata, its element count where a byte length leaves
-  // 0, and read from the first byte it keeps in its last qword, 4 bytes an element
+  // the memory it views. a typed view's element count or unbound bit sets the high half of its metadata.
+  // a raw or structured view's length and an acceleration structure's zero metadata leave that half clear.
   std::pair<llvm::Value *, llvm::Value *>
   GetBufferDescriptor(
       llvm::air::AIRBuilder &AIR, llvm::Value *Pointer, llvm::Value *Index, llvm::Type *HandleType, RangeId RangeId,
@@ -85,17 +85,15 @@ public:
     Metadata->setMetadata(llvm::LLVMContext::MD_invariant_load, Invariant);
     if (!typed)
       return {Handle, Metadata};
-    auto Elements = B.CreateLShr(Metadata, 32);
-    auto Typed = B.CreateICmpNE(Elements, B.getInt64(0));
-    auto *First = B.CreateLoad(
-        llvm::Type::getInt64Ty(AIR.getContext()),
-        B.CreateGEP(TyBufferDescriptor, Pointer, {IdxDescriptor, AIR.getInt(3) /* a typed view's first byte */})
+    auto Typed = B.CreateICmpUGT(Metadata, B.getInt64(UINT32_MAX));
+    auto *Alias = B.CreateAlignedLoad(
+        llvm::FixedVectorType::get(B.getInt64Ty(), 2),
+        B.CreateGEP(TyBufferDescriptor, Pointer, {IdxDescriptor, AIR.getInt(2)}), llvm::Align(alignof(uint64_t))
     );
-    First->setMetadata(llvm::LLVMContext::MD_invariant_load, Invariant);
-    return {
-        B.CreateSelect(Typed, B.CreateIntToPtr(First, HandleType), Handle),
-        B.CreateSelect(Typed, B.CreateMul(Elements, B.getInt64(4)), Metadata)
-    };
+    Alias->setMetadata(llvm::LLVMContext::MD_invariant_load, Invariant);
+    auto Bytes = B.CreateAnd(B.CreateExtractElement(Alias, uint64_t(0)), UINT32_MAX);
+    auto First = B.CreateExtractElement(Alias, 1);
+    return {B.CreateSelect(Typed, B.CreateIntToPtr(First, HandleType), Handle), B.CreateSelect(Typed, Bytes, Metadata)};
   }
 
   llvm::Value *
@@ -292,16 +290,16 @@ public:
         },
         air::to_air_scaler_type(UAV.scaler_type)
     );
-    // a store without a sample overwrites plane zero. even write-only shaders need the texture fence between
-    // these stores or the earlier value can survive (d3d12_sm67).
+    // a store without a sample overwrites plane zero of a multisample UAV, so stores to it are followed as any other
+    // texture's (d3d12_sm67)
     auto MemoryAccess = Texture::access_read;
     if (UAV.written)
-      MemoryAccess = UAV.read || Planes ? Texture::acesss_readwrite : Texture::access_write;
+      MemoryAccess = UAV.fenced() ? Texture::acesss_readwrite : Texture::access_write;
     auto [Handle, Metadata, FormatRange] =
         GetTextureDescriptor(Builder, HeapPointer, Index, ResourceKind, UAV.range.lower_bound, DescriptorOffset);
     return TextureDescirptor{
         Handle,  Metadata, UAV.global_coherent, ResourceKind, ResourceKindLogical, MemoryAccess, SampleType,
-        FormatRange, true
+        FormatRange, true, UAV.written && !UAV.read
     };
   }
 

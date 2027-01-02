@@ -1,12 +1,12 @@
 # non-independent targets lose target zero masks
 --- a/src/d3d11/d3d11_state_object.cpp
 +++ b/src/d3d11/d3d11_state_object.cpp
-@@ -662,7 +662,7 @@
+@@ -418,7 +418,7 @@
      if (!target.LogicOpEnable)
        target.LogicOp = kDefaultRenderTargetBlendDesc.LogicOp;
      if (i && !desc_normalized.IndependentBlendEnable)
 -      target = desc_normalized.RenderTarget[0];
 +      target = kDefaultRenderTargetBlendDesc;
    }
- 
-   return Find(desc_normalized, ppBlendState, [&] {
+
+   return Find(desc_normalized, ppBlendState, [&](const auto &desc) {

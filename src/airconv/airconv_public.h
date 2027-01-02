@@ -6,7 +6,7 @@
 #ifndef __AIRCONV_H
 #define __AIRCONV_H
 
-#define AIRCONV_VERSION 251
+#define AIRCONV_VERSION 287
 
 #ifdef __cplusplus
 #include <string>
@@ -28,13 +28,15 @@ enum SM50_BINDING_INDEX: uint32_t {
   SM50_BINDING_INDEX_INDEX_BUFFER = 3,
   SM50_BINDING_INDEX_DRAW_ARGUMENTS = 4,
   SM50_BINDING_INDEX_INDIRECT_ARGUMENTS = 4,
+  /* the threadgroups along x, y and z (three uints) of the dispatch a SM50_SHADER_FLAG_RESIDENT_GROUPS kernel runs */
+  SM50_BINDING_INDEX_DISPATCH_GROUPS = 4,
   SM50_BINDING_INDEX_STREAM_OUTPUT0 = 5,
   /* For multiple stages in the same shader function */
   SM50_BINDING_INDEX_CONSTANT_BUFFER2 = 6,
   SM50_BINDING_INDEX_ARGUMENT_TABLE2 = 7,
   /* the draw's control points per patch, for a hull shader that declares none (SM50_INDEX_BUFFER_FORMAT_VIEW only) */
   SM50_BINDING_INDEX_PATCH_SIZE = 8,
-  /* a geometry draw's first object threadgroup and instance (uint2): not zero where a draw runs in parts */
+  /* the grid origin, uint2 for geometry or uint3 for tessellation, in dispatch order */
   SM50_BINDING_INDEX_DRAW_ORIGIN = 9,
   SM50_BINDING_INDEX_PIPELINE_STATISTICS = SM50_BINDING_INDEX_DRAW_ORIGIN + 1,
   /* each of the SM50_VIEWPORTS viewports' MinDepth and MaxDepth (float2), for a pixel shader that writes depth, then
@@ -208,6 +210,12 @@ struct MTL_PIXEL_SHADER_REFLECTION {
   uint32_t PositionDepth;
 };
 
+struct MTL_VERTEX_SHADER_REFLECTION {
+  uint32_t VertexID;
+  /* no viewport array index in the vertex function's outputs */
+  uint32_t FixedViewport;
+};
+
 struct MTL_SHADER_REFLECTION {
   uint32_t ConstanttBufferTableBindIndex;
   uint32_t ArgumentBufferBindIndex;
@@ -215,7 +223,7 @@ struct MTL_SHADER_REFLECTION {
   uint32_t NumArguments;
   union {
     uint32_t ThreadgroupSize[3];
-    uint32_t VertexID;
+    struct MTL_VERTEX_SHADER_REFLECTION VertexShader;
     struct MTL_TESSELLATOR_REFLECTION Tessellator;
     struct MTL_GEOMETRY_SHADER_REFLECTION GeometryShader;
     struct MTL_POST_TESSELLATOR_REFLECTION PostTessellator;
@@ -238,15 +246,15 @@ struct MTL_SHADER_REFLECTION {
   /* how many cull distances the stage outputs, and clip distances */
   uint32_t CullDistances;
   uint32_t ClipDistances;
-  /* a compute shader whose threadgroups wait for one another (a loop reads globally coherent memory): its dispatch
-     may be made in parts, each with the stage-in region's origin at the part's first group */
+  /* a compute shader whose threadgroups wait for one another (a loop reads globally coherent memory): as many of them
+     as the GPU keeps at once run its dispatch (SM50_SHADER_FLAG_RESIDENT_GROUPS) */
   uint32_t GroupsWorkTogether;
   /* one of them whose coherent loop has a group barrier, which its threads keep their state across: on Apple9 GPUs (before Apple10) its
-     dispatch is made in parts of no more than 512 threads per core, where more can stall (GroupsAtOnce); a group of
-     1024 threads still runs one per core */
+     dispatch runs no more than 512 threads per core at once, where more can stall (GroupsAtOnce); a group of 1024
+     threads still runs one per core */
   uint32_t GroupsStateAcrossBarrier;
   /* a compute shader with 64-bit atomics on resources that take locks (not all split into 32-bit atomics), which wait
-     for the threadgroups that hold them: where they take locks its dispatch is made in parts as GroupsWorkTogether's. Metal promises progress only
+     for the threadgroups that hold them: where they take locks its dispatch runs as GroupsWorkTogether's. Metal promises progress only
      between the SIMD-groups of one threadgroup (Metal Shading Language, kernel function input attributes), and a
      holder waits behind the spinning SIMD-groups of the other threadgroups that share its GPU core */
   uint32_t DeviceAtomics64;
@@ -265,6 +273,7 @@ struct MTL_SHADER_REFLECTION {
   uint32_t OutputPrimitive;
   /* a mesh or amplification shader's payload, in bytes, as its metadata declares it */
   uint32_t MeshPayloadSize;
+  uint32_t UsesRayQuery;
 };
 
 #if defined(__LP64__) || defined(_WIN64)
@@ -421,7 +430,7 @@ struct SM50_RAY_SHADER_INFO {
   uint32_t calls;          /* SM50_RAY_SHADER_CALLS */
 };
 
-/* the functions of a ray tracing pipeline's runtime that call its shaders (mullion_command.metal, MullionRayRole):
+/* the functions of a ray tracing pipeline's runtime that call its shaders (mullion_ray.metal, MullionRayRole):
    one for ray generation shaders, closest hit and miss shaders, any hit shaders, intersection shaders and callable
    shaders */
 enum SM50_RAY_DISPATCHER {
@@ -508,13 +517,6 @@ SM50StreamOutputTessellationScratch(uint64_t groups, uint32_t workloads, uint32_
   return SM50StreamOutputTessellationZeroed(groups, workloads) + 4 * 4 * groups * workloads * (uint64_t)invocations;
 }
 
-enum SM50_SHADER_METAL_VERSION {
-  SM50_SHADER_METAL_310 = 310,
-  SM50_SHADER_METAL_320 = 320,
-  SM50_SHADER_METAL_400 = 400,
-  SM50_SHADER_METAL_MAX = 0xffffffff,
-};
-
 /* a texel buffer's metadata qword is its first element, in the view's Metal texels, then its element count. Metal has
    no 96-bit pixel format, so an R32G32B32 view is one of R32 texels, three to an element, marked by the count's top
    bit: a view has at most 2^27 elements (D3D11_REQ_BUFFER_RESOURCE_TEXEL_COUNT_2_TO_EXP) */
@@ -523,6 +525,10 @@ enum SM50_SHADER_METAL_VERSION {
 // buffer, so the descriptor stores this bit | WMTPixelFormat in the low half and shaders load/store through the
 // buffer's raw GPU address in padding[1]
 #define SM50_TEXEL_BUFFER_METADATA_SPARSE (1u << 31)
+/* last qword of a raw or structured buffer descriptor, including null views. a typed buffer's address
+   has the top bit clear. low bits give the number of 32-bit components minus one for a typed access. */
+#define SM50_TEXEL_BUFFER_RAW (1ull << 63)
+#define SM50_TEXEL_BUFFER_RAW_COMPONENTS 3u
 // a texture's or texel buffer's metadata: its texture stands for an unbound one, and what it answers is dropped. the
 // bit is above every array length, W slice and element count the metadata holds
 #define SM50_TEXTURE_METADATA_UNBOUND (1ull << 62)
@@ -532,7 +538,9 @@ enum SM50_SHADER_METAL_VERSION {
    filter is anisotropic), then the reduction a shader emulates (SM50_SAMPLER_REDUCTION) and the address mode of w, then
    MinLOD and (the largest LOD field value - MaxLOD) as unsigned LOD fields, then the comparison function
    (WMTCompareFunction), then the address modes of u and v as u + SM50_SAMPLER_ADDRESS_COUNT * v. LODs have D3D's 8
-   fractional bits (D3D11.3 7.18.16) */
+   fractional bits (D3D11.3 7.18.16). ROUNDS_MIPS_UP marks a bias that has SM50_SAMPLER_LOD_STEP added, one step of the
+   GPU's LOD in those units: a nearest mip filter then takes the upper of two equally near mips, as D3D's does */
+#define SM50_SAMPLER_LOD_STEP 4
 enum SM50_SAMPLER_METADATA {
   SM50_SAMPLER_METADATA_LOD_FRACTION_BITS = 8,
   SM50_SAMPLER_METADATA_LOD_BITS = 12, /* up to LOD 15.996, past the last mip of a 16384 texel texture */
@@ -545,6 +553,7 @@ enum SM50_SAMPLER_METADATA {
   SM50_SAMPLER_METADATA_REDUCTION_BITS = 2,
   SM50_SAMPLER_METADATA_ADDRESS_W = 26,
   SM50_SAMPLER_METADATA_ADDRESS_W_BITS = 3,
+  SM50_SAMPLER_METADATA_ROUNDS_MIPS_UP = 29,
   SM50_SAMPLER_METADATA_MIN_LOD = 32,
   SM50_SAMPLER_METADATA_MAX_LOD = 44,
   SM50_SAMPLER_METADATA_COMPARE = 56,
@@ -646,6 +655,12 @@ enum SM50_SHADER_FLAG {
   SM50_SHADER_FLAG_BOUND_VERTEX_BASE = 1 << 16,
   /* the encoder backs the first row read in each constant buffer with real or zero storage */
   SM50_SHADER_FLAG_RESIDENT_FIRST_ROW = 1 << 17,
+  /* a compute shader whose groups wait for one another (GroupsWorkTogether, DeviceAtomics64): Metal dispatches no more
+     threadgroups than the GPU keeps at once, along x. the dispatch (SM50_BINDING_INDEX_DISPATCH_GROUPS) goes in rounds
+     of that many groups, and each threadgroup runs one of every round */
+  SM50_SHADER_FLAG_RESIDENT_GROUPS = 1 << 18,
+  /* the scene header points to a Mullion BVH, traversed by the shader */
+  SM50_SHADER_FLAG_COMPUTE_RAYS = 1 << 20,
 };
 
 /* what a view instanced draw binds at SM50_BINDING_INDEX_VIEW_INSTANCE for each of its views */
@@ -659,7 +674,6 @@ struct SM50_VIEW_INSTANCE {
 struct SM50_SHADER_COMMON_DATA {
   void *next;
   enum SM50_SHADER_COMPILATION_ARGUMENT_TYPE type;
-  enum SM50_SHADER_METAL_VERSION metal_version;
   enum SM50_SHADER_FLAG flags;
   /* the device's SIMD-group width (a compute pipeline's thread execution width), for vertex shaders' waves; 0 when
      unknown */
@@ -685,6 +699,18 @@ struct SM50_SHADER_BLEND {
   bool operator==(const SM50_SHADER_BLEND &) const = default;
 #endif
 };
+
+/* at multiple samples Metal drops texture writes with early tests. change their timing only when equivalent */
+enum SM50_PIXEL_TESTS : uint8_t {
+  SM50_PIXEL_TESTS_DECLARED,
+  SM50_PIXEL_TESTS_LATE,
+  SM50_PIXEL_TESTS_LATE_FOR_STORES,
+  SM50_PIXEL_TESTS_ATOMIC_STORES,
+};
+
+/* R32 integer UAV with shader atomic usage. bit 62 of the third descriptor word for a typed buffer
+   (above its byte length), or the fourth for a texture (above its mip) */
+#define SM50_UAV_ATOMIC_STORE (1ull << 62)
 
 /* pointer-free so a WoW64 argument carries the same state */
 struct SM50_PIXEL_SHADER_STATE {
@@ -717,10 +743,7 @@ struct SM50_PIXEL_SHADER_STATE {
      SM50_BINDING_INDEX_DEPTH_BOUNDS whether the draw tests and the bytes' row pitch; a pixel of none is discarded and
      the others keep only those samples */
   bool depth_bounds;
-  /* the depth and stencil tests after the shader, whatever it declares: a discard then takes a sample out of an
-     occlusion query, which the test of depth_bounds must do, and at more than one sample Metal keeps the shader's
-     texture stores */
-  bool late_tests;
+  enum SM50_PIXEL_TESTS tests;
   /* conservative rasterization: the pixel shader runs only where the pixel's square overlaps the primitive the mesh
      stage passes on in SM50_CONSERVATIVE_VARYINGS (SM50_SHADER_PSO_GEOMETRY_SHADER_DATA's conservative), takes every
      sample as covered, and divides its perspective inputs by SM50_CONSERVATIVE_RCP_W's */
@@ -940,6 +963,12 @@ enum SM50_PIPELINE_STATISTIC : uint32_t {
   SM50_STATISTIC_COUNT,
 };
 
+enum SM50_TRIANGLE_BIAS : uint8_t {
+  SM50_TRIANGLE_BIAS_NATIVE,
+  SM50_TRIANGLE_BIAS_PIXEL,    /* without a depth attachment only the pixel shader reads the bias */
+  SM50_TRIANGLE_BIAS_POSITION, /* with depth clip off, move clip z and keep Metal's viewport clamp */
+};
+
 struct SM50_SHADER_PSO_GEOMETRY_SHADER_DATA {
   void *next;
   enum SM50_SHADER_COMPILATION_ARGUMENT_TYPE type;
@@ -965,10 +994,8 @@ struct SM50_SHADER_PSO_GEOMETRY_SHADER_DATA {
      diamond_lines quadrilaterals, which the pipeline draws as quad_lines' are, the viewports at
      SM50_BINDING_INDEX_VIEWPORTS, their triangles' edges with the depth bias there */
   bool diamond_lines;
-  /* the triangles passed on take the depth bias at SM50_BINDING_INDEX_VIEWPORTS, which the pixel shader adds to
-     SV_Position's z (SM50_SHADER_PSO_PIXEL_SHADER_DATA's depth_bias): a pipeline without a depth attachment, whose
-     z reaches nothing else, clipped before the bias as D3D clips it (D3D11.3 15.10, 16.3.1) */
-  bool depth_bias;
+  /* the triangles passed on take the depth bias at SM50_BINDING_INDEX_VIEWPORTS (D3D11.3 15.10, 16.3.1) */
+  enum SM50_TRIANGLE_BIAS depth_bias;
   /* the pixel shader reads barycentrics, which quadrilaterals and conservative triangles pass on as
      SM50_BARYCENTRIC_ROWS */
   bool barycentrics;
@@ -1016,6 +1043,7 @@ struct SM50_SHADER_PSO_TESSELLATOR_DATA {
   uint32_t flat_inputs;
   uint32_t noperspective_inputs;
   bool barycentrics;
+  bool draw_origin;
 };
 
 /* the libraries whose functions a library's shader may call: those of its state object */
@@ -1101,8 +1129,8 @@ AIRCONV_API int SM50GetRayShader(
    of its shaders, by their slots. with `Table`, another slot is called through the pipeline's function table, and is
    nothing otherwise */
 AIRCONV_API int SM50CompileRayDispatcher(
-  enum SM50_RAY_DISPATCHER Dispatcher, const struct SM50_RAY_DISPATCHED_SHADER *pShaders, uint32_t ShaderCount,
-  uint32_t Table, enum SM50_SHADER_METAL_VERSION MetalVersion, sm50_bitcode_t *ppBitcode, sm50_error_t *ppError
+    enum SM50_RAY_DISPATCHER Dispatcher, const struct SM50_RAY_DISPATCHED_SHADER *pShaders, uint32_t ShaderCount,
+    uint32_t Table, sm50_bitcode_t *ppBitcode, sm50_error_t *ppError
 );
 
 #ifdef __cplusplus

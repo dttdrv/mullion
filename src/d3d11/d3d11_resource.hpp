@@ -613,6 +613,9 @@ template <typename DESC> struct DescribedTexture {
 template <typename DESC>
 HRESULT DescribeTexture(MTLD3D11Device *pDevice, const DESC &Desc, DescribedTexture<DESC> &Described);
 
+template <typename DESC>
+void ReportTextureFailure(const DESC &desc, bool initial_data, HRESULT result);
+
 // a texture of each usage, of a dimension's tag (tag_texture_1d, _2d or _3d): instantiated for the three where each
 // is defined
 template <typename tag>

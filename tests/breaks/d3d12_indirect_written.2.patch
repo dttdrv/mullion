@@ -1,14 +1,11 @@
 # the pass of an indirect draw's resolver does not wait for the passes before it
-# family native-metal3
 --- a/src/d3d12/d3d12_command_queue.cpp
 +++ b/src/d3d12/d3d12_command_queue.cpp
-@@ -2475,7 +2475,8 @@ public:
-         if (diag::trace_encoders)
-           inflight.physical[WMTMetal4Compute]++;
-         auto before = cmdbuf.computeCommandEncoder(true);
--        wait(before);
-+        if constexpr (Metal4)
-+          wait(before);
-         // a kernel before the pass reads the pass's resources as its draws do
-         if (sparse_mappings) {
-           inflight.sparse_mappings = sparse_mappings;
+@@ -2451,7 +2451,6 @@
+       bool omitted_any, auto befores
+   ) {
+     auto before = cmdbuf.computeCommandEncoder(true);
+-    before.waitForFences(sync.waits, sync.wait_count);
+     // a kernel before the pass reads the pass's resources as its draws do
+     if (sparse_mappings) {
+       wmtcmd_compute_setbuffer binding{};

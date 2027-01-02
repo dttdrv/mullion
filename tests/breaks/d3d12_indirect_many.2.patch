@@ -1,12 +1,12 @@
 # a draw in place reads its arguments a draw's arguments apart, not the signature's stride
 --- a/src/d3d12/d3d12_command_list.cpp
 +++ b/src/d3d12/d3d12_command_list.cpp
-@@ -5048,7 +5048,7 @@
+@@ -4957,7 +4957,7 @@
+     // takes the arguments at a multiple of four bytes only
      if (in_place) {
-       auto args = arg_buffer->buffer->current()->buffer();
        for (UINT i = 0; i < MaxCommandCount; i++) {
--        auto offset = ArgBufferOffset + uint64_t(i) * sig->ByteStride;
-+        auto offset = ArgBufferOffset + uint64_t(i) * sizeof(D3D12_DRAW_ARGUMENTS);
+-        auto address = ArgBufferAddress + uint64_t(i) * sig->ByteStride;
++        auto address = ArgBufferAddress + uint64_t(i) * sizeof(D3D12_DRAW_ARGUMENTS);
          if (pso_graphics_->bind_vertex_base) {
-           EncodeBuffer(
-               WMTRenderCommandSetVertexBuffer, offset + offsetof(D3D12_DRAW_ARGUMENTS, StartVertexLocation),
+           EncodeAddress(WMTRenderStageVertex, address + offsetof(D3D12_DRAW_ARGUMENTS, StartVertexLocation),
+                         SM50_BINDING_INDEX_DRAW_ARGUMENTS);

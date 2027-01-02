@@ -1,0 +1,12 @@
+# a mapping that names a tile again where it is refreshes its twins from the texture, dropping writes no barrier synced
+--- a/src/d3d12/d3d12_command_queue.cpp
++++ b/src/d3d12/d3d12_command_queue.cpp
+@@ -1886,7 +1886,7 @@
+         if (tiling.texture) {
+           const auto at = op.mode == WMTSparseMappingModeMap ? first_tile + op.heap_tile : 0;
+           // naming a tile at its existing address keeps pending writes through its cast views.
+-          if (std::exchange(mapped[tile], at) != at && dst->BlockViews())
++          if ((std::exchange(mapped[tile], at) != at || true) && dst->BlockViews())
+             changed.push_back(tile);
+         }
+         auto *last = operations.empty() ? nullptr : &operations.back();

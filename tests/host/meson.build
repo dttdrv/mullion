@@ -32,6 +32,9 @@ test('host_budget', executable('host_budget', 'budget.cpp', override_options : [
      suite : 'host')
 test('host_compute_groups', executable('host_compute_groups', 'compute_groups.cpp',
                                       override_options : ['cpp_std=c++20'], native : true), suite : 'host')
+test('host_resource_access',
+     executable('host_resource_access', ['resource_access.cpp', '../../src/mullion/mullion_deptrack.cpp'],
+                override_options : ['cpp_std=c++20'], native : true), suite : 'host')
 test('host_clear_regions', executable('host_clear_regions', 'clear_regions.cpp',
                                      override_options : ['cpp_std=c++20'], native : true), suite : 'host')
 test('host_heap_retry', executable('host_heap_retry', 'heap_retry.cpp',
@@ -88,10 +91,6 @@ test('host_parse_cache',
      executable('host_parse_cache', ['parse_cache.cpp', '../../src/util/sha1/sha1_util.cpp', '../../src/util/sha1/sha1.c'],
                 include_directories : [include_directories('../../src/d3d12'), include_directories('../../src/util')],
                 dependencies : airconv_host_dep,
-                cpp_args : ['-w'], override_options : ['cpp_std=c++20'], native : true),
-     suite : 'host', timeout : 120)
-test('host_coherent_version',
-     executable('host_coherent_version', 'coherent_version.cpp', dependencies : airconv_host_dep,
                 cpp_args : ['-w'], override_options : ['cpp_std=c++20'], native : true),
      suite : 'host', timeout : 120)
 test('host_pixel_input_declarations',
@@ -193,7 +192,7 @@ test('host_admission', find_program('python3', native : true),
 test('host_frames', find_program('python3', native : true),
      args : files('frames.py') + [meson.project_source_root() / 'tools/frames.py'], suite : 'host')
 test('host_perf_results', find_program('python3', native : true), args : files('perf_results.py'), suite : 'host')
-test('host_metal_target', find_program('python3', native : true), args : [files('metal_target.py'), d3d11_dll, macos_min],
+test('host_metal_target', find_program('python3', native : true), args : [files('metal_target.py'), mullion_lib, macos_min],
      suite : 'host')
 # the option names in src/ and in mullion.conf held against each other in both directions, over this tree and over
 # fixtures that must fail -- a guard nobody showed failing is a guard nobody can trust

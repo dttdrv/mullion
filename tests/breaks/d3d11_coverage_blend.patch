@@ -1,12 +1,12 @@
 # invert alpha-to-coverage on non-integer targets
 --- a/src/d3d11/d3d11_pipeline.cpp
 +++ b/src/d3d11/d3d11_pipeline.cpp
-@@ -252,7 +252,7 @@ MTLCompiledGraphicsPipeline::Rasterize(Info &info, WMT::Function pixel) const {
-       (WMTRenderPipelineBlendInfo *)&info, targets_,
-       desc.PixelShader ? desc.PixelShader->reflection().PSValidRenderTargets : 0
+@@ -302,7 +302,7 @@
+       info.colors, targets_, desc.PixelShader ? desc.PixelShader->reflection().PixelShader.ValidRenderTargets : 0,
+       device_->format_caps
    );
 -  info.alpha_to_coverage_enabled = Coverage() == AlphaToCoverage::Metal;
 +  info.alpha_to_coverage_enabled = Coverage() != AlphaToCoverage::Metal;
    info.raster_sample_count = desc.SampleCount;
  }
- 
+

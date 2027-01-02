@@ -1,6 +1,5 @@
 # a pixel shader's helper lanes take part in putting writes together, and may make the write
 # family native
-# family native-metal3
 --- a/src/airconv/dxil_converter.cpp
 +++ b/src/airconv/dxil_converter.cpp
 @@ -4117,7 +4117,7 @@

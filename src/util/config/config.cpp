@@ -8,12 +8,12 @@
  * See <https://github.com/doitsujin/dxvk/blob/master/LICENSE>
  */
 
+#include <algorithm>
 #include <array>
 #include <charconv>
 #include <fstream>
 #include <sstream>
-#include <iostream>
-#include <regex>
+#include <string_view>
 #include <utility>
 #include <cmath>
 
@@ -41,40 +41,8 @@ namespace mullion {
     SingletonConfig& operator=(SingletonConfig &&) = delete;  
   };
 
-  using ProfileList = std::vector<std::pair<const char*, Config>>;
-
-
-  const static ProfileList g_profiles = {{
-    { R"(\\SONIC_X_SHADOW_GENERATIONS\.exe$)", {{
-      { "d3d11.ignoreMapFlagNoWait",   "True" },
-    }} },
-    { R"(\\OMORI\.exe$)", {{
-      { "dxgi.forceSDR",   "True" },
-    }} },
-    /** Shadow of the Tomb Raider */
-    { R"(\\SotTR\.exe$)", {{
-      { "d3d11.defuseFma",   "True" },
-    }} },
-    /** Helldivers 2 */
-    { R"(\\helldivers2\.exe$)", {{
-      { "d3d11.maxFeatureLevel",   "12_1" },
-    }} },
-    /** Age of Empires IV: a full-screen HDR draw blends with ONE, ZERO on every frame */
-    { R"(\\RelicCardinal\.exe$)", {{
-      { "mullion.preciseReplaceBlend",   "False" },
-    }} },
-  }};
-
-  const Config* findProfile(const ProfileList& profiles, const std::string& appName) {
-    auto appConfig = std::find_if(profiles.begin(), profiles.end(),
-      [&appName] (const std::pair<const char*, Config>& pair) {
-        std::regex expr(pair.first, std::regex::extended | std::regex::icase);
-        return std::regex_search(appName, expr);
-      });
-
-    return appConfig != profiles.end()
-      ? &appConfig->second
-      : nullptr;
+  static constexpr char asciiLower(char ch) {
+    return ch >= 'A' && ch <= 'Z' ? char(ch + ('a' - 'A')) : ch;
   }
 
 
@@ -334,41 +302,44 @@ namespace mullion {
 
 
   Config Config::getAppConfig(const std::string& appName) {
-    const Config* config = nullptr;
-
-    if (!config)
-      config = findProfile(g_profiles, appName);
-
-    if (config) {
-      // Inform the user that we loaded a default config
-      Logger::info(str::format("Found built-in config:"));
-
-      for (auto& pair : config->m_options)
-        Logger::info(str::format("  ", pair.first, " = ", pair.second));
-
-      return *config;
+    struct Profile {
+      std::string_view executable;
+      const char *key;
+      const char *value;
+    };
+    static constexpr Profile profiles[] = {
+      {"SONIC_X_SHADOW_GENERATIONS.exe", "d3d11.ignoreMapFlagNoWait", "True"},
+      {"OMORI.exe", "dxgi.forceSDR", "True"},
+      {"SotTR.exe", "d3d11.defuseFma", "True"},
+      {"helldivers2.exe", "d3d11.maxFeatureLevel", "12_1"},
+      // age of empires iv blends a full-screen HDR draw with ONE, ZERO on every frame
+      {"RelicCardinal.exe", "mullion.preciseReplaceBlend", "False"},
+    };
+    const auto slash = appName.rfind('\\');
+    if (slash == std::string::npos)
+      return {};
+    const auto exe = std::string_view(appName).substr(slash + 1);
+    for (const auto& profile : profiles) {
+      if (!std::ranges::equal(exe, profile.executable, {}, asciiLower, asciiLower))
+        continue;
+      Logger::info("Found built-in config:");
+      Logger::info(str::format("  ", profile.key, " = ", profile.value));
+      return Config(OptionMap{{profile.key, profile.value}});
     }
-
-    return Config();
+    return {};
   }
 
 
   Config Config::getUserConfig() {
     Config config;
 
-    // Load either $MULLION_CONFIG_FILE or $PWD/mullion.conf (dxmt.conf, the name it had, when there is none)
     std::string filePath = env::getEnvVar("MULLION_CONFIG_FILE");
     std::string confLine = env::getEnvVar("MULLION_CONFIG");
 
-    bool named = filePath != "";
-    if (!named)
+    if (filePath.empty())
       filePath = "mullion.conf";
 
-    // Open the file if it exists
     std::ifstream stream(str::topath(filePath.c_str()).c_str());
-    if (!stream && !named)
-      stream.open(str::topath((filePath = "dxmt.conf").c_str()).c_str());
-
     if (!stream && confLine.empty())
       return config;
 
@@ -423,8 +394,7 @@ namespace mullion {
   }
 
   std::string Config::toLower(std::string str) {
-    std::transform(str.begin(), str.end(), str.begin(),
-      [] (unsigned char c) { return (c >= 'A' && c <= 'Z') ? (c + 'a' - 'A') : c; });
+    std::transform(str.begin(), str.end(), str.begin(), asciiLower);
     return str;
   }
 

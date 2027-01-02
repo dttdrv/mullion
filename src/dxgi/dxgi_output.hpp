@@ -11,6 +11,7 @@ namespace mullion {
  * \see
  * https://github.com/microsoft/DirectXTex/blob/main/DirectXTex/DirectXTexUtil.cpp
  */
+template <typename Channel = Logger>
 inline uint32_t GetMonitorFormatBpp(DXGI_FORMAT Format) {
   switch (Format) {
   case DXGI_FORMAT_R8G8B8A8_UNORM:
@@ -27,7 +28,7 @@ inline uint32_t GetMonitorFormatBpp(DXGI_FORMAT Format) {
     return 32;
 
   default:
-    Logger::warn(str::format("GetMonitorFormatBpp: Unknown format: ", Format));
+    Channel::warn(str::format("GetMonitorFormatBpp: Unknown format: ", Format));
     return 32;
   }
 }

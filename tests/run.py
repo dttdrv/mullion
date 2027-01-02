@@ -1,9 +1,8 @@
 #!/usr/bin/env python3
-"""runs the build's tests in a Wine, once as each GPU family, and prints what each made of them.
+"""runs the build's tests in a Wine and prints what each made of them.
 
 the tests are the build's own (meson's intro-tests.json: what tests/*/meson.build declares), run in a Wine the
-build's libraries are installed into. the bridge answers as the GPU it runs on, so the families are the GPU's own
-('native') and 'native-metal3', which keeps Direct3D 12 off Metal 4 (MULLION_D3D12_METAL4=0), as on macOS 15. a test passes when it says so on
+build's libraries are installed into. the bridge answers as the GPU it runs on ('native'). a test passes when it says so on
 every repeat: one that fails, ends without a result, outlives its time or answers differently on one repeat has failed.
 the run fails on a missing result, a failure or skip that tests/known.txt does not have, or a listed test that
 passes. a pass or skip is kept under the hash of what the test depends on (CACHE), and a test whose hash has one
@@ -141,8 +140,7 @@ def builtin(pe):
         return file.read(16) == b"Wine builtin DLL"
 
 
-# the directories a Wine keeps its Direct3D-on-Metal libraries in apart from lib/wine, and loads them from in place of
-# those: MetalSharp's lib/mullion and CrossOver's lib/dxmt. a build installed only into lib/wine runs there unseen
+# CrossOver looks up its own backend name first, which can link to Mullion's directory.
 RUNTIMES = ("mullion", "dxmt")
 
 
@@ -190,7 +188,8 @@ def install_files(files):
 
 
 def install(wine, prefix, unix, dlls):
-    runtimes = [wine / "lib" / name for name in RUNTIMES if (wine / "lib" / name).is_dir()]
+    roots = (wine / "lib" / name for name in RUNTIMES)
+    runtimes = dict.fromkeys(path.resolve() for path in roots if path.is_dir())
     copies = {}
     lib = wine / "lib" / "wine"
     native = prefix_machine(prefix)
@@ -698,7 +697,6 @@ def arguments(parser):
 
 # Microsoft's shader compilers, which the tests compile their HLSL with (docs/TESTING.md, section 4), and what each is
 FRONT_ENDS = ("dxil", "dxbc")
-FAMILIES = ("native", "native-metal3")
 COMPILERS = {"d3dcompiler_47.dll": "DXBC compiler (d3dcompiler_47)", "dxcompiler.dll": "DXIL compiler (dxcompiler)"}
 
 
@@ -861,7 +859,7 @@ def kept(test, env, pe, unix, prefix, wine, outside, emulator=None):
     paths = {path.name.lower(): path for path in pe.values()}
     libraries = [(name, digest(paths[name]), unix.get(paths[name].stem + ".so") and digest(unix[paths[name].stem + ".so"]))
                  for name in sorted(loaded(program, pe, wine))]
-    said = sorted((k, v) for k, v in env.items() if k.startswith(("MULLION_", "DXMT_", "MTL_", "WINEDLLOVERRIDES", "NSZombie"))
+    said = sorted((k, v) for k, v in env.items() if k.startswith(("MULLION_", "MTL_", "WINEDLLOVERRIDES", "NSZombie"))
                   and k not in OUTPUTS)
     named = [k for k, _ in said]
     for value in [*test["cmd"], *(v for _, v in said)]:
@@ -892,7 +890,7 @@ def outside(binary, repeat, installed):
     wine = wine_root(binary)
     files = [(str(path.relative_to(wine)), path.stat().st_size, path.stat().st_mtime_ns)
              for path in sorted((wine / "lib" / "wine").rglob("*")) if path.is_file() and path.name not in installed]
-    configuration = [(name, digest(name)) for name in ("mullion.conf", "dxmt.conf") if Path(name).is_file()]
+    configuration = digest("mullion.conf") if Path("mullion.conf").is_file() else None
     macos = subprocess.run(["sw_vers", "-buildVersion"], capture_output=True, text=True).stdout.strip()
     chip = subprocess.run(["sysctl", "-n", "machdep.cpu.brand_string"], capture_output=True, text=True).stdout.strip()
     return [digest(__file__), digest(binary), files, configuration, macos, chip, repeat]
@@ -984,14 +982,6 @@ def session(args):
         yield builds, binary, base
 
 
-def as_family(base, family):
-    """the environment of a family as --family names one"""
-    env = dict(base)
-    if family.endswith("-metal3"):
-        env["MULLION_D3D12_METAL4"] = "0"
-    return env
-
-
 def environment(args):
     """the builds, the Wine's binary and the environment of a test in it, with the builds' libraries installed"""
     builds = [build.resolve() for build in args.build]
@@ -1002,7 +992,6 @@ def environment(args):
     # the tests are of the complete implementation: the work mullion.conf leaves out by default is done
     base.setdefault("MULLION_CONFIG", COMPLETE)
     base.pop("NSZombieEnabled", None)
-    base.pop("MULLION_D3D12_METAL4", None)
     # the build's libraries in place of the Wine's own, Microsoft's shader compiler the prefix has (a test whose
     # compiler the prefix lacks is not run: own), and no installer or debugger that asks in a dialog
     own, native = [], []
@@ -1105,6 +1094,10 @@ def known(path=None):
     return entries
 
 
+def family_argument(parser, option="--family"):
+    parser.add_argument(option, default="native", choices=["native"], help="the GPU's own (default: %(default)s)")
+
+
 def positive(value):
     count = int(value)
     if count < 1:
@@ -1114,10 +1107,7 @@ def positive(value):
 
 def options(parser):
     """what says which of the build's tests run, and how"""
-    # Metal 4 needs macOS 26; macOS 15 runs the M1 to M4 families on Metal 3
-    parser.add_argument("--family", default=",".join(FAMILIES),
-                        help="'native' for the GPU's own, 'native-metal3' for Direct3D 12 without Metal 4 "
-                             "(default: %(default)s)")
+    family_argument(parser)
     parser.add_argument("--repeat", type=positive, default=1, help="how many times each test runs, giving the same answer each time")
     parser.add_argument("--fresh", action="store_true", help="run tests whose pass or skip is kept from an earlier run too")
     parser.add_argument("--jobs", type=positive, default=1,
@@ -1128,13 +1118,6 @@ def options(parser):
     parser.add_argument("--record", type=Path, help="write this run's failures and skips there, in the form --known reads")
     parser.add_argument("--benchmark", action="store_true", help="run declared benchmarks instead of correctness tests")
     parser.add_argument("tests", nargs="*", help="test name prefixes, or whole names with --exact (a name without _dxil or _dxbc takes both)")
-
-
-def family_error(families, allowed=FAMILIES):
-    if len(set(families)) != len(families):
-        return f"duplicate family in {','.join(families)}"
-    if unknown := [f for f in families if f not in allowed]:
-        return f"no family {','.join(unknown)}: the bridge answers as the GPU it runs on ({', '.join(FAMILIES)})"
 
 
 def declared(args):
@@ -1186,8 +1169,6 @@ def own(args, tests, builds, binary, base):
     base = dict(base)
     base.setdefault("MULLION_DIAG_PATH", str(logs))
     families = args.family.split(",")
-    if error := family_error(families):
-        sys.exit(error)
     results = {}
     printing = threading.Lock()
     # a test program of an architecture the Wine does not run is not run, and said so: a run without a Wine that can
@@ -1223,7 +1204,7 @@ def own(args, tests, builds, binary, base):
 
     def one(family, test, again=False):
         key = test["name"], family
-        env = as_family(base, family)
+        env = dict(base)
         native = not test["cmd"][0].endswith(".exe")
         command = test["cmd"] if native else [binary] + test["cmd"]
         test_env = dict(env, **test["env"])
@@ -1268,14 +1249,8 @@ def own(args, tests, builds, binary, base):
             print("\n".join(lines), flush=True)
         return verdict
 
-    # a test of the host's own does not meet the GPU, and runs once. only Direct3D 12 reads a -metal3 family's switch
-    # (as_family): a test that loads no library of it runs once of the two paths. one meson declares not parallel, as
-    # one that compares the times its work takes, runs after the others, by itself
-    def d3d12(test):
-        return any(name.startswith("d3d12") for name in loaded(Path(test["cmd"][0]), pe, wine))
-    jobs = [(family, test) for family in families for test in tests
-            if (family == families[0] if not test["cmd"][0].endswith(".exe")
-                else not family.endswith("-metal3") or d3d12(test) or family.removesuffix("-metal3") not in families)]
+    # one meson declares not parallel, as one that compares the times its work takes, runs after the others, by itself
+    jobs = [(family, test) for family in families for test in tests]
     with concurrent.futures.ThreadPoolExecutor(args.jobs) as pool:
         for done in concurrent.futures.as_completed([pool.submit(one, *job) for job in jobs if job[1]["is_parallel"]]):
             done.result()

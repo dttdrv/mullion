@@ -17,8 +17,11 @@
 // "Each array cannot be read from" (Shared Output Arrays), yet DXC compiles such a read, to one of a parameter the
 // function then keeps. the amplified shader has one, masked by a payload field that is 0: what it draws does not
 // depend on what the read gives, and it must still become a pipeline.
+// CreatePipelineLibrary borrows the blob until release. validating, reopening and saving an unused library
+// need no copies of its shaders through the bridge. a pipeline loaded from it can outlive both library and blob.
 #include "d3d12_test.hpp"
 #include <dxgi1_4.h>
+#include <algorithm>
 #include <array>
 #include <random>
 #include <limits>
@@ -270,7 +273,7 @@ main(int argc, char **argv) {
   expect(hr == E_INVALIDARG, "a null nonempty blob was accepted: %08lx", hr);
   // another driver's blob, short or long, is a version mismatch, which games answer by building a new library
   const char other_driver[] = "another driver's pipeline library, which is not this one's";
-  for (SIZE_T length : {SIZE_T(4), sizeof(other_driver)}) {
+  for (SIZE_T length : {SIZE_T(4), SIZE_T(sizeof(other_driver))}) {
     hr = device->CreatePipelineLibrary(other_driver, length, __uuidof(ID3D12PipelineLibrary), nullptr);
     expect(hr == D3D12_ERROR_DRIVER_VERSION_MISMATCH, "a foreign blob of %llu bytes: %08lx, want %08lx",
            (UINT64)length, hr, D3D12_ERROR_DRIVER_VERSION_MISMATCH);
@@ -751,13 +754,78 @@ main(int argc, char **argv) {
     expect(named == model, "a library names its GPU %016llx, want its model's %016llx", named, model);
   }
 
+  ComPtr<ID3D12PipelineState> retained;
   if (instrumented) {
-    step("seed %u: a failed compiled-data allocation", seed);
-    ComPtr<ID3D12PipelineLibrary> failed_library;
+    step("seed %u: reopen an idle library and load one of its shared shaders", seed);
+    auto module = GetModuleHandleA("winemetal.dll");
+    auto start = (decltype(&WMTDiagTimeCalls))GetProcAddress(module, "WMTDiagTimeCalls");
+    auto take = (decltype(&WMTDiagTakeCalls))GetProcAddress(module, "WMTDiagTakeCalls");
+    if (!expect(start && take, "missing bridge call counters"))
+      return verdict();
+    auto copies = [&] {
+      static WMTDiagCall calls[WMTUnixCallCount];
+      take(calls, WMTUnixCallCount);
+      unsigned count = 0;
+      for (auto &[n, _, name] : calls)
+        if (name && (!strcmp(name, "DispatchData_alloc_init") || !strcmp(name, "DispatchData_getBytes")))
+          count += unsigned(n);
+      return count;
+    };
+    auto source = bytes;
+    source.resize(2 * size);
+    std::vector<char> saved;
+    ComPtr<ID3D12PipelineLibrary> reopened;
+    start();
+    copies();
+    hr = device->CreatePipelineLibrary(source.data(), size, __uuidof(ID3D12PipelineLibrary), nullptr);
+    expect(hr == S_FALSE, "validate a complete library: %08lx", hr);
+    auto validated = copies();
+    CHECK(device->CreatePipelineLibrary(source.data(), size, IID_PPV_ARGS(&reopened)));
+    auto opened = copies();
+    saved.resize(reopened->GetSerializedSize());
+    expect(saved.size() == size, "serialized size changed on reopen");
+    CHECK(reopened->Serialize(saved.data(), saved.size()));
+    auto written = copies();
+    printf("library %zu bytes, shader data calls on validation %u, open %u, save %u\n", size, validated, opened, written);
+    expect(!validated && !opened && !written, "unused shaders crossed the bridge");
     fail_data = true;
-    hr = device->CreatePipelineLibrary(bytes.data(), size, IID_PPV_ARGS(&failed_library));
+    hr = reopened->LoadComputePipeline(L"concurrent", &computes[0], IID_PPV_ARGS(&retained));
     fail_data = false;
-    expect(hr == E_OUTOFMEMORY && !failed_library, "compiled-data allocation failure: %08lx", hr);
+    expect(hr == E_OUTOFMEMORY && !retained, "compiled-data allocation failure: %08lx", hr);
+    retained.Reset();
+    CHECK(reopened->LoadComputePipeline(L"concurrent", &computes[0], IID_PPV_ARGS(&retained)));
+    expect(copies() == 1, "the first successful load must copy one shader");
+    ComPtr<ID3D12PipelineState> shared;
+    CHECK(reopened->LoadComputePipeline(L"shared", &computes[0], IID_PPV_ARGS(&shared)));
+    expect(!copies(), "another name copied the shared shader again");
+    step("seed %u: serialize a mixed library over its borrowed input", seed);
+    CHECK(reopened->Serialize(source.data(), size));
+    expect(!copies() && std::equal(bytes.begin(), bytes.end(), source.begin()), "an in-place save changed the input");
+    CHECK(reopened->StorePipeline(L"another", shared.Get()));
+    saved.resize(reopened->GetSerializedSize());
+    CHECK(reopened->Serialize(saved.data(), saved.size()));
+    if (!expect(saved.size() > size && saved.size() < source.size(), "one more name changed size to %zu", saved.size()))
+      return verdict();
+    fail_data = true;
+    hr = reopened->Serialize(source.data() + 1, saved.size());
+    fail_data = false;
+    expect(hr == E_OUTOFMEMORY && std::equal(bytes.begin(), bytes.end(), source.begin()),
+           "overlap under allocation failure changed the input: %08lx", hr);
+    CHECK(reopened->Serialize(source.data() + 1, saved.size()));
+    expect(std::equal(saved.begin(), saved.end(), source.begin() + 1), "overlap changed serialized shader data");
+    hr = device->CreatePipelineLibrary(source.data() + 1, saved.size(), __uuidof(ID3D12PipelineLibrary), nullptr);
+    expect(hr == S_FALSE, "the overlapping save did not reopen: %08lx", hr);
+    reopened.Reset();
+    std::fill(source.begin(), source.end(), 0);
+    CHECK(device->CreatePipelineLibrary(nullptr, 0, IID_PPV_ARGS(&reopened)));
+    CHECK(reopened->StorePipeline(L"retained", retained.Get()));
+    saved.resize(reopened->GetSerializedSize());
+    CHECK(reopened->Serialize(saved.data(), saved.size()));
+    reopened.Reset();
+    retained.Reset();
+    CHECK(device->CreatePipelineLibrary(saved.data(), saved.size(), IID_PPV_ARGS(&reopened)));
+    CHECK(reopened->LoadComputePipeline(L"retained", &computes[0], IID_PPV_ARGS(&retained)));
+    reopened.Reset();
     expect(conversions > 0, "the cold pipelines were not observed converting");
     InterlockedExchange64(&conversions, 0);
     step("seed %u: checksum-valid incompatible and malformed blobs", seed);
@@ -926,9 +994,10 @@ main(int argc, char **argv) {
   D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint;
   UINT64 target_bytes;
   device->GetCopyableFootprints(&target_desc, 0, 1, 0, &footprint, nullptr, nullptr, &target_bytes);
-  auto output = buffer(device.Get(), D3D12_HEAP_TYPE_DEFAULT, count * sizeof(UINT),
+  const UINT dispatches = count + (retained ? 1u : 0u);
+  auto output = buffer(device.Get(), D3D12_HEAP_TYPE_DEFAULT, dispatches * sizeof(UINT),
                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
-  auto readback = buffer(device.Get(), D3D12_HEAP_TYPE_READBACK, target_bytes + count * sizeof(UINT),
+  auto readback = buffer(device.Get(), D3D12_HEAP_TYPE_READBACK, target_bytes + dispatches * sizeof(UINT),
                          D3D12_RESOURCE_STATE_COPY_DEST);
   if (!expect(output && readback, "buffers were not made"))
     return verdict();
@@ -963,6 +1032,11 @@ main(int argc, char **argv) {
     list->SetPipelineState(computed.Get());
     list->Dispatch(1, 1, 1);
   }
+  if (retained) {
+    list->SetComputeRootUnorderedAccessView(1, output->GetGPUVirtualAddress() + count * sizeof(UINT));
+    list->SetPipelineState(retained.Get());
+    list->Dispatch(1, 1, 1);
+  }
   for (UINT i = 0; i < streams.size(); i++) {
     step("seed %u stream %u: deserialized stream output", seed, i);
     D3D12_PIPELINE_STATE_STREAM_DESC desc{sizeof(Stream), &streams[i]};
@@ -990,10 +1064,14 @@ main(int argc, char **argv) {
   D3D12_TEXTURE_COPY_LOCATION from{target.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX},
       to{readback.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, {.PlacedFootprint = footprint}};
   list->CopyTextureRegion(&to, 0, 0, 0, &from, nullptr);
-  list->CopyBufferRegion(readback.Get(), target_bytes, output.Get(), 0, count * sizeof(UINT));
+  list->CopyBufferRegion(readback.Get(), target_bytes, output.Get(), 0, dispatches * sizeof(UINT));
   CHECK(submit(device.Get(), queue.Get(), list.Get()));
   const char *got;
   CHECK(readback->Map(0, nullptr, (void **)&got));
+  if (retained) {
+    auto value = ((const UINT *)(got + target_bytes))[count], want = number.back() + bias[0];
+    expect(value == want, "pipeline after library release: %u, want %u", value, want);
+  }
   for (UINT i = 0; i < count; i++) {
     step("seed %u variant %u: readback", seed, i);
     const UINT *pixel = (const UINT *)got + 4 * i;

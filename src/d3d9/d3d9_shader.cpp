@@ -103,6 +103,9 @@ constants_within_profile(ShaderCode &code) {
   auto check_reg = [&](DWORD token) -> bool {
     const UINT type = shader_register_type(token);
     const UINT num = constant_register(token);
+    if ((token & D3DSHADER_ADDRESSMODE_MASK) == D3DSHADER_ADDRMODE_RELATIVE &&
+        (type == D3DSPR_CONST || type == D3DSPR_CONSTINT || (type >= D3DSPR_CONST2 && type <= D3DSPR_CONST4)))
+      code.indexes_constants = true;
     const auto within = [&](UINT limit) {
       code.software |= !code.pixel && num >= limit;
       return !code.pixel || num < limit;
@@ -332,30 +335,16 @@ MTLD3D9VertexShader::MTLD3D9VertexShader(IDirect3DDevice9 *device, ShaderCode co
   // oFog is RASTOUT register 1 (Microsoft Learn, vs_1_1 / vs_2_0). Detect before the first draw so fog source
   // selection does not wait on a translated variant.
   vertex_fog_ = fog_of(code_);
+  if (code_.indexes_constants) {
+    each_instruction(code_, [&](UINT opcode, DWORD, const DWORD *params, UINT length) {
+      if (length >= 5 && (opcode == D3DSIO_DEF || opcode == D3DSIO_DEFI)) {
+        auto &defs = opcode == D3DSIO_DEF ? float_defs_ : int_defs_;
+        defs.push_back({constant_register(params[0]), {params[1], params[2], params[3], params[4]}});
+      }
+      return true;
+    });
+  }
 }
-
-namespace {
-
-// MULLION_D3D9_REFUSALS=1 logs every draw a shader is refused for, with its reason, where the default logs the first:
-// a game's shaders fail for more than one reason, and the first alone hides the rest
-bool
-log_every_refusal() {
-  static const bool every = [] {
-    const char *value = getenv("MULLION_D3D9_REFUSALS");
-    return value && *value && strcmp(value, "0") != 0;
-  }();
-  return every;
-}
-
-} // namespace
-
-#define D3D9_REFUSED(...)                                                                                              \
-  do {                                                                                                                 \
-    if (log_every_refusal())                                                                                           \
-      Logger::err(str::format(__VA_ARGS__));                                                                           \
-    else                                                                                                               \
-      ERR_ONCE(__VA_ARGS__);                                                                                           \
-  } while (0)
 
 size_t
 PixelVariant::Hash::operator()(const PixelVariant &variant) const {
@@ -455,7 +444,7 @@ MTLD3D9VertexShader::translate(
           code_, &inputs, &slots, nullptr, nullptr, nullptr, variant.clip_planes, program, reason, false, 0, false,
           variant.software
       )) {
-    D3D9_REFUSED("D3D9: a draw with this vertex shader is refused: ", reason);
+    ERR_ONCE("D3D9: a draw with this vertex shader is refused: ", reason);
     return {};
   }
 
@@ -484,7 +473,7 @@ MTLD3D9VertexShader::translate(
         staged.data(), (UINT)staged.size(), program.dxbc.data(), program.dxbc.size() * sizeof(DWORD), &made.layout
     );
   if (FAILED(hr)) {
-    D3D9_REFUSED("D3D9: the D3D11 device did not take the translated vertex shader: 0x", std::hex, hr);
+    ERR_ONCE("D3D9: the D3D11 device did not take the translated vertex shader: 0x", std::hex, hr);
     return {};
   }
   return made;
@@ -515,7 +504,7 @@ MTLD3D9PixelShader::translate(ID3D11Device *device, const PixelVariant &variant)
           code_, nullptr, nullptr, &variant.alpha, &variant.fog, variant.stages ? &*variant.stages : nullptr, false,
           program, reason, variant.flat, variant.shadow, variant.srgb, false, variant.fetch4
       )) {
-    D3D9_REFUSED("D3D9: a draw with this pixel shader is refused: ", reason);
+    ERR_ONCE("D3D9: a draw with this pixel shader is refused: ", reason);
     return {};
   }
   sampled_ = program.bindings.samplers;
@@ -537,7 +526,7 @@ MTLD3D9PixelShader::translate(ID3D11Device *device, const PixelVariant &variant)
   const HRESULT hr =
       device->CreatePixelShader(program.dxbc.data(), program.dxbc.size() * sizeof(DWORD), nullptr, &made.shader);
   if (FAILED(hr)) {
-    D3D9_REFUSED("D3D9: the D3D11 device did not take the translated pixel shader: 0x", std::hex, hr);
+    ERR_ONCE("D3D9: the D3D11 device did not take the translated pixel shader: 0x", std::hex, hr);
     return {};
   }
   return made;
@@ -587,20 +576,21 @@ MTLD3D9Device::select_vertex_shader() {
   drawn_vertex_ = refused_vertex_ ? nullptr : bound_vertex_.ptr();
 }
 
+void
+MTLD3D9Device::bind_vertex_shader(IDirect3DVertexShader9 *shader) {
+  auto *next = static_cast<MTLD3D9VertexShader *>(shader);
+  // the tables borrow the bound shader's rows. drop the old views before releasing it.
+  vertex_constants_.floats.bind_local(next ? next->float_defs() : std::span<const LocalConstant>{});
+  vertex_constants_.ints.bind_local(next ? next->int_defs() : std::span<const LocalConstant>{});
+  vertex_shader_ = shader;
+  bound_vertex_ = next;
+  select_vertex_shader();
+}
+
 HRESULT
 MTLD3D9Device::SetVertexShader(IDirect3DVertexShader9 *shader) {
-  if (shader != vertex_shader_) {
-    vertex_shader_ = shader;
-    bound_vertex_ = static_cast<MTLD3D9VertexShader *>(shader);
-    select_vertex_shader();
-    if (bound_vertex_) {
-      // the def instructions a program carries set the constant registers when it is bound, which an application
-      // can overwrite with a later SetVertexShaderConstantF (wined3d's shader_apply_def_constants). the translated
-      // program reads a def'd constant directly as the immediate, but a relative address reads the constant buffer,
-      // which only has the registers' contents (Wine visual.c test_mova's c[a0.x + 3] over the def'd c0 to c6)
-      bound_vertex_->apply_def_constants(vertex_constants_);
-    }
-  }
+  if (shader != vertex_shader_)
+    bind_vertex_shader(shader);
   if (recording_)
     record(StateKey{StateKey::VertexShader, 0, 0});
   return S_OK;

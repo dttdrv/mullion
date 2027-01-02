@@ -14,6 +14,7 @@ namespace {
 
 constexpr std::array<const char *, size_t(Id::Count)> kNames = {
     "memory_limit",
+    "resolve_samples",
 };
 
 struct Switches {

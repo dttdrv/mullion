@@ -1,4 +1,5 @@
 #pragma once
+#include "mullion_api.hpp"
 #include "Metal.hpp"
 #include "mullion_workarounds.hpp"
 #include <cstdint>
@@ -7,31 +8,31 @@ namespace mullion::memory {
 
 // the memory an application is told it may use and the most Mullion lets it allocate: 95% of the device's
 // recommendedMaxWorkingSetSize, leaving the system its share of unified memory (and macOS 26 its kernel: Admit)
-uint64_t Limit(WMT::Device device);
+MULLION_API uint64_t Limit(WMT::Device device);
 
 // whether the macOS release faults on going past recommendedMaxWorkingSetSize (macOS 26 and earlier)
-bool OverLimitPanics();
+MULLION_API bool OverLimitPanics();
 
 // the budget an application is told (DXGI's QueryVideoMemoryInfo): Limit while macOS has memory to spare, and less as
 // it runs short, as Windows lowers a budget under memory pressure so a game shrinks its pools before the system pages
 // (BudgetAt, mullion_budget.hpp). Asked of macOS at most every 250 ms, since a game polls it each frame
 // (MULLION_MEMORY_BUDGET=fixed ignores pressure). the normal budget is 70% of recommendedMaxWorkingSetSize.
 // MULLION_BUDGET_FACTOR=f (0.25 to 0.95) sets another share
-uint64_t Budget(WMT::Device device);
+MULLION_API uint64_t Budget(WMT::Device device);
 
 inline constexpr uint64_t kPoolMinBytes = 256 << 10;
 inline constexpr uint64_t kTexturePoolAge = 2000;
-uint64_t TexturePoolLimit(WMT::Device device);
+MULLION_API uint64_t TexturePoolLimit(WMT::Device device);
 
 // the pressure governor gives memory back while macOS runs short of it, at
 // warning pressure or worse: the texture pools empty at once instead of after their 2 seconds, and the residency
 // heartbeat stops asking for an idle game's memory to stay wired. Governing is whether that applies now
-bool Governing();
+MULLION_API bool Governing();
 
 // events set when the budget changes (DXGI's RegisterVideoMemoryBudgetChangeNotificationEvent), and once when
 // registered, as Windows does. A thread watches the budget while any is registered
-uint32_t RegisterBudgetEvent(WMT::Device device, void *event);
-void UnregisterBudgetEvent(uint32_t cookie);
+MULLION_API uint32_t RegisterBudgetEvent(WMT::Device device, void *event);
+MULLION_API void UnregisterBudgetEvent(uint32_t cookie);
 
 // on macOS 26 and earlier, making more than recommendedMaxWorkingSetSize resident can panic the kernel
 inline bool
@@ -63,6 +64,6 @@ Admit(WMT::Device device, Size &&size) {
 // mipmaps and textures placed in a heap all can). a 4096x4096 RGBA16F texture takes 64 MB instead of 128
 // (tools/metal-bench/lossy.swift, d3d12_lossy_textures). an integer or normalized texture stays lossless: Metal's lossy
 // compression changes nearly every texel of random data, in any format
-bool Lossy(WMT::Device device, const WMTTextureInfo &info);
+MULLION_API bool Lossy(WMT::Device device, const WMTTextureInfo &info);
 
 } // namespace mullion::memory

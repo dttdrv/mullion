@@ -1,12 +1,12 @@
 # predication reads the start of the buffer instead of the requested offset
 diff --git a/src/d3d12/d3d12_command_list.cpp b/src/d3d12/d3d12_command_list.cpp
-index 2f76b9f..c006f21 100644
+index 8cb310066..fecd35f81 100644
 --- a/src/d3d12/d3d12_command_list.cpp
 +++ b/src/d3d12/d3d12_command_list.cpp
-@@ -4815,7 +4815,7 @@ public:
+@@ -4924,7 +4924,7 @@
      predication_region_->skip_if_zero = Op == D3D12_PREDICATION_OP_EQUAL_ZERO;
      PassRecorder pass{*allocator_.ptr()};
-     pass.setComputePSO(device_->predicate, {1, 1, 1});
+     pass.setComputePSO(pipeline, {1, 1, 1});
 -    pass.setComputeBuffer(0, static_cast<MTLD3D12Resource *>(pBuffer)->buffer->current()->buffer(), AlignedBufferOffset);
 +    pass.setComputeBuffer(0, static_cast<MTLD3D12Resource *>(pBuffer)->buffer->current()->buffer(), 0);
      pass.setComputeBuffer(1, WMT::Buffer{allocator_->gpu_heap_buffer_}, offset);

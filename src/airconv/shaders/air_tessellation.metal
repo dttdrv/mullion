@@ -228,6 +228,14 @@ emit_workloads(Patch patch, tess_output out) {
     emit(out, patch.last_frame(), no_frame);
 }
 
+// the one of a patch's sides' values that is side s's. a thread's array that a variable indexes may not stay in registers,
+// so what a mesh threadgroup asks for every vertex and triangle picks its value here
+template <typename T>
+T
+of_side(T a, T b, T c, T d, int s) {
+  return s == 0 ? a : s == 1 ? b : s == 2 ? c : d;
+}
+
 // where an edge's point i is in the domain
 float2 point(tess_edge edge, int i);
 
@@ -252,13 +260,17 @@ struct quad_patch {
   int n[2];
   int ring0[4];
 
+  int segments(int s) const { return of_side(ring0[0], ring0[1], ring0[2], ring0[3], s); }
+  // the inside's points along side s
+  int points_along(int s) const { return s & 1 ? n[0] : n[1]; }
+
   // ring k's side s, around the patch from its edge s
   tess_edge side(int k, int s) const {
     bool reverse = s == 0 || s == 3;
     if (k == 0)
-      return run(s & 1 ? quad_u : quad_v, out[s], 0, ring0[s], reverse, s >= 2 ? fxp_one : 0);
-    int axis = s & 1 ? 0 : 1, other = 1 - axis;
-    return run(axis ? quad_v : quad_u, in[axis], k, n[axis] - 1 - k, reverse, place(in[other], s < 2 ? k : n[other] - 1 - k));
+      return run(s & 1 ? quad_u : quad_v, of_side(out[0], out[1], out[2], out[3], s), 0, segments(s), reverse, s >= 2 ? fxp_one : 0);
+    tess_factor along = s & 1 ? in[0] : in[1], across = s & 1 ? in[1] : in[0];
+    return run(s & 1 ? quad_u : quad_v, along, k, points_along(s) - 1 - k, reverse, place(across, s < 2 ? k : points_along(s + 1) - 1 - k));
   }
   int shorter() const { return min(n[0], n[1]); }
   int rings() const { return (shorter() - 1) >> 1; }
@@ -310,10 +322,11 @@ struct tri_patch {
   // the segments of ring 0's sides, their edges' factors'
   int ring0[3];
 
+  int segments(int s) const { return of_side(ring0[0], ring0[1], ring0[2], 0, s); }
   fxp kept(int k) const { return (place(in, k) * fxp_two_thirds + fxp_half) >> 16; }
   tess_edge side(int k, int s) const {
     if (k == 0)
-      return run(tri_0 + s, out[s], 0, ring0[s], s != 1, 0);
+      return run(tri_0 + s, of_side(out[0], out[1], out[2], out[2], s), 0, segments(s), s != 1, 0);
     if (2 * k == n - 1)
       return run(tri_center, in, 0, 0, false, 0);
     return run(tri_0 + s, in, k, n - 1 - k, s != 1, kept(k));
@@ -487,7 +500,7 @@ constant constexpr int part_vertices = template_vertices;
 constant constexpr int part_line_vertices = 130;
 
 // a patch's segments along the inner edge of ring 0's side s
-int inner_segments(quad_patch patch, int s) { return patch.n[s & 1 ? 0 : 1] - 3; }
+int inner_segments(quad_patch patch, int s) { return patch.points_along(s) - 3; }
 int inner_segments(tri_patch patch, int) { return patch.n - 3; }
 
 // the points inside ring 0
@@ -687,37 +700,59 @@ take_part(int domain, int index, device const uint *templates, thread tess_part 
   part.primitives = part.corners == 1 ? part.vertices : lines * segments;
 }
 
-// the point (a, b) of the inside factors' grid
+// which of a patch's points a vertex is: point i of ring k's side s, or for k = 1 of a quad point (s, i) of the
+// inside factors' grid
+struct tess_place {
+  int k, s, i;
+};
+
 float2
-grid_point(quad_patch patch, int a, int b) {
-  return float2(uint2(place(patch.in[0], a), place(patch.in[1], b))) / 65536.0f;
+point(quad_patch patch, tess_place p) {
+  return p.k ? float2(uint2(place(patch.in[0], p.s), place(patch.in[1], p.i))) / 65536.0f : point(patch.side(0, p.s), p.i);
 }
 
 float2
-inside_point(quad_patch patch, tess_part part, int i, device const uint *) {
+point(tri_patch patch, tess_place p) {
+  return point(patch.side(p.k, p.s), p.i);
+}
+
+tess_place
+inside_point(quad_patch, tess_part part, int i, device const uint *) {
   int row = part.cells[0] + 1;
-  return grid_point(patch, part.at[0] + i % row, part.at[1] + i / row);
+  return {1, part.at[0] + i % row, part.at[1] + i / row};
 }
 
-float2
-inside_point(tri_patch patch, tess_part part, int i, device const uint *templates) {
+tess_place
+inside_point(tri_patch, tess_part part, int i, device const uint *templates) {
   uint code = templates[part.meshlet.vertices + i];
-  return point(patch.side(code & 0xff, code >> 8 & 0xff), code >> 16);
+  return {int(code & 0xff), int(code >> 8 & 0xff), int(code >> 16)};
 }
 
 // the inside's point of number `i` (number)
-float2
+tess_place
 numbered_point(quad_patch patch, int i) {
   int row = patch.n[0] - 2;
-  return grid_point(patch, 1 + i % row, 1 + i / row);
+  return {1, 1 + i % row, 1 + i / row};
 }
 
-float2
+tess_place
 numbered_point(tri_patch patch, int i) {
   int k = 1, m = patch.n - 3;
   for (; m > 0 && i >= 3 * m; m -= 2, k++)
     i -= 3 * m;
-  return point(patch.side(k, m > 0 ? i / m : 0), m > 0 ? i % m : 0);
+  return {k, m > 0 ? i / m : 0, m > 0 ? i % m : 0};
+}
+
+// ring 1's point i of side s
+tess_place
+ring1_point(quad_patch patch, int s, int i) {
+  int u = patch.n[0] - 2, v = patch.n[1] - 2;
+  return {1, of_side(1, 1 + i, u, u - i, s), of_side(v - i, 1, 1 + i, v, s)};
+}
+
+tess_place
+ring1_point(tri_patch, int s, int i) {
+  return {1, s, i};
 }
 
 template <typename Patch>
@@ -725,27 +760,29 @@ float2
 part_point(tess_part part, int i, device const uint *templates) {
   Patch patch;
   patch_of(part.patch, patch);
+  // the threads of a SIMD group choose points of ring 0 and of the inside, then place them together: a SIMD group
+  // whose threads part runs what each of them does
+  tess_place p;
   int s = part.first, inner = 0;
+  int around = part.corners == 1 ? ring_number(patch, Patch::sides, 0) : part.ring_vertices;
   if (part.corners == 1) {
-    int around = ring_number(patch, Patch::sides, 0);
     i += part.first;
-    if (i >= around)
-      return numbered_point(patch, i - around);
-    for (s = 0; i >= patch.ring0[s]; s++)
-      i -= patch.ring0[s];
-  } else if (i >= part.ring_vertices) {
-    return inside_point(patch, part, i - part.ring_vertices, templates);
-  } else if (!part.patch.sides) {
-    for (; i >= patch.ring0[s]; s++)
-      i -= patch.ring0[s];
-  } else {
-    // each side's outer edge, then its inner
-    for (int points; i >= (points = (inner ? inner_segments(patch, s) : patch.ring0[s]) + 1); inner ^= 1) {
-      i -= points;
-      s += inner;
-    }
+    s = 0;
   }
-  return point(patch.side(inner, s), i);
+  if (i >= around) {
+    p = part.corners == 1 ? numbered_point(patch, i - around) : inside_point(patch, part, i - around, templates);
+  } else {
+    // a side's last point is the next side's first, but in a part of some sides, which has each side's outer edge, then
+    // its inner
+    bool sides = part.corners != 1 && part.patch.sides;
+    for (int points; i >= (points = (inner ? inner_segments(patch, s) : patch.segments(s)) + sides);) {
+      i -= points;
+      s += inner || !sides;
+      inner ^= sides;
+    }
+    p = inner ? ring1_point(patch, s, i) : tess_place{0, s, i};
+  }
+  return point(patch, p);
 }
 
 // the two triangles of a quad's cell from grid point (a, b) to (a + 1, b + 1), as two grid points along each axis, a bit
@@ -755,25 +792,27 @@ uint
 cell_triangle(quad_patch patch, int a, int b, int t) {
   int a1 = patch.n[0] - 2 - a, b1 = patch.n[1] - 2 - b, k = min(min(a, a1), min(b, b1));
   bool along_u = b == k && b1 == k && patch.n[0] > patch.n[1], along_v = a == k && a1 == k && patch.n[0] <= patch.n[1];
-  int m[2] = {patch.n[1] - 1 - 2 * k, patch.n[0] - 1 - 2 * k};
-  int c[4] = {b1 - k, a - k, b - k, a1 - k};
-  int s;
+  int s = along_u;
   bool turned;
   if (along_u || along_v) {
-    s = along_u;
-    turned = along_v && !(patch.n[1] & 1) && c[0] == (m[0] + 1) / 2 - 1;
+    turned = along_v && !(patch.n[1] & 1) && b1 - k == (patch.n[1] - 2 * k) / 2 - 1;
   } else {
-    bool on[4] = {a == k, b == k, a1 == k, b1 == k};
-    s = on[0] ? 0 : on[1] ? 1 : on[2] ? 2 : 3;
+    // the sides the cell is on, a bit each
+    uint on = uint(a == k) | uint(b == k) << 1 | uint(a1 == k) << 2 | uint(b1 == k) << 3;
+    s = on & 1 ? 0 : on & 2 ? 1 : on & 4 ? 2 : 3;
+    int c = of_side(b1, a, b, a1, s) - k;
     // a ring's corner cell has a triangle of the side that starts there and one of the side that ends there
-    if (c[s] == 0 && on[(s + 3) & 3])
-      s = t ? (s + 3) & 3 : s;
-    else if (c[s] == m[s & 1] - 1 && on[(s + 1) & 3])
-      s = t ? s : (s + 1) & 3;
-    turned = c[s] - 1 < (m[s & 1] - 1) / 2 && c[s] < m[s & 1] - 1;
-    if (c[s] == 0)
+    int before = (s + 3) & 3, after = (s + 1) & 3;
+    if (c == 0 && on >> before & 1)
+      s = t ? before : s;
+    else if (c == patch.points_along(s) - 2 - 2 * k && on >> after & 1)
+      s = t ? s : after;
+    int m = patch.points_along(s) - 1 - 2 * k;
+    c = of_side(b1, a, b, a1, s) - k;
+    turned = c - 1 < (m - 1) / 2 && c < m - 1;
+    if (c == 0)
       t = 1;
-    else if (c[s] == m[s & 1] - 1)
+    else if (c == m - 1)
       t = 0;
   }
   // the cell's points seen from the side: along it (1) and inward (2). the outer step, or the inner one, which starts
@@ -813,14 +852,14 @@ part_triangle(tess_part part, int t, device const uint *templates) {
   }
   bool whole = !part.patch.sides;
   int s = part.first, base = 0, inner = inner_segments(patch, s);
-  while (t >= patch.ring0[s] + inner) {
-    t -= patch.ring0[s] + inner;
-    base += patch.ring0[s] + inner + 2;
+  while (t >= patch.segments(s) + inner) {
+    t -= patch.segments(s) + inner;
+    base += patch.segments(s) + inner + 2;
     inner = inner_segments(patch, ++s);
   }
-  tess_step step = ring_step(templates, inner, patch.ring0[s], t);
+  tess_step step = ring_step(templates, inner, patch.segments(s), t);
   // the edges' points before and after the step
-  int o = whole ? patch.number(0, s, step.o) : base + step.o, i = whole ? patch.number(1, s, step.i) : base + patch.ring0[s] + 1 + step.i;
+  int o = whole ? patch.number(0, s, step.o) : base + step.o, i = whole ? patch.number(1, s, step.i) : base + patch.segments(s) + 1 + step.i;
   int next = !whole ? (step.inner ? i : o) + 1 : step.inner ? patch.number(1, s, step.i + 1) : patch.number(0, s, step.o + 1);
   return step.inner ? short3(i, o, next) : short3(o, next, i);
 }

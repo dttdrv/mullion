@@ -1,13 +1,20 @@
-diff --git a/src/mullion/mullion_query.hpp b/src/mullion/mullion_query.hpp
 --- a/src/mullion/mullion_query.hpp
 +++ b/src/mullion/mullion_query.hpp
-@@ -116,2 +116,4 @@
+@@ -115,6 +115,8 @@
+   issue(uint64_t seqId, bool ended, const std::vector<HostBuffer> &windows, const std::vector<uint64_t> &offsets,
+         const std::vector<uint64_t> &pixel_segments) {
      assert(seqId >= seq_id_begin);
 +    if (seqId != seq_id_begin)
 +      accumulated_value_ = 0;
      auto first = seqId == seq_id_begin ? occlusion_counter_begin : 0;
-@@ -123,2 +125,4 @@
+     auto end = ended ? occlusion_counter_end : offsets.back();
+     assert(first <= end);
+@@ -146,6 +148,8 @@
+     if (offsets.size() > 2 && first)
+       window = std::upper_bound(offsets.begin(), offsets.end(), first) - offsets.begin() - 1;
      while (first < end && accumulated_value_) {
 +      if (window)
 +        accumulated_value_ = 0;
-       auto data = windows[window].samples;
+       auto data = static_cast<const uint64_t *>(windows[window].memory);
+       if (!data) {
+         accumulated_value_.reset();

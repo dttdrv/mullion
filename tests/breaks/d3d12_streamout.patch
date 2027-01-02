@@ -1,11 +1,11 @@
 # drops the stream-output statistics destination during a draw.
 --- a/src/d3d12/d3d12_command_list.cpp
 +++ b/src/d3d12/d3d12_command_list.cpp
-@@ -1746,7 +1746,7 @@ public:
+@@ -2562,7 +2562,7 @@ public:
        targets.address[b] = so_views_[b].BufferLocation;
        targets.size[b] = so_views_[b].SizeInBytes;
        targets.filled[b] = so_views_[b].BufferFilledSizeLocation;
--      targets.statistics[b] = so_statistics_[b];
+-      targets.statistics[b] = stream_queries_[b].empty() ? 0 : stream_queries_[b].back().address();
 +      targets.statistics[b] = 0;
      }
      return targets;

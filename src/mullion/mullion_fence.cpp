@@ -20,6 +20,7 @@
 #include "mullion_shared_texture.hpp"
 #include "log/log.hpp"
 #include "util_env.hpp"
+#include "util_module.hpp"
 #include <array>
 #include <mutex>
 #include <string>
@@ -36,23 +37,37 @@ Fence::reset() {
   this->event_ = device_.newSharedEvent();
 }
 
-EventListener::EventListener() :
-    shared_event_listener_(SharedEventListener_create()),
-    event_listener_thread_([this]() { SharedEventListener_start(this->shared_event_listener_); }) {};
+obj_handle_t
+EventListener::Get() try {
+  std::call_once(start_, [this] {
+    // the listener is released by its run loop. create the thread first so it always has an owner.
+    thread_ = mullion::thread([this] {
+      ready_.wait(false, std::memory_order_acquire);
+      if (listener_)
+        SharedEventListener_start(listener_);
+    });
+    listener_ = SharedEventListener_create();
+    ready_.store(true, std::memory_order_release);
+    ready_.notify_one();
+    if (!listener_) {
+      thread_.join();
+      ready_.store(false, std::memory_order_relaxed);
+      throw std::bad_alloc();
+    }
+  });
+  return listener_;
+} catch (const std::bad_alloc &) {
+  return NULL_OBJECT_HANDLE;
+} catch (const MTLD3DError &) {
+  return NULL_OBJECT_HANDLE;
+}
 
 EventListener::~EventListener() {
-  SharedEventListener_destroy(shared_event_listener_);
-  event_listener_thread_.join();
-}
-
-void
-EventListener::setEventOnValue(Fence const *fence, HANDLE event, uint64_t value) {
-  setEventOnValue(fence->sharedEvent(), event, value);
-}
-
-void
-EventListener::setEventOnValue(WMT::SharedEvent shared, HANDLE event, uint64_t value) {
-  MTLSharedEvent_setWin32EventAtValue(shared.handle, shared_event_listener_, event, value, false);
+  if (thread_.joinable()) {
+    if (!this_thread::isInModuleDetachment())
+      SharedEventListener_destroy(listener_);
+    thread_.join();
+  }
 }
 
 #ifdef _WIN32
@@ -147,23 +162,9 @@ sweep() {
   }
 }
 
-// the thread runs this module's code, and a program may unload the DLL while a handle is open: from the first kept
-// fence on, the module stays
-bool
-pinned() {
-  static const bool pin = [] {
-    HMODULE module;
-    return GetModuleHandleExW(
-        GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN, reinterpret_cast<LPCWSTR>(&sweep),
-        &module
-    );
-  }();
-  return pin;
-}
-
 void
 retainSharedFence(HANDLE handle, WMT::SharedEvent event, const char (&event_name)[54]) {
-  if (!pinned()) {
+  if (FAILED(KeepModuleLoaded())) {
     WARN("shareHandle: the fence opens only while one of its objects lives: its module cannot be kept loaded");
     return;
   }

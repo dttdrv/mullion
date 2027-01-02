@@ -209,7 +209,7 @@ else:
         self.assertEqual(self.command("compare", before, before, "--max-regression", "0"), 0)
         self.assertEqual(self.command("compare", before, self.report, self.report, before, "--max-regression", "0"), 0)
         for changed in ({"exe_sha256": "other"}, {"env": {"MTL_DEBUG_LAYER": "1"}},
-                        {"env": {"MULLION_D3D12_METAL4": "0"}}, {"env": {"MULLION_SHADER_CACHE": "1"}}):
+                        {"env": {"MULLION_SHADER_CACHE": "1"}}):
             self.report.write_text(json.dumps({**data, **changed}))
             self.assertNotEqual(self.command("compare", before, self.report, "--max-regression", "1000"), 0)
         for changed in ({"frames": 3}, {"scenes": {}}, {"scenes": {"draws": {"ok": False}}},

@@ -48,6 +48,8 @@ public:
       return S_OK;
     }
     auto shared_event_listener = this->m_parent->GetMullionDevice().queue().GetSharedEventListener();
+    if (!shared_event_listener)
+      return E_OUTOFMEMORY;
     MTLSharedEvent_setWin32EventAtValue(event.handle, shared_event_listener, Event, Value, true);
     return S_OK;
   };

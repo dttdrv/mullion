@@ -1,12 +1,21 @@
 # sampler cache keys retain ignored fields
 --- a/src/d3d11/d3d11_state_object.cpp
 +++ b/src/d3d11/d3d11_state_object.cpp
-@@ -380,7 +380,7 @@
+@@ -60,7 +60,7 @@
+
+ private:
+   Rc<Sampler> sampler_;
+-  const D3D11_SAMPLER_DESC &desc_;
++  const D3D11_SAMPLER_DESC desc_;
+   MTLD3D10SamplerState d3d10_;
+ };
+
+@@ -337,7 +337,7 @@
    if (!ppSamplerState)
      return S_FALSE;
 
--  return Find(desc, ppSamplerState, [&]() -> std::unique_ptr<MTLD3D11SamplerState> {
-+  return Find(*pSamplerDesc, ppSamplerState, [&]() -> std::unique_ptr<MTLD3D11SamplerState> {
+-  return Find(desc, ppSamplerState, [&](const auto &desc) -> std::unique_ptr<MTLD3D11SamplerState> {
++  return Find(*pSamplerDesc, ppSamplerState, [&](const auto &) -> std::unique_ptr<MTLD3D11SamplerState> {
      WMTSamplerInfo info{};
      bool border = FillMetalSamplerInfo(
          info, desc, D3D11_DECODE_MIN_FILTER(desc.Filter) != 0, D3D11_DECODE_MAG_FILTER(desc.Filter) != 0,

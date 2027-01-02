@@ -3,13 +3,11 @@
 // https://learn.microsoft.com/windows/win32/api/d3d12/ns-d3d12-d3d12_resource_uav_barrier).
 // timestamps sample "at the instant that the GPU is finished with all the preceding workload" (D3D11.3 functional
 // specification, 20.4.3). "Encodes a compute pass and other memory operations into a command buffer." (Apple,
-// MTL4ComputeCommandEncoder.h). a timestamp is sampled where its encoder ends, and one between draws where the open
-// render pass ends: the draws on both sides of it share the pass.
-#include "d3d12_test.hpp"
+// MTL4ComputeCommandEncoder.h). consecutive timestamps share the end of the first draw's pass. including the
+// second draw in that pass would charge its fragment work to the first draw.
+#include "d3d12_encoder_trace.hpp"
 #include "../../src/winemetal/winemetal.h"
 #include <algorithm>
-#include <filesystem>
-#include <fstream>
 
 static constexpr UINT group = 64;
 // below, at and above the shader's threadgroup boundary, and of so many groups that work begun beside the dispatch
@@ -241,13 +239,9 @@ main(int argc, char **argv) {
   auto make4 =
       reinterpret_cast<obj_handle_t (*)(obj_handle_t, uint64_t)>(GetProcAddress(bridge, "MTL4CounterHeap_new"));
   auto release = reinterpret_cast<decltype(&NSObject_release)>(GetProcAddress(bridge, "NSObject_release"));
-  auto family =
-      reinterpret_cast<decltype(&MTLDevice_supportsFamily)>(GetProcAddress(bridge, "MTLDevice_supportsFamily"));
-  if (!expect(all_devices && object && make4 && release && family, "Metal bridge unavailable"))
+  if (!expect(all_devices && object && make4 && release, "Metal bridge unavailable"))
     return verdict();
   auto devices = all_devices(), metal = object(devices, 0);
-  // Direct3D 12 keeps off Metal 4 below Apple9, where Metal 4 refuses software ray tracing (UsesMetal4)
-  const bool supported = family(metal, WMTGPUFamilyMetal4) && family(metal, WMTGPUFamilyApple9);
   std::vector<obj_handle_t> made;
   for (obj_handle_t heap; (heap = make4(metal, 1));)
     made.push_back(heap);
@@ -257,63 +251,10 @@ main(int argc, char **argv) {
   // cross the 4096 entries of a timestamp heap without asking Metal for an invalid heap to find that limit
   if (argc > 2)
     return run(cs, vs, ps, 4096 + 1, UINT(made.size()));
-  char temporary[MAX_PATH], directory[MAX_PATH], exe[MAX_PATH];
-  CHECK(GetTempPathA(sizeof(temporary), temporary) ? S_OK : E_FAIL);
-  CHECK(GetModuleFileNameA(nullptr, exe, sizeof(exe)) ? S_OK : E_FAIL);
-  for (bool metal4 : {false, true}) {
-    if (metal4 && !supported) {
-      printf("skipped: device does not support MTLGPUFamilyMetal4 and MTLGPUFamilyApple9\n");
-      return trace::wrong ? verdict() : 77;
-    }
-    step("Metal %u passes", metal4 ? 4 : 3);
-    CHECK(GetTempFileNameA(temporary, "mtl", 0, directory) ? S_OK : E_FAIL);
-    DeleteFileA(directory);
-    CHECK(CreateDirectoryA(directory, nullptr) ? S_OK : E_FAIL);
-    SetEnvironmentVariableA("MULLION_LOG_PATH", directory);
-    SetEnvironmentVariableA("MULLION_LOG_LEVEL", "info");
-    SetEnvironmentVariableA("MULLION_TRACE_ENCODERS", "1");
-    SetEnvironmentVariableA("MULLION_DIAG", nullptr);
-    SetEnvironmentVariableA("MULLION_D3D12_METAL4", metal4 ? "1" : "0");
-    auto command = std::string("\"") + exe + "\" " + (argc > 1 ? argv[1] : "dxil") + " child";
-    STARTUPINFOA startup{sizeof(startup)};
-    PROCESS_INFORMATION process{};
-    CHECK(
-        CreateProcessA(exe, command.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &startup, &process) ? S_OK
-                                                                                                              : E_FAIL
-    );
-    DWORD waited = WaitForSingleObject(process.hProcess, 120000), result = 1;
-    if (waited != WAIT_OBJECT_0)
-      TerminateProcess(process.hProcess, 1);
-    GetExitCodeProcess(process.hProcess, &result);
-    CloseHandle(process.hThread);
-    CloseHandle(process.hProcess);
-    expect(waited == WAIT_OBJECT_0 && result == 0, "child result %lu, wait %lu", result, waited);
-    unsigned render = 0, compute = 0, blit = 0, traced = 0;
-    for (auto &entry : std::filesystem::directory_iterator(directory)) {
-      std::ifstream log(entry.path());
-      for (std::string line; std::getline(log, line);) {
-        unsigned r, c, b, api;
-        if (sscanf(line.c_str(), "info:  D3D12 encoders Metal%u: render=%u compute=%u blit=%u", &api, &r, &c, &b) ==
-            4) {
-          expect(api == (metal4 ? 4u : 3u), "requested Metal%u, got Metal%u", metal4 ? 4 : 3, api);
-          render += r;
-          compute += c;
-          blit += b;
-          traced++;
-        }
-      }
-    }
-    expect(traced != 0, "no D3D12 encoder trace");
-    expect(render == 1, "render passes: %u", render);
-    // Metal 3 begins an encoder where the kind of work changes: a size's dispatches are three, its copies three (one,
-    // one, and the readbacks together), and the resolves and the texture's copy after the draws one more. copies of up
-    // to 4 KB are dispatches, so the small sizes, which come first, are all in the first compute encoder
-    const auto large = std::ranges::count_if(sizes, [](UINT size) { return size * sizeof(UINT) > 4096; });
-    expect(
-        metal4 ? compute == 2 && blit == 0 : compute == 3 * large && blit == 3 * large + 1,
-        "compute=%u blit=%u", compute, blit
-    );
-    std::filesystem::remove_all(directory);
-  }
+  auto [render, compute] = count_encoders(std::string(argc > 1 ? argv[1] : "dxil") + " child");
+  expect(render == 2, "render passes: %u", render);
+  // the dispatches and copies before the draws share one encoder, the resolves and the texture's copy after them
+  // another
+  expect(compute == 2, "compute encoders: %u", compute);
   return verdict();
 }

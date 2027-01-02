@@ -28,23 +28,30 @@ class MTLD3D12HeapImpl : public MTLD3D12Pageable<MTLD3D12Heap> {
 
   D3D12_HEAP_DESC desc_;
   std::once_flag tiles_;
-  bool mapped_ = false;
+  uint64_t first_tile_ = 0;
 
 public:
   MTLD3D12HeapImpl(MTLD3D12Device *pDevice) : MTLD3D12Pageable<MTLD3D12Heap>(pDevice) {}
 
   // placed resources carry their own residency. only sparse mappings reach the heap directly.
-  void
+  uint64_t
   PrepareTiles() final {
     if (heap)
       std::call_once(tiles_, [this] {
-        mapped_ = device_->RegisterTileHeap(heap);
+        // a new heap may reuse a released heap's address. assign disjoint tile numbers on first use.
+        static std::atomic_uint64_t next_tile{1};
+        if (device_->RegisterTileHeap(heap))
+          first_tile_ = next_tile.fetch_add(
+              align(desc_.SizeInBytes, D3D12_TILED_RESOURCE_TILE_SIZE_IN_BYTES) / D3D12_TILED_RESOURCE_TILE_SIZE_IN_BYTES,
+              std::memory_order_relaxed
+          );
       });
+    return first_tile_;
   }
 
   ~MTLD3D12HeapImpl() {
     if (heap)
-      EndAfterWorkInFlight(device_, [device = device_, heap = std::move(heap), mapped = mapped_] {
+      EndAfterWorkInFlight(device_, [device = device_, heap = std::move(heap), mapped = first_tile_ != 0] {
         if (mapped)
           device->UnregisterTileHeap(heap);
       });
@@ -87,8 +94,13 @@ public:
       if (!size_aligned)
         return FAIL(E_INVALIDARG);
       memory = std::shared_ptr<void>(
-          VirtualAlloc(nullptr, size_aligned, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE),
-          [](void *address) { if (address) VirtualFree(address, 0, MEM_RELEASE); }
+          residency::AllocatePages([&] {
+            return VirtualAlloc(nullptr, size_aligned, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE);
+          }),
+          [](void *address) {
+            if (address)
+              VirtualFree(address, 0, MEM_RELEASE);
+          }
       );
       return memory ? S_OK : FAIL(E_OUTOFMEMORY);
     }
@@ -120,7 +132,9 @@ public:
 
   HRESULT
   Import(const void *Address, HANDLE Mapping, SIZE_T Size) {
-    void *address = Mapping ? MapViewOfFile(Mapping, FILE_MAP_ALL_ACCESS, 0, 0, 0) : const_cast<void *>(Address);
+    void *address = Mapping
+                        ? residency::AllocatePages([&] { return MapViewOfFile(Mapping, FILE_MAP_ALL_ACCESS, 0, 0, 0); })
+                        : const_cast<void *>(Address);
     memory = std::shared_ptr<void>(address, [Mapping](void *pointer) { if (Mapping && pointer) UnmapViewOfFile(pointer); });
     MEMORY_BASIC_INFORMATION region, next;
     if (Size) {

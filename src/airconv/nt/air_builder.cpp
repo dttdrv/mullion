@@ -1,4 +1,5 @@
 #include "air_builder.hpp"
+#include "../transforms/drop_texture_fences.hpp"
 #include "llvm/IR/TypedPointerType.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/IR/DerivedTypes.h"
@@ -259,11 +260,13 @@ AIRBuilder::CreateAtomicCmpXchg(
   }
   PushTexelOffset(Texture, Ops);
 
-  AllocaInst *Alloca = builder.CreateAlloca(TyTexel, 0u);
-  Value *Ptr = builder.CreateConstGEP1_64(TyTexel, Alloca, 0u);
-  builder.CreateStore(CmpVec4, Ptr);
+  // inlining a group with a loop-local alloca introduces stacksave and stackrestore, which AIR lacks
+  IRBuilder<> Entry(getContext());
+  Entry.SetInsertPointPastAllocas(builder.GetInsertBlock()->getParent());
+  auto *Expected = Entry.CreateAlloca(TyTexel);
+  builder.CreateStore(CmpVec4, Expected);
 
-  Ops.push_back(Alloca);
+  Ops.push_back(Expected);
   Ops.push_back(NewVec4);
   Ops.push_back(getInt(0)); // success: memory order relaxed
   Ops.push_back(getInt(0)); // failure: memory order relaxed
@@ -275,7 +278,7 @@ AIRBuilder::CreateAtomicCmpXchg(
 
   auto Ret = CreateTextureCall(Texture, FnName, getBoolTy(), Ops, Attrs);
 
-  auto Old = builder.CreateLoad(TyTexel, Ptr);
+  auto Old = builder.CreateLoad(TyTexel, Expected);
   return {Texture.Unbound ? builder.CreateSelect(Texture.Unbound, Constant::getNullValue(TyTexel), Old) : Old, Ret};
 }
 
@@ -529,6 +532,24 @@ AIRBuilder::CreateRead(
   return {builder.CreateExtractValue(Result, {0u}), builder.CreateExtractValue(Result, {1u})};
 }
 
+void
+AIRBuilder::CreateAtomicStore(const Texture &Texture, Value *Handle, Value *Pos, Value *ArrayIndex, Value *ValVec4) {
+  if (DiscardWrites)
+    return;
+  auto &TexInfo = TextureInfo[Texture.kind];
+  SmallVector<Value *> Ops{Handle, ValVec4, Pos};
+  if (TexInfo.is_array)
+    Ops.push_back(ArrayIndex ? ArrayIndex : getInt(0));
+  PushTexelOffset(Texture, Ops);
+  Ops.push_back(getInt(0)); // memory order relaxed
+  Ops.push_back(getInt(Texture::acesss_readwrite));
+  AirCall(
+      std::string("air.atomic_store_explicit_") + TexInfo.air_symbol_suffix +
+          getTypeOverloadSuffix(getTexelType(Texture), getTexelSign(Texture)),
+      getVoidTy(), Ops, AirAttributes({{1, Attribute::Captures}}), {getTextureHandleType(Texture)}
+  );
+}
+
 CallInst *
 AIRBuilder::CreateWrite(
     const Texture &Texture, Value *Handle, Value *Pos, Value *ArrayIndex, Value *CubeFace, Value *Level, Value *ValVec4,
@@ -567,8 +588,12 @@ AIRBuilder::CreateWrite(
   FnName += getTypeOverloadSuffix(getTexelType(Texture), getTexelSign(Texture));
 
   auto Write = AirCall(FnName, getVoidTy(), Ops, Attrs, {getTextureHandleType(Texture)});
-  if (Texture.memory_access == Texture::acesss_readwrite) // a thread reads what it wrote only past a fence
-    CreateTextureFence(Texture, Handle);
+  // a thread reads what it wrote, and its later store to a texel stays the later one, only past a fence
+  if (Texture.memory_access == Texture::acesss_readwrite) {
+    auto Fence = CreateTextureFence(Texture, Handle);
+    if (Texture.StoresOnly)
+      Fence->setMetadata(StoreFenceMetadata, MDNode::get(getContext(), {}));
+  }
   return Write;
 }
 

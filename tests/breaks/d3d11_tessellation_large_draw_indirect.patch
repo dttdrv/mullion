@@ -1,0 +1,12 @@
+# drop the last object group in each row of a bounded indirect draw
+--- a/src/winemetal/unix/metal_encoders.c
++++ b/src/winemetal/unix/metal_encoders.c
+@@ -1659,7 +1659,7 @@
+       const struct wmtcmd_render_mullion_tessellation_resolved *body = (const void *)next;
+       const uint32_t *grid = body->grid.ptr;
+       draw_mesh_parts(
+-          state, MTLSizeMake(grid[0], grid[1], grid[2]), body->max_object_threadgroups,
++          state, MTLSizeMake(grid[0] - !!grid[0], grid[1], grid[2]), body->max_object_threadgroups,
+           MTLSizeMake(body->threads_per_patch, 32 / body->threads_per_patch, 1), MTLSizeMake(32, 1, 1),
+           WMTRenderStageObject, TessellationOrigin, NULL
+       );

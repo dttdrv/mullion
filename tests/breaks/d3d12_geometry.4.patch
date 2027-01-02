@@ -1,6 +1,5 @@
 # a packed draw restarts InstanceID at zero in every object threadgroup
 # family native
-# family native-metal3
 diff --git a/src/airconv/dxbc_converter_gs.cpp b/src/airconv/dxbc_converter_gs.cpp
 index 71a0628..044f580 100644
 --- a/src/airconv/dxbc_converter_gs.cpp

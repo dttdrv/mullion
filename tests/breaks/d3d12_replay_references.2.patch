@@ -1,0 +1,12 @@
+# a device made after the application released the one the replay ran on does not go on with it.
+--- a/src/d3d12/d3d12_pipeline_replay.cpp
++++ b/src/d3d12/d3d12_pipeline_replay.cpp
+@@ -428,8 +428,6 @@
+     // a device made once the application released the one the replay ran on goes on with it. one device's threads at
+     // a time: a device of another adapter made while they run leaves them the list, at a quarter of the CPUs, and when
+     // their device is released first the rest waits for the next device made. that loses warm-up, nothing else
+-    if (recorder.replay && !recorder.replay->running.load())
+-      Run(device, recorder.replay);
+     return;
+   }
+   auto replay = std::make_shared<Replay>();

@@ -1,17 +1,17 @@
 # drop the final control point from a direct geometry stream-output draw.
 --- a/src/d3d12/d3d12_command_list.cpp
 +++ b/src/d3d12/d3d12_command_list.cpp
-@@ -2426,7 +2426,12 @@
+@@ -2301,7 +2301,12 @@
      );
      if (!parts)
        return;
--    auto Offset = UploadDrawInputs(View, Args, "geometry inputs", Count);
+-    auto address = UploadDrawInputs(View, Args, "geometry inputs", Count);
 +    auto shorter = Args;
 +    if constexpr (std::is_same_v<Arguments, D3D12_DRAW_ARGUMENTS>)
 +      --shorter.VertexCountPerInstance;
 +    else
 +      --shorter.IndexCountPerInstance;
-+    auto Offset = UploadDrawInputs(View, shorter, "geometry inputs", Count);
++    auto address = UploadDrawInputs(View, shorter, "geometry inputs", Count);
      bool mesh_only = MeshOnly();
-     auto stage = mesh_only ? WMTRenderCommandSetMeshBuffer : WMTRenderCommandSetObjectBuffer;
-     EncodeBuffer(stage, Offset, SM50_BINDING_INDEX_INDEX_BUFFER);
+     auto stage = mesh_only ? WMTRenderStageMesh : WMTRenderStageObject;
+     EncodeAddress(stage, address, SM50_BINDING_INDEX_INDEX_BUFFER);

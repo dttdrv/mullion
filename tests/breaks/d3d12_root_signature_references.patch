@@ -1,0 +1,12 @@
+# a root signature holds the device by a public reference until it is destroyed.
+--- a/src/d3d12/d3d12_root_signature.cpp
++++ b/src/d3d12/d3d12_root_signature.cpp
+@@ -452,7 +452,7 @@
+ class MTLD3D12RootSignatureImpl : public MTLD3D12PipelineObject<MTLD3D12RootSignature> {
+
+   // its end uses the device, which the application may have released before a pipeline or list let the signature go
+-  Com<MTLD3D12Device, false> kept_device_;
++  Com<MTLD3D12Device> kept_device_;
+   std::vector<uint8_t> blob_;
+   LPCWSTR subobject_;
+   std::vector<uint32_t> qword_offsets_;

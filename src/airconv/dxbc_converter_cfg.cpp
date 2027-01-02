@@ -2,6 +2,7 @@
 #include "dxbc_converter.hpp"
 #include "dxbc_instructions.hpp"
 #include <memory>
+#include <set>
 #include <stack>
 
 using namespace microsoft;
@@ -62,6 +63,71 @@ to_shader_scaler_type(microsoft::D3D10_SB_RESOURCE_RETURN_TYPE type) {
   Refuse("an invalid resource return type");
   return ScalerDataType::Float;
 };
+
+static std::vector<BasicBlock *>
+successors(const BasicBlock &bb) {
+  return std::visit(
+      patterns{
+          [](const BasicBlockConditionalBranch &to) { return std::vector{to.true_branch, to.false_branch}; },
+          [](const BasicBlockUnconditionalBranch &to) { return std::vector{to.target}; },
+          [](const BasicBlockSwitch &to) {
+            std::vector<BasicBlock *> all;
+            if (to.case_default)
+              all.push_back(to.case_default);
+            for (auto &[_, body] : to.cases)
+              all.push_back(body);
+            return all;
+          },
+          [](const BasicBlockInstanceBarrier &to) { return std::vector{to.active, to.sync}; },
+          [](const BasicBlockHullShaderWriteOutput &to) { return std::vector{to.epilogue}; },
+          [](const BasicBlockCall &to) { return std::vector{to.return_point}; },
+          [](const BasicBlockDXIL &to) { return std::vector{to.next}; },
+          [](const auto &) { return std::vector<BasicBlock *>{}; },
+      },
+      bb.target
+  );
+}
+
+// the blocks one thread can run after the block, which is one of them itself if it is in a loop
+static std::set<const BasicBlock *>
+reachable(const BasicBlock &bb) {
+  std::set<const BasicBlock *> seen;
+  auto next = successors(bb);
+  while (!next.empty()) {
+    auto to = next.back();
+    next.pop_back();
+    if (!seen.insert(to).second)
+      continue;
+    auto after = successors(*to);
+    next.insert(next.end(), after.begin(), after.end());
+  }
+  return seen;
+}
+
+// marks the textures of which a store can be followed by another (UnorderedAccessViewInfo::stores_again), by one that
+// shares a loop with it only if `loops`
+static void
+find_repeated_stores(const std::vector<std::unique_ptr<BasicBlock>> &all_bb, ShaderInfo &shader_info, bool loops) {
+  std::map<uint32_t, std::map<const BasicBlock *, uint32_t>> stores;
+  for (auto &bb : all_bb)
+    bb->instructions.for_each(patterns{
+        [&](const InstStoreUAVTyped &store) { stores[store.dst.range_id][bb.get()]++; },
+        [](const auto &) {},
+    });
+  for (auto &[range_id, blocks] : stores) {
+    std::map<const BasicBlock *, std::set<const BasicBlock *>> after;
+    for (auto &[bb, _] : blocks)
+      after[bb] = reachable(*bb);
+    shader_info.uavMap[range_id].stores_again = std::any_of(blocks.begin(), blocks.end(), [&](auto &block) {
+      auto from = block.first;
+      if (block.second > 1 && (loops || !after[from].contains(from)))
+        return true;
+      return std::any_of(blocks.begin(), blocks.end(), [&](auto &to) {
+        return after[from].contains(to.first) && (loops || !after[to.first].contains(from));
+      });
+    });
+  }
+}
 
 std::vector<std::unique_ptr<BasicBlock>>
 read_control_flow(
@@ -727,6 +793,11 @@ read_control_flow(
     call_targets = new_call_targets;
   }
 
+  find_repeated_stores(
+      all_bb, shader_info,
+      sm50_shader->shader_type == microsoft::D3D11_SB_COMPUTE_SHADER ||
+          sm50_shader->shader_type == microsoft::D3D10_SB_PIXEL_SHADER
+  );
   return all_bb;
 }
 

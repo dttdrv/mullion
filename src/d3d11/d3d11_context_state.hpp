@@ -8,6 +8,7 @@
 #include "d3d11_state_object.hpp"
 #include "d3d11_view.hpp"
 #include "mullion_binding_set.hpp"
+#include "mullion_state.hpp"
 #include "log/log.hpp"
 #include "d3d11_resource.hpp"
 #include "util_string.hpp"
@@ -70,7 +71,7 @@ struct D3D11InputAssemblerStageState {
   */
   DXGI_FORMAT IndexBufferFormat;
   UINT IndexBufferOffset;
-  D3D11_PRIMITIVE_TOPOLOGY Topology;
+  InputTopology Topology;
   ManagedInputLayout layout = nullptr;
   uint32_t vertex_slots = 0;
 };
@@ -84,10 +85,12 @@ struct D3D11OutputMergerStageState {
   UINT MinUAVBinding = D3D11_1_UAV_SLOT_COUNT;
   UINT MaxUAVBinding = 0;
 
-  IMTLD3D11DepthStencilState* DepthStencilState;
+  ID3D11DepthStencilState *DepthStencilState;
+  DepthStencilBinding depth_stencil{};
   UINT StencilRef;
 
-  IMTLD3D11BlendState* BlendState;
+  ID3D11BlendState *BlendState;
+  const BlendBinding *blend = nullptr;
   FLOAT BlendFactor[4] = {1, 1, 1, 1};
 
   UINT SampleMask = 0xffffffff;
@@ -117,6 +120,7 @@ struct D3D11RasterizerStageState {
   UINT NumScissorRects;
   UINT NumViewports;
   Com<IMTLD3D11RasterizerState, false> RasterizerState;
+  RasterizerBinding binding = kDefaultRasterizer;
 };
 
 template <typename T> class D3D11StagesState: public std::array<T, 6> {

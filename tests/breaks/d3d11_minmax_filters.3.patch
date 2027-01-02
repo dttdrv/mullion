@@ -1,5 +1,4 @@
 # a joined first sample's value is its unreduced one: what it feeds no longer reads its emulation
-# family native,native-metal3
 diff --git a/src/airconv/transforms/merge_minmax_branches.cpp b/src/airconv/transforms/merge_minmax_branches.cpp
 index 7c34152..dbfe65a 100644
 --- a/src/airconv/transforms/merge_minmax_branches.cpp

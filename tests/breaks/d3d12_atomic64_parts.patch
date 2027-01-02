@@ -1,12 +1,10 @@
-# resource atomics do not request the dispatch origin
---- a/src/airconv/dxbc_signature.cpp
-+++ b/src/airconv/dxbc_signature.cpp
-@@ -1208,7 +1208,7 @@
- // groups
- void declare_dispatch_origin(SM50ShaderInternal *sm50_shader) {
-   if (sm50_shader->shader_type != microsoft::D3D11_SB_COMPUTE_SHADER ||
--      !(sm50_shader->groups_work_together || sm50_shader->device_atomics64) || !sm50_shader->reads_dispatch_position)
-+      !sm50_shader->groups_work_together || !sm50_shader->reads_dispatch_position)
-     return;
-   auto index = sm50_shader->func_signature.DefineInput(InputStageInGridOrigin{});
-   sm50_shader->signature_handlers.push_back([=](SignatureContext &ctx) {
+# the resident workers run the first round only
+--- a/src/airconv/dxbc_converter.cpp
++++ b/src/airconv/dxbc_converter.cpp
+@@ -1491,5 +1491,5 @@
+-  builder.CreateCondBr(builder.CreateICmpULT(next[2], groups[2]), next_bb, exit_bb);
++  builder.CreateCondBr(builder.getFalse(), next_bb, exit_bb);
+
+   builder.SetInsertPoint(next_bb);
+   // the threads of a group are done with its groupshared memory before the next group's use it
+   if (llvm::any_of(kernel->getParent()->globals(), [](auto &global) {

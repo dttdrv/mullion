@@ -1,4 +1,5 @@
 #pragma once
+#include "mullion_api.hpp"
 #include "Metal.hpp"
 #include "rc/util_rc_ptr.hpp"
 #include <atomic>
@@ -24,7 +25,7 @@ public:
 
   // `reduction` (SM50_SAMPLER_REDUCTION): a minimum or maximum filter, which Metal's sampler applies where it can and
   // the shader emulates elsewhere (the metadata says which)
-  static Rc<Sampler> createSampler(
+  static MULLION_API Rc<Sampler> createSampler(
       WMT::Device device, const WMTSamplerInfo &info, float lod_bias, const float *border_color = nullptr,
       unsigned reduction = 0
   );

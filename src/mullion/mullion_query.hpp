@@ -91,28 +91,6 @@ private:
   uint64_t next_offset = 0;
 };
 
-struct VisibilityResultWindow {
-#ifdef __i386__
-  BufferPages pages;
-#endif
-  WMT::Reference<WMT::Buffer> buffer;
-  const uint64_t *samples = nullptr;
-
-  VisibilityResultWindow(WMT::Device device, uint64_t count) {
-    WMTBufferInfo info{.length = count * sizeof(uint64_t), .options = WMTResourceHazardTrackingModeUntracked};
-#ifdef __i386__
-    pages = AllocateBufferPages(info);
-    if (!pages)
-      return;
-    // visibility counts accumulate into the previous contents.
-    std::memset(pages.get(), 0, count * sizeof(uint64_t));
-#endif
-    buffer = device.newBuffer(info);
-    if (buffer)
-      samples = static_cast<const uint64_t *>(info.memory.get());
-  }
-};
-
 class VisibilityResultQuery : public RcObject<VisibilityResultQuery> {
 public:
   bool pipeline_statistics = false;
@@ -134,7 +112,7 @@ public:
   void end(uint64_t offset) { occlusion_counter_end = offset; }
 
   void
-  issue(uint64_t seqId, bool ended, const std::vector<VisibilityResultWindow> &windows, const std::vector<uint64_t> &offsets,
+  issue(uint64_t seqId, bool ended, const std::vector<HostBuffer> &windows, const std::vector<uint64_t> &offsets,
         const std::vector<uint64_t> &pixel_segments) {
     assert(seqId >= seq_id_begin);
     auto first = seqId == seq_id_begin ? occlusion_counter_begin : 0;
@@ -163,12 +141,12 @@ public:
 
 private:
   void
-  accumulate(uint64_t first, uint64_t end, const std::vector<VisibilityResultWindow> &windows, const std::vector<uint64_t> &offsets) {
+  accumulate(uint64_t first, uint64_t end, const std::vector<HostBuffer> &windows, const std::vector<uint64_t> &offsets) {
     size_t window = 0;
     if (offsets.size() > 2 && first)
       window = std::upper_bound(offsets.begin(), offsets.end(), first) - offsets.begin() - 1;
     while (first < end && accumulated_value_) {
-      auto data = windows[window].samples;
+      auto data = static_cast<const uint64_t *>(windows[window].memory);
       if (!data) {
         accumulated_value_.reset();
         break;
@@ -206,7 +184,10 @@ public:
     }
     visibility_result_offsets.push_back(num_results);
     for (size_t i = 0; i + 1 < visibility_result_offsets.size(); ++i)
-      windows.emplace_back(device, visibility_result_offsets[i + 1] - visibility_result_offsets[i]);
+      windows.emplace_back(
+          device, (visibility_result_offsets[i + 1] - visibility_result_offsets[i]) * sizeof(uint64_t),
+          WMTResourceHazardTrackingModeUntracked
+      );
   }
   ~VisibilityResultReadback() {
     for (size_t i = 0; i < queries.size(); i++)
@@ -222,7 +203,7 @@ public:
   std::vector<uint64_t> visibility_result_offsets;
   // the segments whose samples are pixel shader runs, for pipeline statistics
   std::vector<uint64_t> pixel_segments;
-  std::vector<VisibilityResultWindow> windows;
+  std::vector<HostBuffer> windows;
 };
 
 class TimestampQuery : public RcObject<TimestampQuery> {
@@ -254,15 +235,18 @@ using TimestampQueryList = std::vector<std::pair<Rc<TimestampQuery>, uint64_t>>;
 class TimestampReadback {
 public:
   TimestampReadback(
-      WMT::Device device, uint64_t metal4_frequency, diag::TimestampSamples &pool, uint64_t num_samples,
+      WMT::Device device, uint64_t frequency, diag::TimestampSamples &pool, uint64_t num_samples,
       TimestampQueryList &&queries
   ) :
-      queries_(std::move(queries)), pool_(pool), num_samples_(num_samples), metal4_frequency_(metal4_frequency) {
-    samples_.push_back(pool_.Take(device, false, metal4_frequency_));
+      queries_(std::move(queries)),
+      pool_(pool),
+      num_samples_(num_samples),
+      frequency_(frequency) {
+    samples_.push_back(pool_.Take(device, false));
     if (!samples_.front())
       return;
     for (auto remaining = num_samples_; remaining > pool_.limit; remaining -= pool_.limit)
-      samples_.push_back(pool_.Take(device, false, metal4_frequency_));
+      samples_.push_back(pool_.Take(device, false));
   }
 
   ~TimestampReadback() {
@@ -274,9 +258,8 @@ public:
         WMT::CounterSampleBuffer{source.sample_buffer}.resolveCounterRange(
             source.start_of_encoder_sample_index, count, results.data() + index, count * sizeof(uint64_t)
         );
-        if (metal4_frequency_)
-          for (auto &time : std::span(results).subspan(index, count))
-            time = diag::TimestampSamples::Nanoseconds(time, metal4_frequency_);
+        for (auto &time : std::span(results).subspan(index, count))
+          time = diag::TimestampSamples::Nanoseconds(time, frequency_);
       }
     for (const auto &[query, sample_index] : queries_)
       query->issue(results[sample_index]);
@@ -314,8 +297,7 @@ private:
   std::vector<WMT::Reference<WMT::CounterSampleBuffer>> samples_;
   std::vector<std::pair<uint64_t, WMTSampleBufferAttachmentInfo>> ranges_;
   uint64_t num_samples_;
-  // 0 on Metal 3
-  uint64_t metal4_frequency_;
+  uint64_t frequency_;
 };
 
 class TimestampQueryState {
@@ -335,11 +317,11 @@ public:
   }
 
   std::unique_ptr<TimestampReadback>
-  flush(uint64_t metal4_frequency, diag::TimestampSamples &pool) {
+  flush(uint64_t frequency, diag::TimestampSamples &pool) {
     if (num_samples_ == 0)
       return {};
 
-    auto ret = std::make_unique<TimestampReadback>(device_, metal4_frequency, pool, num_samples_, std::move(queries_));
+    auto ret = std::make_unique<TimestampReadback>(device_, frequency, pool, num_samples_, std::move(queries_));
     num_samples_ = 0;
     queries_ = {};
     return ret;
@@ -355,7 +337,7 @@ struct QueryReadbacks {
   std::unique_ptr<VisibilityResultReadback> visibility;
   std::unique_ptr<TimestampReadback> timestamp;
   std::vector<const uint64_t *> omitted;
-  // the events of a Metal 4 queue's operations, which it is not documented to keep
+  // the events of the queue's operations, which it is not documented to keep
   std::vector<WMT::Reference<WMT::Event>> events;
 };
 

@@ -15,16 +15,15 @@ adds its name there, its row below, and a test that fails without it.
 | Name | Fault | Where | What Mullion does |
 |---|---|---|---|
 | `memory_limit` | Allocating more than `recommendedMaxWorkingSetSize` and making it resident panics the kernel ([KosmicKrisp's KK_WORKAROUND_20](https://docs.mesa3d.org/drivers/kosmickrisp/workarounds.html), fixed in macOS 27) | macOS 26 and earlier | Refuses an application's buffer, texture, committed resource or heap that would take the device's allocated memory past 95% of the working set, with `E_OUTOFMEMORY` ([`mullion_memory.hpp`](../src/mullion/mullion_memory.hpp)). The budget DXGI reports is that 95% on every macOS |
+| `resolve_samples` | A pass that loads an 8-sample attachment, draws and resolves at the end can corrupt a 4x4 block. An [upstream](../README.md#credits) Direct3D 11 reproducer saw 111 wrong frames in 55,640 with the resolve in the draw pass and none in 82,970 with a separate resolve pass | M5 Max, macOS 27.3.1; not at 2 or 4 samples, and not in a pass that loads nothing | A resolve of 8 samples, by `ResolveSubresource`, `ResolveSubresourceRegion` or `EndRenderPass`, gets a pass of its own if the pass before it loaded an attachment ([`d3d12_resolve_samples`](../tests/d3d12/d3d12_resolve_samples.cpp)) |
 
 ## In the shader converter
 
-The converter's workarounds change the shaders it writes, so they are named in `MULLION_AIRCONV_SKIP` (comma
-separated), which also names its other optional steps, and a shader cache made with one left out is a cache of other
-shaders: clear it, or use `MULLION_SHADER_CACHE=0`, when comparing. [`tests/fuzz.py`](../tests/fuzz.py) found these,
-and [`tools/metal-bench/integer_miscompiles.swift`](../tools/metal-bench/integer_miscompiles.swift) shows each in plain
+The converter's workarounds are always on. [`tests/fuzz.py`](../tests/fuzz.py) found these, and
+[`tools/metal-bench/integer_miscompiles.swift`](../tools/metal-bench/integer_miscompiles.swift) shows each in plain
 Metal, so a macOS release can be checked for it without Mullion.
 
-| `MULLION_AIRCONV_SKIP` | Fault | Where | What the converter does |
+| Name | Fault | Where | What the converter does |
 |---|---|---|---|
 | `sign-bit-counts` | Metal's compiler counts the leading zeros and the ones of a value it can tell is all ones or zero (a sign-extended bool) as if it were 16 bits wide: `clz(c == 0 ? ~0u : 0u)` is 16, `popcount` of it 16 | M6, macOS 27.3 | Every 32-bit `clz` is a `ctz` of the reversed bits, and every 32-bit `popcount` a `popcount` of them, which Metal does not fold back ([`airconv_context.cpp`](../src/airconv/airconv_context.cpp)) |
 | `constant-dividends` | Metal's compiler divides a constant by a variable wrongly for some divisors, how many depending on the program around it: `0xfffffffe / 3` gives `0x55555555`, and over a million divisors `0xfffffffe / y` was wrong for 12% in one kernel (a division of two variables is right) | M6, macOS 27.3 | A 32-bit constant dividend goes through `reverse_bits` twice, which Metal does not fold, so the division is of two values |

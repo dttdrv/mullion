@@ -1,5 +1,4 @@
 #include "mullion_info.hpp"
-#include "config/config.hpp"
 #include <algorithm>
 #include <cerrno>
 #include <cstdlib>
@@ -9,6 +8,12 @@
 #include <version.h>
 
 namespace mullion {
+
+bool
+ShaderValidationEnabled() {
+  auto validation = env::getEnvVar("MTL_SHADER_VALIDATION");
+  return !validation.empty() && validation != "0";
+}
 
 std::string
 GetVersionDescriptionText(uint32_t ApiVersion, uint32_t FeatureLevel) {
@@ -48,29 +53,12 @@ GetVersionDescriptionText(uint32_t ApiVersion, uint32_t FeatureLevel) {
   return str::format("Mullion D3D", ApiVersion, " FL_", feature_level_text, " ", MULLION_VERSION);
 }
 
-WMTMetalVersion
-ShaderMetalVersion(WMT::Device device) {
-  int asked = Config::getInstance().getOption<int>("mullion.shaderMetalVersion", Config::getInstance().getOption<int>("dxmt.shaderMetalVersion", 0));
-  auto version = asked == WMTMetal310 || asked == WMTMetal320 || asked == WMTMetal400 ? WMTMetalVersion(asked)
-                                                                                      : WMTMetalVersionMax;
-  uint64_t macos_major_version = 0;
-  WMTGetOSVersion(&macos_major_version, nullptr, nullptr);
-  // Metal 4.0 is macOS 26's and its GPU family's
-  if (macos_major_version < 26 || !device.supportsFamily(WMTGPUFamilyMetal4))
-    version = std::min(WMTMetal320, version);
-  // Metal 3.2 is macOS 15's, and what the converter needs of it is basically not there on other GPUs
-  if (macos_major_version < 15 || !device.supportsFamily(WMTGPUFamilyApple7))
-    version = std::min(WMTMetal310, version);
-  return version;
-}
-
-void
-MaximizeConcurrentCompilation(WMT::Device device) {
-  uint64_t macos_major_version = 0, macos_minor_version = 0;
-  WMTGetOSVersion(&macos_major_version, &macos_minor_version, nullptr);
-  if (device.supportsFamily(WMTGPUFamilyApple7) ||
-      !(macos_major_version >= 16 && macos_major_version <= 26 && macos_minor_version < 2))
-    device.setShouldMaximizeConcurrentCompilation(true);
+bool
+HasMetal4(WMT::Device device) {
+  if (device.supportsFamily(WMTGPUFamilyMetal4))
+    return true;
+  ERR("Mullion needs Metal 4: a Mac with Apple silicon and macOS 26 or later");
+  return false;
 }
 
 SM50_SHADER_FLAG
@@ -109,7 +97,7 @@ MeshBytesPerDraw(WMT::Device device) {
   }
   // "up to 4 GB of payload and mesh geometry per draw for devices in the Apple7 and Apple8 GPU families" (Metal
   // Feature Set Tables): 2^32 bytes, which 2^21 mesh threadgroups of 2 KB fill (measured on an M1 Pro)
-  return device.supportsFamily(WMTGPUFamilyApple7) && !device.supportsFamily(WMTGPUFamilyApple9) ? 1ull << 32 : -1ull;
+  return device.supportsFamily(WMTGPUFamilyApple9) ? -1ull : 1ull << 32;
 }
 
 uint32_t

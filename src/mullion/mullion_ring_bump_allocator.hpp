@@ -1,6 +1,7 @@
 #pragma once
 
 #include "mullion_buffer.hpp"
+#include "mullion_resident.hpp"
 #include "log/log.hpp"
 #include "thread.hpp"
 #include "util_cpu_fence.hpp"
@@ -69,7 +70,7 @@ public:
 
   class Block {
   public:
-    WMT::Reference<WMT::Buffer> buffer;
+    Resident<WMT::Buffer> buffer;
     uint64_t gpu_address;
 
     Block() = default;
@@ -101,31 +102,25 @@ class StagingBufferBlockAllocator {
 public:
   StagingBufferBlockAllocator(WMT::Device device) : device_(device) {}
 
-  struct Block {
-    BufferPages pages;
-    WMT::Reference<WMT::Buffer> buffer;
-    uint64_t gpu_address;
+  struct Block : HostBuffer {
+    using HostBuffer::HostBuffer;
 
     UploadSlice
     slice(size_t offset) const {
-      return {static_cast<std::byte *>(pages.get()) + offset, buffer, offset};
+      return {static_cast<std::byte *>(memory) + offset, buffer, offset};
     }
   };
 
   Block
   allocate(size_t block_size) {
-    WMTBufferInfo info{
-        .length = block_size,
-        .options = WMTResourceStorageModeShared | WMTResourceCPUCacheModeWriteCombined |
-                   WMTResourceHazardTrackingModeUntracked,
-    };
-    auto pages = AllocateBufferPages(info);
-    if (!pages)
+    Block block(
+        device_, block_size,
+        WMTResourceStorageModeShared | WMTResourceCPUCacheModeWriteCombined | WMTResourceHazardTrackingModeUntracked,
+        Block::Initial::Overwrite
+    );
+    if (!block)
       throw std::bad_alloc();
-    auto buffer = device_.newBuffer(info);
-    if (!buffer)
-      throw std::bad_alloc();
-    return {std::move(pages), std::move(buffer), info.gpu_address};
+    return block;
   }
 
 private:

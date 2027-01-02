@@ -2,11 +2,9 @@
 // may be left out only where nothing wrote either since the same resolve (MTLD3D12CommandQueue's FindRepeats). each
 // case ends with a resolve whose texels are known. the committed target also checks reuse across calls.
 // a resolve left out costs no render pass: a child process's trace counts them
-#include "d3d12_test.hpp"
+#include "d3d12_encoder_trace.hpp"
 #include <algorithm>
 #include <cstring>
-#include <filesystem>
-#include <fstream>
 
 enum class Target { Placed, PlacedUAV, CommittedUAV };
 
@@ -360,50 +358,6 @@ run(Target kind, const char *only = nullptr) {
   return 0;
 }
 
-// the render passes of the named case, from the trace of a child process that runs it alone
-static unsigned
-render_passes(const char *exe, const char *name, Target target = Target::Placed) {
-  char temporary[MAX_PATH], directory[MAX_PATH];
-  GetTempPathA(sizeof(temporary), temporary);
-  if (!expect(
-          GetTempFileNameA(temporary, "mtl", 0, directory) && DeleteFileA(directory) &&
-              CreateDirectoryA(directory, nullptr),
-          "%s", "no directory for the trace"
-      ))
-    return 0;
-  SetEnvironmentVariableA("MULLION_LOG_PATH", directory);
-  SetEnvironmentVariableA("MULLION_LOG_LEVEL", "info");
-  SetEnvironmentVariableA("MULLION_TRACE_ENCODERS", "1");
-  SetEnvironmentVariableA("MULLION_DIAG", nullptr);
-  auto mode = target == Target::CommittedUAV ? "committed" : "count";
-  auto command = std::string("\"") + exe + "\" " + mode + " \"" + name + "\"";
-  STARTUPINFOA startup{sizeof(startup)};
-  PROCESS_INFORMATION process{};
-  DWORD result = 1;
-  if (expect(
-          CreateProcessA(exe, command.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &startup, &process), "%s",
-          "the child does not start"
-      )) {
-    if (WaitForSingleObject(process.hProcess, 120000) != WAIT_OBJECT_0)
-      TerminateProcess(process.hProcess, 1);
-    GetExitCodeProcess(process.hProcess, &result);
-    CloseHandle(process.hThread);
-    CloseHandle(process.hProcess);
-  }
-  expect(!result, "%s: the child returns %lu", name, result);
-  unsigned passes = 0;
-  for (auto &entry : std::filesystem::directory_iterator(directory)) {
-    std::ifstream log(entry.path());
-    for (std::string line; std::getline(log, line);) {
-      unsigned api, render;
-      if (sscanf(line.c_str(), "info:  D3D12 encoders Metal%u: render=%u", &api, &render) == 2)
-        passes += render;
-    }
-  }
-  std::filesystem::remove_all(directory);
-  return passes;
-}
-
 int
 main(int argc, char **argv) {
   if (argc > 2) {
@@ -413,15 +367,13 @@ main(int argc, char **argv) {
   for (auto kind : {Target::Placed, Target::PlacedUAV, Target::CommittedUAV})
     if (int failed = run(kind))
       return failed;
-  char exe[MAX_PATH];
-  CHECK(GetModuleFileNameA(nullptr, exe, sizeof(exe)) ? S_OK : E_FAIL);
   step("render passes");
-  unsigned once = render_passes(exe, "once"), again = render_passes(exe, "again"),
-           cleared = render_passes(exe, "source cleared");
+  unsigned once = count_encoders("count once").render, again = count_encoders("count again").render,
+           cleared = count_encoders("count \"source cleared\"").render;
   expect(once && again == once, "a repeated resolve costs render passes: %u, %u without it", again, once);
   expect(cleared > once, "%u render passes with a second clear and resolve, %u without", cleared, once);
-  auto before = render_passes(exe, "once before other work", Target::CommittedUAV);
-  auto across = render_passes(exe, "again in the next list", Target::CommittedUAV);
+  auto before = count_encoders("committed \"once before other work\"").render;
+  auto across = count_encoders("committed \"again in the next list\"").render;
   expect(before && across == before, "committed UAV across calls: %u render passes, %u without the repeat", across, before);
   return verdict();
 }

@@ -9,7 +9,7 @@ d3d10_link_depends = []
 
 d3d10core_dll = shared_library('d3d10core', d3d10core_src, d3d10core_res,
   name_prefix         : '',
-  dependencies        : [ d3d11_dep, dxgi_dep, util_dep ],
+  dependencies        : [ mullion_dep ],
   include_directories : [ mullion_include_path ],
   install             : true,
   install_dir         : windows_native_install_dir,
@@ -28,7 +28,7 @@ custom_target('postprocess_libd3d10core',
   input : d3d10core_dll,
   output: 'd3d10core.dll.postproc',
   command : [ winebuild, '--builtin', '@INPUT@' ],
-  depends : d3d11_builtin,
+  depends : mullion_builtin,
   build_by_default : true
 )
 endif

@@ -1,13 +1,10 @@
 # erase per-pass encoding time
-diff --git a/src/mullion/mullion_context.cpp b/src/mullion/mullion_context.cpp
 --- a/src/mullion/mullion_context.cpp
 +++ b/src/mullion/mullion_context.cpp
-@@ -1648,7 +1648,7 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
-     }
+@@ -1545,5 +1545,5 @@
      if constexpr (Profile)
        if (profiled)
 -        profiled->passes.back().encoding = diag::Now() - profiled->passes.back().encoding;
 +        profiled->passes.back().encoding = 0;
-     encoder_index--;
    }
    if (diag::events)

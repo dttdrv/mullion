@@ -28,13 +28,9 @@ namespace mullion {
 
 // lists can record the resolve before the writer. both must bind the same buffer for the life of the heap.
 struct MTLD3D12QueryHeap::StatisticsPages {
-  struct Page {
-    WMT::Reference<WMT::Buffer> buffer;
-    const void *memory;
-  };
   WMT::Device metal;
   mullion::mutex mutex;
-  std::unordered_map<UINT, Page> pages;
+  std::unordered_map<UINT, HostBuffer> pages;
 };
 
 MTLD3D12QueryHeap::ResultPage
@@ -46,14 +42,12 @@ MTLD3D12QueryHeap::StatisticsAt(UINT index) {
   std::lock_guard lock(statistics->mutex);
   try {
     auto &page = statistics->pages[first];
-    if (!page.buffer) {
+    if (!page) {
       auto storage = flags & D3D12_QUERY_HEAP_FLAG_CPU_RESOLVE ? WMTResourceStorageModeShared
                                                               : WMTResourceStorageModePrivate;
-      WMTBufferInfo info{uint64_t(count) * result_size, storage};
-      page.buffer = statistics->metal.newBuffer(info);
-      if (!page.buffer)
+      page = HostBuffer(statistics->metal, uint64_t(count) * result_size, storage);
+      if (!page)
         return {};
-      page.memory = info.memory.get();
     }
     return {page.buffer, page.memory, first, count};
   } catch (const std::bad_alloc &) {
@@ -69,11 +63,8 @@ public:
     // a queue may still have the raw handles in a submission waiting on a fence
     if (statistics && !statistics->pages.empty())
       OutlastCommandQueues(this->device_, statistics);
-    // stream output adds to the results by their address: they stay for the work in flight (~MTLD3D12Buffer)
-    if (results && desc.Type == D3D12_QUERY_HEAP_TYPE_SO_STATISTICS)
-      EndAfterWorkInFlight(this->device_, [device = this->device_, buffer = std::move(results)] {
-        device->UnregisterResidency(buffer);
-      });
+    if (results)
+      ReleaseAfterWorkInFlight(this->device_, std::move(results));
   }
 
   HRESULT
@@ -85,23 +76,13 @@ public:
     auto storage = Flags & D3D12_QUERY_HEAP_FLAG_CPU_RESOLVE ? WMTResourceStorageModeShared
                                                               : WMTResourceStorageModePrivate;
     switch (pDesc->Type) {
-    case D3D12_QUERY_HEAP_TYPE_OCCLUSION: {
-      WMTBufferInfo info{pDesc->Count * sizeof(uint64_t), storage};
-      results = metal.newBuffer(info);
-      cpu_results = info.memory.get();
-      return results ? S_OK : FAIL(E_OUTOFMEMORY);
-    }
     // stream output's last pass adds to these by address (dxbc_converter_gs.cpp)
-    case D3D12_QUERY_HEAP_TYPE_SO_STATISTICS: {
+    case D3D12_QUERY_HEAP_TYPE_SO_STATISTICS:
       result_size = sizeof(D3D12_QUERY_DATA_SO_STATISTICS);
-      WMTBufferInfo info{uint64_t(pDesc->Count) * result_size, storage};
-      results = metal.newBuffer(info);
-      if (!results)
-        return FAIL(E_OUTOFMEMORY);
-      cpu_results = info.memory.get();
-      results_address = info.gpu_address;
-      return this->device_->RegisterResidency(results);
-    }
+      [[fallthrough]];
+    case D3D12_QUERY_HEAP_TYPE_OCCLUSION:
+      results = HostBuffer(metal, uint64_t(pDesc->Count) * result_size, storage);
+      return results ? S_OK : FAIL(E_OUTOFMEMORY);
     case D3D12_QUERY_HEAP_TYPE_TIMESTAMP:
     case D3D12_QUERY_HEAP_TYPE_COPY_QUEUE_TIMESTAMP:
       timestamps.resize(pDesc->Count);
@@ -172,7 +153,7 @@ ResolveQueryHeap(
       dst += bytes;
     });
   }
-  auto results = static_cast<const char *>(heap->cpu_results) + uint64_t(StartIndex) * heap->result_size;
+  auto results = static_cast<const char *>(heap->results.memory) + uint64_t(StartIndex) * heap->result_size;
   // "the least significant bit is either 0 ... or 1 ... The rest of the bits are 0" (ResolveQueryData)
   if (Type == D3D12_QUERY_TYPE_BINARY_OCCLUSION) {
     auto counts = reinterpret_cast<const uint64_t *>(results);

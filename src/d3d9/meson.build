@@ -28,11 +28,9 @@ d3d9_src = [
 
 d3d9_ld_args      = ['-L' + windows_native_install_dir] # a nice trick to force relink
 
-# a device of Direct3D 9's is a device of this build's Direct3D 11 over the same Metal device, and its chain is DXGI's
 d3d9_dll = shared_library('d3d9', d3d9_src, d3d9_res,
   name_prefix         : '',
   dependencies        : [
-    d3d11_dep,
     dxgi_dep,
     mullion_dep,
     winemetal_dep,
@@ -54,7 +52,7 @@ custom_target('postprocess_libd3d9',
   input : d3d9_dll,
   output: 'd3d9.dll.postproc',
   command : [ winebuild, '--builtin', '@INPUT@' ],
-  depends : d3d11_builtin,
+  depends : dxgi_builtin,
   build_by_default : true
 )
 endif

@@ -1,17 +1,12 @@
-# Metal 4: the parts of a dispatch run side by side, with no barrier between them
---- a/src/winemetal/unix/metal_encoders.c
-+++ b/src/winemetal/unix/metal_encoders.c
-@@ -2376,9 +2376,10 @@
-             (body->scope & WMTBarrierScopeAliases) || metal4->hazards.has_heap_access
-                 ? (MTL4VisibilityOptionDevice | MTL4VisibilityOptionResourceAlias)
-                 : MTL4VisibilityOptionDevice;
--        [(id<MTL4ComputeCommandEncoder>)encoder barrierAfterEncoderStages:after
--                                                      beforeEncoderStages:before
--                                                        visibilityOptions:visibility];
-+        if ((body->scope & WMTBarrierScopeAliases) || metal4->hazards.has_heap_access || metal4->hazards.active_stage)
-+          [(id<MTL4ComputeCommandEncoder>)encoder barrierAfterEncoderStages:after
-+                                                        beforeEncoderStages:before
-+                                                          visibilityOptions:visibility];
-         metal4_hazard_reset(&metal4->hazards);
-       } else {
-         [encoder memoryBarrierWithScope:(MTLBarrierScope)(body->scope & ~WMTBarrierScopeAliases)];
+# groups that wait on coherent memory run all at once instead of in resident rounds
+--- a/src/d3d12/d3d12_pipeline_compute.cpp
++++ b/src/d3d12/d3d12_pipeline_compute.cpp
+@@ -85,7 +85,7 @@
+     threadgroup_size = {ref_cs.ThreadgroupSize[0], ref_cs.ThreadgroupSize[1], ref_cs.ThreadgroupSize[2]};
+     bool locks = ref_cs.DeviceAtomics64 &&
+                  (!ref_cs.DeviceAtomics64Native || (device_->GetShaderFlags() & SM50_SHADER_FLAG_NO_ATOMIC_MINMAX64));
+-    groups_work_together = ref_cs.GroupsWorkTogether || locks;
++    groups_work_together = locks;
+     if (groups_work_together) {
+       Logger::info(str::format("compute pipeline ", name, ": its threadgroups work together"));
+       common.flags = SM50_SHADER_FLAG(common.flags | SM50_SHADER_FLAG_RESIDENT_GROUPS);

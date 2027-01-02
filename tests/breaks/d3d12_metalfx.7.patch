@@ -1,12 +1,11 @@
-diff --git a/src/winemetal/unix/metalfx.c b/src/winemetal/unix/metalfx.c
 --- a/src/winemetal/unix/metalfx.c
 +++ b/src/winemetal/unix/metalfx.c
-@@ -170,8 +170,6 @@
+@@ -110,8 +110,6 @@
+ #else
+     id<MTLFXTemporalScalerBase> offsets = scaler;
  #endif
-     if (![scaler respondsToSelector:@selector(setColorContentOffsetX:)])
-       return;
--    scaler.colorContentOffsetX = props->color_offset_x;
--    scaler.colorContentOffsetY = props->color_offset_y;
-     scaler.depthContentOffsetX = props->depth_offset_x;
-     scaler.depthContentOffsetY = props->depth_offset_y;
-     scaler.motionContentOffsetX = props->motion_offset_x;
+-    offsets.colorContentOffsetX = props->color_offset_x;
+-    offsets.colorContentOffsetY = props->color_offset_y;
+     offsets.depthContentOffsetX = props->depth_offset_x;
+     offsets.depthContentOffsetY = props->depth_offset_y;
+     offsets.motionContentOffsetX = props->motion_offset_x;

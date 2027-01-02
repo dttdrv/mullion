@@ -5,8 +5,12 @@
 #include "mullion_whole_view.hpp"
 #include "d3d11_resource.hpp"
 #include "d3d11_1.h"
+#include "util_cpu_fence.hpp"
 #include "util_math.hpp"
+#include <algorithm>
+#include <array>
 #include <bit>
+#include <mutex>
 
 namespace mullion {
 
@@ -133,6 +137,7 @@ struct TextureDescription {
   D3D11_USAGE Usage;
   UINT MipLevels;
   DXGI_FORMAT Format;
+  bool operator==(const TextureDescription &) const = default;
 };
 
 static HRESULT
@@ -325,9 +330,8 @@ DescribeMetalTexture(
   return S_OK;
 }
 
-template <typename DESC>
-HRESULT
-DescribeTexture(MTLD3D11Device *pDevice, const DESC &Desc, DescribedTexture<DESC> &Described) {
+static TextureDescription
+TextureShape(const auto &Desc) {
   TextureDescription desc{
       D3D11_RESOURCE_DIMENSION_TEXTURE1D, Desc.Width, 1, 1, 1, 1, Desc.BindFlags, Desc.MiscFlags, Desc.Usage,
       Desc.MipLevels, Desc.Format
@@ -343,6 +347,61 @@ DescribeTexture(MTLD3D11Device *pDevice, const DESC &Desc, DescribedTexture<DESC
   if constexpr (requires { Desc.SampleDesc; }) {
     desc.Dimension = D3D11_RESOURCE_DIMENSION_TEXTURE2D;
     desc.SampleCount = Desc.SampleDesc.Count;
+  }
+  return desc;
+}
+
+struct TextureFailure {
+  TextureDescription shape;
+  UINT cpu, quality;
+  D3D11_TEXTURE_LAYOUT layout;
+  bool initial_data;
+  HRESULT result;
+  bool operator==(const TextureFailure &) const = default;
+};
+
+// games can retry a missing texture every frame. bound the log across devices and dimensions, before formatting.
+static void
+ReportOnce(const TextureFailure &failure) {
+  static constinit std::array<TextureFailure, 64> seen{};
+  static constinit CpuMutex mutex;
+  static constinit size_t count = 0;
+  {
+    std::lock_guard lock(mutex);
+    auto end = seen.begin() + count;
+    if (end == seen.end() || std::find(seen.begin(), end, failure) != end)
+      return;
+    seen[count++] = failure;
+  }
+  const auto &s = failure.shape;
+  WARN("CreateTexture", s.Dimension - D3D11_RESOURCE_DIMENSION_BUFFER, "D: refused (", std::hex, failure.result,
+       std::dec, ") format ", UINT(s.Format), ", ", s.Width, "x", s.Height, "x", s.Depth, ", ", s.MipLevels,
+       " mips, array ", s.ArraySize, ", samples ", s.SampleCount, " quality ", failure.quality, ", usage ",
+       UINT(s.Usage), ", bind ", std::hex, s.BindFlags, ", cpu ", failure.cpu, ", misc ", s.MiscFlags,
+       failure.layout ? str::format(", layout ", UINT(failure.layout)) : "",
+       failure.initial_data ? ", with initial data" : "");
+}
+
+template <typename DESC>
+void
+ReportTextureFailure(const DESC &desc, bool initial_data, HRESULT result) {
+  TextureFailure failure{TextureShape(desc), desc.CPUAccessFlags, 0, {}, initial_data, result};
+  if constexpr (requires { desc.SampleDesc; })
+    failure.quality = desc.SampleDesc.Quality;
+  if constexpr (requires { desc.TextureLayout; })
+    failure.layout = desc.TextureLayout;
+  ReportOnce(failure);
+}
+
+template void ReportTextureFailure(const D3D11_TEXTURE1D_DESC &, bool, HRESULT);
+template void ReportTextureFailure(const D3D11_TEXTURE2D_DESC1 &, bool, HRESULT);
+template void ReportTextureFailure(const D3D11_TEXTURE3D_DESC1 &, bool, HRESULT);
+
+template <typename DESC>
+HRESULT
+DescribeTexture(MTLD3D11Device *pDevice, const DESC &Desc, DescribedTexture<DESC> &Described) {
+  auto desc = TextureShape(Desc);
+  if constexpr (requires { Desc.SampleDesc; }) {
     if (Desc.Format == DXGI_FORMAT_NV12 && Desc.SampleDesc.Quality)
       return E_INVALIDARG;
     UINT quality_levels = 0;

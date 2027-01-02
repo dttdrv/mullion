@@ -94,10 +94,7 @@ GetSampler(
   MTLD3D12CachedSampler made;
   WMTSamplerInfo info{};
   bool custom = PopulateWMTSamplerInfo(pDevice->GetMTLDevice(), info, Desc, IntegerBorder);
-  // MULLION_AIRCONV_SKIP=custom-border keeps pipelines without the custom border path, so such a sampler reads a
-  // border Metal has (the skip is in the shader cache's key)
-  static const bool borders = env::getEnvVar("MULLION_AIRCONV_SKIP").find("custom-border") == std::string::npos;
-  if (custom && borders)
+  if (custom)
     made.emulations |= SM50_SHADER_FLAG_NO_CUSTOM_BORDER;
   // d3d12.samplerLodBias (mullion.conf) is added to each sampler's own bias, a static sampler's too, within the range a
   // bias has (D3D12_MIP_LOD_BIAS_MIN, _MAX)

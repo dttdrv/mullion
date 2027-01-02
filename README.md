@@ -5,11 +5,13 @@
 
 # Mullion
 
-Mullion translates Direct3D 9, 10, 11 and 12 directly to Metal on Apple silicon. [Wine](https://www.winehq.org) runs the rest of the Windows game. Mullion is free, open source and forked from [DXMT](https://github.com/3Shain/dxmt).
+Mullion translates Direct3D 9, 10, 11 and 12 to Metal on Apple silicon. All four use [one Metal backend](docs/ARCHITECTURE.md#following-a-draw). [Wine](https://www.winehq.org) runs the rest of the Windows game.
 
-[Download the alpha](https://github.com/dttdrv/mullion/releases) · [Games](https://github.com/dttdrv/mullion/wiki/Games) · [Report a problem](https://github.com/dttdrv/mullion/issues/new/choose) · [Documentation](https://github.com/dttdrv/mullion/tree/main/docs) · [Build from source](#building)
+[Download the alpha](https://github.com/dttdrv/mullion/releases) · [Games](https://github.com/dttdrv/mullion/wiki/Games) · [Report a problem](https://github.com/dttdrv/mullion/issues/new/choose) · [Documentation](docs) · [Build from source](#building)
 
 ## Requirements
+
+Mullion 0.7 requires Apple silicon, macOS 26 or later and ARM64 Wine. Direct3D 9 through 12 share a [Metal 4 backend](docs/ARCHITECTURE.md#metal-4). Your Wine build or the [features a game uses](docs/COMPATIBILITY.md) may require a newer version of macOS.
 
 Choose the release for the copy of Wine that runs your game. On the same Mac you can have both ARM64 and x86_64 Wine.
 
@@ -19,7 +21,7 @@ Choose the release for the copy of Wine that runs your game. On the same Mac you
 | [CrossOver ARM64 Preview](https://www.codeweavers.com/blog/mjohnson/2026/7/31/crossover-preview-the-right-to-bear-arm64-on-mac) | v0.6-alpha or later | 26.5 or later. Create an ARM64 bottle for the game. Existing Intel bottles keep using Intel Wine. |
 | x86_64 Wine or CrossOver under Rosetta | [v0.5.1](https://github.com/dttdrv/mullion/releases/tag/v0.5.1) | 15 or later, subject to that Wine build's requirements. Follow the [v0.5.1 instructions](https://github.com/dttdrv/mullion/blob/v0.5.1/README.md) for Direct3D 10 through 12. |
 
-The rest of this guide covers v0.6-alpha on ARM64 Wine. A Windows game and its launcher can have different architectures.
+The rest of this guide covers ARM64 Wine. A Windows game and its launcher can have different architectures.
 
 | Windows game | Direct3D | What the prefix needs |
 |---|---|---|
@@ -57,7 +59,7 @@ To undo the change, close the bottle and restore its `cxbottle.conf` from `cxbot
 
 ### 32-bit games
 
-The archive includes `i386-windows` for 32-bit games. Those DLLs use the same ARM64 Metal bridge in `aarch64-unix` as 64-bit games.
+Install the 32-bit DLLs together, including `mullion.dll`. Both Windows architectures share the ARM64 Metal bridge in `aarch64-unix`.
 
 For stock Wine, check that `lib/wine/i386-windows` exists and that the 64-bit prefix has an x86 emulator. Wine looks it up under `HKLM\Software\Microsoft\Wow64\x86` in the 64-bit registry. If the emulator is present but `kernel32.dll` or `ntdll.dll` is missing from `drive_c/windows/syswow64`, the installer runs Wine's `Wow64Install`. Run the installer again if you add the emulator later.
 
@@ -73,7 +75,7 @@ Post working titles in [Game reports](https://github.com/dttdrv/mullion/discussi
 
 | Problem | What helps reproduce it |
 |---|---|
-| [Crash or hang](https://github.com/dttdrv/mullion/issues/new?template=1-application.yml) | The last working step and the per-DLL logs. On a crash, GPU fault or device removal, look for `<game>.flight` in `~/Library/Logs/Mullion`. |
+| [Crash or hang](https://github.com/dttdrv/mullion/issues/new?template=1-application.yml) | The last working step and the logs from `MULLION_LOG_PATH`. On a crash, GPU fault or device removal, look for `<game>.flight` in `~/Library/Logs/Mullion`. |
 | [Missing or flickering graphics](https://github.com/dttdrv/mullion/issues/new?template=1-application.yml) | The Direct3D version, exact scene and settings. For a flicker, a short clip can show which frames lost the effect. |
 | [Slow or uneven frames](https://github.com/dttdrv/mullion/issues/new?template=2-performance.yml) | The same route and resolution on both builds. Say whether the first run was slower than the second. |
 
@@ -83,10 +85,10 @@ Set `MULLION_LOG_PATH` to an existing directory the Windows process can open. Sa
 
 | API | Feature level or shader model | Notes |
 |---|---|---|
-| Direct3D 12 | up to 12_2 | 64-bit games only. [How Mullion selects the Metal command queue](docs/ARCHITECTURE.md#metal-3-and-metal-4). |
+| Direct3D 12 | up to 12_2 | ARM64 and x64 games. |
 | Direct3D 11 | up to 11_1 | The game has to [request 11_1](https://learn.microsoft.com/en-us/windows/win32/api/d3d11/nf-d3d11-d3d11createdevice). The default list starts at 11_0. |
-| Direct3D 10 and 10.1 | 10_1 | Runs on the Direct3D 11 backend. |
-| Direct3D 9 and 9Ex | Shader models 1 to 3 | Draws through the Direct3D 11 backend, including the fixed-function pipeline. Point size is limited to one pixel, and 9Ex cannot share textures between programs. |
+| Direct3D 10 and 10.1 | 10_1 | Wine loads Mullion's `d3d10core.dll`. |
+| Direct3D 9 and 9Ex | Shader models 1 to 3 | Includes the fixed-function pipeline. Point size is limited to one pixel, and 9Ex cannot share textures between programs. |
 
 See [Direct3D 12 feature support](docs/COMPATIBILITY.md) for ray tracing, sparse resources, multisampling, shader models and emulated features. [MetalFX](docs/ARCHITECTURE.md#metalfx) covers DLSS requests for upscaling, denoising and frame generation. These depend on the game, GPU and macOS version.
 
@@ -105,14 +107,12 @@ Planned work is tracked in the [roadmap](https://github.com/dttdrv/mullion/discu
 
 ## Settings
 
-Put [`mullion.conf`](https://github.com/dttdrv/mullion/blob/main/mullion.conf) in the game's working directory or point `MULLION_CONFIG_FILE` at it. The file lists per-game options, including `dxgi.asyncPresent`, `router.d3d9` and `dxgi.customVendorId`. [Configuration](docs/DEBUGGING.md#3-check-the-configuration) explains how to check which options the game read.
+Put [`mullion.conf`](mullion.conf) in the game's working directory or point `MULLION_CONFIG_FILE` at it. The file lists per-game options, including `dxgi.asyncPresent`, `router.d3d9` and `dxgi.customVendorId`. [Configuration](docs/DEBUGGING.md#3-check-the-configuration) explains how to check which options the game read.
 
 | To do this | Set this variable | Effect |
 |---|---|---|
-| Collect logs | `MULLION_LOG_PATH=<folder>` | Write one log per DLL. Use an existing Windows path. |
+| Collect logs | `MULLION_LOG_PATH=<folder>` | Write logs to an existing directory the Windows process can open. |
 | Trace GPU work | `MULLION_TRACE_GPU=1` | Enable [GPU tracing](docs/tracing.md). |
-| Try the [experimental queue](docs/ARCHITECTURE.md#metal-3-and-metal-4) for Direct3D 9, 10 and 11 | `MULLION_D3D11_METAL4=1` | Request Metal 4 on supported systems. Leave it unset to use Metal 3. |
-| Compare Direct3D 12 queues | `MULLION_D3D12_METAL4=0` | Use Metal 3 on a machine that would otherwise use Metal 4. |
 | Present asynchronously | `MULLION_ASYNC_PRESENT=1` | With VSync off, show the newest completed frame from a separate queue. This can add latency when the GPU limits frame rate. |
 | Let a game choose another renderer | `MULLION_ROUTER_D3D9=0` | Refuse Direct3D 9 device creation. |
 | Move the shader and pipeline caches | `MULLION_CACHE_ROOT=<folder>` | Use an absolute macOS path without `.` or `..` path components. |
@@ -161,7 +161,7 @@ Read [CONTRIBUTING.md](CONTRIBUTING.md) before opening a pull request or a detai
 
 ## Credits
 
-Mullion is built on [DXMT](https://github.com/3Shain/dxmt) by Feifan He and CodeWeavers, forked from commit [`7c8dee1`](https://github.com/3Shain/dxmt/commit/7c8dee1c2d73415301ceb7d1fa810861cef4cd67) (16 September 2026). DXMT provides the Direct3D 10 and 11 foundation, the DXBC shader converter, and the Metal bridge. The DXIL front end and most of Direct3D 12 were written for Mullion.
+Mullion began as a fork of [DXMT](https://github.com/3Shain/dxmt) by Feifan He and CodeWeavers at [`7c8dee1`](https://github.com/3Shain/dxmt/commit/7c8dee1c2d73415301ceb7d1fa810861cef4cd67). The original Direct3D 10 and 11 code, DXBC converter and Metal bridge came from that work.
 
 Many features and fixes in Mullion come from [aaf2tbz](https://github.com/aaf2tbz), [partprogramming09](https://github.com/partprogramming09), [OmniTroid](https://github.com/OmniTroid), [cyyever](https://github.com/cyyever), [wehnnit](https://github.com/wehnnit), [JoseHuertasDev](https://github.com/JoseHuertasDev), [masterhej](https://github.com/masterhej), [catalinb13](https://github.com/catalinb13), and the rest of the [contributors](https://github.com/dttdrv/mullion/graphs/contributors), along with everyone who tested games and filed reports.
 
@@ -169,4 +169,4 @@ Thanks also to [DXVK](https://github.com/doitsujin/dxvk) (via DXMT's utility cod
 
 ## License
 
-Licensed under the [GNU Lesser General Public License](LICENSE) v2.1 or later, matching DXMT. DXMT's notice is in [docs/licenses/dxmt.txt](docs/licenses/dxmt.txt), and [docs/licenses/dxmt-mit.txt](docs/licenses/dxmt-mit.txt) carries the MIT license covering DXMT releases up to v0.80.
+Mullion uses the [GNU Lesser General Public License](LICENSE) v2.1 or later. See the [upstream notice](docs/licenses/dxmt.txt) and the [MIT license for earlier releases](docs/licenses/dxmt-mit.txt).

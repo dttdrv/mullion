@@ -68,7 +68,7 @@ void gs(PRIMITIVE DSO v[CORNERS], uint i : SV_GSInstanceID, inout STREAM<DSO> s)
     s.RestartStrip();
   }
 }
-uint ps() : SV_Target { return 1; }
+uint ps(nointerpolation uint4 id : ID) : SV_Target { return 1 + id.x + PATCHES * id.y; }
 )hlsl";
 // a vertex shader streaming out alone
 static const char count_hlsl[] = "uint vs_count(uint v : SV_VertexID) : COUNT { return v; }";
@@ -77,11 +77,12 @@ using reference::Domain;
 
 namespace {
 
-const uint32_t patches = 40, instances = 2, stride = 28, sentinel = 0xa5a5a5a5u, target_size = 16;
+// patch 41 covers the whole triangle in one primitive, after patch 40 covers it in many (11.7.9)
+const uint32_t patches = 42, instances = 2, stride = 28, sentinel = 0xa5a5a5a5u, target_size = 16;
 // a patch's factors, the edges' then the inside's, from the patch's row: 1, several workloads, mixed, and culled
 const float rows[][6] = {
-    {1, 1, 1, 1, 1, 1},   {2, 2, 2, 2, 2, 2},       {3, 1, 2, 3, 2, 1}, {0, 1, 1, 1, 1, 1},  {4, 4, 4, 4, 4, 4},
-    {1, 1, 1, 5, 5, 5},   {7, 3, 5, 2, 6, 3},       {16, 9, 12, 11, 10, 13}, {33, 2, 1, 1, 1, 1},
+    {1, 1, 1, 5, 5, 5},   {2, 2, 2, 2, 2, 2},       {3, 1, 2, 3, 2, 1}, {0, 1, 1, 1, 1, 1},  {4, 4, 4, 4, 4, 4},
+    {1, 1, 1, 1, 1, 1},   {7, 3, 5, 2, 6, 3},       {16, 9, 12, 11, 10, 13}, {33, 2, 1, 1, 1, 1},
 };
 
 struct Case {
@@ -327,7 +328,7 @@ main() {
     totals.push_back(draw_primitives(c));
   const uint64_t first = totals[0], fits = first / 2 + 1, half = draw_primitives(cases[0], 1);
   // a buffer for each case (the first one's two draws), then the others', with room past what they write
-  enum { Overflow = std::size(cases), Indirect, Indexed, IndexedIndirect, IndirectGeometry, Auto, Raster, Regions };
+  enum { Overflow = std::size(cases), Indirect, Indexed, IndexedIndirect, IndirectGeometry, Auto, Raster, RasterIndirect };
   std::vector<ComPtr<ID3D11Buffer>> outs;
   std::vector<uint64_t> bytes;
   auto region = [&](uint64_t size, uint64_t room = 256) {
@@ -343,6 +344,7 @@ main() {
   region(stride * 3 * first);
   region(stride * 3 * totals[4]);
   region(stride * 3 * half);
+  region(stride * 3 * first);
   region(stride * 3 * first);
   for (auto &out : outs)
     if (!out) {
@@ -367,7 +369,7 @@ main() {
   D3D11_SUBRESOURCE_DATA index_data{index_words.data()};
   CHECK(device->CreateBuffer(&index_desc, &index_data, &indices));
 
-  D3D11_TEXTURE2D_DESC target_desc{target_size, target_size, 1, 1, DXGI_FORMAT_R32_UINT, {1, 0}, D3D11_USAGE_DEFAULT,
+  D3D11_TEXTURE2D_DESC target_desc{2 * target_size, target_size, 1, 1, DXGI_FORMAT_R32_UINT, {1, 0}, D3D11_USAGE_DEFAULT,
                                    D3D11_BIND_RENDER_TARGET};
   ComPtr<ID3D11Texture2D> target, target_read;
   ComPtr<ID3D11RenderTargetView> rtv;
@@ -420,7 +422,8 @@ main() {
       context->Begin(fitting.Get());
       context->DrawInstanced(3 * patches, instances, 0, 0);
       targets(i, ~0u);
-      context->DrawInstanced(3 * patches, instances, 0, 0);
+      // the start only offsets attribute fetch. SV_InstanceID still starts at zero
+      context->DrawInstanced(3 * patches, instances, 0, 5);
       context->End(fitting.Get());
       context->End(statistics.Get());
     } else {
@@ -441,7 +444,7 @@ main() {
   step("stream output of an indexed draw");
   context->IASetIndexBuffer(indices.Get(), DXGI_FORMAT_R32_UINT, 0);
   targets(Indexed);
-  context->DrawIndexedInstanced(3 * patches, instances, 0, 0, 0);
+  context->DrawIndexedInstanced(3 * patches, instances, 0, 0, 5);
   step("stream output of an indexed indirect draw");
   targets(IndexedIndirect);
   context->DrawIndexedInstancedIndirect(argument_buffer.Get(), 4 * sizeof(uint32_t));
@@ -471,6 +474,10 @@ main() {
   context->OMSetRenderTargets(1, rtv.GetAddressOf(), nullptr);
   targets(Raster);
   context->DrawInstanced(3 * patches, instances, 0, 0);
+  viewport.TopLeftX = target_size;
+  context->RSSetViewports(1, &viewport);
+  targets(RasterIndirect);
+  context->DrawInstancedIndirect(argument_buffer.Get(), 0);
   context->SOSetTargets(0, nullptr, nullptr);
 
   step("reading back");
@@ -494,7 +501,8 @@ main() {
   auto first_bytes = stride * 3 * first;
   expect("the second draw as the first", memcmp(at(0), at(0) + first_bytes, first_bytes), 0);
   const std::pair<int, const char *> others[] = {
-      {Indirect, "indirect"}, {Indexed, "indexed"}, {IndexedIndirect, "indexed indirect"}, {Raster, "rasterized"}};
+      {Indirect, "indirect"}, {Indexed, "indexed"}, {IndexedIndirect, "indexed indirect"},
+      {Raster, "rasterized"}, {RasterIndirect, "rasterized indirect"}};
   for (auto [r, name] : others) {
     expect(name, memcmp(at(r), at(0), first_bytes), 0);
     expect(name, past(r), sentinel);
@@ -524,7 +532,7 @@ main() {
   expect("overflow's primitives needed", overflow_counted.PrimitivesStorageNeeded, first);
   expect("two draws overflowed", fit, FALSE);
   expect("overflow overflowed", overflowed, TRUE);
-  // the rasterized draw covers the domain's triangle, the target's upper left half: pixels clear of its edge
+  // the last patch of the last instance wins in each viewport, away from the triangle edge
   context->CopyResource(target_read.Get(), target.Get());
   D3D11_MAPPED_SUBRESOURCE mapped;
   CHECK(context->Map(target_read.Get(), 0, D3D11_MAP_READ, 0, &mapped));
@@ -533,7 +541,10 @@ main() {
       int32_t side = int32_t(x + y + 1) - int32_t(target_size);
       if (side == 0 || side == -1 || side == 1)
         continue;
-      expect("drawn pixel", reinterpret_cast<const uint32_t *>((const uint8_t *)mapped.pData + mapped.RowPitch * y)[x], side < 0);
+      auto row = reinterpret_cast<const uint32_t *>((const uint8_t *)mapped.pData + mapped.RowPitch * y);
+      uint32_t want = side < 0 ? instances * patches : 0;
+      expect("direct patch", row[x], want);
+      expect("indirect patch", row[x + target_size], want);
     }
   context->Unmap(target_read.Get(), 0);
   if (failures) {

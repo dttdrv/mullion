@@ -9,8 +9,8 @@
 -    if (pso.deferred) {
 -      // mesh dispatch needs the compiled grid limit. counting and statistics can rebind the pipeline here.
 -      if (pso.mesh_shader || pso.stream_output || choice.statistics)
--        use = DeferredPipeline::Use::Immediate;
--      HRESULT hr = DeferredPipeline::Resolve(pso.deferred, use);
+-        use = CompileJob::Use::Immediate;
+-      HRESULT hr = CompileJob::Resolve(pso.deferred, use);
 -      if (hr == S_FALSE)
 -        return targets(std::nullopt);
 -      if (FAILED(hr)) {
