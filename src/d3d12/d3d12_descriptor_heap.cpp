@@ -24,6 +24,7 @@
 #include "mullion_sampler.hpp"
 #include "log/log.hpp"
 #include "log/trace.hpp"
+#include "wsi_platform.hpp"
 #include <bit>
 #include <set>
 
@@ -45,6 +46,26 @@ TraceSampler(const D3D12_SAMPLER_DESC &d, bool custom) {
   if (seen.insert(line).second)
     TRACE_IN(Shader, line);
 }
+
+// a heap's descriptors where the CPU alone reads them. a 32-bit process's handles point into them, so there they share
+// no page with anything else (DescriptorHandles)
+#ifdef _WIN64
+template <typename T> using DescriptorVector = std::vector<T>;
+#else
+template <typename T> struct PageAllocator {
+  using value_type = T;
+  T *
+  allocate(size_t count) {
+    auto pages = wsi::aligned_malloc(align(count * sizeof(T), MULLION_PAGE_SIZE), MULLION_PAGE_SIZE);
+    if (!pages)
+      throw std::bad_alloc();
+    return static_cast<T *>(pages);
+  }
+  void deallocate(T *pages, size_t) { wsi::aligned_free(pages); }
+  bool operator==(const PageAllocator &) const = default;
+};
+template <typename T> using DescriptorVector = std::vector<T, PageAllocator<T>>;
+#endif
 
 struct SRVTextureGPUStorage {
   uint64_t resource_id;
@@ -165,8 +186,8 @@ TextureType(D3D12_SRV_DIMENSION dimension) {
 static void *
 MapDescriptorBuffer(MTLD3D12Device *device, size_t bytes, Rc<Buffer> &buffer) {
   Rc<Buffer> storage = new Buffer(bytes, device->GetMTLDevice());
-  storage->rename(storage->allocate({}));
-  auto mapped = storage->current()->mappedMemory(0);
+  storage->rename(storage->allocate(BufferAllocationFlag::MapOnRequest));
+  auto mapped = storage->current()->Map();
   if (mapped) {
     device->RegisterVA(storage->current());
     buffer = std::move(storage);
@@ -225,11 +246,13 @@ public:
       if (!mapped_argument_buffer_)
         return FAIL(E_OUTOFMEMORY);
     }
+    NameHandles(mapped_argument_buffer_, descriptors_.size() * sizeof(ShaderVisibleDescriptorGPUStorage));
 
     return S_OK;
   };
 
   ~MTLD3D12DescriptorHeapImpl() {
+    ForgetHandles();
     if (!descriptors_.empty())
       VirtualFree(descriptors_.data(), 0, MEM_RELEASE);
     if (buffer_) {
@@ -554,11 +577,14 @@ class MTLD3D12RenderTargetDescriptorHeapImpl final : public MTLD3D12Pageable<MTL
 
   D3D12_DESCRIPTOR_HEAP_DESC desc_;
 
-  std::vector<MTL_RENDER_TARGET_DESC> render_targets_;
+  DescriptorVector<MTL_RENDER_TARGET_DESC> render_targets_;
+  static_assert(sizeof(MTL_RENDER_TARGET_DESC) >= kDescriptorStep);
 
 public:
   MTLD3D12RenderTargetDescriptorHeapImpl(MTLD3D12Device *pDevice) :
       MTLD3D12Pageable<MTLD3D12RenderTargetDescriptorHeap>(pDevice) {}
+
+  ~MTLD3D12RenderTargetDescriptorHeapImpl() { ForgetHandles(); }
 
   HRESULT
   Initialize(const D3D12_DESCRIPTOR_HEAP_DESC *pDesc) {
@@ -571,6 +597,7 @@ public:
       if (pDesc->Flags & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE)
         return FAIL(E_INVALIDARG);
       render_targets_.resize(pDesc->NumDescriptors);
+      NameHandles(render_targets_.data(), render_targets_.size() * kDescriptorStep);
       break;
     }
     default:
@@ -652,7 +679,7 @@ class MTLD3D12SamplerDescriptorHeapImpl final : public MTLD3D12Pageable<MTLD3D12
   std::vector<uint32_t> slot_emulations_;
 
   // the descriptors of a heap no shader reads
-  std::vector<SamplerGPUStorage> storage_;
+  DescriptorVector<SamplerGPUStorage> storage_;
   Rc<Buffer> buffer_;
   SamplerGPUStorage *mapped_argument_buffer_ = nullptr;
   uint64_t argument_buffer_gpu_address_ = 0;
@@ -715,6 +742,7 @@ public:
       storage_.resize(samplers_.size() * 2);
       mapped_argument_buffer_ = storage_.data();
     }
+    NameHandles(mapped_argument_buffer_, samplers_.size() * sizeof(SamplerGPUStorage));
     borders_ = reinterpret_cast<SM50_SAMPLER_BORDER *>(mapped_argument_buffer_ + samplers_.size());
 
     // Direct3D leaves a descriptor nothing has written undefined. a sampler of no Metal sampler state is not one a
@@ -745,6 +773,7 @@ public:
   };
 
   ~MTLD3D12SamplerDescriptorHeapImpl() {
+    ForgetHandles();
     if (buffer_) {
       // as the descriptor heap's (~MTLD3D12DescriptorHeapImpl)
       device_->UnregisterVA(buffer_->current());

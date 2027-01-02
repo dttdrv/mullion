@@ -1,4 +1,5 @@
 #include <mach/mach.h>
+#include <mach/mach_vm.h>
 #include <os/lock.h>
 #include <pthread.h>
 #include <stdio.h>
@@ -898,6 +899,26 @@ unix_MTLBuffer_updateContents(
   if ([(id<MTLBuffer>)buffer storageMode] == MTLStorageModeManaged)
     [(id<MTLBuffer>)buffer didModifyRange:NSMakeRange(offset, length)];
 }
+
+// maps the pages that hold a buffer's contents again at `target`, over `size` bytes its caller has there. returns where
+// in them the contents start, or ~0. the view keeps the memory whether or not the buffer lives
+uint64_t
+unix_MTLBuffer_mapContents(obj_handle_t buffer, void *target, uint64_t size) {
+  uint64_t contents = (uint64_t)[(id<MTLBuffer>)buffer contents];
+  uint64_t first = contents & ~(uint64_t)vm_page_mask;
+  uint64_t length = ((contents + [(id<MTLBuffer>)buffer length] + vm_page_mask) & ~(uint64_t)vm_page_mask) - first;
+  if (!contents || length > size)
+    return ~0ull;
+  mach_vm_address_t view = (mach_vm_address_t)target;
+  vm_prot_t current, most;
+  kern_return_t ret = mach_vm_remap(
+      mach_task_self(), &view, length, 0, VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE, mach_task_self(), first, false,
+      &current, &most, VM_INHERIT_DEFAULT
+  );
+  return ret == KERN_SUCCESS ? contents - first : ~0ull;
+}
+
+
 
 obj_handle_t
 unix_MTLDevice_newBinaryArchive(obj_handle_t device, const char *url_str, obj_handle_t *err_out) {

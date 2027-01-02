@@ -27,7 +27,7 @@ The rest of this guide covers ARM64 Wine. A Windows game and its launcher can ha
 |---|---|---|
 | ARM64 | 9 through 12 | Mullion's ARM64X DLLs. The game uses their native ARM64 code. |
 | x64 | 9 through 12 | An x64 emulator such as FEX. The game uses the ARM64EC side of those DLLs. |
-| 32-bit x86 | 9 through 11 | Wine's `i386-windows` files, a registered x86 emulator and Mullion's 32-bit DLLs. |
+| 32-bit x86 | 9 through 12 in 0.7 builds, 9 through 11 in v0.6-alpha | Wine's `i386-windows` files, a registered x86 emulator and Mullion's 32-bit DLLs. |
 
 ## Install
 
@@ -59,7 +59,7 @@ To undo the change, close the bottle and restore its `cxbottle.conf` from `cxbot
 
 ### 32-bit games
 
-Install the 32-bit DLLs together, including `mullion.dll`. Both Windows architectures share the ARM64 Metal bridge in `aarch64-unix`.
+Install all the DLLs in `i386-windows` from the same release. In 0.7 this includes `mullion.dll`, `d3d12.dll` and `d3d12core.dll`. Both Windows architectures share the ARM64 Metal bridge in `aarch64-unix`.
 
 For stock Wine, check that `lib/wine/i386-windows` exists and that the 64-bit prefix has an x86 emulator. Wine looks it up under `HKLM\Software\Microsoft\Wow64\x86` in the 64-bit registry. If the emulator is present but `kernel32.dll` or `ntdll.dll` is missing from `drive_c/windows/syswow64`, the installer runs Wine's `Wow64Install`. Run the installer again if you add the emulator later.
 
@@ -85,7 +85,7 @@ Set `MULLION_LOG_PATH` to an existing directory the Windows process can open. Sa
 
 | API | Feature level or shader model | Notes |
 |---|---|---|
-| Direct3D 12 | up to 12_2 | ARM64 and x64 games. |
+| Direct3D 12 | up to 12_2 | See [Windows architectures](#requirements) for 32-bit support by release. |
 | Direct3D 11 | up to 11_1 | The game has to [request 11_1](https://learn.microsoft.com/en-us/windows/win32/api/d3d11/nf-d3d11-d3d11createdevice). The default list starts at 11_0. |
 | Direct3D 10 and 10.1 | 10_1 | Wine loads Mullion's `d3d10core.dll`. |
 | Direct3D 9 and 9Ex | Shader models 1 to 3 | Includes the fixed-function pipeline. Point size is limited to one pixel, and 9Ex cannot share textures between programs. |
@@ -139,7 +139,7 @@ meson setup build --cross-file build-arm64ec.txt \
   --buildtype release --prefix "$PWD/install"
 meson install -C build
 meson setup build-win32 --cross-file build-win32.txt \
-  -Denable_d3d12=false -Dwine_build_path="$WINE_BUILD" \
+  -Dwine_build_path="$WINE_BUILD" \
   --buildtype release --prefix "$PWD/install"
 meson install -C build-win32
 cp install.sh install/

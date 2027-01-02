@@ -93,6 +93,8 @@ public:
       size_aligned = align(size_aligned, system.dwAllocationGranularity);
       if (!size_aligned)
         return FAIL(E_INVALIDARG);
+      if (size_aligned > SIZE_MAX)
+        return FAIL(E_OUTOFMEMORY);
       memory = std::shared_ptr<void>(
           residency::AllocatePages([&] {
             return VirtualAlloc(nullptr, size_aligned, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE);

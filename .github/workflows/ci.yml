@@ -207,7 +207,7 @@ jobs:
 
       - name: Install WoW64 DLLs alongside ARM64X
         run: |
-          meson setup --cross-file build-win32.txt -Denable_d3d12=false -Dwine_build_path=toolchains/wine \
+          meson setup --cross-file build-win32.txt -Dwine_build_path=toolchains/wine \
             build-win32 --buildtype release --prefix "$PWD/install-release" --strip
           meson install -C build-win32
           test "$(lipo -archs install-release/aarch64-unix/winemetal.so)" = arm64

@@ -27,6 +27,9 @@
 #include <cassert>
 #include <cstring>
 #include <mutex>
+#ifdef __i386__
+#include <windows.h>
+#endif
 
 namespace mullion {
 
@@ -67,6 +70,52 @@ HostBuffer::HostBuffer(
   gpu_address = info.gpu_address;
 }
 
+#ifdef __i386__
+void *
+BufferAllocation::Map() {
+  if (mappedMemory_)
+    return mappedMemory_;
+  std::lock_guard<mullion::mutex> lock(view_mutex_);
+  if (!maps_) {
+    // a placed buffer's contents may start inside the first page of the mapping
+    static const uint64_t block = [] {
+      SYSTEM_INFO info;
+      GetSystemInfo(&info);
+      return info.dwAllocationGranularity;
+    }();
+    uint64_t size = align(hostAddress() % block + info_.length, block);
+    if (!hostAddress() || size > SIZE_MAX)
+      return nullptr;
+    void *view =
+        residency::AllocatePages([&] { return VirtualAlloc(nullptr, size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE); });
+    if (!view)
+      return nullptr;
+    uint64_t offset = obj_.mapContents(view, size);
+    if (offset == ~0ull) {
+      VirtualFree(view, 0, MEM_RELEASE);
+      return nullptr;
+    }
+    view_ = view;
+    view_offset_ = offset;
+  }
+  maps_++;
+  return static_cast<char *>(view_) + view_offset_;
+}
+
+void
+BufferAllocation::Unmap() {
+  std::lock_guard<mullion::mutex> lock(view_mutex_);
+  if (maps_ && !--maps_)
+    VirtualFree(std::exchange(view_, nullptr), 0, MEM_RELEASE);
+}
+
+// an application may leave a resource mapped
+BufferAllocation::~BufferAllocation() {
+  if (view_)
+    VirtualFree(view_, 0, MEM_RELEASE);
+}
+#endif
+
 BufferAllocation::BufferAllocation(
     WMT::Device device, const WMTBufferInfo &info, Flags<BufferAllocationFlag> flags, uint32_t names,
     std::shared_ptr<void> memory
@@ -85,7 +134,10 @@ BufferAllocation::BufferAllocation(
   if (memory) {
     obj_ = residency::WrapBuffer(device, info_, std::move(memory));
 #ifdef __i386__
-  } else if (!flags.test(BufferAllocationFlag::CpuInvisible) && !flags.test(BufferAllocationFlag::GpuManaged)) {
+  } else if (
+      !flags.test(BufferAllocationFlag::CpuInvisible) && !flags.test(BufferAllocationFlag::GpuManaged) &&
+      !flags.test(BufferAllocationFlag::MapOnRequest)
+  ) {
     auto pages = AllocateBufferPages(info_);
     if (!pages)
       throw std::bad_alloc();

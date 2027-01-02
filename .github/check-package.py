@@ -6,9 +6,9 @@ import struct
 import sys
 
 arm64x = runpy.run_path(str(Path(__file__).with_name("check-arm64x.py")))["is_arm64x"]
-shared = {"d3d9.dll", "d3d10core.dll", "d3d11.dll", "dxgi.dll", "mullion.dll", "winemetal.dll"}
+shared = {"d3d9.dll", "d3d10core.dll", "d3d11.dll", "d3d12.dll", "d3d12core.dll", "dxgi.dll", "mullion.dll", "winemetal.dll"}
 libraries = {
-    "aarch64-windows": shared | {"d3d12.dll", "d3d12core.dll", "nvapi64.dll", "nvngx.dll"},
+    "aarch64-windows": shared | {"nvapi64.dll", "nvngx.dll"},
     "i386-windows": shared,
     "aarch64-unix": {"winemetal.so"},
 }

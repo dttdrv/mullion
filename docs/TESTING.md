@@ -104,6 +104,14 @@ The runner reads emulators from `HKLM\Software\Microsoft\Wow64` in the 64-bit re
 modules with `WINEDEBUG=-all,+loaddll` and report which path ran.
 A host check cannot cover a Windows test the runner skipped.
 
+For 32-bit Direct3D 12, start with `d3d12_pipeline_statistics`, `d3d12_draws` and `d3d12_present`.
+Check both shader front ends, the pixels and the process exit status. A clear colour alone can survive a missing draw.
+An exit failure after a successful readback still fails the run. Run
+`d3d12_resource_map`, `d3d12_descriptor_ranges`, `d3d12_heap_release_in_flight` and `d3d12_groupsync`
+against the same libraries. The last test reads the converted bytes through the bridge because the
+converter can allocate them outside the guest's address range. A missing device interface must reach
+the caller. A required draw that fails to create its device is a failure.
+
 A result is traced to the source that produced it by what the pull request states, since the runner does not record what
 it loaded yet: the source revision and any local changes, the build options, the Wine version, and for each test
 executable, library and shader compiler loaded, its resolved path, its content hash and the build that produced it, with

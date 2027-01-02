@@ -72,6 +72,8 @@ public:
       SYSTEM_INFO system;
       GetSystemInfo(&system);
       length = align(length, system.dwAllocationGranularity);
+      if (length > SIZE_MAX)
+        return FAIL(E_OUTOFMEMORY);
       if (length > device_->max_buffer_length)
         return FAIL(E_INVALIDARG);
       memory = std::shared_ptr<void>(
@@ -88,7 +90,7 @@ public:
     }
     buffer = new Buffer(length, device_->GetMTLDevice());
 
-    Flags<BufferAllocationFlag> flags;
+    Flags<BufferAllocationFlag> flags(BufferAllocationFlag::MapOnRequest);
     if (Reserved)
       buffer->rename(buffer->allocate(flags, device_->GetSparsePageSize()));
     else if (memory)
@@ -130,7 +132,7 @@ public:
       return FAIL(E_INVALIDARG);
     if (!IsCpuVisibleHeap(&heap_props_))
       return FAIL(E_INVALIDARG);
-    auto memory = buffer->current()->mappedMemory(0);
+    auto memory = buffer->current()->Map();
     if (!memory)
       return FAIL(E_OUTOFMEMORY);
     if (ppData)
@@ -138,7 +140,10 @@ public:
     return S_OK;
   };
 
-  virtual void STDMETHODCALLTYPE Unmap(UINT, const D3D12_RANGE *) {};
+  virtual void STDMETHODCALLTYPE Unmap(UINT Subresource, const D3D12_RANGE *pWrittenRange) {
+    if (!Subresource && IsCpuVisibleHeap(&heap_props_))
+      buffer->current()->Unmap();
+  };
 
   virtual D3D12_RESOURCE_DESC *STDMETHODCALLTYPE
   GetDesc(D3D12_RESOURCE_DESC *__ret) {
