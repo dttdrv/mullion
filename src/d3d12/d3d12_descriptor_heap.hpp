@@ -32,6 +32,8 @@ namespace mullion {
 constexpr unsigned kDescriptorStepBits = 5;
 constexpr UINT kDescriptorStep = 1u << kDescriptorStepBits;
 
+#ifdef _WIN64
+
 // a heap is aligned to a page and a user address has 47 bits, which leaves the heap's bits; consecutive descriptors'
 // handles differ in the bits above the low ones, and the descriptor's index has the rest
 constexpr unsigned kDescriptorAddressBits = 47,
@@ -53,7 +55,58 @@ public:
     return {reinterpret_cast<DescriptorHandles *>(heap),
             UINT(handle.ptr >> kDescriptorStepBits & ((SIZE_T(1) << kDescriptorIndexBits) - 1))};
   }
+
+protected:
+  void NameHandles(const void *, SIZE_T) {}
+  void ForgetHandles() {}
 };
+
+#else
+
+// 32 bits do not hold an address and an index: a handle is an address in the heap's own storage, which has at least
+// kDescriptorStep bytes a descriptor and shares no page, and the page says whose it is. a program may hold a handle one
+// past a heap's end or into a heap that is gone, as long as it names no descriptor by it: only using one looks it up
+constexpr unsigned kDescriptorIndexBits = 24;
+
+class DescriptorHandles : public ID3D12DescriptorHeap {
+  static constexpr SIZE_T kPages = (UINT64(1) << 32) / MULLION_PAGE_SIZE;
+  static inline DescriptorHandles *owners_[kPages];
+  SIZE_T first_ = 0, bytes_ = 0;
+
+  void
+  Own(DescriptorHandles *owner) {
+    std::fill(
+        owners_ + first_ / MULLION_PAGE_SIZE, owners_ + align(uint64_t(first_) + bytes_, MULLION_PAGE_SIZE) / MULLION_PAGE_SIZE,
+        owner
+    );
+  }
+
+public:
+  D3D12_CPU_DESCRIPTOR_HANDLE
+  FirstHandle() const {
+    return {first_};
+  }
+
+  static std::pair<DescriptorHandles *, UINT>
+  Find(D3D12_CPU_DESCRIPTOR_HANDLE handle) {
+    auto heap = owners_[handle.ptr / MULLION_PAGE_SIZE];
+    return {heap, heap ? UINT(handle.ptr - heap->first_) >> kDescriptorStepBits : 0};
+  }
+
+protected:
+  // `storage` is the heap's until ForgetHandles
+  void
+  NameHandles(const void *storage, SIZE_T bytes) {
+    first_ = reinterpret_cast<SIZE_T>(storage);
+    bytes_ = bytes;
+    Own(this);
+  }
+
+  // before the storage is freed, which another heap may have at once
+  void ForgetHandles() { Own(nullptr); }
+};
+
+#endif
 
 enum class ShaderVisibleDescriptorType {
   Null,

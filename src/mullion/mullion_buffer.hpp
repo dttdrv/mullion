@@ -71,6 +71,8 @@ enum class BufferAllocationFlag : uint32_t {
   GpuManaged = 4,
   /* will allocate at least one page of memory and try to suballocate from that */
   SuballocateFromOnePage = 5,
+  /* an application's resource, which a 32-bit process has an address for only from Map to Unmap (BufferAllocation::Map) */
+  MapOnRequest = 6,
 };
 
 struct BufferViewDescriptor {
@@ -139,6 +141,17 @@ public:
   hostAddress() const noexcept {
     return info_.memory.address();
   }
+
+  // "The first call to Map allocates a CPU virtual address range for the resource. The last call to Unmap deallocates
+  // the CPU virtual address range" (ID3D12Resource::Map): so in a 32-bit process, whose addresses run out. null when
+  // it has none left
+#ifdef __i386__
+  MULLION_API void *Map();
+  MULLION_API void Unmap();
+#else
+  void *Map() noexcept { return mappedMemory_; }
+  void Unmap() noexcept {}
+#endif
 
   uint64_t
   gpuAddress() const noexcept {
@@ -211,10 +224,19 @@ private:
       WMT::Reference<WMT::Buffer> &&buffer, const WMTBufferInfo &info, Flags<BufferAllocationFlag> flags
   );
   void free();
+#ifdef __i386__
+  ~BufferAllocation();
+#endif
 
   BufferAllocation(const BufferAllocation &) = delete;
   BufferAllocation(BufferAllocation &&) = delete;
 
+#ifdef __i386__
+  // Map's view of the buffer's memory, and how many times it is mapped
+  mullion::mutex view_mutex_;
+  void *view_ = nullptr;
+  uint32_t view_offset_ = 0, maps_ = 0;
+#endif
   WMT::Reference<WMT::Buffer> obj_;
   WMTBufferInfo info_;
   Flags<BufferAllocationFlag> flags_;

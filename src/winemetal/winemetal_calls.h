@@ -393,6 +393,7 @@
     (MB_VAL(obj_handle_t, buffer), MB_PTR(const struct WMTRenderPassInfo *, render),                                   \
      MB_PTR(struct WMTSampleBufferAttachmentInfo *, samples), MB_PTR(const struct wmtcmd_render_nop *, commands),      \
      MB_VAL(obj_handle_t, update)))                                                                                    \
+  R(MTLBuffer_mapContents, uint64_t, (MB_VAL(obj_handle_t, buffer), MB_PTR(void *, target), MB_VAL(uint64_t, size)))   \
   R(MTLDevice_newBufferWithMemory, obj_handle_t,                                                                       \
     (MB_VAL(obj_handle_t, device), MB_REF(WMTBufferInfo, info), MB_REF(WMTBufferBacking, backing)))
 

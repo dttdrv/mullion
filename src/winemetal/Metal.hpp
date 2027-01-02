@@ -232,6 +232,11 @@ public:
     ptr.set(data);
     MTLBuffer_updateContents(handle, offset, ptr, length);
   }
+
+  // (unix_MTLBuffer_mapContents)
+  uint64_t mapContents(void *target, uint64_t size) const {
+    return MTLBuffer_mapContents(handle, target, size);
+  }
 };
 
 class AccelerationStructure : public Resource {};

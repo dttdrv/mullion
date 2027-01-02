@@ -60,8 +60,10 @@ namespace {
 
 thread_local bool replaying = false;
 
-constexpr char kRecordMagic[] = "REPLAYPS";
-constexpr char kListMagic[] = "REPLAYLS";
+// a record holds descriptions as they are in memory, pointers and all: a 32-bit program's are its own
+constexpr bool k32Bit = sizeof(void *) == 4;
+constexpr auto &kRecordMagic = k32Bit ? "REPLAYP4" : "REPLAYPS";
+constexpr auto &kListMagic = k32Bit ? "REPLAYL4" : "REPLAYLS";
 constexpr char kBlobMagic[] = "REPLAYBL";
 constexpr char kSamplersMagic[] = "SAMPLERS";
 constexpr uint32_t kFormatLegacy = 1;
@@ -200,12 +202,15 @@ Read(WMT::DispatchData data, std::string &bytes) {
 
 bool
 LoadBlob(
-    Reader &r, uint32_t format, WMT::CacheReader &reader, ReplayInput &last, const void **out_data, size_t *out_size
+    Reader &r, uint32_t format, WMT::CacheReader &reader, ReplayInput &last, const void **out_data, SIZE_T *out_size
 ) {
   *out_data = nullptr;
   *out_size = 0;
   if (format == kFormatLegacy) {
-    if (auto data = r.blob(out_size)) {
+    size_t size = 0;
+    auto data = r.blob(&size);
+    *out_size = size;
+    if (data) {
       last.digest.reset();
       last.bytes.assign(data, *out_size);
       *out_data = last.bytes.data();
@@ -308,13 +313,13 @@ Make(MTLD3D12Device *device, const Sha1Digest &key, WMT::CacheReader &reader, Re
       compute > 1 || (compute && format == kFormatViews))
     return false;
   size_t slot = 0;
-  auto load = [&](const void **data, size_t *size) {
+  auto load = [&](const void **data, SIZE_T *size) {
     if (slot == last.slots.size())
       last.slots.emplace_back();
     return LoadBlob(r, format, reader, last.slots[slot++], data, size);
   };
   const void *signature_blob = nullptr;
-  size_t signature_size = 0;
+  SIZE_T signature_size = 0;
   if (!load(&signature_blob, &signature_size))
     return false;
   auto &digest = last.slots.front().digest;

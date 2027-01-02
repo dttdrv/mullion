@@ -273,6 +273,11 @@ when the application releases it. Its storage stays alive until earlier work on 
 ([`d3d12_buffer.cpp`](../src/d3d12/d3d12_buffer.cpp)). Whether the application can map it depends on its
 heap's CPU access.
 
+A 32-bit process can receive a Metal buffer whose contents lie above its address range. The first
+[`Map`](https://learn.microsoft.com/en-us/windows/win32/api/d3d12/nf-d3d12-id3d12resource-map)
+reserves a view in the process. The [bridge](../src/winemetal/unix/metal_device.c) maps the same pages
+there. Nested maps share the view until the last `Unmap`. A buffer already backed by accessible pages
+uses them directly. A view that cannot fit fails with `E_OUTOFMEMORY`.
 [Host buffers](../src/mullion/mullion_buffer.hpp) use Metal storage directly where the process can address it.
 When Metal wraps guest pages, a command buffer or texture view can outlive the original buffer owner.
 The [no-copy deallocator](../src/winemetal/unix/metal_device.c) returns each mapping to the guest after
@@ -337,8 +342,9 @@ view description takes a different path from omitting the description for a text
 
 This boundary connects the API's state, the CPU's encoding, GPU memory and the loads the converted shaders make.
 
-The [CPU handle](../src/d3d12/d3d12_descriptor_heap.hpp) packs the heap and index.
-GPU handles remain 64 bits. A shader-visible heap takes ownership only
+The [CPU handle](../src/d3d12/d3d12_descriptor_heap.hpp) has the width of a pointer. On 64-bit targets
+it packs the heap and index. In a 32-bit process it names a slot in the heap's storage. A table maps the
+slot's page back to its heap. GPU handles remain 64 bits. A shader-visible heap takes ownership only
 after its buffer is mapped and its GPU address registered. A failed map leaves no address to unregister.
 
 A descriptor heap holds a CPU description of each descriptor. Shader-visible resource and sampler heaps also have
