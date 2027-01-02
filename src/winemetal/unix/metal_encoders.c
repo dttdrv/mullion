@@ -1653,7 +1653,8 @@ render_command_needs_pipeline(enum WMTRenderCommandType type) {
          type == WMTRenderCommandMullionMeshDraw ||
          (type >= WMTRenderCommandMullionTessellationMeshDraw && type <= WMTRenderCommandExecuteCommandsInBuffer) ||
          type == WMTRenderCommandExecuteCommandsInBufferIndirect || type == WMTRenderCommandMullionTessellationResolved ||
-         type == WMTRenderCommandMullionMeshResolved;
+         type == WMTRenderCommandMullionMeshResolved || type == WMTRenderCommandMullionGeometryResolved ||
+         type == WMTRenderCommandMullionGeometryIndexedResolved;
 }
 
 static void
@@ -1939,6 +1940,30 @@ read_render_commands(MullionMetal4Encoder *state, const struct wmtcmd_base *next
       );
       break;
     }
+    case WMTRenderCommandMullionGeometryResolved:
+    case WMTRenderCommandMullionGeometryIndexedResolved: {
+      const struct wmtcmd_render_mullion_geometry_resolved *body = (const void *)next;
+      const uint32_t *origins = body->origins.ptr;
+      const uint32_t *grids = origins + 2 * body->parts;
+      if (type == WMTRenderCommandMullionGeometryIndexedResolved)
+        set_render_buffer(
+            state, WMTRenderStageObject, body->index_buffer, body->index_buffer_offset, SM50_BINDING_INDEX_INDEX_BUFFER
+        );
+      set_render_address(state, WMTRenderStageObject, body->indirect_args_address, SM50_BINDING_INDEX_INDIRECT_ARGUMENTS);
+      MTLSize object = MTLSizeMake(body->vertex_per_warp, 1, 1), mesh = MTLSizeMake(MAX(body->mesh_threads, 1), 1, 1);
+      for (uint32_t i = 0; i < body->parts; i++) {
+        const uint32_t *grid = grids + 3 * i;
+        if (!grid[0] || !grid[1] || !grid[2])
+          continue;
+        set_render_bytes(
+            state, WMTRenderStageObject, origins + 2 * i, 2 * sizeof(uint32_t), SM50_BINDING_INDEX_DRAW_ORIGIN
+        );
+        [(id<MTL4RenderCommandEncoder>)state->encoder drawMeshThreadgroups:MTLSizeMake(grid[0], grid[1], grid[2])
+            threadsPerObjectThreadgroup:object
+              threadsPerMeshThreadgroup:mesh];
+      }
+      break;
+    }
     case WMTRenderCommandMullionTessellationMeshDraw: {
       const struct wmtcmd_render_mullion_tessellation_mesh_draw *body = (const void *)next;
       set_render_address(state, WMTRenderStageObject, body->draw_arguments_address, SM50_BINDING_INDEX_DRAW_ARGUMENTS);
@@ -1967,10 +1992,12 @@ read_render_commands(MullionMetal4Encoder *state, const struct wmtcmd_base *next
     case WMTRenderCommandMullionMeshResolved: {
       const struct wmtcmd_render_mullion_mesh_resolved *body = (const void *)next;
       const uint32_t *grid = body->grid.ptr;
+      const bool geometry_origin = body->origin == WMTMeshGridOriginGeometry;
       draw_mesh_parts(
           state, MTLSizeMake(grid[0], grid[1], grid[2]), body->max_mesh_threadgroups,
           metal_size(body->object_threadgroup_size), metal_size(body->mesh_threadgroup_size),
-          WMTRenderStageMesh, DispatchOrigin, body->raster_scale.ptr
+          WMTRenderStageMesh, geometry_origin ? GeometryOrigin : DispatchOrigin,
+          geometry_origin ? NULL : body->raster_scale.ptr
       );
       break;
     }

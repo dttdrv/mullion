@@ -672,7 +672,8 @@ conservative_triangle(
     for (uint32_t c = 0; c < 3; c++)
       out.row[j][c] = row[j][c];
   }
-  out.degenerate = degenerate, out.first_depth = first_depth, out.viewport = viewport;
+  out.det = det, out.degenerate = degenerate, out.first_depth = first_depth, out.viewport = viewport;
+  out.clips_depth = clips_depth;
   out.hull_points = points;
   out.points = 0;
   if (!hull || weigh)
@@ -834,6 +835,106 @@ conservative_point(
 
 // w above 0 (D3D11.3 15.4): the plane a little before the eye that the mesh stage clips by
 constexpr double eye_plane = 1e-6;
+
+// whether the polygon in the window is the triangle's own three corners: before the eye, no depth plane cutting it, and
+// of some area
+static pvalue
+conservative_uncut(llvm::IRBuilder<> &builder, llvm::air::AIRBuilder &air, const ConservativeTriangle &triangle) {
+  auto uncut = builder.CreateNot(triangle.degenerate);
+  for (auto corner : triangle.corners) {
+    auto z = builder.CreateExtractElement(corner, uint64_t(2)), w = builder.CreateExtractElement(corner, uint64_t(3));
+    auto in_depth = builder.CreateAnd(builder.CreateFCmpOGE(z, air.getFloat(0)), builder.CreateFCmpOLE(z, w));
+    uncut = builder.CreateAnd(uncut, builder.CreateFCmpOGT(w, air.getFloat(eye_plane)));
+    uncut = builder.CreateAnd(uncut, builder.CreateOr(builder.CreateNot(triangle.clips_depth), in_depth));
+  }
+  return uncut;
+}
+
+// a clip distance over w, from the corners' `distances`, at a triangle's point `u`, whose place in the window is
+// `point`, for a target-independent rasterizer's pixel shader to test its forced samples by. conservative_weigh's
+// weights lose a small triangle's place on a large target, as they subtract products nearly equal, so an `uncut`
+// triangle's are taken in the window instead, from its snapped corners relative to the first. a triangle a depth plane
+// cuts, or with a corner behind the eye, keeps conservative_weigh's, and with them that error. where depth does not
+// clip and a corner is behind the eye, points are so far out that the line is many pixels off
+static pvalue
+forced_clip_distance(
+    llvm::IRBuilder<> &builder, llvm::air::AIRBuilder &air, const ConservativeTriangle &triangle, pvalue uncut,
+    uint32_t u, const std::array<pvalue, 2> &point, const std::array<pvalue, 3> &distances
+) {
+  // rounded about once (Kahan's difference of products): a sliver's area is small against its products
+  auto cross = [&](const std::array<pvalue, 2> &a, const std::array<pvalue, 2> &b) {
+    auto product = builder.CreateFMul(a[1], b[0]);
+    auto lost = air.CreateFMA(builder.CreateFNeg(a[1]), b[0], product);
+    return builder.CreateFAdd(air.CreateFMA(a[0], b[1], builder.CreateFNeg(product)), lost);
+  };
+  auto from_first = [&](pvalue x, pvalue y) -> std::array<pvalue, 2> {
+    return {builder.CreateFSub(x, triangle.window[0][0]), builder.CreateFSub(y, triangle.window[0][1])};
+  };
+  pvalue cut = nullptr, over_w[3];
+  for (uint32_t k = 0; k < 3; k++) {
+    auto part = builder.CreateFMul(triangle.over_w[u][k], distances[k]);
+    cut = cut ? builder.CreateFAdd(cut, part) : part;
+    over_w[k] = builder.CreateFDiv(distances[k], builder.CreateExtractElement(triangle.corners[k], uint64_t(3)));
+  }
+  // by the determinant, not the point's own sum of weights: that differs from it by a rounding of its own, which would
+  // scale the distance at each point otherwise and move its line. a degenerate triangle's weights are whole
+  cut = builder.CreateFDiv(cut, builder.CreateSelect(triangle.degenerate, air.getFloat(1), triangle.det));
+  auto a = from_first(triangle.window[1][0], triangle.window[1][1]);
+  auto b = from_first(triangle.window[2][0], triangle.window[2][1]), p = from_first(point[0], point[1]);
+  // the slopes' parts too: outside a thin triangle they are large and nearly cancel
+  auto rise = cross(
+      {cross(p, b), cross(p, a)}, {builder.CreateFSub(over_w[2], over_w[0]), builder.CreateFSub(over_w[1], over_w[0])}
+  );
+  auto value = builder.CreateFAdd(over_w[0], builder.CreateFDiv(rise, cross(a, b)));
+  return builder.CreateSelect(uncut, value, cut);
+}
+
+// what is added to a forced_clip_distance, of `triangle` with all its points weighed. D3D rasterizes where the
+// interpolated distance is >= 0 (D3D11.3 15.4.1), so a sample on the zero line too, but Metal interpolates in floats: a
+// distance of exactly 0 comes out a little to either side of it. this is not exact: a sample outside the line by up to
+// 2^-20 of the way to the point farthest from it is kept as well, 1/1024 of a pixel for a point 1024 pixels away. where
+// a corner near or behind the eye puts a point so far out that this would pass the 1/256 of a pixel positions snap to
+// (15.16), it is that, and Metal's error may be larger
+static pvalue
+clip_tolerance(
+    llvm::IRBuilder<> &builder, llvm::air::AIRBuilder &air, const ConservativeTriangle &triangle, pvalue uncut,
+    const std::array<pvalue, 3> &distances
+) {
+  using llvm::air::AIRBuilder;
+  pvalue largest = air.getFloat(0);
+  for (uint32_t u = 0; u < triangle.points; u++) {
+    auto value = forced_clip_distance(builder, air, triangle, uncut, u, triangle.hull_points[u], distances);
+    largest = air.CreateFPBinOp(AIRBuilder::fmax, largest, air.CreateFPUnOp(AIRBuilder::fabs, value, false), false);
+  }
+  // the most the distance over w, linear in the window whether or not the triangle is cut, changes over a pixel's side
+  pvalue slope = air.getFloat(0);
+  for (uint32_t axis = 0; axis < 2; axis++) {
+    pvalue sum = air.getFloat(0);
+    for (uint32_t k = 0; k < 3; k++)
+      sum = builder.CreateFAdd(sum, builder.CreateFMul(triangle.row[k][axis], distances[k]));
+    auto size =
+        builder.CreateFMul(builder.CreateExtractElement(triangle.viewport, uint64_t(2 + axis)), air.getFloat(0.5));
+    sum = builder.CreateFDiv(sum, builder.CreateFMul(triangle.det, size));
+    slope = air.CreateFPBinOp(AIRBuilder::fmax, slope, air.CreateFPUnOp(AIRBuilder::fabs, sum, false), false);
+  }
+  return air.CreateFPBinOp(
+      AIRBuilder::fmin, builder.CreateFMul(largest, air.getFloat(0x1p-20)),
+      builder.CreateFMul(slope, air.getFloat(0x1p-8)), false
+  );
+}
+
+// moves a grown triangle's points to where Metal has them: snapped, by up to 1/512 of a pixel (15.16), which would move
+// the lines of forced_clip_distance by more than their tolerance
+static void
+snap_grown_points(llvm::IRBuilder<> &builder, llvm::air::AIRBuilder &air, ConservativeTriangle &triangle) {
+  auto [f, at, add, sub, mul, div, min, max, abs, snap] = float_math(builder, air);
+  triangle.points = 0;
+  for (auto &point : triangle.hull_points) {
+    for (auto &c : point)
+      c = snap(c);
+    conservative_weigh(builder, air, triangle, point);
+  }
+}
 
 // the depth bias of the triangle of corners `clip` (D3D11.3 15.10), SM50_CONSERVATIVE_VIEWPORTS' bias: of the slope of
 // its plane in the window, its corners snapped as the rasterizer sets interpolation up on them (15.16.2), and of
@@ -1309,22 +1410,9 @@ convert_dxbc_geometry_shader(
                                               : pHullStage->tessellator_output_primitive == D3D11_SB_TESSELLATOR_OUTPUT_LINE ? 2u
                                                                                                                               : 3u))
     return llvm::make_error<UnsupportedFeature>("the geometry shader does not take what the tessellator outputs");
-  // the grid has an object threadgroup's primitives, and the shader's instances of each. after a tessellator it has
-  // workloads, each one's primitives and their instances, counted on from the grid's first workload and instance
-  // (the hull stage shares them between the grids of several object threadgroups)
-  auto tg_position_in_grid = function->getArg(tg_in_grid_idx);
-  llvm::Value *primitive_id_in_warp = builder.CreateExtractElement(tg_position_in_grid, uint64_t(!!pHullStage));
-  // a packed mesh threadgroup takes `invocations` primitives of the warp, a thread each; a thread past the warp's last
-  // runs none, and reads the first's place
-  llvm::Value *thread = nullptr, *in_warp = nullptr, *vertex_base = builder.getInt32(0), *primitive_base = vertex_base;
-  if (packed) {
-    thread = builder.CreateExtractElement(function->getArg(thread_idx), uint64_t(0));
-    auto primitive = builder.CreateAdd(builder.CreateMul(primitive_id_in_warp, builder.getInt32(invocations)), thread);
-    in_warp = builder.CreateICmpULT(primitive, builder.getInt32(warp_primitive_count));
-    primitive_id_in_warp = builder.CreateSelect(in_warp, primitive, builder.getInt32(0));
-    vertex_base = primitive_base = builder.CreateMul(thread, builder.getInt32(mesh_vertices));
-  }
-  resource_map.gs_instance_id = builder.CreateExtractElement(tg_position_in_grid, uint64_t(1 + !!pHullStage));
+  // instances of the same primitive are consecutive, including across mesh boundaries (D3D11.3, 13.2.1).
+  auto position = function->getArg(tg_in_grid_idx);
+  llvm::Value *invocation_id = builder.CreateExtractElement(position, uint64_t(0));
   llvm::Value *workload = nullptr;
   if (pHullStage) {
     auto first = [&](uint32_t field) {
@@ -1336,9 +1424,20 @@ convert_dxbc_geometry_shader(
                       )
       );
     };
-    workload = builder.CreateAdd(builder.CreateExtractElement(tg_position_in_grid, uint64_t(0)), first(4));
-    resource_map.gs_instance_id = builder.CreateAdd(resource_map.gs_instance_id, first(5));
+    workload = builder.CreateAdd(builder.CreateExtractElement(position, 1), first(4));
+    invocation_id = builder.CreateAdd(invocation_id, first(5));
   }
+  llvm::Value *thread = nullptr, *in_warp = nullptr, *vertex_base = builder.getInt32(0), *primitive_base = vertex_base;
+  if (packed) {
+    thread = builder.CreateExtractElement(function->getArg(thread_idx), uint64_t(0));
+    invocation_id = builder.CreateAdd(builder.CreateMul(invocation_id, builder.getInt32(invocations)), thread);
+    in_warp = builder.CreateICmpULT(invocation_id, builder.getInt32(warp_primitive_count * pShaderInternal->gs_instance_count));
+    invocation_id = builder.CreateSelect(in_warp, invocation_id, builder.getInt32(0));
+    vertex_base = primitive_base = builder.CreateMul(thread, builder.getInt32(mesh_vertices));
+  }
+  auto instance_count = builder.getInt32(pShaderInternal->gs_instance_count);
+  auto primitive_id_in_warp = builder.CreateUDiv(invocation_id, instance_count);
+  resource_map.gs_instance_id = builder.CreateURem(invocation_id, instance_count);
 
   auto const zero_const = builder.getInt32(0);
   auto const one_const = builder.getInt32(1);
@@ -1362,11 +1461,23 @@ convert_dxbc_geometry_shader(
 
   resource_map.mesh = mesh_ptr;
 
-  auto emit_clip_distances = [&](pvalue vertex) {
-    set_clip_distances(
-        air, pShaderInternal->clip_distance_scalars, resource_map.output, vertex,
-        clip_varyings ? std::optional(clip_data) : std::nullopt
-    );
+  // or a target-independent rasterizer's (forced_clip_distance), given in `forced`
+  auto emit_clip_distances = [&](pvalue vertex, const std::vector<pvalue> &forced = {}) {
+    if (forced.empty()) {
+      set_clip_distances(
+          air, pShaderInternal->clip_distance_scalars, resource_map.output, vertex,
+          clip_varyings ? std::optional(clip_data) : std::nullopt
+      );
+      return;
+    }
+    for (auto distance : llvm::enumerate(pShaderInternal->clip_distance_scalars)) {
+      if (distance.value().reg >= max_output_register)
+        continue;
+      if (clip_varyings)
+        air.CreateSetMeshVertexData(vertex, clip_data + distance.index(), forced[distance.index()]);
+      else
+        air.CreateSetMeshClipDistance(vertex, builder.getInt32(distance.index()), forced[distance.index()]);
+    }
   };
 
   // the cull distances the last vertices of the strip are behind, a bit for each: negative, or NaN
@@ -1696,6 +1807,21 @@ convert_dxbc_geometry_shader(
         return;
       }
       auto triangle = conservative_triangle(builder, air, types, clip, function->getArg(viewports_idx), viewport_index);
+      std::vector<pvalue> forced[3];
+      if (clip_varyings && pShaderInternal->clip_distance_scalars.size()) {
+        snap_grown_points(builder, air, triangle);
+        auto uncut = conservative_uncut(builder, air, triangle);
+        for (auto &d : pShaderInternal->clip_distance_scalars) {
+          std::array<pvalue, 3> distances;
+          for (uint32_t k = 0; k < 3; k++)
+            distances[k] = real(builder.CreateExtractElement(corner(k, d.reg), uint64_t(d.component)));
+          auto tolerance = clip_tolerance(builder, air, triangle, uncut, distances);
+          for (uint32_t u = 0; u < 3; u++)
+            forced[u].push_back(builder.CreateFAdd(
+                forced_clip_distance(builder, air, triangle, uncut, u, triangle.hull_points[u], distances), tolerance
+            ));
+        }
+      }
       auto primitive = builder.CreateLoad(types._int, emitted);
       builder.CreateStore(builder.CreateAdd(primitive, one_const), emitted);
       auto vertex_base = builder.CreateMul(primitive, builder.getInt32(3));
@@ -1709,7 +1835,7 @@ convert_dxbc_geometry_shader(
         MeshOutputContext gs_out_ctx{vertex, primitive};
         for (auto &h : gs_output_handlers)
           h(gs_out_ctx)(ctx);
-        emit_clip_distances(vertex);
+        emit_clip_distances(vertex, forced[u]);
         conservative_varyings(air, triangle, u, vertex, raster_at, barycentrics);
         air.CreateSetMeshIndex(builder.CreateAdd(vertex_base, builder.getInt32(u)), vertex);
       }
@@ -1905,22 +2031,12 @@ convert_dxbc_geometry_shader(
           types._int, builder.CreateGEP(tessellation_payload, so_tessellated, {zero_const, builder.getInt32(kTessellationPayloadGroup)})
       );
       so_workload = builder.CreateAdd(builder.CreateMul(so_warp, builder.getInt32(so_workloads)), workload);
-      so_invocation = builder.CreateAdd(
-          builder.CreateMul(
-              builder.CreateAdd(builder.CreateMul(workload, builder.getInt32(so_per_workload / pShaderInternal->gs_instance_count)), primitive_id_in_warp),
-              builder.getInt32(pShaderInternal->gs_instance_count)
-          ),
-          resource_map.gs_instance_id
-      );
+      so_invocation = builder.CreateAdd(builder.CreateMul(workload, builder.getInt32(so_per_workload)), invocation_id);
     } else {
       auto instance = builder.CreateLoad(types._int, builder.CreateConstInBoundsGEP1_32(types._int, payload, 0));
       so_warp = builder.CreateAdd(builder.CreateMul(instance, output->field(4)), warp_id);
       so_invocation = builder.CreateAdd(
-          builder.CreateMul(
-              builder.CreateAdd(builder.CreateMul(so_warp, builder.getInt32(warp_primitive_count)), primitive_id_in_warp),
-              builder.getInt32(pShaderInternal->gs_instance_count)
-          ),
-          resource_map.gs_instance_id
+          builder.CreateMul(so_warp, builder.getInt32(warp_primitive_count * pShaderInternal->gs_instance_count)), invocation_id
       );
     }
     so_groups = output->groups;
@@ -2636,16 +2752,38 @@ convert_pass_through_geometry_shader(
   for (uint32_t u = 0; u < own.count; u++)
     for (uint32_t k = 0; k < 3; k++)
       over_w[u][k] = window_linear[u][k] = air.getFloat(u == k ? 1.0 : 0.0);
+  bool forced_distances =
+      conservative && own.count == 3 && passed.clip_varyings && pVertexStage->clip_distance_scalars.size();
   std::optional<ConservativeTriangle> triangle;
   if (conservative && !forced_quads && clip[0]) {
     triangle = own.count == 1
                    ? conservative_square(builder, air, types, clip[0], function->getArg(viewports_idx), viewport())
                    : conservative_triangle(builder, air, types, clip, function->getArg(viewports_idx), viewport(), hull, !hull);
+    if (forced_distances && !hull)
+      snap_grown_points(builder, air, *triangle);
     for (uint32_t u = 0; u < triangle->points; u++) {
       for (uint32_t k = 0; k < 3; k++)
         over_w[u][k] = triangle->over_w[u][k], window_linear[u][k] = triangle->linear[u][k];
       grown[u] = triangle->position[u];
     }
+  }
+  // a target-independent rasterizer's clip distances, and what each has added
+  auto corners_of = [&](const ScalarInfo &d) -> std::array<pvalue, 3> {
+    return {
+        real(component(0, d.reg, d.component)), real(component(1, d.reg, d.component)),
+        real(component(2, d.reg, d.component))
+    };
+  };
+  pvalue uncut = nullptr;
+  std::vector<pvalue> tolerances;
+  if (triangle && forced_distances) {
+    uncut = conservative_uncut(builder, air, *triangle);
+    auto weighed = *triangle;
+    if (hull)
+      for (auto &point : weighed.hull_points)
+        conservative_weigh(builder, air, weighed, point);
+    for (auto &d : pVertexStage->clip_distance_scalars)
+      tolerances.push_back(clip_tolerance(builder, air, weighed, uncut, corners_of(d)));
   }
   std::array<pvalue, 3> moved{};
   pvalue bias = nullptr;
@@ -2745,8 +2883,14 @@ convert_pass_through_geometry_shader(
     }
     for (auto distance : llvm::enumerate(pVertexStage->clip_distance_scalars)) {
       auto &d = distance.value();
-      auto value = triangle && !triangle->point ? blend(over_w, u, triangle->sum[u], [&](uint32_t k) { return component(k, d.reg, d.component); })
-                            : real(component(corner, d.reg, d.component));
+      auto value =
+          uncut ? builder.CreateFAdd(
+                      forced_clip_distance(builder, air, *triangle, uncut, u, triangle->hull_points[u], corners_of(d)),
+                      tolerances[distance.index()]
+                  )
+          : triangle && !triangle->point
+              ? blend(over_w, u, triangle->sum[u], [&](uint32_t k) { return component(k, d.reg, d.component); })
+              : real(component(corner, d.reg, d.component));
       passed.set_clip_distance(air, vertex, distance.index(), value);
     }
     if (triangle)
@@ -2805,6 +2949,7 @@ convert_pass_through_geometry_shader(
     for (uint32_t j = 0; j < 3; j++)
       over_w[0][j] = triangle->over_w[0][j], window_linear[0][j] = triangle->linear[0][j];
     grown[0] = triangle->position[0];
+    triangle->hull_points[0] = point;
     emit(k, 0);
     *triangle = whole;
     builder.CreateCondBr(builder.CreateICmpULT(k, builder.getInt32(primitives)), fan, next);
@@ -3767,18 +3912,16 @@ convert_dxbc_vertex_for_geometry_shader(
       strip_offset, builder.CreateConstInBoundsGEP1_32(types._int, payload, payload_strip_offset(payload_size))
   );
 
-  // a mesh threadgroup takes as many of the primitives as it runs invocations (geometry_mesh_invocations)
   uint32_t mesh_invocations = pGeometryStage ? geometry_mesh_invocations(pGeometryStage, pArgs) : 1;
   // up to the last valid one: past it none would run. stream output's grid is full, its last invocation moving the
   // filled sizes on
   auto primitives = so ? (pvalue)builder.getInt32(warp_primitive_count)
                        : builder.CreateSub(builder.getInt32(32), air.CreateCountZero(valid_primitive_mask, false));
+  auto count = builder.CreateMul(primitives, builder.getInt32(gs_instances));
   auto mesh_threadgroups = builder.CreateUDiv(
-      builder.CreateAdd(primitives, builder.getInt32(mesh_invocations - 1)), builder.getInt32(mesh_invocations)
+      builder.CreateAdd(count, builder.getInt32(mesh_invocations - 1)), builder.getInt32(mesh_invocations)
   );
-  air.CreateSetMeshProperties(builder.CreateInsertElement(
-      air.getInt3(0, gs_instances, 1), gs_instances ? mesh_threadgroups : builder.getInt32(0), (uint64_t)0
-  ));
+  air.CreateSetMeshProperties(builder.CreateInsertElement(air.getInt3(0, 1, 1), mesh_threadgroups, uint64_t(0)));
 
   builder.CreateBr(return_);
 

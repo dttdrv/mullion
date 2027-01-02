@@ -65,10 +65,13 @@ void gs_point(point V v[1], uint primitive : SV_PrimitiveID, uint instance : SV_
   s.Append(corner(x, y + 2, value | 1 << 16));
   s.Append(corner(x, y + 3.4, value | 1 << 16));
 }
-// a point per point and instance, on a pixel the triangles leave alone
-[maxvertexcount(1)] [instance(INSTANCES)]
+// instance 0 of primitive 1 follows instance 1 of primitive 0 at the shared pixel (D3D11.3, 4.2).
+[maxvertexcount(2)] [instance(INSTANCES)]
 void gs_dot(point V v[1], uint primitive : SV_PrimitiveID, uint instance : SV_GSInstanceID, inout PointStream<P> s) {
-  s.Append(corner(v[0].id * 2 + 1.5, instance * 4 + 1.5, (primitive + 1) | (instance + 1) << 8 | 2 << 16));
+  uint value = (primitive + 1) | (instance + 1) << 8 | 2 << 16;
+  s.Append(corner(v[0].id * 2 + 1.5, instance * 4 + 1.5, value));
+  if (primitive + instance == 1)
+    s.Append(corner(6.5, 0.5, value));
 }
 // each draw owns a square on the right. the pixel location gives InstanceID, the four bytes the other inputs.
 struct Single { uint4 data : DATA; };
@@ -411,7 +414,7 @@ main(int argc, char **argv) {
     if (got[i] != want[i] && failures++ < 8)
       printf("triangle record %zu: %u %u %u primitive %u, want %u %u %u primitive %u\n", i, got[i][0], got[i][1],
              got[i][2], got[i][3], want[i][0], want[i][1], want[i][2], want[i][3]);
-  // each point's two triangles and its dot, per instance, and nothing else
+  // each point's two triangles and its dot, plus the shared pixel
   std::map<std::pair<UINT, UINT>, UINT> pixels;
   for (UINT p = 0; p < points; p++)
     for (UINT n = 0; n < instances; n++) {
@@ -419,6 +422,7 @@ main(int argc, char **argv) {
         pixels[{p * 2, n * 4 + k * 2}] = (p + 1) | (n + 1) << 8 | k << 16;
       pixels[{p * 2 + 1, n * 4 + 1}] = (p + 1) | (n + 1) << 8 | 2 << 16;
     }
+  pixels[{6, 0}] = pixels.at({3, 1});
   // slots advance independently of the two system IDs. leave every pixel beyond the last instance untouched.
   for (UINT i = 0; i < count; i++)
     pixels[{side + i % side, i / side}] = data[start_vertex] | (data[first + i] << 8);

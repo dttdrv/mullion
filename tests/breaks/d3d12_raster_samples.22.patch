@@ -1,0 +1,12 @@
+# a forced clip distance's tolerance draws samples visibly outside its line
+--- a/src/airconv/dxbc_converter_gs.cpp
++++ b/src/airconv/dxbc_converter_gs.cpp
+@@ -915,7 +915,7 @@
+     slope = air.CreateFPBinOp(AIRBuilder::fmax, slope, air.CreateFPUnOp(AIRBuilder::fabs, sum, false), false);
+   }
+   return air.CreateFPBinOp(
+-      AIRBuilder::fmin, builder.CreateFMul(largest, air.getFloat(0x1p-20)),
++      AIRBuilder::fmin, builder.CreateFMul(largest, air.getFloat(0x1p-11)),
+       builder.CreateFMul(slope, air.getFloat(0x1p-8)), false
+   );
+ }

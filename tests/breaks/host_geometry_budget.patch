@@ -8,5 +8,5 @@
 -  constexpr uint32_t max_mesh_output_bytes = 16 * 1024;
 +  constexpr uint32_t max_mesh_output_bytes = 2048;
    uint32_t each = mesh_invocations ? mesh_invocations : 1;
-   uint64_t meshes = (uint64_t(get_gs_warp(topology, registers).primitives) + each - 1) / each;
-   uint64_t per_object = max_payload_bytes + meshes * instances * max_mesh_output_bytes;
+   uint64_t count = uint64_t(get_gs_warp(topology, registers).primitives) * instances;
+   uint64_t meshes = (count + each - 1) / each;

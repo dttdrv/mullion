@@ -1,8 +1,9 @@
 // contract: a compute shader bound through root SRV and UAV descriptors and a CBV table reads a raw buffer,
 // exchanges values through group shared memory across a group barrier, and writes a structured buffer; every
 // element equals the same expression evaluated on the CPU from the same input. the CBV views only the first part of
-// its buffer, and rows past the view read 0 (D3D11.3 7.5), whether the shader indexes them or names them. the table is the last descriptor of a heap of 2,000,000,
-// the heap Unreal Engine 5 makes. grids with no groups along one side, dispatched after it, write nothing.
+// its buffer, and rows past the view read 0 (D3D11.3 7.5), whether the shader indexes them or names them. the table is
+// the last descriptor of a heap of 2,000,000, the heap Unreal Engine 5 makes. grids with no groups along one side,
+// dispatched after it, write nothing, and so do grids of more than 65535 groups along Y or Z.
 #include "d3d12_test.hpp"
 #include <algorithm>
 #include <bit>
@@ -110,6 +111,11 @@ main(int argc, char **argv) {
     none[side] = 0;
     list->Dispatch(none[0], none[1], none[2]);
   }
+  // a grid of more than D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION groups along Y or Z is invalid, and is
+  // dropped, as NVIDIA's drivers drop it: had either run, it would have read another input and written other values
+  list->SetComputeRootShaderResourceView(0, src->GetGPUVirtualAddress());
+  list->Dispatch(groups, D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION + 1, 1);
+  list->Dispatch(groups, 1, D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION + 1);
   transition(list.Get(), dst.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
   list->CopyResource(readback.Get(), dst.Get());
   CHECK(submit(device.Get(), queue.Get(), list.Get()));

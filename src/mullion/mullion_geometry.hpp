@@ -106,8 +106,8 @@ get_gs_vertex_count(D3D_PRIMITIVE_TOPOLOGY topology, uint32_t registers, uint32_
 
 // Apple7/8 share 4 GB between payload and mesh geometry (Metal Feature Set Tables, footnote 10). allocation
 // rounding is not public: bound the payload by the tables' 16 KB cap and each mesh by its 16 KB cap
-// (WWDC22 10162, 11:47). an object threadgroup starts a mesh threadgroup for each `mesh_invocations` of its primitives
-// (SM50GeometryMeshInvocations), for each instance
+// (WWDC22 10162, 11:47). an object threadgroup starts a mesh threadgroup for each batch of geometry shader invocations
+// (SM50GeometryMeshInvocations)
 inline uint64_t
 get_gs_max_object_threadgroups(
     D3D_PRIMITIVE_TOPOLOGY topology, uint32_t registers, uint32_t instances, uint64_t mesh_budget,
@@ -116,8 +116,9 @@ get_gs_max_object_threadgroups(
   constexpr uint32_t max_payload_bytes = 16 * 1024;
   constexpr uint32_t max_mesh_output_bytes = 16 * 1024;
   uint32_t each = mesh_invocations ? mesh_invocations : 1;
-  uint64_t meshes = (uint64_t(get_gs_warp(topology, registers).primitives) + each - 1) / each;
-  uint64_t per_object = max_payload_bytes + meshes * instances * max_mesh_output_bytes;
+  uint64_t count = uint64_t(get_gs_warp(topology, registers).primitives) * instances;
+  uint64_t meshes = (count + each - 1) / each;
+  uint64_t per_object = max_payload_bytes + meshes * max_mesh_output_bytes;
   return mesh_budget / per_object;
 }
 

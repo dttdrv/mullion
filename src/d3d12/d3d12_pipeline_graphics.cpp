@@ -100,15 +100,23 @@ RasterizedDraw(const D3D12_GRAPHICS_PIPELINE_STATE_DESC &desc, bool mesh_shader,
 
 static uint32_t
 TargetIndependent(WMT::Device device, const D3D12_GRAPHICS_PIPELINE_STATE_DESC &desc, const RasterDraw &draw) {
-  if (desc.RasterizerState.ConservativeRaster != D3D12_CONSERVATIVE_RASTERIZATION_MODE_OFF)
+  if (draw.forced_samples <= 1 || desc.RasterizerState.ConservativeRaster != D3D12_CONSERVATIVE_RASTERIZATION_MODE_OFF)
     return 0;
   bool targets = std::any_of(
       desc.RTVFormats, desc.RTVFormats + std::min<size_t>(desc.NumRenderTargets, std::size(desc.RTVFormats)),
       [](DXGI_FORMAT format) { return format != DXGI_FORMAT_UNKNOWN; }
   );
-  return targets || desc.DSVFormat == DXGI_FORMAT_UNKNOWN
-             ? TargetIndependentSamples(draw, targets, device.supportsTextureSampleCount(draw.forced_samples))
-             : 0;
+  if (!targets && desc.DSVFormat != DXGI_FORMAT_UNKNOWN)
+    return 0;
+  // the mesh must fit all triangles the geometry shader can emit after expansion
+  RasterDraw sample = draw;
+  if (sample.geometry) {
+    const auto &gs = *sample.geometry;
+    if (gs.OutputTopology != uint32_t(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP) || !gs.ConservativeFits)
+      return 0;
+    sample.primitive = D3D_PRIMITIVE_TRIANGLE;
+  }
+  return TargetIndependentSamples(sample, targets, device.supportsTextureSampleCount(sample.forced_samples));
 }
 
 // the scalar varyings a vertex shader gives the stage after it: four for each register of its output signature that is
@@ -134,6 +142,134 @@ VertexShaderVaryings(const D3D12_SHADER_BYTECODE &VS) {
       break;
     }
   return 4 * std::popcount(registers);
+}
+
+// the stages of a pipeline whose signatures link, in the pipeline's order
+enum class LinkedStage { Mesh, Vertex, Hull, Domain, Geometry, Pixel };
+
+// a system value a stage makes itself when the stage before it does not give it; a pixel shader's primitive ID comes
+// from a geometry or mesh shader before it (vkd3d-proton's test_shader_io_mismatch, which runs on Windows)
+static bool
+GeneratedInput(microsoft::D3D10_SB_NAME name, LinkedStage before, LinkedStage stage) {
+  using namespace microsoft;
+  switch (name) {
+  case D3D10_SB_NAME_PRIMITIVE_ID:
+    return stage == LinkedStage::Hull || stage == LinkedStage::Domain || stage == LinkedStage::Geometry ||
+           (stage == LinkedStage::Pixel && before != LinkedStage::Geometry && before != LinkedStage::Mesh);
+  case D3D10_SB_NAME_IS_FRONT_FACE:
+  case D3D10_SB_NAME_SAMPLE_INDEX:
+  case D3D12_SB_NAME_BARYCENTRICS:
+  case D3D12_SB_NAME_SHADINGRATE:
+    return stage == LinkedStage::Pixel;
+  default:
+    return false;
+  }
+}
+
+// vkd3d-proton's test_shader_io_mismatch: ordinary stages link by semantic and register. a mesh
+// shader links by semantic across its vertex and primitive outputs, with the same component count.
+// a domain shader also requires all outputs of the hull shader, including patch constants.
+static bool
+LinkSignature(
+    const microsoft::CSignatureParser &outputs, const microsoft::CSignatureParser &inputs, LinkedStage before,
+    LinkedStage stage, const microsoft::CSignatureParser *primitives = nullptr
+) {
+  using namespace microsoft;
+  const D3D11_SIGNATURE_PARAMETER *in;
+  uint32_t count = inputs.GetParameters(&in);
+  bool exact = stage == LinkedStage::Domain;
+  for (uint32_t i = 0; i < count; i++) {
+    auto *given = outputs.FindParameter(in[i].SemanticName, in[i].SemanticIndex);
+    if (!given && primitives)
+      given = primitives->FindParameter(in[i].SemanticName, in[i].SemanticIndex);
+    if (!given) {
+      if (GeneratedInput(in[i].SystemValue, before, stage))
+        continue;
+      WARN("LinkSignature: no output for input ", in[i].SemanticName, in[i].SemanticIndex);
+      return false;
+    }
+    uint32_t declared = in[i].Mask & 0xf, written = given->Mask & 0xf;
+    bool matches = primitives ? std::popcount(declared) == std::popcount(written)
+                              : given->Register == in[i].Register && (exact ? declared == written : !(declared & ~written));
+    if (!matches || given->ComponentType != in[i].ComponentType || given->MinPrecision != in[i].MinPrecision) {
+      WARN(
+          "LinkSignature: input ", in[i].SemanticName, in[i].SemanticIndex, " in register ", in[i].Register, " mask ",
+          declared, " type ", in[i].ComponentType, " precision ", in[i].MinPrecision, ", output in register ",
+          given->Register, " mask ", written, " type ", given->ComponentType, " precision ", given->MinPrecision
+      );
+      return false;
+    }
+  }
+  if (exact) {
+    const D3D11_SIGNATURE_PARAMETER *out;
+    uint32_t outputs_count = outputs.GetParameters(&out);
+    for (uint32_t i = 0; i < outputs_count; i++)
+      if (!inputs.FindParameter(out[i].SemanticName, out[i].SemanticIndex)) {
+        WARN("LinkSignature: the domain shader takes no ", out[i].SemanticName, out[i].SemanticIndex);
+        return false;
+      }
+  }
+  return true;
+}
+
+// whether a mesh shader's container has primitive outputs to read: one without the part (or with an empty one) has
+// none, which links as an empty signature
+static bool
+HasPrimitiveSignature(const D3D12_SHADER_BYTECODE &code) {
+  microsoft::CDXBCParser parser;
+  if (FAILED(parser.ReadDXBC(code.pShaderBytecode, microsoft::DXBCGetSizeAssumingValidPointer(code.pShaderBytecode))))
+    return true;
+  auto part = parser.FindNextMatchingBlob(microsoft::DXBC_PatchConstantSignature11_1);
+  return part != DXBC_BLOB_NOT_FOUND && parser.GetBlobSize(part);
+}
+
+// whether each stage's input signature links to the output signature of the stage before it, which D3D12 checks when
+// it makes a pipeline. a hull shader's patch constant outputs link to the domain shader's patch constant inputs, and
+// the stage after a geometry shader takes its stream 0 whatever stream is rasterized. a signature the parser cannot
+// read is not compared
+static bool
+LinkStages(const D3D12_GRAPHICS_PIPELINE_STATE_DESC *pDesc, D3D12_SHADER_BYTECODE MS) {
+  using namespace microsoft;
+  const std::pair<D3D12_SHADER_BYTECODE, LinkedStage> stages[] = {
+      {MS, LinkedStage::Mesh},          {pDesc->VS, LinkedStage::Vertex},   {pDesc->HS, LinkedStage::Hull},
+      {pDesc->DS, LinkedStage::Domain}, {pDesc->GS, LinkedStage::Geometry}, {pDesc->PS, LinkedStage::Pixel}
+  };
+  // the stage before's outputs, and a hull shader's patch constant or a mesh shader's primitive outputs
+  CSignatureParser5 outputs;
+  CSignatureParser patch;
+  bool read_outputs = false, read_patch = false;
+  auto before = LinkedStage::Vertex;
+  // stream output that rasterizes no stream runs no pixel shader, so its pixel shader links to nothing (vkd3d-proton's
+  // test_shader_io_mismatch, so_tests)
+  bool rasterized =
+      !pDesc->StreamOutput.NumEntries || pDesc->StreamOutput.RasterizedStream != D3D12_SO_NO_RASTERIZED_STREAM;
+  for (auto &[code, stage] : stages) {
+    if (!code.pShaderBytecode || (stage == LinkedStage::Pixel && !rasterized))
+      continue;
+    // the signature readers borrow the names and use the container's own length
+    auto bytes = code.pShaderBytecode;
+    if (code.BytecodeLength < sizeof(DXBCHeader) || DXBCGetSizeAssumingValidPointer(bytes) > code.BytecodeLength)
+      return false;
+    if (stage == LinkedStage::Domain && read_patch) {
+      CSignatureParser inputs;
+      if (SUCCEEDED(DXBCGetPatchConstantSignature(bytes, &inputs, true)) && !LinkSignature(patch, inputs, before, stage))
+        return false;
+    }
+    if (read_outputs && (before != LinkedStage::Mesh || read_patch)) {
+      CSignatureParser inputs;
+      if (SUCCEEDED(DXBCGetInputSignature(bytes, &inputs, true)) &&
+          !LinkSignature(*outputs.Signature(0), inputs, before, stage, before == LinkedStage::Mesh ? &patch : nullptr))
+        return false;
+    }
+    if (stage == LinkedStage::Pixel)
+      break;
+    read_outputs = SUCCEEDED(DXBCGetOutputSignature(bytes, &outputs, true));
+    if (stage == LinkedStage::Hull || stage == LinkedStage::Mesh)
+      read_patch = SUCCEEDED(DXBCGetPatchConstantSignature(bytes, &patch, true)) ||
+                   (stage == LinkedStage::Mesh && !HasPrimitiveSignature(code));
+    before = stage;
+  }
+  return true;
 }
 
 void
@@ -170,7 +306,9 @@ MTLD3D12PipelineState::DumpShaders(std::initializer_list<D3D12_SHADER_BYTECODE> 
 
 void
 MTLD3D12PipelineState::Name(std::initializer_list<const PipelineShader *> shaders) {
-  static const bool dump_all = env::getEnvVar("MULLION_SHADER_DUMP_ALL") == "1";
+  static constinit CpuOnce once;
+  static constinit bool dump_all = false;
+  once([] { dump_all = env::getEnvVar("MULLION_SHADER_DUMP_ALL") == "1"; });
   bool dump = dump_all || Logger::logLevel() == LogLevel::Trace || trace::Heavy(trace::Shader);
   for (auto *shader : shaders) {
     if (!shader->code.pShaderBytecode)
@@ -941,7 +1079,7 @@ protected:
   // a geometry pipeline's variant, made by the draw that first needs it
   WMT::RenderPipelineState
   DrawnVariant(D3D12_SHADER_BYTECODE GS, bool strip, bool counting, uint32_t primitive, bool pass_through, bool single) {
-    auto start = device_->NamesPasses() ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point();
+    auto start = diag::name_passes ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point();
     auto VS = Bytecode(topology_inputs_->vs);
     SM50Shader shader_vs, shader_gs;
     GeometryMetal metal;
@@ -957,7 +1095,7 @@ protected:
     }
     device_->RetainShaderParse(VS, shader_vs);
     device_->RetainShaderParse(GS, shader_gs);
-    if (variant && device_->NamesPasses())
+    if (variant && diag::name_passes)
       device_->PipelineMade(name, "graphics", start);
     return variant;
   }
@@ -1368,13 +1506,9 @@ public:
         return E_INVALIDARG;
     if (pDesc->StreamOutput.NumEntries && !root->StreamOutput)
       return E_INVALIDARG;
-    // D3D12_RASTERIZER_DESC, ForcedSampleCount: only 0, 1, 4, 8 and optionally 16 are valid; Metal rasterizes the
-    // sample counts its textures take
+    // D3D12_RASTERIZER_DESC, ForcedSampleCount: only 0, 1, 4, 8 and optionally 16 are valid
     if (rasterizer.ForcedSampleCount != 0 && rasterizer.ForcedSampleCount != 1 && rasterizer.ForcedSampleCount != 4 &&
         rasterizer.ForcedSampleCount != 8 && rasterizer.ForcedSampleCount != 16)
-      return E_INVALIDARG;
-    if (rasterizer.ForcedSampleCount > 1 && !TargetIndependent(device_->GetMTLDevice(), *pDesc, RasterizedDraw(*pDesc, MS.pShaderBytecode, {})) &&
-        !RasterSampleCount(device_->GetMTLDevice(), rasterizer.ForcedSampleCount))
       return E_INVALIDARG;
     if (rasterizer.ConservativeRaster != D3D12_CONSERVATIVE_RASTERIZATION_MODE_OFF) {
       D3D12_FEATURE_DATA_D3D12_OPTIONS support{};
@@ -1395,7 +1529,7 @@ public:
         view_instances[i] = {i, location.RenderTargetArrayIndex, location.ViewportArrayIndex, 0};
       }
     }
-    auto start = device_->NamesPasses() ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point();
+    auto start = diag::name_passes ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point();
     stream_output = pDesc->StreamOutput.NumEntries;
     mesh_shader = MS.pShaderBytecode;
     // a pipeline with a mesh shader "must not have any other shader types attached (VS, GS, HS, DS)" (DirectX-Specs,
@@ -1423,6 +1557,8 @@ public:
       ERR("no vertex shader");
       return E_INVALIDARG;
     }
+    if (!LinkStages(pDesc, MS))
+      return FAIL(E_INVALIDARG);
 
     HRESULT hr;
 
@@ -1518,6 +1654,15 @@ public:
     // the alpha-to-coverage state and the cull distances read the pixel shader's reflection
     if (pDesc->PS.pShaderBytecode && FAILED(hr = InitializeShader(device_, *root, ids.ps, &shader_ps, &ref_ps)))
       return hr;
+    auto draw = RasterizedDraw(*pDesc, mesh_shader, ref_ps.PixelShader);
+    ps_position_depth = draw.pixel && draw.pixel->PositionDepth;
+    if (!tessellation && !stream_output && pDesc->GS.pShaderBytecode)
+      draw.geometry = &ref_gs.GeometryShader;
+    forced = TargetIndependent(device_->GetMTLDevice(), *pDesc, draw);
+    // Metal rasterizes the sample counts its textures take, and Mullion others where it rasterizes the samples itself
+    if (rasterizer.ForcedSampleCount > 1 && !forced &&
+        !RasterSampleCount(device_->GetMTLDevice(), rasterizer.ForcedSampleCount))
+      return E_INVALIDARG;
     // a root constant is a constant buffer in the shader. only a supplied signature can be bound again.
     if (creating_specialized)
       specialized_on = *creating_specialized;
@@ -1540,11 +1685,8 @@ public:
     // conservative rasterization dilates a vertex shader's triangles in the mesh stage, which passes them on
     // (D3D12_CONSERVATIVE_RASTERIZATION_TIER_1); it does not apply to points and lines (D3D11.3 15.17)
     bool requested = pDesc->RasterizerState.ConservativeRaster == D3D12_CONSERVATIVE_RASTERIZATION_MODE_ON;
-    // a target-independent rasterizer (TargetIndependent) is the conservative hull of one raster sample, whose pixels
-    // the pixel shader tests the forced samples of (SM50_SHADER_PSO_PIXEL_SHADER_DATA's forced_samples)
-    auto draw = RasterizedDraw(*pDesc, mesh_shader, ref_ps.PixelShader);
-    ps_position_depth = draw.pixel && draw.pixel->PositionDepth;
-    forced = TargetIndependent(device_->GetMTLDevice(), *pDesc, draw);
+    // a target-independent rasterizer (TargetIndependent) is one too, at one raster sample, in whose pixels the pixel
+    // shader tests the forced samples (SM50_SHADER_PSO_PIXEL_SHADER_DATA's forced_samples)
     conservative =
         forced || (requested && (!plain || pDesc->PrimitiveTopologyType == D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE));
     // the last stage grows the triangles it emits. a domain shader must fit at least one grown triangle per piece.
@@ -1569,8 +1711,6 @@ public:
       }
     }
     uint32_t culls = plain && ref_vs.CullDistances ? PixelCulls(*pDesc) : 0;
-    if (!tessellation && !stream_output && pDesc->GS.pShaderBytecode)
-      draw.geometry = &ref_gs.GeometryShader;
     auto mesh_raster = ChooseMeshRaster(draw);
     const bool quad_lines = mesh_raster.quad_lines;
     diamond_lines = mesh_raster.diamond_lines && !conservative;
@@ -1608,7 +1748,7 @@ public:
     // none, which keeps Metal's hidden surface removal). a pixel shader that reads its inputs at each vertex needs the
     // three corners as Metal's primitive. a forced rasterizer's point is its square's hull: each of its vertices the
     // point's own
-    bool point = pDesc->PrimitiveTopologyType == D3D12_PRIMITIVE_TOPOLOGY_TYPE_POINT;
+    bool point = plain && pDesc->PrimitiveTopologyType == D3D12_PRIMITIVE_TOPOLOGY_TYPE_POINT;
     conservative_hull = (forced && point) ||
                         (conservative && pass_through && pDesc->SampleDesc.Count <= 1 &&
                          (forced || pDesc->RasterizerState.ForcedSampleCount <= 1) &&
@@ -1904,7 +2044,11 @@ public:
           FAILED(hr = Make(device_, "geometry", {pDesc->VS, pDesc->GS}, [this, variants = std::move(variants)](auto &error) {
             return std::ranges::all_of(variants, [&](auto &variant) {
               auto &[metal, target] = variant;
-              return bool(*target = CreatePipeline(metal.info, error, metal.statistics));
+              if (!(*target = CreatePipeline(metal.info, error, metal.statistics)))
+                return false;
+              if (mesh_only && target == &pso)
+                mesh_grid_limit = target->maxTotalThreadgroupsPerMeshGrid();
+              return true;
             });
           })))
         return hr;
@@ -2058,7 +2202,7 @@ public:
     for (auto format : {DepthBiasFormat::Float, DepthBiasFormat::Unorm16, DepthBiasFormat::Unorm24})
       rasterizers[size_t(format)] = Rasterizer({depth_bias, depth_bias_clamp, scole_scale}, format);
 
-    if (device_->NamesPasses())
+    if (diag::name_passes)
       device_->PipelineMade(name, "graphics", start);
     return S_OK;
   }

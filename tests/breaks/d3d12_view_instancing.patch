@@ -9,4 +9,4 @@
 +        view_instances[i] = {i, 0, 0, 0};
        }
      }
-     auto start = device_->NamesPasses() ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point();
+     auto start = diag::name_passes ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point();

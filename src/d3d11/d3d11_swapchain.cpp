@@ -88,6 +88,9 @@ public:
   };
 
   ~MTLD3D11SwapChain() {
+    // clear the chain HoldsWork asks before the GPU wait a replacement could overlap
+    if (window_reservation_)
+      window_reservation_->Released(nullptr);
     device_context_->WaitUntilGPUIdle();
     if (async_presenter_)
       async_presenter_->syncBarrier();

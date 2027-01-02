@@ -2,9 +2,9 @@
 # family native
 --- a/src/d3d12/d3d12_command_list.cpp
 +++ b/src/d3d12/d3d12_command_list.cpp
-@@ -6575,7 +6575,7 @@
-       if (barrier.sync_after == D3D12_BARRIER_SYNC_SPLIT)
-         return;
+@@ -7004,7 +7004,7 @@
+                                   (barrier.before & D3D12_BARRIER_ACCESS_COPY_DEST)))))
+         WriteMarkers();
        orders = true;
 -      vertices |= !barrier.sync_after || (barrier.sync_after & ~pixels);
 +      (void)barrier;

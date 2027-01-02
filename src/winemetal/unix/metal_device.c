@@ -266,9 +266,11 @@ fill_texture_descriptor(MTLTextureDescriptor *desc, struct WMTTextureInfo *info)
   desc.arrayLength = info->array_length;
   desc.mipmapLevelCount = info->mipmap_level_count;
   desc.sampleCount = info->sample_count;
-  desc.usage = (MTLTextureUsage)(info->usage & ~WMTTextureUsageLossyCompression);
+  desc.usage = (MTLTextureUsage)(info->usage & ~(WMTTextureUsageLossyCompression | WMTTextureUsageUncompressed));
   if (info->usage & WMTTextureUsageLossyCompression)
     desc.compressionType = MTLTextureCompressionTypeLossy;
+  if (info->usage & WMTTextureUsageUncompressed)
+    desc.allowGPUOptimizedContents = NO;
   desc.resourceOptions = (MTLResourceOptions)info->options;
   if (info->placement_sparse_page_size)
     desc.placementSparsePageSize = (MTLSparsePageSize)info->placement_sparse_page_size;

@@ -3,6 +3,7 @@
 #include "nt/dxbc_binding_map.hpp"
 #include "shader_common.hpp"
 #include "llvm/IR/Function.h"
+#include "llvm/IR/Metadata.h"
 #include <cassert>
 #include <memory>
 #include <optional>
@@ -19,7 +20,10 @@ public:
     auto Arg = Fn->getArg(TableIndex);
     auto TyStruct = TableIndex == ConstantBufferTableIndex ? ConstantBufferTableType : BindingTableType;
     assert(TyStruct);
-    return AIR.builder.CreateLoad(TyStruct->getElementType(Index), AIR.builder.CreateStructGEP(TyStruct, Arg, Index));
+    auto *Load =
+        AIR.builder.CreateLoad(TyStruct->getElementType(Index), AIR.builder.CreateStructGEP(TyStruct, Arg, Index));
+    Load->setMetadata(llvm::LLVMContext::MD_invariant_load, llvm::MDNode::get(AIR.getContext(), {}));
+    return Load;
   };
 
   virtual std::optional<ConstantBufferDescriptor>

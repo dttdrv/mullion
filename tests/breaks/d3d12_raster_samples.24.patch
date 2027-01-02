@@ -1,0 +1,11 @@
+# a forced clip distance's tolerance has no limit in pixels, where a corner is near or behind the eye
+--- a/src/airconv/dxbc_converter_gs.cpp
++++ b/src/airconv/dxbc_converter_gs.cpp
+@@ -919,6 +919,6 @@
+   }
+   return air.CreateFPBinOp(
+       AIRBuilder::fmin, builder.CreateFMul(largest, air.getFloat(0x1p-20)),
+-      builder.CreateFMul(slope, air.getFloat(0x1p-8)), false
++      builder.CreateFMul(slope, air.getFloat(0x1p60)), false
+   );
+ }

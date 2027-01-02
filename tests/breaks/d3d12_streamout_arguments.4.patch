@@ -1,12 +1,12 @@
 # enhanced Barrier examines only the first group
 --- a/src/d3d12/d3d12_command_list.cpp
 +++ b/src/d3d12/d3d12_command_list.cpp
-@@ -6563,7 +6563,7 @@
+@@ -6988,7 +6988,7 @@
    // enhanced barriers order work as ResourceBarrier does
    void
    OrderEnhancedBarriers(UINT32 NumBarrierGroups, const D3D12_BARRIER_GROUP *pBarrierGroups) {
 -    const std::span groups(pBarrierGroups, NumBarrierGroups);
 +    const std::span groups(pBarrierGroups, NumBarrierGroups ? 1u : 0u);
-     WriteMarkers();
      barrier_serial_++;
      constexpr auto pixels =
+         D3D12_BARRIER_SYNC_PIXEL_SHADING | D3D12_BARRIER_SYNC_DEPTH_STENCIL | D3D12_BARRIER_SYNC_RENDER_TARGET;

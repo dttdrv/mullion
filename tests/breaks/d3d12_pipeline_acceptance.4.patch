@@ -1,0 +1,11 @@
+# makes a pipeline whose stage signatures do not link
+--- a/src/d3d12/d3d12_pipeline_graphics.cpp
++++ b/src/d3d12/d3d12_pipeline_graphics.cpp
+@@ -1658,7 +1658,5 @@
+       ERR("no vertex shader");
+       return E_INVALIDARG;
+     }
+-    if (!LinkStages(pDesc, MS))
+-      return FAIL(E_INVALIDARG);
+
+     HRESULT hr;

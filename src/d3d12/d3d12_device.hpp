@@ -45,9 +45,11 @@
 #include "mullion_state.hpp"
 #include "mullion_submission.hpp"
 #include "mullion_texture_pool.hpp"
+#include "com/com_object.hpp"
 #include "com/com_pointer.hpp"
 #include "log/log.hpp"
 #include "sha1/sha1_util.hpp"
+#include "util_cpu_fence.hpp"
 #include "util_svector.hpp"
 #include <array>
 #include <atomic>
@@ -193,10 +195,10 @@ public:
   // `previous` onto every slice of `backbuffer` first; `view` of it is shown, upscaled into `upscaled` by `scaler`
   // (MetalFX) where they are given
   virtual HRESULT Present(
-      IUnknown *swapchain, Presenter *presenter, MTLD3D12Resource *backbuffer, TextureViewKey view,
-      FrameLatency *latency, double after, uint64_t id, uint64_t number, MTLD3D12Resource *previous = nullptr,
-      std::vector<PresentCopy> copies = {}, SpatialScaler *scaler = nullptr, WMT::Texture upscaled = {},
-      bool occluded = false, UINT flags = 0, AsyncPresenter *async_presenter = nullptr
+      ComObjectWithInitialRef<IMTLDXGISwapChain> *swapchain, Presenter *presenter, MTLD3D12Resource *backbuffer,
+      TextureViewKey view, FrameLatency *latency, double after, uint64_t id, uint64_t number,
+      MTLD3D12Resource *previous = nullptr, std::vector<PresentCopy> copies = {}, SpatialScaler *scaler = nullptr,
+      WMT::Texture upscaled = {}, bool occluded = false, UINT flags = 0, AsyncPresenter *async_presenter = nullptr
   ) = 0;
   // true while the queue holds its work behind a Wait for a fence value no Signal has given yet: what it was given
   // completes only once the application signals it
@@ -694,7 +696,7 @@ public:
 // own the values. a new publication may win the lock before the old value finishes destruction.
 template <typename T> class LiveShaders {
   struct Index {
-    mullion::mutex mutex;
+    CpuMutex mutex;
     std::unordered_map<Sha1Digest, std::weak_ptr<T>> entries;
   };
   struct Entry {
@@ -745,7 +747,7 @@ public:
 
 struct RayFunction;
 struct SharedFunction {
-  mullion::mutex conversion;
+  CpuMutex conversion;
   WMT::Reference<WMT::Function> function;
   WMT::Reference<WMT::DispatchData> data;
 };
@@ -753,7 +755,7 @@ struct SharedFunction {
 // Only the primary Metal state of a description is common to its D3D12 objects. Keep the lock local to
 // one key, and let another creation retry if Metal failed. LiveShaders forgets it with its last owner.
 template <typename State> struct SharedPipeline {
-  mullion::mutex compilation;
+  CpuMutex compilation;
   WMT::Reference<State> state;
 
   WMT::Reference<State>
@@ -1126,7 +1128,7 @@ public:
   std::shared_ptr<const std::string> KeepShader(D3D12_SHADER_BYTECODE code);
   // recently parsed SM50 conversion states, bounded by estimated IR bytes so pipelines sharing shaders reuse one parse
   // without every live ID3D12PipelineState retaining it forever
-  ShaderParseCache parsed_shaders;
+  ShaderParseCache<CpuMutex> parsed_shaders;
   void RetainShaderParse(D3D12_SHADER_BYTECODE code, class SM50Shader &shader);
   // the Metal functions pipelines are made of, with what they were loaded from, by their conversion's key
   // (CompileFunction): made once while any pipeline holds them
@@ -1284,7 +1286,6 @@ public:
   virtual void UnregisterTileHeap(WMT::Heap heap) = 0;
   // MULLION_D3D12_GPU_ERRORS: passes carry the names of their pipelines to Metal, whose report of a command buffer
   // the GPU failed then says which pass it was. `NamePass` adds a pipeline to a pass's name, `PassName` takes it
-  virtual bool NamesPasses() = 0;
   virtual void NamePass(const EncoderData *pass, const std::string &pipeline, obj_handle_t metal) = 0;
   virtual std::string PassName(const EncoderData *pass, bool consume = true, obj_handle_t metal = 0) = 0;
   // shared by every queue and swap chain: the first non-test Present accepted by a queue
@@ -1422,7 +1423,6 @@ public:
 
   FormatCapabilities format_caps;
   bool fully_typed_casts = false;
-  bool indirect_mesh_arguments = false;
 
   // sums occlusion queries' visibility counts into their heaps (sum_occlusion)
   Resident<WMT::ComputePipelineState> occlusion_sum;
@@ -1450,9 +1450,9 @@ public:
   DepthBoundsMode depth_bounds_mode = DepthBoundsMode::Off;
   // timestamp queries (d3d12.timestampQueries): without them a query samples nothing and a resolve writes nothing
   bool timestamp_queries = true;
-  // off by default, as an application reads nothing from them but timing:
   // WriteBufferImmediate's markers (d3d12.immediateMarkers): without them only DEFAULT values are written
-  bool immediate_markers = false;
+  bool immediate_markers = true;
+  // off by default:
   // the tiers of what shaders emulate (d3d12.reportEmulatedFeatures): conservative rasterization, variable rate
   // shading and sampler feedback, reported as absent without it
   bool report_emulated_features = false;

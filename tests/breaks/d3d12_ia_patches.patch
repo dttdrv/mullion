@@ -1,8 +1,8 @@
 # drop the final control point from a direct geometry stream-output draw.
 --- a/src/d3d12/d3d12_command_list.cpp
 +++ b/src/d3d12/d3d12_command_list.cpp
-@@ -2301,7 +2301,12 @@
-     );
+@@ -2549,7 +2549,12 @@
+     auto parts = geometry_draw_parts(warps, dispatch_instances, max_threadgroups);
      if (!parts)
        return;
 -    auto address = UploadDrawInputs(View, Args, "geometry inputs", Count);
@@ -12,6 +12,6 @@
 +    else
 +      --shorter.IndexCountPerInstance;
 +    auto address = UploadDrawInputs(View, shorter, "geometry inputs", Count);
-     bool mesh_only = MeshOnly();
      auto stage = mesh_only ? WMTRenderStageMesh : WMTRenderStageObject;
      EncodeAddress(stage, address, SM50_BINDING_INDEX_INDEX_BUFFER);
+     auto draw = [&] {

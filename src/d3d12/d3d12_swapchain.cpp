@@ -108,10 +108,23 @@ public:
   }
 
   ~MTLD3D12SwapChain() override {
+    // clear the chain HoldsWork asks before the queues and fields are destroyed
+    if (window_reservation_)
+      window_reservation_->Released(nullptr);
     if (async_presenter_) {
       async_presenter_->syncBarrier();
       async_presenter_ = nullptr;
     }
+  }
+
+  BOOL STDMETHODCALLTYPE
+  HoldsWork() final {
+    if (queue_->HoldsWork() || (presentation_queue_ && presentation_queue_->HoldsWork()))
+      return TRUE;
+    for (auto &present : present_queues_)
+      if (static_cast<MTLD3D12CommandQueue *>(present.queue.ptr())->HoldsWork())
+        return TRUE;
+    return FALSE;
   }
 
   void
@@ -318,11 +331,7 @@ public:
       return S_OK;
     auto began = diag::profile ? diag::Now() : 0;
     const bool no_wait = PresentFlags & DXGI_PRESENT_DO_NOT_WAIT;
-    if (!latency_->reserve(no_wait, [&] {
-          return queue_->HoldsWork() || (presentation_queue_ && presentation_queue_->HoldsWork()) ||
-                 (!present_queues_.empty() &&
-                  static_cast<MTLD3D12CommandQueue *>(present_queues_[current_buffer_].queue.ptr())->HoldsWork());
-        }))
+    if (!latency_->reserve(no_wait, [&] { return HoldsWork() != FALSE; }))
       return DXGI_ERROR_WAS_STILL_DRAWING;
     // a window the picture keeps its size in may have another size by now
     if (settings_.Update(desc_, fullscreen_desc_.Windowed, hWnd, *presenter))

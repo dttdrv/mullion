@@ -187,8 +187,9 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
   Com<MTLD3D12RootSignature, false> rootsig_compute_;
   uint64_t rootarg_compute_staging_[MTLD3D12RootSignature::kMaxUploadQwords];
 
-  // GPU addresses of the bound CBV/SRV/UAV and sampler heaps (SetDescriptorHeaps)
-  uint64_t resource_heap_ = 0, sampler_heap_ = 0;
+  struct BoundHeap {
+    uint64_t address = 0, bytes = 0;
+  } resource_heap_, sampler_heap_;
   Com<MTLD3D12SamplerDescriptorHeap> sampler_descriptors_;
 
   // a bundle keeps its calls, and ExecuteBundle replays them on the calling list: they read the state the caller set and
@@ -257,9 +258,9 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
       RootArgumentsChanged(dirty);
     };
     if (rootsig->ResourceHeapQword != ~0u)
-      write(rootsig->ResourceHeapQword, resource_heap_);
+      write(rootsig->ResourceHeapQword, resource_heap_.address);
     if (rootsig->SamplerHeapQword != ~0u)
-      write(rootsig->SamplerHeapQword, sampler_heap_);
+      write(rootsig->SamplerHeapQword, sampler_heap_.address);
     write(rootsig->AtomicLocksQword, device_->GetAtomicLocks());
   }
 
@@ -783,7 +784,11 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
     MTLD3D12CommandAllocatorImpl *allocator;
     PredicateEncoderData *predicate = nullptr;
 
-    PredicatedPasses(MTLD3D12GraphicsCommandListImpl *list) : allocator(list->allocator_.ptr()) {
+    PredicatedPasses(MTLD3D12GraphicsCommandListImpl *list, ID3D12Resource *destination = nullptr) :
+        allocator(list->allocator_.ptr()) {
+      // a copy can overwrite a marker without leaving COPY_DEST. the marker itself is never predicated.
+      if (list->Marks(destination))
+        list->WriteMarkers();
       if (!list->predication_region_)
         return;
       allocator->InvalidateCurrentPass();
@@ -1152,6 +1157,7 @@ public:
     pass_dsso_ = 0;
     pass_dsv_readonly_ = 0;
     pass_rasterizer_.reset();
+    resource_heap_ = sampler_heap_ = {};
     sampler_descriptors_ = nullptr;
 
     rootsig_graphics_ = nullptr;
@@ -1192,7 +1198,10 @@ public:
     discarded_.clear();
     stores_.clear();
     markers_.clear();
+    // a reset allocator can reuse these addresses for unrelated passes.
     plain_pass_ = nullptr;
+    targets_pass_ = nullptr;
+    uav_draw_pass_ = nullptr;
     order_serial_ = 0;
     overlap_targets_.clear();
     named_.clear();
@@ -1536,7 +1545,7 @@ public:
         plain_pass_ = nullptr;
     }
     allocator_->encoder_count_--;
-    if (pass->type == EncoderType::Render && device_->NamesPasses())
+    if (pass->type == EncoderType::Render && diag::name_passes)
       device_->PassName(pass);
     pass->~RenderEncoderData();
   }
@@ -1986,7 +1995,7 @@ public:
       fragment_bindings_ = {};
       if (!stores_.empty() && !pso_graphics_->buffers_only)
         stores_.clear();
-      bool named = device_->NamesPasses();
+      bool named = diag::name_passes;
       // ignoring a failed pipeline means omitting the draw while it is still possible.
       auto pipeline = SelectPipeline(named || device_->ignore_failed_pipelines ? CompileJob::Use::Immediate
                                                                               : CompileJob::Use::Recording);
@@ -2173,17 +2182,19 @@ public:
   }
 
   // indirect mesh arguments require Apple9. earlier devices read the GPU-written grid once the pass's
-  // producers complete. an object grid or an already split predicated grid has no further limit.
+  // producers complete. mesh-only geometry takes DRAW_ORIGIN instead of DispatchMesh's raster-scale origin.
   void
-  ResolveMeshGrid(const uint32_t *grid, WMTSize object, WMTSize mesh, uint64_t limit) {
-    assert(grid && (!limit || raster_scale_words_));
+  ResolveMeshGrid(const uint32_t *grid, WMTSize object, WMTSize mesh, uint64_t limit,
+                  WMTMeshGridOrigin origin = WMTMeshGridOriginDispatch) {
+    assert(grid && (origin == WMTMeshGridOriginGeometry || !limit || raster_scale_words_));
     static_cast<RenderEncoderData *>(allocator_->encoder_current)->resolve_mesh_grids = true;
     auto &cmd = RecordCommand<wmtcmd_render_mullion_mesh_resolved>(*allocator_.ptr(), WMTRenderCommandMullionMeshResolved);
     cmd.grid.set(grid);
     cmd.object_threadgroup_size = object;
     cmd.mesh_threadgroup_size = mesh;
-    cmd.raster_scale.set(limit ? raster_scale_words_ : nullptr);
+    cmd.raster_scale.set(origin == WMTMeshGridOriginDispatch && limit ? raster_scale_words_ : nullptr);
     cmd.max_mesh_threadgroups = limit;
+    cmd.origin = origin;
   }
 
   void
@@ -2388,6 +2399,14 @@ public:
     return Indices::View;
   }
 
+  // whether an index of all ones is a vertex of the bound strip, where Metal cuts every strip. a 32-bit one names no
+  // vertex a buffer has
+  bool
+  AllOnesIsVertex() {
+    return pso_graphics_ && index_type == WMTIndexTypeUInt16 && Strip(topology_) &&
+           pso_graphics_->strip_cut == D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_DISABLED;
+  }
+
   bool
   Geometry(Indices indices) {
     return pso_graphics_->geometry_shader || PassesAdjacency() || indices == Indices::Cuts;
@@ -2456,7 +2475,7 @@ public:
       return targets(pso.GeometryPipeline(true, choice.counting));
     if (pso.deferred) {
       // mesh dispatch needs the compiled grid limit. counting and statistics can rebind the pipeline here.
-      if (pso.mesh_shader || pso.stream_output || choice.statistics)
+      if (pso.mesh_shader || pso.mesh_only || pso.stream_output || choice.statistics)
         use = CompileJob::Use::Immediate;
       HRESULT hr = CompileJob::Resolve(pso.deferred, use);
       if (hr == S_FALSE)
@@ -2511,24 +2530,26 @@ public:
     // not one primitive fits an object threadgroup's payload, or they are not the pipeline's
     if (!increment)
       return;
+    const bool mesh_only = MeshOnly();
     const bool pack_instances = Count == 1 && Args.InstanceCount > 1 &&
                                 topology_ == D3D_PRIMITIVE_TOPOLOGY_POINTLIST &&
                                 !pso_graphics_->stream_output && !pso_graphics_->conservative_hull &&
-                                !pso_graphics_->ps_primitive_id && !MeshOnly() &&
+                                !pso_graphics_->ps_primitive_id && !mesh_only &&
                                 pso_graphics_->geometry_shader && pso_graphics_->mesh_reads_root_arguments;
     uint32_t warps = pack_instances ? (Args.InstanceCount - 1) / vertex_per_warp + 1 : (Count - 1) / increment + 1;
     uint32_t dispatch_instances = pack_instances ? 1 : Args.InstanceCount;
-    auto parts = geometry_draw_parts(
-        warps, dispatch_instances,
-        get_gs_max_object_threadgroups(
-            topology_, pso_graphics_->vertex_registers, pso_graphics_->mesh_instances, device_->GetMullionDevice().meshBytesPerDraw(),
-            pso_graphics_->gs_mesh_invocations
-        )
+    uint64_t max_threadgroups = get_gs_max_object_threadgroups(
+        topology_, pso_graphics_->vertex_registers, pso_graphics_->mesh_instances, device_->GetMullionDevice().meshBytesPerDraw(),
+        pso_graphics_->gs_mesh_invocations
     );
+    if (mesh_only) {
+      assert(pso_graphics_->mesh_grid_limit);
+      max_threadgroups = std::min(max_threadgroups, pso_graphics_->mesh_grid_limit);
+    }
+    auto parts = geometry_draw_parts(warps, dispatch_instances, max_threadgroups);
     if (!parts)
       return;
     auto address = UploadDrawInputs(View, Args, "geometry inputs", Count);
-    bool mesh_only = MeshOnly();
     auto stage = mesh_only ? WMTRenderStageMesh : WMTRenderStageObject;
     EncodeAddress(stage, address, SM50_BINDING_INDEX_INDEX_BUFFER);
     auto draw = [&] {
@@ -2584,18 +2605,14 @@ public:
     cmd.instance_count = 1;
   }
 
-  // a draw of `warps` object threadgroups an instance to the stream output targets, with `scratch` bytes of scratch, the
-  // first `zeroed` of them zeroed before it. one whose scratch no heap has room for fails the list when it is closed
+  // only the GPU reads and writes scratch. keep it out of the guest's mapped recording arena.
   template <typename Draw>
   void
   StreamOutDraw(uint64_t scratch, uint64_t zeroed, uint32_t warps, uint32_t instances, Draw draw, bool single = false) {
-    auto [Scratch, ScratchOffset] = allocator_->AllocateGPUHeap(scratch, 16);
-    if (!Scratch) {
-      ERR("Stream output needs ", scratch, " bytes of scratch, more than a list has");
-      return;
-    }
     auto targets = StreamOutputTargets();
-    targets.scratch = allocator_->gpu_heap_buffer_address_ + ScratchOffset;
+    auto [buffer, offset] = allocator_->AllocateTempBuffer(scratch, 16, &targets.scratch);
+    if (!buffer)
+      return;
     targets.warps = warps;
     targets.instances = instances;
     auto [Targets, TargetsOffset] = allocator_->AllocateGPUHeap(sizeof(targets), 16);
@@ -2716,7 +2733,9 @@ public:
     const UINT stride = index_type == WMTIndexTypeUInt32 ? sizeof(uint32_t) : sizeof(uint16_t);
     const UINT start = StartVertexLocation * stride; // byte addresses wrap (D3D11.3 8.19.1)
     const UINT size = index_view_.SizeInBytes;
-    auto mode = start < size && IndexCountPerInstance <= (size - start) / stride ? Indices::Native : IndexedMode();
+    auto mode = start < size && IndexCountPerInstance <= (size - start) / stride && !AllOnesIsVertex()
+                    ? Indices::Native
+                    : IndexedMode();
     if (!PreDraw(mode))
       return;
     if (!active_statistics_.empty())
@@ -2800,7 +2819,7 @@ public:
       return false;
 
     if (icb || dirty_state_.test(DirtyState::ComputePipelineState)) {
-      bool named = device_->NamesPasses();
+      bool named = diag::name_passes;
       auto use = named || device_->ignore_failed_pipelines ? CompileJob::Use::Immediate
                                                            : CompileJob::Use::Recording;
       HRESULT hr = pso_compute_->deferred ? CompileJob::Resolve(pso_compute_->deferred, use) : S_OK;
@@ -2866,6 +2885,13 @@ public:
   Dispatch(UINT X, UINT Y, UINT Z) {
     if (RejectInRenderPass())
       return;
+    // more than D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION groups is invalid; NVIDIA's drivers drop such a
+    // dispatch when Y or Z is over, and run it when only X is, and applications ship against that
+    if (Y > D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION ||
+        Z > D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION) {
+      WARN("Dispatch: ", X, " by ", Y, " by ", Z, " groups is over the limit in Y or Z, dropped");
+      return;
+    }
     if (Bundled() && Record([=](auto *l) { l->Dispatch(X, Y, Z); }))
       return;
     // groups that wait for one another need the cores to themselves: their pass has no other dispatch
@@ -3139,7 +3165,7 @@ public:
   ) {
     if (RejectInRenderPass())
       return;
-    PredicatedPasses predicated(this);
+    PredicatedPasses predicated(this, pDstBuffer);
     if (!pDstBuffer || !pSrcBuffer)
       return;
     auto from = static_cast<MTLD3D12Resource *>(pSrcBuffer)->buffer->current();
@@ -3248,7 +3274,7 @@ public:
   ) {
     if (RejectInRenderPass())
       return;
-    PredicatedPasses predicated(this);
+    PredicatedPasses predicated(this, pDst ? pDst->pResource : nullptr);
     if (!pDst || !pSrc)
       return;
     auto dst_desc = pDst->pResource->GetDesc();
@@ -3519,7 +3545,7 @@ public:
   CopyResource(ID3D12Resource *pDstResource, ID3D12Resource *pSrcResource) {
     if (RejectInRenderPass())
       return;
-    PredicatedPasses predicated(this);
+    PredicatedPasses predicated(this, pDstResource);
     auto *pDst = static_cast<MTLD3D12Resource *>(pDstResource);
     auto *pSrc = static_cast<MTLD3D12Resource *>(pSrcResource);
     if (!pDst || !pSrc || (pDst == pSrc))
@@ -3591,14 +3617,14 @@ public:
   ) {
     if (RejectInRenderPass())
       return;
-    PredicatedPasses predicated(this);
+    bool in = flags & D3D12_TILE_COPY_FLAG_LINEAR_BUFFER_TO_SWIZZLED_TILED_RESOURCE;
+    PredicatedPasses predicated(this, in ? tiled_resource : buffer);
     PreBlit();
     // the buffer holds each tile as 64KB of rows a full tile wide, in the region's order; packed tiles are undefined
     Tiling tiling(tiled_resource);
     auto res = static_cast<MTLD3D12Resource *>(tiled_resource);
     auto desc = res->GetDesc();
     auto linear = static_cast<MTLD3D12Resource *>(buffer)->buffer->current()->buffer();
-    bool in = flags & D3D12_TILE_COPY_FLAG_LINEAR_BUFFER_TO_SWIZZLED_TILED_RESOURCE;
     const UINT64 tile = D3D12_TILED_RESOURCE_TILE_SIZE_IN_BYTES;
     MTL_DXGI_FORMAT_DESC format{};
     UINT block = tiling.texture && SUCCEEDED(MTLQueryDXGIFormat(device_->GetMTLDevice(), desc.Format, format)) &&
@@ -3931,6 +3957,7 @@ public:
                                   D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE;
     enum class Scope { None, Pixels, All, Aliasing };
     auto scope = Scope::None;
+    bool marked = false;
     for (auto &barrier : std::span(barriers, Count)) {
       if (barrier.Type != D3D12_RESOURCE_BARRIER_TYPE_TRANSITION) {
         scope = barrier.Type == D3D12_RESOURCE_BARRIER_TYPE_ALIASING ? Scope::Aliasing : std::max(scope, Scope::All);
@@ -3938,6 +3965,7 @@ public:
       }
       if (begins(barrier))
         continue;
+      marked = marked || Marks(barrier.Transition.pResource);
       auto before = barrier.Transition.StateBefore, after = barrier.Transition.StateAfter;
       if (scope >= Scope::All)
         continue;
@@ -3947,7 +3975,9 @@ public:
         continue;
       scope = pixel_only ? Scope::Pixels : Scope::All;
     }
-    WriteMarkers();
+    if (marked || scope == Scope::Aliasing) {
+      WriteMarkers();
+    }
     allocator_->unnamed_writes += std::ranges::any_of(std::span(barriers, Count), [](auto &barrier) {
       auto texture = [&] { return static_cast<MTLD3D12Resource *>(barrier.Transition.pResource)->texture.ptr(); };
       return barrier.Type == D3D12_RESOURCE_BARRIER_TYPE_ALIASING ||
@@ -4042,22 +4072,47 @@ public:
       call(this);
   };
 
+  // after a heap change table state is undefined. keep offsets as vkd3d-proton does for applications that
+  // only set some tables again, without leaving a pointer to a replaced or unbound heap.
+  void
+  BindHeap(BoundHeap &heap, BoundHeap next) {
+    auto old = std::exchange(heap, next);
+    if (!old.address || old.address == next.address)
+      return;
+    auto rebase = [&](MTLD3D12RootSignature *root, uint64_t *staging, DirtyState dirty) {
+      if (!root)
+        return;
+      for (uint32_t slot = 0; slot < root->ParameterSlots; slot++) {
+        if (root->SlotTypes[slot] != D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE)
+          continue;
+        uint64_t offset = staging[root->SlotQwordOffsets[slot]] - old.address;
+        if (offset < old.bytes)
+          SetRootQword(root, staging, dirty, slot, offset < next.bytes ? next.address + offset : 0);
+      }
+    };
+    rebase(rootsig_graphics_.ptr(), rootarg_graphics_staging_, DirtyState::GraphicsRootArguments);
+    rebase(rootsig_compute_.ptr(), rootarg_compute_staging_, DirtyState::ComputeRootArguments);
+  }
+
   void STDMETHODCALLTYPE SetDescriptorHeaps(UINT HeapCount, ID3D12DescriptorHeap *const *Heaps) {
     if (Bundled() && Record([heaps = std::vector<Com<ID3D12DescriptorHeap>>(Heaps, Heaps + HeapCount)](auto *l) { l->SetDescriptorHeaps(heaps.size(), reinterpret_cast<ID3D12DescriptorHeap *const *>(heaps.data())); }))
       return;
-    // Tables carry their GPU address. Keep the sampler heap to check the filters at that address.
+    BoundHeap views, filters;
     MTLD3D12SamplerDescriptorHeap *samplers = nullptr;
     for (unsigned i = 0; i < HeapCount; i++) {
       D3D12_DESCRIPTOR_HEAP_DESC desc;
       D3D12_GPU_DESCRIPTOR_HANDLE start;
       Heaps[i]->GetDesc(&desc);
       Heaps[i]->GetGPUDescriptorHandleForHeapStart(&start);
+      BoundHeap binding{start.ptr, uint64_t(desc.NumDescriptors) * kDescriptorStep};
       if (desc.Type == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER) {
-        sampler_heap_ = start.ptr;
+        filters = binding;
         samplers = static_cast<MTLD3D12SamplerDescriptorHeap *>(Heaps[i]);
       } else
-        resource_heap_ = start.ptr;
+        views = binding;
     }
+    BindHeap(resource_heap_, views);
+    BindHeap(sampler_heap_, filters);
     if (sampler_descriptors_.ptr() != samplers)
       sampler_descriptors_ = samplers;
     WriteHeapArguments(rootsig_graphics_.ptr(), rootarg_graphics_staging_, DirtyState::GraphicsRootArguments);
@@ -4917,6 +4972,8 @@ public:
     }
     if (!QueryCount)
       return;
+    if (Marks(pDstBuffer))
+      WriteMarkers();
     OrderingPoint();
     auto dst = resource->buffer->current()->buffer();
     const bool binary = Type == D3D12_QUERY_TYPE_BINARY_OCCLUSION;
@@ -5297,11 +5354,9 @@ public:
     if (pso_graphics_->stream_output) {
       if (!allocator_->so_scratch_size_) {
         auto budget = device_->so_scratch_budget.load();
-        auto [Scratch, ScratchOffset] = allocator_->AllocateGPUHeap(budget, 16);
-        // a list whose scratch no heap has room for fails when it is closed
-        if (!Scratch)
+        auto [buffer, offset] = allocator_->AllocateTempBuffer(budget, 16, &allocator_->so_scratch_address_);
+        if (!buffer)
           return;
-        allocator_->so_scratch_address_ = allocator_->gpu_heap_buffer_address_ + ScratchOffset;
         allocator_->so_scratch_size_ = budget;
       }
       auto [Targets, TargetsOffset] = allocator_->AllocateGPUHeap(uint64_t(MaxCommandCount) * sizeof(SM50_STREAM_OUTPUT_TARGETS), 16);
@@ -5357,10 +5412,14 @@ public:
         EncodeAddress(WMTRenderStageMesh, cmd->statistics + i * sizeof(PipelineStatisticsResult),
                       SM50_BINDING_INDEX_PIPELINE_STATISTICS);
       auto draw = [&] {
-        if (dispatch_mesh && !device_->indirect_mesh_arguments)
+        if ((dispatch_mesh || geometry) && !device_->GetMullionDevice().supportsIndirectMeshArguments()) {
+          // only a mesh grid (mesh_only geometry, or DispatchMesh without an object stage) has the pipeline's limit
+          const bool mesh_grid = mesh_only || (dispatch_mesh && !pso_graphics_->object_stage);
           return ResolveMeshGrid(
-              meshes[i].threadgroups, object, mesh, pso_graphics_->object_stage ? 0 : pso_graphics_->mesh_grid_limit
+              meshes[i].threadgroups, object, mesh, mesh_grid ? pso_graphics_->mesh_grid_limit : 0,
+              mesh_only ? WMTMeshGridOriginGeometry : WMTMeshGridOriginDispatch
           );
+        }
         if (pso_graphics_->tessellation.max_object_threadgroups)
           return AppendResolvedTessellationDraw(
               *allocator_.ptr(), *static_cast<RenderEncoderData *>(allocator_->encoder_current),
@@ -5730,18 +5789,16 @@ public:
           recording_error_ = E_INVALIDARG;
           return;
         }
-    // a DEFAULT value is written in order with the list's other work. a marker (MARKER_IN, MARKER_OUT: written once
-    // the work before has begun, or has completed) waits for the next barrier, DEFAULT write or Close, which write
-    // the markers waiting together: a title writes thousands a frame (dttdrv/mullion#32: Starfield about 5,000), and
-    // a write of its own ends the pass around it. nothing else reads or writes a marker's buffer before then, as that
-    // needs a barrier out of COPY_DEST, which writing one promotes the buffer to
+    // a marker can wait until the next DEFAULT write, access to its buffer, alias handoff or Close.
+    // flushing at unrelated barriers would split the surrounding draw or dispatch pass.
     for (UINT i = 0; i < Count; i++) {
       auto &param = pParams[i];
       if (pModes && pModes[i] != D3D12_WRITEBUFFERIMMEDIATE_MODE_DEFAULT) {
-        // a marker says how far the GPU got, to an application that reads it after a device removal and at no other
-        // time (d3d12.immediateMarkers)
-        if (device_->immediate_markers)
+        if (device_->immediate_markers) {
+          markers_low_ = markers_.empty() ? param.Dest : std::min(markers_low_, param.Dest);
+          markers_high_ = markers_.empty() ? param.Dest : std::max(markers_high_, param.Dest);
           markers_.push_back({param.Dest, param.Value});
+        }
         continue;
       }
       WriteMarkers();
@@ -5755,6 +5812,20 @@ public:
     UINT value;
   };
   std::vector<Marker> markers_;
+  D3D12_GPU_VIRTUAL_ADDRESS markers_low_ = 0, markers_high_ = 0;
+
+  // a smaller placed buffer can share the allocation that covers a larger one. compare GPU addresses.
+  bool
+  Marks(ID3D12Resource *resource) const {
+    if (!resource || markers_.empty())
+      return false;
+    auto start = resource->GetGPUVirtualAddress();
+    if (!start || start > markers_high_)
+      return false;
+    auto width = resource->GetDesc().Width;
+    return (markers_low_ < start || markers_low_ - start < width) &&
+           std::ranges::any_of(markers_, [&](auto &marker) { return marker.address - start < width; });
+  }
 
   void
   WriteMarkers() {
@@ -6836,7 +6907,7 @@ public:
     if (!allocator_->encoder_current || allocator_->encoder_current->type != EncoderType::Compute)
       StartComputePass();
     static_cast<ComputeEncoderData *>(allocator_->encoder_current)->rays = true;
-    if (device_->NamesPasses())
+    if (diag::name_passes)
       device_->NamePass(allocator_->encoder_current, state_object_->name, Rays.pipeline);
     PassRecorder pass{*allocator_.ptr()};
     pass.setComputePSO(Rays.pipeline, {device_->GetSIMDWidth(), 1, 1});
@@ -6899,17 +6970,18 @@ public:
       CountDraw(0, 0);
     // the groups are the amplification shader's, or without one the mesh shader's
     auto size = [](const uint32_t threads[3]) { return WMTSize{threads[0], threads[1], threads[2]}; };
-    // a predicated mesh draw is an indirect one, whose command's first word a skip zeroes, as a dispatch's is
+    // resolve one predicate for the whole grid. the reader splits it only if the predicate passes.
+    if (predication_region_ && !device_->GetMullionDevice().supportsIndirectMeshArguments()) {
+      auto address = UploadPredicatedArguments(D3D12_DISPATCH_ARGUMENTS{ThreadGroupCountX, ThreadGroupCountY, ThreadGroupCountZ});
+      auto word = (address - allocator_->gpu_heap_buffer_address_) / sizeof(uint32_t);
+      return ResolveMeshGrid(
+          static_cast<const uint32_t *>(allocator_->gpu_heap_) + word, size(pso_graphics_->object_threads),
+          size(pso_graphics_->mesh_threads), pso_graphics_->object_stage ? 0 : pso_graphics_->mesh_grid_limit
+      );
+    }
     auto draw = [&](UINT x, UINT y, UINT z) {
       if (predication_region_) {
         auto address = UploadPredicatedArguments(D3D12_DISPATCH_ARGUMENTS{x, y, z});
-        if (!device_->indirect_mesh_arguments) {
-          auto word = (address - allocator_->gpu_heap_buffer_address_) / sizeof(uint32_t);
-          return ResolveMeshGrid(
-              static_cast<const uint32_t *>(allocator_->gpu_heap_) + word, size(pso_graphics_->object_threads),
-              size(pso_graphics_->mesh_threads), 0
-          );
-        }
         auto &cmd = RecordCommand<wmtcmd_render_draw_meshthreadgroups_indirect>(
             *allocator_.ptr(), WMTRenderCommandDrawMeshThreadgroupsIndirect
         );
@@ -7054,7 +7126,6 @@ public:
   void
   OrderEnhancedBarriers(UINT32 NumBarrierGroups, const D3D12_BARRIER_GROUP *pBarrierGroups) {
     const std::span groups(pBarrierGroups, NumBarrierGroups);
-    WriteMarkers();
     barrier_serial_++;
     constexpr auto pixels =
         D3D12_BARRIER_SYNC_PIXEL_SHADING | D3D12_BARRIER_SYNC_DEPTH_STENCIL | D3D12_BARRIER_SYNC_RENDER_TARGET;
@@ -7064,6 +7135,11 @@ public:
     EachBarrier(groups, [&](const PlainBarrier &barrier) {
       if (barrier.sync_after == D3D12_BARRIER_SYNC_SPLIT)
         return;
+      if (!markers_.empty() &&
+          (barrier.aliases() || Marks(barrier.resource) ||
+           (!barrier.resource && (barrier.before == D3D12_BARRIER_ACCESS_COMMON ||
+                                  (barrier.before & D3D12_BARRIER_ACCESS_COPY_DEST)))))
+        WriteMarkers();
       orders = true;
       vertices |= !barrier.sync_after || (barrier.sync_after & ~pixels);
     });

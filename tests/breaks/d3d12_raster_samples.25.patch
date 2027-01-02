@@ -1,0 +1,12 @@
+# a grown triangle for a pixel shader that reads vertex values weighs its clip distances where its points are before Metal snaps them
+--- a/src/airconv/dxbc_converter_gs.cpp
++++ b/src/airconv/dxbc_converter_gs.cpp
+@@ -2772,8 +2772,6 @@
+     triangle = own.count == 1
+                    ? conservative_square(builder, air, types, clip[0], function->getArg(viewports_idx), viewport())
+                    : conservative_triangle(builder, air, types, clip, function->getArg(viewports_idx), viewport(), hull, !hull);
+-    if (forced_distances && !hull)
+-      snap_grown_points(builder, air, *triangle);
+     for (uint32_t u = 0; u < triangle->points; u++) {
+       for (uint32_t k = 0; k < 3; k++)
+         over_w[u][k] = triangle->over_w[u][k], window_linear[u][k] = triangle->linear[u][k];

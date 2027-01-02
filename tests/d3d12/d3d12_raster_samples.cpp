@@ -16,7 +16,7 @@ int main(int argc, char **argv) {
   }
   struct Shaders {
     std::string vs, clip, sample, index, modifier, varying, centroid, perspective, perspective_centroid, depth, query,
-        output, forced, uav, gs, cs, single_cs;
+        output, forced, uav, gs, clip_gs, cs, single_cs;
   };
   std::map<unsigned, Shaders> shaders;
   if (!raster::reference_contract())
@@ -44,14 +44,27 @@ int main(int argc, char **argv) {
     s.uav = compiler.compile(raster_samples::hlsl, "ps_uav", "ps", defs);
     s.forced = compiler.compile(raster_samples::hlsl, "ps_forced", "ps", defs);
     s.gs = compiler.compile(raster::hlsl, "gs_triangle", "gs", {"DISTANCES=0"});
+    s.clip_gs = compiler.compile(raster::hlsl, "gs_triangle", "gs", {"DISTANCES=1"});
     defs.back() = "STORAGE_COUNT=1";
     s.single_cs = compiler.compile(raster_samples::hlsl, "cs", "cs", defs);
     for (auto code : {&s.vs, &s.clip, &s.sample, &s.index, &s.modifier, &s.varying, &s.centroid, &s.perspective,
-                      &s.perspective_centroid, &s.depth, &s.query, &s.output, &s.forced, &s.uav, &s.gs, &s.cs,
-                      &s.single_cs})
+                      &s.perspective_centroid, &s.depth, &s.query, &s.output, &s.forced, &s.uav, &s.gs,
+                      &s.clip_gs, &s.cs, &s.single_cs})
       if (code->empty())
         return 1;
   }
+  const auto line_vs = compiler.compile(clip_line::hlsl, "vs_line", "vs", clip_line::defines()),
+             line_gs = compiler.compile(clip_line::hlsl, "gs_line", "gs", clip_line::defines()),
+             line_point_vs = compiler.compile(clip_line::hlsl, "vs_point", "vs", clip_line::defines()),
+             line_point_gs = compiler.compile(clip_line::hlsl, "gs_point", "gs", clip_line::defines()),
+             line_ps = compiler.compile(clip_line::hlsl, "ps_line", "ps", clip_line::defines());
+  // DXBC has no GetAttributeAtVertex
+  auto values_defines = clip_line::defines();
+  values_defines.push_back("VERTEX_VALUES=1");
+  const auto line_values_ps = compiler.compile(clip_line::hlsl, "ps_line", "ps_6_1", values_defines);
+  if (line_vs.empty() || line_gs.empty() || line_point_vs.empty() || line_point_gs.empty() || line_ps.empty() ||
+      (compiler.dxc && line_values_ps.empty()))
+    return 1;
   ComPtr<ID3D12Device> device;
   CHECK(make_device(nullptr, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&device)));
   // DXGI_SAMPLE_DESC: "The valid range is between zero and one less than the level returned" by the query.
@@ -256,7 +269,7 @@ int main(int argc, char **argv) {
               pd.pRootSignature = rs.Get();
               pd.VS = bytecode(c.mode == Clip ? s.clip : s.vs);
               if (j.geometry_shader)
-                pd.GS = bytecode(s.gs);
+                pd.GS = bytecode(c.mode == Clip ? s.clip_gs : s.gs);
               pd.PS = bytecode(j.pass == Uav || j.pass == UavInterior ||
                                        j.pass == ForcedMemory               ? s.uav
                                : j.pass == Wireframe                     ? s.forced
@@ -394,5 +407,96 @@ int main(int argc, char **argv) {
           readback->Unmap(0, nullptr);
         }
       }
+  D3D12_HEAP_PROPERTIES heap{D3D12_HEAP_TYPE_DEFAULT};
+  D3D12_RESOURCE_DESC large{D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                            0,
+                            clip_line::target_width,
+                            clip_line::target_height,
+                            1,
+                            1,
+                            DXGI_FORMAT_R8_UNORM,
+                            {1, 0},
+                            D3D12_TEXTURE_LAYOUT_UNKNOWN,
+                            D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET};
+  ComPtr<ID3D12Resource> target;
+  CHECK(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &large, D3D12_RESOURCE_STATE_RENDER_TARGET, nullptr,
+                                        IID_PPV_ARGS(&target)));
+  ComPtr<ID3D12DescriptorHeap> rtvs;
+  D3D12_DESCRIPTOR_HEAP_DESC hd{D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1};
+  CHECK(device->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&rtvs)));
+  const auto rtv = rtvs->GetCPUDescriptorHandleForHeapStart();
+  device->CreateRenderTargetView(target.Get(), nullptr, rtv);
+  using clip_line::Stage;
+  std::vector<Stage> stages = {Stage::Vertex, Stage::Geometry, Stage::Points};
+  if (compiler.dxc)
+    stages.push_back(Stage::VertexValues);
+  const auto point_elements = clip_line::corner_elements<D3D12_INPUT_ELEMENT_DESC>();
+  for (unsigned count : {4u, 8u, 16u}) {
+    const auto lines = clip_line::lines(count);
+    const auto vertices = clip_line::vertices(lines);
+    const UINT corner_bytes = UINT(vertices.size() * sizeof(Vertex));
+    const UINT64 bytes = lines.size() * width * height * sizeof(uint32_t);
+    auto corners = buffer(device.Get(), D3D12_HEAP_TYPE_UPLOAD, corner_bytes, D3D12_RESOURCE_STATE_GENERIC_READ);
+    if (!expect(!!corners, "vertex upload was not created"))
+      return verdict();
+    void *mapped;
+    CHECK(corners->Map(0, nullptr, &mapped));
+    memcpy(mapped, vertices.data(), corner_bytes);
+    corners->Unmap(0, nullptr);
+    for (auto stage : stages) {
+      const bool points = stage == Stage::Points;
+      step("%ux clip distances' lines, %s", count, clip_line::name(stage));
+      D3D12_GRAPHICS_PIPELINE_STATE_DESC pd{};
+      pd.pRootSignature = rs.Get();
+      pd.VS = bytecode(points ? line_point_vs : line_vs);
+      if (stage == Stage::Geometry || points)
+        pd.GS = bytecode(points ? line_point_gs : line_gs);
+      pd.PS = bytecode(stage == Stage::VertexValues ? line_values_ps : line_ps);
+      pd.InputLayout = {elements, UINT(std::size(elements))};
+      if (points)
+        pd.InputLayout = {point_elements.data(), UINT(point_elements.size())};
+      pd.RasterizerState = {D3D12_FILL_MODE_SOLID, D3D12_CULL_MODE_NONE};
+      pd.RasterizerState.DepthClipEnable = TRUE;
+      pd.RasterizerState.ForcedSampleCount = count;
+      pd.SampleMask = ~0u;
+      pd.SampleDesc = {1, 0};
+      pd.NumRenderTargets = 1;
+      pd.RTVFormats[0] = large.Format;
+      pd.PrimitiveTopologyType =
+          points ? D3D12_PRIMITIVE_TOPOLOGY_TYPE_POINT : D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+      ComPtr<ID3D12PipelineState> pso;
+      if (!expect(SUCCEEDED(device->CreateGraphicsPipelineState(&pd, IID_PPV_ARGS(&pso))), "pipeline was refused"))
+        continue;
+      // a new buffer holds zeros
+      auto result = buffer(device.Get(), D3D12_HEAP_TYPE_DEFAULT, bytes, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                           D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+      auto readback = buffer(device.Get(), D3D12_HEAP_TYPE_READBACK, bytes, D3D12_RESOURCE_STATE_COPY_DEST);
+      if (!expect(result && readback, "coverage buffers were not created"))
+        return verdict();
+      ComPtr<ID3D12CommandAllocator> allocator;
+      ComPtr<ID3D12GraphicsCommandList> list;
+      CHECK(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&allocator)));
+      CHECK(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocator.Get(), pso.Get(),
+                                      IID_PPV_ARGS(&list)));
+      D3D12_VIEWPORT vp{0, 0, clip_line::target_width, clip_line::target_height, 0, 1};
+      D3D12_RECT rect{clip_line::left, clip_line::top, clip_line::target_width, clip_line::target_height};
+      list->RSSetViewports(1, &vp);
+      list->RSSetScissorRects(1, &rect);
+      list->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
+      list->SetGraphicsRootSignature(rs.Get());
+      list->SetGraphicsRootUnorderedAccessView(1, result->GetGPUVirtualAddress());
+      D3D12_VERTEX_BUFFER_VIEW view{corners->GetGPUVirtualAddress(), corner_bytes,
+                                    UINT(sizeof(Vertex) * (points ? 3 : 1))};
+      list->IASetVertexBuffers(0, 1, &view);
+      list->IASetPrimitiveTopology(points ? D3D_PRIMITIVE_TOPOLOGY_POINTLIST : D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+      list->DrawInstanced(UINT(points ? lines.size() : vertices.size()), 1, 0, 0);
+      transition(list.Get(), result.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+      list->CopyBufferRegion(readback.Get(), 0, result.Get(), 0, bytes);
+      CHECK(submit(device.Get(), queue.Get(), list.Get()));
+      CHECK(readback->Map(0, nullptr, &mapped));
+      clip_line::compare(static_cast<const uint32_t *>(mapped), lines, count, clip_line::name(stage));
+      readback->Unmap(0, nullptr);
+    }
+  }
   return verdict();
 }

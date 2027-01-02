@@ -15,6 +15,7 @@
 #include "../d3d10/d3d10_shader.hpp"
 #include <optional>
 #include "../d3d10/d3d10_input_layout.hpp"
+#include <atomic>
 #include <cstring>
 #include <shared_mutex>
 
@@ -70,7 +71,7 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
 
   class CachedSM50Shader final : public Shader {
     PipelineCache *cache;
-    std::once_flag initialize_;
+    std::atomic<bool> needs_parse_{!source_.parsed};
     Sha1Digest sha1_;
     Compiles<ShaderVariant, CompiledShader, CpuMutex> variants;
 
@@ -79,9 +80,11 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
         : Shader(std::move(info), std::move(source)), cache(cache), sha1_(hash) {}
 
     sm50_shader_t handle() final {
-      std::call_once(initialize_, [this] {
-        if (source_.parsed)
-          return;
+      if (needs_parse_.load(std::memory_order_acquire)) {
+        // compiler workers share this shader. wait on its native lock, outside Wine's per-thread alert queue.
+        std::lock_guard lock(variants.mutex);
+        if (!needs_parse_.load(std::memory_order_relaxed))
+          return source_.parsed;
         SM50Error err;
         MTL_SHADER_REFLECTION reflection;
         if (SM50Initialize(source_.bytes.data(), source_.bytes.size(), &source_.parsed, &reflection, &err))
@@ -89,7 +92,8 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
 #ifndef MULLION_DEBUG
         std::string().swap(source_.bytes);
 #endif
-      });
+        needs_parse_.store(false, std::memory_order_release);
+      }
       return source_.parsed;
     }
 

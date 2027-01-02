@@ -1,0 +1,10 @@
+# a target-independent rasterizer takes no geometry shader's triangles
+--- a/src/d3d12/d3d12_pipeline_graphics.cpp
++++ b/src/d3d12/d3d12_pipeline_graphics.cpp
+@@ -116,5 +116,5 @@
+       return 0;
+     sample.primitive = D3D_PRIMITIVE_TRIANGLE;
+   }
+-  return TargetIndependentSamples(sample, targets, device.supportsTextureSampleCount(sample.forced_samples));
++  return draw.geometry ? 0 : TargetIndependentSamples(sample, targets, device.supportsTextureSampleCount(sample.forced_samples));
+ }

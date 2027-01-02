@@ -3,10 +3,8 @@
 // and mesh geometry per draw for devices in the Apple7 and Apple8 GPU
 // families." WWDC22 10162, 8:50: "payload size can't exceed the limit of 16
 // kilobytes." and 11:54: "The total size of metal::mesh cannot exceed 16
-// kilobytes." each object reserves one payload and a mesh for each geometry
-// instance and each of the primitives a mesh threadgroup takes (one, or the
-// several of a pipeline whose mesh threadgroups run several geometry shader
-// invocations); if that allocation fits once, at least one group must fit.
+// kilobytes." each object reserves one payload and one mesh per batch of
+// geometry shader invocations, including a partial last batch.
 #include "../../src/mullion/mullion_geometry.hpp"
 #include <cstdio>
 #include <vector>
@@ -30,8 +28,9 @@ main() {
       for (uint32_t instances : {0u, 1u, 32u})
       for (uint32_t invocations : {1u, 2u, 3u, 32u}) {
         auto warp = mullion::get_gs_warp(topology, registers);
-        uint64_t meshes = (uint64_t(warp.primitives) + invocations - 1) / invocations;
-        uint64_t allocation = payload_bytes + meshes * instances * mesh_bytes;
+        uint64_t calls = uint64_t(warp.primitives) * instances;
+        uint64_t meshes = calls / invocations + (calls % invocations != 0);
+        uint64_t allocation = payload_bytes + meshes * mesh_bytes;
         for (uint64_t budget : {uint64_t(0), allocation - 1, allocation,
                                 allocation + 1, draw_bytes}) {
           auto groups = mullion::get_gs_max_object_threadgroups(

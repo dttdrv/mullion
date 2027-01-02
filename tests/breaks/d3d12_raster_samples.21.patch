@@ -1,0 +1,10 @@
+# forced clip distances are weighed in clip space, where a small triangle of a large target is lost
+--- a/src/airconv/dxbc_converter_gs.cpp
++++ b/src/airconv/dxbc_converter_gs.cpp
+@@ -886,5 +886,5 @@
+       {cross(p, b), cross(p, a)}, {builder.CreateFSub(over_w[2], over_w[0]), builder.CreateFSub(over_w[1], over_w[0])}
+   );
+   auto value = builder.CreateFAdd(over_w[0], builder.CreateFDiv(rise, cross(a, b)));
+-  return builder.CreateSelect(uncut, value, cut);
++  return cut;
+ }

@@ -12,6 +12,7 @@
 // https://learn.microsoft.com/en-us/windows/win32/api/d3d12/ns-d3d12-d3d12_resource_desc
 // "you can associate only one flip presentation model swap chain at a time with an HWND" across factories and APIs.
 // https://learn.microsoft.com/en-us/windows/win32/api/dxgi1_2/nf-dxgi1_2-idxgifactory2-createswapchainforhwnd
+// Windows returns E_ACCESSDENIED for a second one (https://github.com/obsproject/obs-studio/issues/9863).
 #include "dxgi_test.hpp"
 #include "../depth_formats.hpp"
 #include <array>
@@ -185,7 +186,7 @@ main() {
             );
             ComPtr<IDXGISwapChain> duplicate;
             HRESULT repeated = create(format, duplicate);
-            expect(repeated == DXGI_ERROR_INVALID_CALL && !duplicate, "second flip chain on the HWND: %#lx", repeated);
+            expect(repeated == E_ACCESSDENIED && !duplicate, "second flip chain on the HWND: %#lx", repeated);
             duplicate.Reset();
             auto requested = desc;
             requested.Format = format;
@@ -193,7 +194,7 @@ main() {
               ComPtr<IDXGISwapChain1> other;
               repeated = other_factory->CreateSwapChainForHwnd(input, window, &requested, nullptr, nullptr, &other);
               expect(
-                  repeated == DXGI_ERROR_INVALID_CALL && !other,
+                  repeated == E_ACCESSDENIED && !other,
                   "other factory/frontend accepted a second flip chain: %#lx", repeated
               );
             }
@@ -218,8 +219,8 @@ main() {
           for (auto &caller : callers)
             caller.join();
           expect(
-              (results[0] == S_OK && chains[0] && results[1] == DXGI_ERROR_INVALID_CALL && !chains[1]) ||
-                  (results[1] == S_OK && chains[1] && results[0] == DXGI_ERROR_INVALID_CALL && !chains[0]),
+              (results[0] == S_OK && chains[0] && results[1] == E_ACCESSDENIED && !chains[1]) ||
+                  (results[1] == S_OK && chains[1] && results[0] == E_ACCESSDENIED && !chains[0]),
               "concurrent creation did not reserve exactly once: %#lx, %#lx", results[0], results[1]
           );
         }

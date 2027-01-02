@@ -180,29 +180,23 @@ get_final_factor(float factor, microsoft::D3D11_SB_TESSELLATOR_PARTITIONING part
   return {segments, segments};
 }
 
-// how the mesh threadgroups of an object threadgroup's patches are shared between grids, each the grid of one object
-// threadgroup: the patches have `workloads` workloads at most, a workload takes `primitives` mesh threadgroups (a
-// geometry shader's primitives each take one) for each of the geometry shader's `instances` (1 without one), and a
-// grid has no more than `limit` (0: not known, and one grid has them all). a grid takes whole workloads, as many as
-// fit, and where not even one fits with all its instances, as many of the instances as fit
+// a grid takes whole workloads where possible. split a larger workload in primitive order,
+// with all instances of a primitive before the next one (Direct3D 11.3, 4.2).
 struct tess_grids {
-  uint32_t workloads, instances; // of each grid
-  uint32_t instance_parts;       // the grids that share a workload's instances
-  uint32_t parts;                // the grids of an object threadgroup's patches
+  uint32_t workloads, invocations;
+  uint32_t workload_parts, parts;
 };
 
 inline tess_grids
-tessellation_grids(uint32_t workloads, uint32_t primitives, uint32_t instances, uint32_t limit) {
-  if (!workloads || !primitives || !instances)
-    return {0, 0, 0, 0};
-  tess_grids grids{workloads, instances};
-  if (limit) {
-    grids.instances = std::clamp(limit / primitives, 1u, instances);
-    grids.workloads = std::clamp(limit / (primitives * grids.instances), 1u, workloads);
-  }
-  grids.instance_parts = (instances + grids.instances - 1) / grids.instances;
-  grids.parts = (workloads + grids.workloads - 1) / grids.workloads * grids.instance_parts;
-  return grids;
+tessellation_grids(uint32_t workloads, uint32_t invocations, uint32_t limit) {
+  if (!workloads || !invocations)
+    return {};
+  if (!limit)
+    return {workloads, invocations, 1, 1};
+  uint32_t count = std::min(invocations, limit);
+  uint32_t batch = std::min(workloads, limit / count);
+  uint32_t parts = (invocations + count - 1) / count;
+  return {batch, count, parts, ((workloads + batch - 1) / batch) * parts};
 }
 
 } // namespace mullion::dxbc

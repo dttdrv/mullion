@@ -11,6 +11,7 @@
 #pragma once
 #include "raster.hpp"
 #include <numeric>
+#include <random>
 #include <set>
 
 namespace raster_samples {
@@ -36,9 +37,9 @@ enum Pass {
   PositionDepth,
   ForcedMsaa,
   Uav,
-  // a pass without targets drawn through a geometry shader, or of quadrilateral lines: what a GPU without the forced
-  // count rasterizes in pairs, so only pixels inside the primitive under every standard pattern are compared, and a
-  // line's pixel may see one of its two triangles' coverage (halves)
+  // a pass without targets of quadrilateral lines: what a GPU without the forced count rasterizes in pairs, so only
+  // pixels inside the primitive under every standard pattern are compared, and a line's pixel may see one of its two
+  // triangles' coverage (halves)
   UavInterior,
   // a forced count's wireframe (D3D11.3 15.13): its edges' aliased lines (3.4.3), which sample no pattern, compared
   // away from the corners, where Apple's line ends leave the diamond rule (d3d11_raster's known failures)
@@ -168,6 +169,11 @@ inline std::vector<Case> cases() {
     c.mode = Clip;
     c.vertices[0].distance[component] = -1;
     out.push_back(c);
+    // the same line with the triangle's other side of it left: forced samples on it are drawn there too (15.4.1)
+    c.name += ", the corner's side kept";
+    for (unsigned i = 0; i < Triangle; i++)
+      c.vertices[i].distance[component] = i ? -1 : 1;
+    out.push_back(c);
   }
   for (int dx : {-2, -1, 0, 1, 2})
     for (int dy : {-2, -1, 0, 1, 2})
@@ -286,6 +292,9 @@ inline std::vector<Job> forced_jobs(unsigned storage = 1) {
       for (unsigned mask : masks)
         out.push_back({i, mask, storage == 1 ? Forced : ForcedMsaa});
   for (size_t i = 0; storage == 1 && i < geometry.size(); i++)
+    if (geometry[i].shape == Triangle && !far_cornered(geometry[i]) && !wire_only(geometry[i]))
+      out.push_back({i, ~0u, Forced, true});
+  for (size_t i = 0; storage == 1 && i < geometry.size(); i++)
     if (wire_only(geometry[i]))
       out.push_back({i, ~0u, Wireframe});
     else if (geometry[i].shape == Triangle && geometry[i].mode == None && !far_cornered(geometry[i]))
@@ -293,8 +302,8 @@ inline std::vector<Job> forced_jobs(unsigned storage = 1) {
         out.push_back({i, mask, ForcedMemory});
   return out;
 }
-// a pass without targets: as forced_jobs gives it, then its triangles through a geometry shader and its quadrilateral
-// lines, which no target-independent rasterizer takes
+// a pass without targets: as forced_jobs gives it, then quadrilateral lines, which no target-independent rasterizer
+// takes
 inline std::vector<Job> uav_jobs() {
   auto out = forced_jobs();
   std::erase_if(out, [](const Job &j) { return j.pass != Forced; });
@@ -302,10 +311,8 @@ inline std::vector<Job> uav_jobs() {
     j.pass = Uav;
   auto geometry = cases();
   for (size_t i = 0; i < geometry.size(); i++)
-    if ((geometry[i].shape == Line && geometry[i].multisample) ||
-        (geometry[i].shape == Triangle && geometry[i].mode == None && !far_cornered(geometry[i]) &&
-         !wire_only(geometry[i])))
-      out.push_back({i, ~0u, UavInterior, geometry[i].shape == Triangle});
+    if (geometry[i].shape == Line && geometry[i].multisample)
+      out.push_back({i, ~0u, UavInterior});
   return out;
 }
 inline std::array<std::array<Screen, 3>, 4> line_triangles(const Case &c) {
@@ -336,6 +343,11 @@ inline std::set<unsigned> halves(const Case &c, unsigned x, unsigned y, unsigned
   }
   return out;
 }
+// whether the pixel shader finds the draw's samples: a forced count beside a target, or without one, as these shaders
+// read SV_Coverage. only these draw every sample on a clip distance's line, as 15.4.1 asks (expected's line_drawn)
+inline bool target_independent(Pass pass, unsigned count) {
+  return (pass == Forced || pass == Uav) && count > 1;
+}
 inline bool match_samples(const Color *got, const Case &c, unsigned count, unsigned mask, Pass pass, bool centered,
                           const std::array<Screen, 3> *half) {
   // a wireframe writes its edges' lines (the reference's wire) and nothing else
@@ -362,7 +374,8 @@ inline bool match_samples(const Color *got, const Case &c, unsigned count, unsig
     positions.assign(count, {0, 0});
   std::vector<std::vector<Color>> coverage;
   for (auto p : positions)
-    coverage.push_back(expected(c, double(p[0]) / sample_grid, double(p[1]) / sample_grid));
+    coverage.push_back(
+        expected(c, double(p[0]) / sample_grid, double(p[1]) / sample_grid, target_independent(pass, count)));
   // the points a pixel is inside the primitive at: every standard pattern's samples
   std::vector<std::vector<Color>> inside;
   if (pass == UavInterior)
@@ -498,4 +511,372 @@ inline void compare(const Color *got, const Case &c, unsigned count, unsigned ma
   }
   match_samples(got, c, count, mask, pass, centered, nullptr);
 }
+
+// forced samples on a clip distance's zero line and just beside it (15.4.1), at the far corner of a large target, where
+// a small triangle's corners are nearly equal in clip space. every triangle is drawn at once, clipped by the scissor to
+// the target's last pixels, and writes the coverage its shader sees to a slot of its own. corners are whole 256ths of a
+// pixel and distances over w whole numbers, so what is expected is exact in 64 bits. with a corner near or behind the
+// eye (Line's farthest) it is found in clip space, and compared away from the line only
+namespace clip_line {
+constexpr int target_width = 3840, target_height = 2160, left = target_width - int(width),
+              top = target_height - int(height), grid = 1 << subpixel_bits;
+static const char hlsl[] = R"hlsl(
+#ifndef RESULT
+#define RESULT u0
+#endif
+RWStructuredBuffer<uint> coverages : register(RESULT);
+struct Corner { float4 position : SV_Position; float clip : SV_ClipDistance0; nointerpolation uint slot : SLOT; };
+Corner vs_line(float4 position : POSITION, float4 d : DISTANCE0) {
+  Corner c; c.position = position; c.clip = d.x; c.slot = uint(d.y); return c;
+}
+[maxvertexcount(3)] void gs_line(triangle Corner c[3], inout TriangleStream<Corner> stream) {
+  stream.Append(c[0]); stream.Append(c[1]); stream.Append(c[2]);
+}
+struct Corners { float4 position[3] : POSITION; float4 d[3] : DISTANCE; };
+Corners vs_point(Corners c) { return c; }
+[maxvertexcount(3)] void gs_point(point Corners c[1], inout TriangleStream<Corner> stream) {
+  for (uint i = 0; i < 3; i++) stream.Append(vs_line(c[0].position[i], c[0].d[i]));
+}
+void ps_line(Corner c, uint coverage : SV_Coverage) {
+  uint2 at = uint2(c.position.xy) - uint2(LEFT, TOP);
+#ifdef VERTEX_VALUES
+  uint slot = GetAttributeAtVertex(c.slot, 1);
+#else
+  uint slot = c.slot;
+#endif
+  coverages[(slot * HEIGHT + at.y) * WIDTH + at.x] = coverage;
+}
+)hlsl";
+inline std::vector<std::string> defines() {
+  return {"WIDTH=" + std::to_string(width), "HEIGHT=" + std::to_string(height), "LEFT=" + std::to_string(left),
+          "TOP=" + std::to_string(top)};
+}
+// what draws the triangles: a vertex shader, a geometry shader of them or of a point for each, or a vertex shader whose
+// pixel shader reads an input at a vertex (GetAttributeAtVertex), for which the mesh stage passes on one triangle
+enum class Stage { Vertex, Geometry, Points, VertexValues };
+inline const char *name(Stage stage) {
+  const char *names[] = {"vertex shader", "geometry shader", "geometry shader of points", "vertex values"};
+  return names[unsigned(stage)];
+}
+// Stage::Points' input layout, three Vertex a point
+template <typename Element> inline std::vector<Element> corner_elements() {
+  std::vector<Element> out;
+  for (unsigned i = 0; i < Triangle; i++) {
+    out.push_back({"POSITION", i, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, unsigned(i * sizeof(Vertex)), {}, 0});
+    out.push_back({"DISTANCE", i, DXGI_FORMAT_R32G32B32A32_FLOAT, 0,
+                   unsigned(i * sizeof(Vertex) + offsetof(Vertex, distance)), {}, 0});
+  }
+  return out;
+}
+using Place = std::array<int64_t, 2>;
+struct Line {
+  std::string name;
+  std::array<Place, 3> corner;
+  std::array<int64_t, 3> distance; // over w
+  std::array<float, 3> w;
+  std::array<int, 3> z; // over w, in quarters
+  // a triangle with a corner near or behind the eye: its vertices, the distance over w at the window's place (x, y) in
+  // pixels, plane[0] x + plane[1] y + plane[2], a pixel's slope being 1, and the pixels from the line to the farthest
+  // point it is drawn with
+  std::array<Vertex, 3> vertex{};
+  std::array<double, 3> plane{};
+  double farthest = 0;
+};
+inline int64_t cross(const Place &a, const Place &b, const Place &p) {
+  return (b[0] - a[0]) * (p[1] - a[1]) - (b[1] - a[1]) * (p[0] - a[0]);
+}
+// a point's weights of the corners, times twice the triangle's area, all 0 outside it (3.4.2.1)
+inline std::array<int64_t, 3> weights(const std::array<Place, 3> &v, const Place &p) {
+  const int64_t sign = cross(v[0], v[1], v[2]) < 0 ? -1 : 1;
+  std::array<int64_t, 3> out;
+  for (unsigned i = 0; i < Triangle; i++) {
+    auto &a = v[(i + 1) % Triangle], &b = v[(i + 2) % Triangle];
+    const int64_t dx = sign * (b[0] - a[0]), dy = sign * (b[1] - a[1]);
+    out[i] = sign * cross(a, b, p);
+    if (out[i] < 0 || (!out[i] && !(dy < 0 || (!dy && dx > 0))))
+      return {};
+  }
+  return out;
+}
+inline Place sample_place(unsigned x, unsigned y, const std::array<int, 2> &offset) {
+  const int sub = grid / int(sample_grid);
+  return {(left + int(x)) * grid + grid / 2 + offset[0] * sub, (top + int(y)) * grid + grid / 2 + offset[1] * sub};
+}
+// how far beside the line a sample of a triangle with a `farthest` point may be drawn or left out, in pixels: the
+// tolerance's limit of a 256th, and what floats lose of a value as large as the farthest point's distance: 2^-22 of it
+// in the corners' weights, the most add_far lets a triangle lose, and as much in Metal's interpolation
+inline double unsure(double farthest) { return 1.0 / grid + std::ldexp(farthest, -21); }
+// triangles whose third corner is `w` from the eye, with the target's last pixels well inside them. half of the lines
+// pass a sample and half pass beside it by more than is unsure, by less than 2^-20 of the way to the farthest point
+template <typename Random>
+inline void
+add_far(std::vector<Line> &out, const char *name, Random &random, unsigned count, float w) {
+  const double size[] = {double(target_width), double(target_height)};
+  const auto offsets = pattern(count);
+  auto real = [&](double low, double high) { return low + (high - low) * double(random() % 65536) / 65536; };
+  for (unsigned made = 0; made < 16;) {
+    Line l{name, {}, {}, {}, {}};
+    const auto place = sample_place(random() % width, random() % height, offsets[random() % count]);
+    const std::array<double, 2> at = {double(place[0]) / grid, double(place[1]) / grid};
+    // the depth plane cuts what is behind the eye, at a w of 1/16
+    const double cut_w = w < 0 ? 1.0 / 16 : 0;
+    for (unsigned i = 0; i < Triangle; i++) {
+      auto &p = l.vertex[i].position;
+      p[3] = i < 2 ? float(real(1, 8)) : w;
+      for (unsigned axis = 0; axis < 2; axis++) {
+        const double ndc = (at[axis] + real(-4000, 4000)) / size[axis] * 2 - 1;
+        p[axis] = i < 2 ? float((axis ? -ndc : ndc) * p[3]) : float(real(-1, 1));
+      }
+      p[2] = cut_w ? float(p[3] - cut_w) : p[3] / 2;
+    }
+    // a corner's homogeneous barycentric's slopes and value over the window, each over w
+    double det = 0;
+    auto affine = [&](auto &&value) -> std::array<double, 3> {
+      std::array<double, 3> sum{};
+      for (unsigned i = 0; i < Triangle; i++) {
+        auto &a = l.vertex[(i + 1) % Triangle].position, &b = l.vertex[(i + 2) % Triangle].position;
+        const double row[] = {double(a[1]) * b[3] - double(a[3]) * b[1], double(a[3]) * b[0] - double(a[0]) * b[3],
+                              double(a[0]) * b[1] - double(a[1]) * b[0]};
+        // the same for every corner
+        det = row[0] * l.vertex[i].position[0] + row[1] * l.vertex[i].position[1] + row[2] * l.vertex[i].position[3];
+        for (unsigned k = 0; k < 3; k++)
+          sum[k] += row[k] * value(i);
+      }
+      return {sum[0] / det * 2 / size[0], -sum[1] / det * 2 / size[1], (sum[2] - sum[0] + sum[1]) / det};
+    };
+    auto value_at = [](const std::array<double, 3> &plane, const std::array<double, 2> &p) {
+      return plane[0] * p[0] + plane[1] * p[1] + plane[2];
+    };
+    // the corners before the plane that cuts the triangle, and where its edges cross it
+    std::vector<std::array<double, 2>> points;
+    for (unsigned i = 0; i < Triangle; i++) {
+      auto &a = l.vertex[i].position, &b = l.vertex[(i + 1) % Triangle].position;
+      auto add = [&](double t) {
+        const double x = a[0] + t * (b[0] - a[0]), y = a[1] + t * (b[1] - a[1]), over = a[3] + t * (b[3] - a[3]);
+        points.push_back({(x / over + 1) * size[0] / 2, (1 - y / over) * size[1] / 2});
+      };
+      if (a[3] >= cut_w)
+        add(0);
+      if ((a[3] >= cut_w) != (b[3] >= cut_w))
+        add((cut_w - a[3]) / (double(b[3]) - a[3]));
+    }
+    double reach = 0;
+    for (auto &p : points)
+      reach = std::max(reach, std::hypot(p[0] - at[0], p[1] - at[1]));
+    bool inside = true;
+    for (unsigned i = 0; i < Triangle; i++) {
+      auto edge = affine([&](unsigned k) { return double(k == i); });
+      inside &= value_at(edge, at) / std::hypot(edge[0], edge[1]) > 32 + std::ldexp(reach, -20);
+    }
+    if (!inside)
+      continue;
+    const double angle = real(0, 6.28), way[] = {std::cos(angle), std::sin(angle)};
+    double most = 0;
+    for (auto &p : points)
+      most = std::max(most, std::abs(way[0] * (p[0] - at[0]) + way[1] * (p[1] - at[1])));
+    const double beside = made % 4 < 2 ? 0 : 1.5 * unsure(most), off = made % 2 ? -beside : beside;
+    for (auto &v : l.vertex) {
+      auto &p = v.position;
+      v.distance[0] = float(way[0] * ((double(p[0]) + p[3]) * size[0] / 2 - at[0] * p[3]) +
+                            way[1] * ((double(p[3]) - p[1]) * size[1] / 2 - at[1] * p[3]) + off * p[3]);
+    }
+    l.plane = affine([&](unsigned i) { return double(l.vertex[i].distance[0]); });
+    l.farthest = most + std::abs(off);
+    // no triangle whose corners' weights lose more than Metal's interpolation in floats: a cut one's are taken in clip
+    // space, by differences of products that may nearly cancel
+    double lost = 0;
+    for (unsigned i = 0; i < Triangle; i++) {
+      auto &a = l.vertex[(i + 1) % Triangle].position, &b = l.vertex[(i + 2) % Triangle].position;
+      auto part = [&](unsigned j, unsigned k) { return std::abs(double(a[j]) * b[k]) + std::abs(double(a[k]) * b[j]); };
+      for (auto &p : points)
+        lost = std::max(lost, std::abs(l.vertex[i].distance[0] / det) *
+                                  (part(1, 3) * std::abs(p[0] / size[0] * 2 - 1) +
+                                   part(3, 0) * std::abs(1 - p[1] / size[1] * 2) + part(0, 1)));
+    }
+    if (std::ldexp(lost, -24) > std::ldexp(l.farthest, -22))
+      continue;
+    out.push_back(l);
+    made++;
+  }
+}
+inline std::vector<Line> lines(unsigned count) {
+  std::vector<Line> out;
+  std::mt19937 random(count);
+  auto below = [&](int n) { return int(random() % unsigned(n)); };
+  auto between = [&](int low, int high) { return low + below(high - low + 1); };
+  const auto offsets = pattern(count);
+  auto add = [&](const std::string &name, unsigned wanted, int most_scale, auto &&corners) {
+    for (unsigned made = 0; made < wanted;) {
+      Line l{name, {}, {}, {1, 1, 1}, {2, 2, 2}};
+      const auto at = sample_place(below(width), below(height), offsets[below(count)]);
+      corners(l, at);
+      std::shuffle(l.corner.begin(), l.corner.end(), random);
+      const int64_t area = std::abs(cross(l.corner[0], l.corner[1], l.corner[2]));
+      const Place way = {between(-2, 2), between(-2, 2)};
+      if (!area || (!way[0] && !way[1]) || weights(l.corner, at) == std::array<int64_t, 3>{})
+        continue;
+      int64_t largest = 1;
+      for (unsigned i = 0; i < Triangle; i++) {
+        l.distance[i] = way[0] * (l.corner[i][1] - at[1]) - way[1] * (l.corner[i][0] - at[0]);
+        largest = std::max(largest, std::abs(l.distance[i]));
+      }
+      int scale = 0;
+      while (scale < most_scale && largest << (scale + 1) < 1 << 22)
+        scale++;
+      // on the sample, beside it by what the distances resolve, and by a 256th of a pixel over the way's length
+      const int64_t beside[] = {0, 0, -1, -between(2, 16), 1, -(int64_t(1) << scale), int64_t(1) << scale};
+      const int64_t shift = beside[made % std::size(beside)];
+      for (auto &d : l.distance)
+        d = (d << scale) + shift;
+      if (made % 2)
+        for (auto &w : l.w)
+          w = std::ldexp(1.0f, between(-1, 1) + (made % 4 == 3 ? 9 : 0));
+      out.push_back(l);
+      // and with the triangle's other side of the line left
+      for (auto &d : l.distance)
+        d = -d;
+      out.push_back(l);
+      made++;
+    }
+  };
+  for (int size : {2, 4, 14})
+    add("right triangle of " + std::to_string(size) + " pixels", 42, 22, [&](Line &l, const Place &) {
+      const int64_t x = left + below(width - size + 1), y = top + below(height - size + 1);
+      const bool right = below(2), low = below(2);
+      l.corner = {{{x + right * size, y + low * size},
+                   {x + !right * size, y + low * size},
+                   {x + right * size, y + !low * size}}};
+      for (auto &c : l.corner)
+        c = {c[0] * grid, c[1] * grid};
+    });
+  add("thin triangle", 42, 22, [&](Line &l, const Place &at) {
+    const int dx = between(-7, 7), dy = between(-7, 7);
+    int part[] = {between(-16, -8), between(8, 16), between(-16, 16)};
+    for (unsigned i = 0; i < Triangle; i++)
+      l.corner[i] = {at[0] + dx * part[i] * grid / 16 + between(-32, 32),
+                     at[1] + dy * part[i] * grid / 16 + between(-32, 32)};
+    // an eighth of a pixel at least
+    if (std::abs(double(cross(l.corner[0], l.corner[1], l.corner[2]))) < grid / 8 * 2.0 * grid * std::hypot(dx, dy))
+      l.corner = {};
+  });
+  add("large triangle", 42, 0, [&](Line &l, const Place &at) {
+    for (auto &c : l.corner)
+      c = {at[0] + between(-1400 * grid, 1400 * grid), at[1] + between(-1400 * grid, 1400 * grid)};
+  });
+  // cut by the depth plane, for which the mesh stage weighs the distances otherwise
+  add("triangle a depth plane cuts", 21, 22, [&](Line &l, const Place &) {
+    l.corner = {{{left + 1, top + 1}, {left + 15, top + 1}, {left + 1, top + 15}}};
+    for (auto &c : l.corner)
+      c = {c[0] * grid, c[1] * grid};
+    l.z = {-1, 3, 3};
+  });
+  add_far(out, "corner behind the eye", random, count, -5);
+  add_far(out, "corner at a w of 1/1024", random, count, 1.0f / 1024);
+  add_far(out, "corner at a w of 1/64", random, count, 1.0f / 64);
+  return out;
+}
+inline std::vector<Vertex> vertices(const std::vector<Line> &lines) {
+  std::vector<Vertex> out;
+  for (size_t n = 0; n < lines.size(); n++)
+    for (unsigned i = 0; i < Triangle; i++) {
+      auto &l = lines[n];
+      if (l.farthest) {
+        out.push_back(l.vertex[i]);
+        out.back().distance[1] = float(n);
+        continue;
+      }
+      const float w = l.w[i];
+      const double x = double(l.corner[i][0]) / grid, y = double(l.corner[i][1]) / grid;
+      Vertex v{{float(x / target_width * 2 - 1) * w, float(1 - y / target_height * 2) * w, l.z[i] / 4.0f * w, w}, {}};
+      v.distance[0] = float(l.distance[i]) * w;
+      v.distance[1] = float(n);
+      out.push_back(v);
+    }
+  return out;
+}
+inline void compare(const uint32_t *got, const std::vector<Line> &lines, unsigned count, const char *path) {
+  const auto offsets = pattern(count);
+  unsigned wrong = 0, on = 0;
+  // the largest a sample came out from its side of the line, over the largest distance at the triangle's corners grown
+  // by a pixel's square: how far outside one was drawn, and how far inside or on the line one was not
+  double drawn = 0, dropped = 0, drawn_pixels = 0;
+  // the same of the triangles with far points, over the way to the farthest and in pixels
+  double far_drawn = 0, far_dropped = 0, far_pixels = 0;
+  for (size_t n = 0; n < lines.size(); n++) {
+    auto &l = lines[n];
+    for (unsigned i = 0; l.farthest && i < width * height * count; i++) {
+      const unsigned x = i / count % width, y = i / count / width, sid = i % count;
+      const auto at = sample_place(x, y, offsets[sid]);
+      const bool is = got[(n * height + y) * width + x] >> sid & 1;
+      const double away = l.plane[0] * double(at[0]) / grid + l.plane[1] * double(at[1]) / grid + l.plane[2];
+      if (is == (away >= 0))
+        continue;
+      (is ? far_drawn : far_dropped) = std::max(is ? far_drawn : far_dropped, std::abs(away) / l.farthest);
+      far_pixels = std::max(far_pixels, std::abs(away));
+      if (std::abs(away) > unsure(l.farthest) && wrong++ < 4)
+        expect(false, "%s, %s %zu: sample %u of pixel %u,%u, %g pixels inside the clip distance's line, drawn %d", path,
+               l.name.c_str(), n, sid, x, y, away, is);
+    }
+    if (l.farthest)
+      continue;
+    const double area = double(std::abs(cross(l.corner[0], l.corner[1], l.corner[2])));
+    // the slopes of a value of the corners, a pixel's
+    auto slopes = [&](auto &value) {
+      const double signed_area = double(cross(l.corner[0], l.corner[1], l.corner[2]));
+      std::array<double, 2> out{};
+      for (unsigned i = 0; i < Triangle; i++) {
+        auto &a = l.corner[(i + 1) % Triangle], &b = l.corner[(i + 2) % Triangle];
+        out[0] -= double(value[i]) * double(b[1] - a[1]) / signed_area * grid;
+        out[1] += double(value[i]) * double(b[0] - a[0]) / signed_area * grid;
+      }
+      return out;
+    };
+    const auto slope = slopes(l.distance), depth_slope = slopes(l.z);
+    const double steep = std::hypot(slope[0], slope[1]), depth_steep = std::hypot(depth_slope[0], depth_slope[1]);
+    double largest = 0;
+    for (auto d : l.distance)
+      largest = std::max(largest, std::abs(double(d)) + (std::abs(slope[0]) + std::abs(slope[1])) / 2);
+    const bool cut = l.z[0] < 0 || l.z[1] < 0 || l.z[2] < 0;
+    // what is drawn may lie this far outside, in pixels: some tolerance for Metal's interpolation, which is in floats,
+    // but less than positions snap to (15.16). a triangle a depth plane cuts has more of it, to either side
+    const double most = cut ? 1.0 / 16 : std::min(1.0 / grid, std::ldexp(largest / steep, -17));
+    for (unsigned y = 0; y < height; y++)
+      for (unsigned x = 0; x < width; x++) {
+        const uint32_t bits = got[(n * height + y) * width + x];
+        for (unsigned sid = 0; sid < count; sid++) {
+          const auto at = sample_place(x, y, offsets[sid]);
+          const auto weight = weights(l.corner, at);
+          const bool inside = weight != std::array<int64_t, 3>{}, is = bits >> sid & 1;
+          int64_t sum = 0;
+          double depth = 0;
+          for (unsigned i = 0; i < Triangle; i++) {
+            sum += weight[i] * l.distance[i];
+            depth += double(weight[i]) * l.z[i] / area;
+          }
+          const double away = double(sum) / area;
+          if (inside && cut && (std::abs(depth) / depth_steep < 0.25 || std::abs(away) / steep < most))
+            continue;
+          const bool want = inside && depth >= 0 && sum >= 0;
+          on += want && !sum;
+          if (inside && depth >= 0 && is != want)
+            (is ? drawn : dropped) = std::max(is ? drawn : dropped, std::abs(away) / largest);
+          if (inside && depth >= 0 && is && !want)
+            drawn_pixels = std::max(drawn_pixels, -away / steep);
+          if (is == want || (is && inside && depth >= 0 && -away / steep <= most))
+            continue;
+          if (wrong++ < 4)
+            expect(false, "%s, %s %zu: sample %u of pixel %u,%u, %g pixels inside the clip distance's line, drawn %d",
+                   path, l.name.c_str(), n, sid, x, y, inside ? away / steep : 0.0, is);
+        }
+        expect(!(bits >> count), "%s, %s %zu: coverage %#x of %u samples", path, l.name.c_str(), n, bits, count);
+      }
+  }
+  expect(on > 0, "no sample lies on a clip distance's line");
+  printf("%s %ux: %zu triangles, %u samples on the line, %u wrong; drawn outside by 2^%.2f, dropped inside by 2^%.2f "
+         "of the largest distance; drawn outside by %.2g pixels\n",
+         path, count, lines.size(), on, wrong, std::log2(drawn), std::log2(dropped), drawn_pixels);
+  printf("%s %ux, far points: drawn outside by 2^%.2f, dropped inside by 2^%.2f of the way there, at most %.2g px\n",
+         path, count, std::log2(far_drawn), std::log2(far_dropped), far_pixels);
+}
+} // namespace clip_line
 } // namespace raster_samples

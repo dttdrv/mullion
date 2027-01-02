@@ -1,0 +1,11 @@
+# links the pixel shader of stream output that rasterizes no stream
+--- a/src/d3d12/d3d12_pipeline_graphics.cpp
++++ b/src/d3d12/d3d12_pipeline_graphics.cpp
+@@ -357,6 +357,5 @@
+   // stream output that rasterizes no stream runs no pixel shader, so its pixel shader links to nothing (vkd3d-proton's
+   // test_shader_io_mismatch, so_tests)
+-  bool rasterized =
+-      !pDesc->StreamOutput.NumEntries || pDesc->StreamOutput.RasterizedStream != D3D12_SO_NO_RASTERIZED_STREAM;
++  bool rasterized = true;
+   for (auto &[code, stage] : stages) {
+     if (!code.pShaderBytecode || (stage == LinkedStage::Pixel && !rasterized))

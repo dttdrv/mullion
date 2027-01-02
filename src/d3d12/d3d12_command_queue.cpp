@@ -390,7 +390,7 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
   using Releases = std::vector<std::shared_ptr<void>>;
   // Present's arguments, and what they need until the frame is encoded
   struct Presentation {
-    Com<IUnknown> swapchain;
+    Com<ComObjectWithInitialRef<IMTLDXGISwapChain>, false> swapchain;
     Presenter *presenter;
     Com<MTLD3D12Resource, false> backbuffer;
     TextureViewKey view;
@@ -2601,10 +2601,12 @@ public:
         batch.Wait(sync.update, WMTRenderStagePreRaster);
       for (unsigned i = 0; i < sync.pixel_count; i++)
         batch.Wait(sync.pixels[i], WMTRenderStageFragment);
-      if (sparse_mappings) {
+      if (current->type == EncoderType::Render) {
+        // root signature shaders declare sparse_buffers; with no mappings, the zeroed null buffer reports all mapped
+        WMT::Buffer mappings = sparse_mappings ? sparse_mappings : WMT::Buffer{device_->GetNullBufferHandle()};
         // the layout shares the vertex and fragment table
         for (unsigned i = 1; i < std::size(stages); i++)
-          batch.Bind(stages[i], sparse_mappings, kSparseBufferArgumentIndex);
+          batch.Bind(stages[i], mappings, kSparseBufferArgumentIndex);
       }
       auto commands = batch.Before(&data->cmd_head);
 
@@ -2639,12 +2641,9 @@ public:
     case EncoderType::Compute: {
       auto data = static_cast<ComputeEncoderData *>(current);
       wmtcmd_compute_setbuffer binding{};
-      bool bind = sparse_mappings || data->rays;
-      if (bind) {
-        binding.type = WMTComputeCommandSetBuffer;
-        binding.buffer = sparse_mappings ? sparse_mappings.handle : device_->GetNullBufferHandle();
-        binding.index = kSparseBufferArgumentIndex;
-      }
+      binding.type = WMTComputeCommandSetBuffer;
+      binding.buffer = sparse_mappings ? sparse_mappings.handle : device_->GetNullBufferHandle();
+      binding.index = kSparseBufferArgumentIndex;
       WMT::String name;
       if (record_totals_ || trace::Heavy(trace::Pass)) {
         auto label = "compute " + device_->PassName(current, !profile_);
@@ -2654,7 +2653,7 @@ public:
           SnapshotGPURecords(records, current, label, inflight.records);
         name = WMT::String::string(label.c_str(), WMTUTF8StringEncoding);
       }
-      compute_batch(*data, {&binding, bind ? 1u : 0u}, name);
+      compute_batch(*data, {&binding, 1u}, name);
       break;
     }
     case EncoderType::Resolve: {
@@ -3152,22 +3151,14 @@ public:
     return mullion::CreateSwapChain(pFactory, device_, this, hWnd, pDesc, pFullscreenDesc, ppSwapChain);
   }
 
-  // the presents the queue holds back keep their swap chains: they are run first, unless the queue waits for a fence,
-  // which only the application ends
-  void STDMETHODCALLTYPE
-  ReleasedSwapChains() override {
-    std::unique_lock<mullion::mutex> lock(held_mutex_);
-    held_changed_.wait(lock, [&] { return held_.empty() || gate_->closed; });
-  }
-
   HRESULT
   Present(
-      IUnknown *swapchain, Presenter *presenter, MTLD3D12Resource *backbuffer, TextureViewKey view,
-      FrameLatency *latency, double after, uint64_t id, uint64_t number, MTLD3D12Resource *previous,
+      ComObjectWithInitialRef<IMTLDXGISwapChain> *swapchain, Presenter *presenter, MTLD3D12Resource *backbuffer,
+      TextureViewKey view, FrameLatency *latency, double after, uint64_t id, uint64_t number, MTLD3D12Resource *previous,
       std::vector<PresentCopy> copies, SpatialScaler *scaler, WMT::Texture upscaled, bool occluded, UINT flags,
       AsyncPresenter *async_presenter
   ) override {
-    if (device_->NamesPasses()) {
+    if (diag::name_passes) {
       std::chrono::steady_clock::time_point unset;
       device_->first_present.compare_exchange_strong(unset, std::chrono::steady_clock::now());
     }

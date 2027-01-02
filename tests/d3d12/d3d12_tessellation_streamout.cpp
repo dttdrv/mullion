@@ -44,7 +44,7 @@ CP hs(InputPatch<CP, 3> ip, uint i : SV_OutputControlPointID) { return ip[i]; }
 struct DSO {
   float4 pos : SV_Position;
   float3 location : WHERE;
-  uint4 id : ID;
+  nointerpolation uint4 id : ID;
 };
 [domain(DOMAIN)]
 DSO ds(PC pc, LOCATION location : SV_DomainLocation, const OutputPatch<CP, 3> p, uint patch : SV_PrimitiveID) {
@@ -67,7 +67,7 @@ void gs(PRIMITIVE DSO v[CORNERS], uint i : SV_GSInstanceID, inout STREAM<DSO> s)
     s.RestartStrip();
   }
 }
-uint ps(nointerpolation uint4 id : ID) : SV_Target { return 1 + id.x + PATCHES * id.y; }
+uint ps(DSO v) : SV_Target { return 1 + v.id.x + PATCHES * v.id.y; }
 )hlsl";
 
 using reference::Domain;

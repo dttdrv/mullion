@@ -22,6 +22,7 @@ public:
 
   WMT::Device device() const { return device_; }
   InternalCommandLibrary &commands() { return commands_; }
+  bool supportsIndirectMeshArguments() const { return indirect_mesh_arguments_; }
   uint64_t meshBytesPerDraw() const { return mesh_bytes_per_draw_; }
   // the most threadgroups a mesh grid may have (MeshGridLimit), asked of the device once, when first needed
   MULLION_API uint32_t maxMeshThreadgroups();
@@ -34,6 +35,7 @@ private:
   std::map<DepthStencilKey, WMT::Reference<WMT::DepthStencilState>> depth_stencil_objects_;
   std::map<DepthStencilKey, DepthStencilStates> depth_stencil_states_;
   const uint64_t mesh_bytes_per_draw_;
+  const bool indirect_mesh_arguments_;
   std::once_flag archive_opened_;
   std::atomic<PipelineArchive *> archive_{nullptr};
   std::once_flag mesh_grid_asked_;

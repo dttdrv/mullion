@@ -1,14 +1,12 @@
 # a geometry shader's triangles are not grown
-diff --git a/src/airconv/dxbc_converter_gs.cpp b/src/airconv/dxbc_converter_gs.cpp
-index f652c46..fc3acaa 100644
 --- a/src/airconv/dxbc_converter_gs.cpp
 +++ b/src/airconv/dxbc_converter_gs.cpp
-@@ -1622,6 +1622,8 @@ convert_dxbc_geometry_shader(
+@@ -1810,6 +1810,8 @@
          return;
        }
        auto triangle = conservative_triangle(builder, air, types, clip, function->getArg(viewports_idx), viewport_index);
 +      for (uint32_t u = 0; u < 3; u++)
 +        triangle.position[u] = clip[u];
-       auto primitive = builder.CreateLoad(types._int, emitted);
-       builder.CreateStore(builder.CreateAdd(primitive, one_const), emitted);
-       auto vertex_base = builder.CreateMul(primitive, builder.getInt32(3));
+       std::vector<pvalue> forced[3];
+       if (clip_varyings && pShaderInternal->clip_distance_scalars.size()) {
+         snap_grown_points(builder, air, triangle);

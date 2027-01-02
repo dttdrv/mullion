@@ -1,10 +1,10 @@
 # a barrier lets a shader or an alias write a texture and the resolve after is left out
 --- a/src/d3d12/d3d12_command_list.cpp
 +++ b/src/d3d12/d3d12_command_list.cpp
-@@ -3939,7 +3939,7 @@
-       scope = pixel_only ? Scope::Pixels : Scope::All;
+@@ -3982,7 +3982,7 @@
+     if (marked || scope == Scope::Aliasing) {
+       WriteMarkers();
      }
-     WriteMarkers();
 -    allocator_->unnamed_writes += std::ranges::any_of(std::span(barriers, Count), [](auto &barrier) {
 +    allocator_->unnamed_writes += 0 * std::ranges::any_of(std::span(barriers, Count), [](auto &barrier) {
        auto texture = [&] { return static_cast<MTLD3D12Resource *>(barrier.Transition.pResource)->texture.ptr(); };

@@ -3,7 +3,7 @@
 +++ b/src/airconv/dxbc_converter_ts.cpp
 @@ -81,7 +81,8 @@
    // the patches' control points and constants, the first patch's number, the workloads, and the grid's first workload
-   // and instance (tessellation_payload_type). the records of patches made in parts are smaller than their workloads
+   // and invocation (tessellation_payload_type). the records of patches made in parts are smaller than their workloads
    return cp_size_per_group + pc_size_per_group + sizeof(uint32_t) +
 -         max_workload_count * patch_per_group * size_workload_info + 2 * sizeof(uint32_t);
 +         max_workload_count * patch_per_group * size_workload_info + 2 * sizeof(uint32_t) +

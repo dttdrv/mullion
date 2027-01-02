@@ -1,0 +1,10 @@
+# a second flip swap chain is made for a window that has one
+--- a/src/dxgi/dxgi_factory.cpp
++++ b/src/dxgi/dxgi_factory.cpp
+@@ -301,6 +301,4 @@
+       if (hWnd && (desc.SwapEffect == DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL || desc.SwapEffect == DXGI_SWAP_EFFECT_FLIP_DISCARD)) {
+         window = FlipWindow::Take(hWnd);
+         // Windows' error, measured: the documentation has the rule and names no error for it
+-        if (!window)
+-          return E_ACCESSDENIED;
+       }

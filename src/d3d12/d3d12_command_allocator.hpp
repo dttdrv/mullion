@@ -230,8 +230,7 @@ class MTLD3D12CommandAllocatorImpl : public MTLD3D12Pageable<MTLD3D12CommandAllo
   bool GrowArguments(size_t Seen);
   // records into the device's last buffer over the arguments arena, which covers all that is handed out of it
   void TakeLastArgumentsBuffer();
-  // the scratch area the recording list's indirect stream output commands share, one after another, at an offset in
-  // the GPU heap; no size until the first
+  // indirect stream output reuses a temporary range within one command list
   uint64_t so_scratch_address_ = 0, so_scratch_size_ = 0;
 
   EncoderData *encoder_last;
