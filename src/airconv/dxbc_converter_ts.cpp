@@ -4,6 +4,7 @@
 #include "nt/air_builder.hpp"
 #include "nt/dxbc_converter_base.hpp"
 #include "tessellation_limits.hpp"
+#include "transforms/drop_texture_fences.hpp"
 #include <bit>
 #include <cmath>
 #include "llvm/IR/Constants.h"
@@ -506,7 +507,7 @@ convert_dxbc_vertex_hull_shader(
     auto max_output_register = max_vs_output_register;
 
     auto epilogue_bb = llvm::BasicBlock::Create(context, "epilogue_vertex", function);
-    setup_metal_version(module);
+    setup_metal_version(module, options.flags);
 
     auto active = llvm::BasicBlock::Create(context, "active_vertex", function);
 
@@ -1104,7 +1105,7 @@ convert_dxbc_tesselator_domain_shader(
   air.VertexLayers = layers;
   air.VertexViewports = viewports;
 
-  setup_metal_version(module);
+  setup_metal_version(module, options.flags);
   if (options.flags & SM50_SHADER_FLAG_TOUCH_INDIRECT_BUFFERS)
     binding_map->TouchIndirectBuffers(function, builder);
   setup_temp_register(shader_info, resource_map, types, module, builder);
@@ -1267,7 +1268,7 @@ convert_dxbc_tesselator_domain_shader(
 
   builder.SetInsertPoint(vertex_end);
   phi_thread_index_base->addIncoming(builder.CreateAdd(phi_thread_index_base, air.getInt(32)), vertex_end);
-  builder.CreateCondBr(iterate, vertex_start, generate_primitive_pre);
+  llvm::air::MarkInvocationLoop(builder.CreateCondBr(iterate, vertex_start, generate_primitive_pre));
 
   builder.SetInsertPoint(generate_primitive_pre);
   if (conservative) {

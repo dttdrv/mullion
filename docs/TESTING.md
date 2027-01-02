@@ -104,13 +104,6 @@ The runner reads emulators from `HKLM\Software\Microsoft\Wow64` in the 64-bit re
 modules with `WINEDEBUG=-all,+loaddll` and report which path ran.
 A host check cannot cover a Windows test the runner skipped.
 
-For a build that includes 32-bit Direct3D 12, start with `d3d12_pipeline_statistics` and `d3d12_draws`.
-Check both shader front ends and the pixels. A clear colour alone can survive a missing draw. Run
-`d3d12_resource_map`, `d3d12_descriptor_ranges`, `d3d12_heap_release_in_flight` and `d3d12_groupsync`
-against the same libraries. The last test reads the converted bytes through the bridge because the
-converter can allocate them outside the guest's address range. A missing device interface must reach
-the caller. A required draw that fails to create its device is a failure.
-
 A result is traced to the source that produced it by what the pull request states, since the runner does not record what
 it loaded yet: the source revision and any local changes, the build options, the Wine version, and for each test
 executable, library and shader compiler loaded, its resolved path, its content hash and the build that produced it, with
@@ -195,11 +188,14 @@ has the family it ran as, its verdict, its time and what it said, and the last l
 them the list of known failures has. The run's exit status is zero only when nothing differs from that list. A required
 test that did not run leaves the run incomplete.
 
-The runner records peak memory by test command and Metal validation setting on this Mac. A new command runs
-alone. A measured one waits while other tests might grow into the space it needs. If its recorded peak exceeds
+The runner records peak memory by test command and Metal validation setting on this Mac. Each conformance
+case has a separate peak, including functions that share a command and shader files with the same basename.
+A new command runs alone. An unsampled case stays isolated on later runs. A measured
+test waits while others might grow into the space it needs. If its recorded peak exceeds
 the memory available above the kernel's pressure threshold even by itself, the runner reports
-`failed: not started` with both sizes in bytes. Free that much headroom before rerunning it. The conformance
-runner stops on that refusal so it cannot record a crash for a process it never started.
+`failed: not started` with both sizes in bytes. The conformance runner finishes the other tests and exits
+unsuccessfully. With `--update`, only tests that ran get new verdicts. Free the required headroom and use
+`--only suite:function` for each missing result.
 
 The suite's own failure handling is tested too: missing inputs, unknown tests, contradictory results, interrupted
 processes, stale builds, a changed failure report and a failure followed by a passing retry: `tests/host` has the tests
@@ -405,6 +401,12 @@ every frame serializes a pipeline that would otherwise overlap frames. Divide th
 the changed build's elapsed time for the same work. Keep CPU recording time, process CPU time, GPU time and
 elapsed time separate. They can overlap. A fence confirms completion of work on a queue. Use presentation
 timestamps for the times frames reached the screen.
+
+In `d3d12_metal4_passes`, 4,097 consecutive timestamps between two draws require exactly two render passes.
+The first ends before the second draw. All the intervening queries can use the same end sample, even across a
+counter heap boundary. A single pass can include the second draw in the first measurement. The
+[timestamp reproducer from #846](https://github.com/athei/mullion/commit/77537370b670b9c9ea405d2226d8b811e234cf44)
+checks the intervals themselves.
 
 `tests/run.py --benchmark` runs the registered benchmarks. `tests/perf/perf_probe.py run` measures individual
 scenes and `compare` reads the saved results. Keep each launch's output, the median and range, the slowest

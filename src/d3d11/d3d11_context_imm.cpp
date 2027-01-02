@@ -1,4 +1,9 @@
 #include "config/config.hpp"
+#include "../d3d10/d3d10_buffer.hpp"
+#include "../d3d10/d3d10_device.hpp"
+#include "../d3d10/d3d10_shader.hpp"
+#include "../d3d10/d3d10_state_object.hpp"
+#include "../d3d10/d3d10_view.hpp"
 #include "d3d11_fence.hpp"
 #include "d3d11_private.h"
 #include "d3d11_query.hpp"
@@ -14,6 +19,7 @@ struct ContextInternalState {
   using device_mutex_t = d3d11_device_mutex;
   CommandQueue &cmd_queue;
   bool has_dirty_op_since_last_event = false;
+  bool has_pending_visibility_query = false;
   uint64_t acquired_seq = 0;
   std::unordered_map<Texture *, std::pair<Com<D3D11ResourceCommon, false>, std::function<void(ArgumentEncodingContext &)>>> returned;
 };
@@ -342,7 +348,7 @@ public:
       EmitST([query = Rc(query)](ArgumentEncodingContext &enc) mutable {
         enc.endVisibilityResultQuery(std::move(query));
       });
-      promote_flush = true;
+      ctx_state.has_pending_visibility_query = true;
       if (desc.Query == D3D11_QUERY_PIPELINE_STATISTICS)
         InvalidateCurrentPass(true);
       break;
@@ -364,9 +370,7 @@ public:
   }
 
   HRESULT
-  STDMETHODCALLTYPE
-  GetData(ID3D11Asynchronous *pAsync, void *pData, UINT DataSize, UINT GetDataFlags) override {
-    std::lock_guard<d3d11_device_mutex> lock(mutex);
+  PollQueryData(ID3D11Asynchronous *pAsync, void *pData, UINT DataSize) {
     if (!pAsync || (DataSize && !pData))
       return E_INVALIDARG;
 
@@ -438,6 +442,16 @@ public:
       ERR("Unknown query type ", desc.Query);
       return E_FAIL;
     }
+    return hr;
+  }
+
+  HRESULT
+  STDMETHODCALLTYPE
+  GetData(ID3D11Asynchronous *pAsync, void *pData, UINT DataSize, UINT GetDataFlags) override {
+    std::lock_guard<d3d11_device_mutex> lock(mutex);
+    HRESULT hr = PollQueryData(pAsync, pData, DataSize);
+    if (hr != S_OK && hr != S_FALSE)
+      return hr;
     auto query = static_cast<MTLD3D11Query *>(pAsync);
     // a second poll in one frame waits for the query, and some applications wait with DONOTFLUSH and flush nowhere else
     if (hr == S_FALSE && query->ended_seq == cmd_queue.CurrentSeqId() &&
@@ -470,7 +484,7 @@ public:
   Flush1(D3D11_CONTEXT_TYPE Type, HANDLE hEvent) override {
     std::lock_guard<d3d11_device_mutex> lock(mutex);
 
-    if (ctx_state.has_dirty_op_since_last_event || promote_flush) {
+    if (ctx_state.has_dirty_op_since_last_event || ctx_state.has_pending_visibility_query || promote_flush) {
       InvalidateCurrentPass(true);
       Commit();
     }
@@ -504,10 +518,20 @@ public:
     D3D11_QUERY_DESC desc;
     predicate->GetDesc(&desc);
     BOOL data;
-    HRESULT hr = GetData(predicate, &data, sizeof(data), D3D11_ASYNC_GETDATA_DONOTFLUSH);
-    if (hr == S_FALSE && !(desc.MiscFlags & D3D11_QUERY_MISC_PREDICATEHINT)) {
-      WaitUntilGPUIdle();
-      hr = GetData(predicate, &data, sizeof(data), D3D11_ASYNC_GETDATA_DONOTFLUSH);
+    HRESULT hr = PollQueryData(predicate, &data, sizeof(data));
+    if (hr == S_FALSE && !(desc.MiscFlags & D3D11_QUERY_MISC_PREDICATEHINT) && !this_thread::isInModuleDetachment()) {
+      auto ended_seq = static_cast<MTLD3D11Query *>(predicate)->ended_seq;
+      if (ended_seq && ended_seq < cmd_queue.CurrentSeqId()) {
+        cmd_queue.WaitCPUFence(ended_seq);
+        hr = PollQueryData(predicate, &data, sizeof(data));
+      }
+      if (hr == S_FALSE) {
+        uint64_t seq = cmd_queue.CurrentSeqId();
+        InvalidateCurrentPass(true);
+        Commit();
+        cmd_queue.WaitCPUFence(seq);
+        hr = PollQueryData(predicate, &data, sizeof(data));
+      }
     }
     return hr == S_OK && data == value;
   }
@@ -547,6 +571,8 @@ public:
         auto &query = cmdlist->issued_visibility_query[next_query].first;
         query->Begin();
         query_list[next_query++] = query->End();
+        query->ended_seq = cmd_queue.CurrentSeqId();
+        ctx_state.has_pending_visibility_query = true;
       }
       PrepareTextureUse(part.textures);
       for (const auto &staging : part.read_staging_resources)
@@ -654,6 +680,7 @@ public:
     D3D11_ASSERT(cmdbuf_state == CommandBufferState::Idle);
     ctx_state.cmd_queue.CommitCurrentChunk();
     ctx_state.has_dirty_op_since_last_event = false;
+    ctx_state.has_pending_visibility_query = false;
   };
 
   HRESULT STDMETHODCALLTYPE Signal(ID3D11Fence *pFence, UINT64 Value) override {
@@ -766,6 +793,85 @@ private:
   D3D11VideoContext video_;
   bool ignore_map_flag_no_wait_;
 };
+
+template <typename Impl, typename Interface>
+struct D3D10Slots {
+  Interface *const *items;
+
+  auto
+  operator[](UINT i) const {
+    return items ? GetD3D11Interface<Impl>(items[i]) : nullptr;
+  }
+};
+
+#define D3D10_SLOTS(P, Stage, Method, Bind, Type)                                                                    \
+  void STDMETHODCALLTYPE MTLD3D10Device::P##Set##Method(UINT start, UINT count, ID3D10##Type *const *in) {           \
+    auto *context = static_cast<ImmediateContextBase *>(d3d11_context_);                                             \
+    context->Set##Bind<PipelineStage::Stage>(start, count, D3D10Slots<MTLD3D10##Type, ID3D10##Type>{in});            \
+  }                                                                                                                  \
+  void STDMETHODCALLTYPE MTLD3D10Device::P##Get##Method(UINT start, UINT count, ID3D10##Type **out) {                \
+    auto *context = static_cast<ImmediateContextBase *>(d3d11_context_);                                             \
+    context->Get##Bind<PipelineStage::Stage>(start, count, out);                                                     \
+  }
+#define D3D10_STAGE(P, Stage)                                                                                        \
+  D3D10_SLOTS(P, Stage, ConstantBuffers, ConstantBuffer, Buffer)                                                     \
+  D3D10_SLOTS(P, Stage, ShaderResources, ShaderResource, ShaderResourceView)                                         \
+  D3D10_SLOTS(P, Stage, Samplers, Samplers, SamplerState)                                                            \
+  void STDMETHODCALLTYPE MTLD3D10Device::P##SetShader(ID3D10##Stage##Shader *shader) {                               \
+    auto *context = static_cast<ImmediateContextBase *>(d3d11_context_);                                             \
+    context->SetShader<PipelineStage::Stage>(GetD3D11Interface<MTLD3D10##Stage##Shader>(shader), nullptr, 0);        \
+  }                                                                                                                  \
+  void STDMETHODCALLTYPE MTLD3D10Device::P##GetShader(ID3D10##Stage##Shader **out) {                                 \
+    static_cast<ImmediateContextBase *>(d3d11_context_)->GetShader<PipelineStage::Stage>(out, nullptr, nullptr);     \
+  }
+D3D10_STAGE(VS, Vertex)
+D3D10_STAGE(PS, Pixel)
+D3D10_STAGE(GS, Geometry)
+#undef D3D10_STAGE
+#undef D3D10_SLOTS
+
+void
+BindBlend(IMTLD3D11DeviceContext *context, const BlendBinding *state, const float *factor, UINT sample_mask) {
+  static_cast<ImmediateContextBase *>(context)->SetBlend(state, factor, sample_mask, nullptr);
+}
+
+void
+BindRasterizer(IMTLD3D11DeviceContext *context, const D3D11_RASTERIZER_DESC &desc) {
+  static_cast<ImmediateContextBase *>(context)->SetRasterizerState({desc, 0, 1}, nullptr);
+}
+
+void
+BindDepthStencil(IMTLD3D11DeviceContext *context, DepthStencilBinding state, UINT stencil_ref) {
+  static_cast<ImmediateContextBase *>(context)->SetDepthStencil(state, stencil_ref, nullptr);
+}
+
+void
+RecordVertices(IMTLD3D11DeviceContext *context, D3D_PRIMITIVE_TOPOLOGY topology, UINT count, UINT start) {
+  static_cast<ImmediateContextBase *>(context)->DrawPrimitive(topology, {count, 1, start, 0, 0});
+}
+
+void
+RecordIndices(
+    IMTLD3D11DeviceContext *context, D3D_PRIMITIVE_TOPOLOGY topology, IndexSource indices, UINT count, UINT start, INT base,
+    UINT instances
+) {
+  static_cast<ImmediateContextBase *>(context)->DrawPrimitive(topology, indices, {count, instances, start, base, 0});
+}
+
+void
+RecordVertices(IMTLD3D11DeviceContext *context, UINT count, UINT start, UINT instances, UINT first) {
+  static_cast<ImmediateContextBase *>(context)->DrawDirect<false>({count, instances, start, 0, first});
+}
+
+void
+RecordIndices(IMTLD3D11DeviceContext *context, UINT count, UINT start, INT base, UINT instances, UINT first) {
+  static_cast<ImmediateContextBase *>(context)->DrawDirect<true>({count, instances, start, base, first});
+}
+
+void
+RecordAuto(IMTLD3D11DeviceContext *context) {
+  static_cast<ImmediateContextBase *>(context)->RecordAuto();
+}
 
 std::unique_ptr<MTLD3D11DeviceContextBase>
 InitializeImmediateContext(MTLD3D11Device *pDevice, CommandQueue &cmd_queue) {

@@ -28,7 +28,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import run as tests
 
 # the variables a run is recorded with
-RECORDED = ("MULLION_", "DXMT_", "MTL_", "WINE", "PROBE_", "NSZombie")
+RECORDED = ("MULLION_", "MTL_", "WINE", "PROBE_", "NSZombie")
 DRAW_SETTINGS = ("PROBE_TINY_SCISSOR", "PROBE_MT_DRAWS")
 
 

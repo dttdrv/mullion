@@ -65,7 +65,7 @@ private:
 // the D3D11On12 part of a D3D11 device made on a D3D12 one (d3d11_device.cpp)
 HRESULT CreateD3D11On12Device(
     IMTLD3D11On12Source2 *source, ID3D12Device *d3d12, ID3D12CommandQueue *queue, D3D_FEATURE_LEVEL feature_level,
-    UINT flags, ID3D11Device **ppDevice
+    ImmediateOptions options, MTLD3D11Device **ppDevice
 );
 
 } // namespace mullion

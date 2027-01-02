@@ -14,4 +14,4 @@
 -        }
        };
        bool before_any = false, omitted_any = false;
-       if (!data->resolve_tessellation) {
+       if (!data->resolve_mesh_grids) {

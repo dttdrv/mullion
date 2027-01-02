@@ -3,6 +3,7 @@
 #include <unordered_map>
 #include <mutex>
 #include "dxbc_converter.hpp"
+#include "transforms/waiting_loops.hpp"
 #include "DXBCParser/BlobContainer.h"
 #include "DXBCParser/ShaderBinary.h"
 #include "airconv_error.hpp"
@@ -327,8 +328,21 @@ void setup_temp_register(
   }
 }
 
+SM50_SHADER_FLAG
+host_shader_flags() {
+#if defined(__APPLE__) && __ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__ >= 260000
+  return SM50_SHADER_FLAG(0);
+#elif defined(__APPLE__)
+  if (__builtin_available(macOS 26.0, *))
+    return SM50_SHADER_FLAG(0);
+  return SM50_SHADER_FLAG_METAL32;
+#else
+  return SM50_SHADER_FLAG(0);
+#endif
+}
+
 void
-setup_metal_version(llvm::Module &module, bool coherent_texture) {
+setup_metal_version(llvm::Module &module, SM50_SHADER_FLAG flags, bool coherent_texture) {
   using namespace llvm;
   auto &context = module.getContext();
   auto number = [&](uint32_t value) -> Metadata * {
@@ -344,7 +358,7 @@ setup_metal_version(llvm::Module &module, bool coherent_texture) {
             )
         );
   };
-  if (coherent_texture) {
+  if (coherent_texture || (flags & SM50_SHADER_FLAG_METAL32)) {
     version(7, 3, 2);
     module.setTargetTriple(llvm::Triple("air64-apple-macosx15.0.0"));
   } else {
@@ -444,7 +458,7 @@ gate_writes(llvm::Function &function, llvm::Value *live) {
       writes.push_back(store);
     if (auto call = llvm::dyn_cast<llvm::CallInst>(&i); call && call->getCalledFunction()) {
       auto name = call->getCalledFunction()->getName();
-      if (name.starts_with("air.write_") || name.starts_with("air.atomic_") ||
+      if (name.starts_with("air.write_") || name.contains("_texel_write") || name.starts_with("air.atomic_") ||
           (name.starts_with("air.atomic.global.") && !name.starts_with("air.atomic.global.load.")))
         writes.push_back(call);
     }
@@ -605,7 +619,7 @@ diamond_exit(llvm::IRBuilder<> &builder, llvm::air::AIRBuilder &air, llvm::Value
 llvm::Error convert_dxbc_pixel_shader(
   SM50ShaderInternal *pShaderInternal, const char *name,
   llvm::LLVMContext &context, llvm::Module &module,
-  SM50_SHADER_COMPILATION_ARGUMENT_DATA *pArgs
+  SM50_SHADER_COMPILATION_ARGUMENT_DATA *pArgs, bool loops_may_wait
 ) {
   using namespace microsoft;
 
@@ -620,6 +634,7 @@ llvm::Error convert_dxbc_pixel_shader(
   const uint32_t *pso_pixel_formats = nullptr;
   bool pso_alpha_to_coverage = false;
   bool early_tests = func_signature.EarlyFragmentTests();
+  bool needs_ends = false;
   auto pixel = argument<SM50_SHADER_PSO_PIXEL_SHADER>(pArgs);
   auto pso_data = pixel ? &pixel->state : nullptr;
   // a target-independent rasterizer's samples, which the shader finds covered itself (forced_samples)
@@ -631,10 +646,20 @@ llvm::Error convert_dxbc_pixel_shader(
     pso_sample_mask = pso_data->sample_mask;
     pso_pixel_formats = pso_data->pixel_formats;
     pso_alpha_to_coverage = pso_data->alpha_to_coverage && (pShaderInternal->pso_valid_output_reg_mask & 1);
-    if (pso_data->late_tests)
+    // a loop that reads what this shader writes may wait for its own store
+    needs_ends = !loops_may_wait &&
+                 (pso_data->tests == SM50_PIXEL_TESTS_LATE_FOR_STORES || pso_data->tests == SM50_PIXEL_TESTS_ATOMIC_STORES) &&
+                 std::ranges::any_of(shader_info->uavMap, [](auto &uav) {
+                   return uav.second.written && uav.second.resource_type != shader::common::ResourceType::NonApplicable;
+                 });
+    if (pso_data->tests == SM50_PIXEL_TESTS_LATE || (needs_ends && pso_data->tests == SM50_PIXEL_TESTS_LATE_FOR_STORES))
       func_signature.UseLateFragmentTests();
   }
   auto options = common_arguments(pArgs);
+  // SV_Barycentrics and per-vertex inputs need Metal 4's shading language, which macOS 15's Metal 3.2 does not load
+  if ((options.flags & SM50_SHADER_FLAG_METAL32) &&
+      (shader_info->use_barycentrics || shader_info->vertex_value_reg_mask))
+    return llvm::make_error<UnsupportedFeature>("SV_Barycentrics and per-vertex inputs need Metal 4's shading language");
   auto rootsig = argument<SM50_SHADER_ROOT_SIGNATURE>(pArgs);
 
   std::vector<IREffect> prologue;
@@ -718,7 +743,25 @@ llvm::Error convert_dxbc_pixel_shader(
   // a shader runs once for its pixel (D3D11.3 16.2), but Metal runs one that writes memory, or has a sample index
   // input, once for each covered sample, each run given the pixel's coverage, and under multisampling keeps a run's
   // writes after its discard. the run of the first covered sample is the
-  // shader's, unless the shader runs per sample itself, which its own sample index tells
+  // shader's, unless the shader runs per sample itself, which its own sample index or an input at the sample tells.
+  // where the tests come first, Metal has no run for a sample that fails them, though the pixel's coverage has it, so
+  // the first is of those that pass (D3D11.3 16.12.1). SV_Coverage has the others too (16.3.2), and so has what a
+  // centroid is taken from (3.5.5), the converter's and Metal's own, which moves with the coverage a function asks for:
+  // a shader that reads one of these still loses the writes of a pixel whose first covered sample fails
+  auto has_input = [&](air::Interpolation perspective, air::Interpolation no_perspective) {
+    return std::ranges::any_of(func_signature.Inputs(), [=](auto &input) {
+      auto in = std::get_if<air::InputFragmentStageIn>(&input);
+      return in && (in->interpolation == perspective || in->interpolation == no_perspective);
+    });
+  };
+  bool reads_coherent = std::any_of(shader_info->uavMap.begin(), shader_info->uavMap.end(), [](auto &uav) {
+    return uav.second.global_coherent && uav.second.read &&
+           uav.second.resource_type != shader::common::ResourceType::NonApplicable;
+  });
+  bool takes_centroids =
+      shader_info->evaluates_centroid ||
+      has_input(air::Interpolation::centroid_perspective, air::Interpolation::centroid_no_perspective);
+  bool takes_samples = has_input(air::Interpolation::sample_perspective, air::Interpolation::sample_no_perspective);
   bool writes = std::any_of(shader_info->uavMap.begin(), shader_info->uavMap.end(), [](auto &uav) {
     return uav.second.written || uav.second.with_counter;
   });
@@ -726,8 +769,19 @@ llvm::Error convert_dxbc_pixel_shader(
   if (statistics || writes) {
     auto defined = func_signature.InputCount();
     sample = func_signature.DefineInput(air::InputSampleIndex{});
-    if (sample >= defined)
+    if (sample >= defined && !takes_samples)
       coverage = func_signature.DefineInput(air::InputInputCoverage{});
+    // one defined before the sample index is SV_Coverage's, or the centroid's of the position or of barycentrics
+    // the lanes of a coarse pixel choose the one that writes in each sample's run, and two could with other samples
+    bool post_depth = coverage == sample + 1 && func_signature.EarlyFragmentTests() && !takes_centroids &&
+                      !(pso_data && pso_data->conservative) && !coarse_shading && !loops_may_wait;
+    if (post_depth)
+      func_signature.UsePostDepthCoverage();
+    needs_ends |= post_depth;
+  } else if (takes_samples && reads_coherent && !loops_may_wait) {
+    // an input at the sample runs the shader for each sample without an index of it, which ReadPerSamplePass needs
+    auto defined = func_signature.InputCount();
+    needs_ends |= func_signature.DefineInput(air::InputSampleIndex{}) >= defined;
   }
   // D3D tests clip distances at each sample and never cuts the primitive (D3D11.3 15.4.1); Metal cuts it, and runs a
   // pixel on the cut once for each piece. a pipeline whose runs are seen gives the distances here as varyings
@@ -796,10 +850,9 @@ llvm::Error convert_dxbc_pixel_shader(
 
   // conservative rasterization: the pixel's position, and the triangle the mesh stage passes on; the inputs it
   // interpolates over w, with that 1/w at each place they are interpolated (SM50_CONSERVATIVE_RCP_W), and the coverage,
-  // of every sample (or this one, when the shader runs per sample)
+  // of every sample
   uint32_t conservative_position = ~0u, conservative_window[SM50_CONSERVATIVE_VARYINGS],
-           conservative_rcp_w[SM50_CONSERVATIVE_RCP_W], conservative_coverage = ~0u, conservative_sample = ~0u,
-           diamond_depth = ~0u;
+           conservative_rcp_w[SM50_CONSERVATIVE_RCP_W], conservative_coverage = ~0u, diamond_depth = ~0u;
   std::vector<std::pair<uint32_t, uint32_t>> conservative_over_w; // an input, and where it is interpolated
   // a hull covers just the pixels the primitive touches: the shader tests them only for SV_InnerCoverage
   bool conservative_hull = pso_data && pso_data->conservative && pso_data->conservative_hull;
@@ -831,9 +884,6 @@ llvm::Error convert_dxbc_pixel_shader(
       }
       if (std::holds_alternative<air::InputInputCoverage>(inputs[i]))
         conservative_coverage = i;
-      // the shader's own, not the one its counted runs take (`coverage` is defined with that one)
-      if (std::holds_alternative<air::InputSampleIndex>(inputs[i]) && !(i == sample && coverage != ~0u))
-        conservative_sample = i;
     }
     const air::Interpolation rcp_w_at[SM50_CONSERVATIVE_RCP_W] = {
         air::Interpolation::center_no_perspective, air::Interpolation::centroid_no_perspective,
@@ -923,6 +973,8 @@ llvm::Error convert_dxbc_pixel_shader(
   uint32_t view_idx = DefineViewInstance(func_signature, pArgs);
   auto [function, function_metadata] =
     func_signature.CreateFunction(name, context, module, 0, false);
+  if (needs_ends)
+    function->addFnAttr(llvm::air::kIfLoopsEnd);
 
   auto entry_bb = llvm::BasicBlock::Create(context, "entry", function);
   auto epilogue_bb = llvm::BasicBlock::Create(context, "epilogue", function);
@@ -931,7 +983,7 @@ llvm::Error convert_dxbc_pixel_shader(
   llvm::air::AIRBuilder air(options.flags, builder, nulldbg);
   LoadViewInstance(air, function, view_idx, false);
 
-  setup_metal_version(module);
+  setup_metal_version(module, options.flags);
   if (pso_data && pso_data->blend.mode == SM50_BLEND_PRECISE)
     module.getOrInsertNamedMetadata("air.compile_options")
         ->addOperand(llvm::MDTuple::get(context, {llvm::MDString::get(context, "air.compile.fast_math_disable")}));
@@ -1085,14 +1137,11 @@ llvm::Error convert_dxbc_pixel_shader(
       builder.SetInsertPoint(live);
       conservative_inputs.push_back({function->getArg(input_coverage), covered});
     } else if (~conservative_coverage) {
-      // a covered pixel has all its samples (D3D11.3 15.17.5), where Metal gives a shader that writes memory, which it
-      // runs once a sample, that sample's alone
+      // a covered pixel has all its samples (D3D11.3 15.17.5), and each run of a shader at sample frequency is given
+      // them all (16.3.2), where Metal gives one that writes memory, which it runs once a sample, that sample's alone
       auto all =
           builder.CreateSub(builder.CreateShl(builder.getInt32(1), air.CreateGetNumSamples()), builder.getInt32(1));
-      conservative_inputs.push_back(
-          {function->getArg(conservative_coverage),
-           ~conservative_sample ? builder.CreateShl(builder.getInt32(1), function->getArg(conservative_sample)) : all}
-      );
+      conservative_inputs.push_back({function->getArg(conservative_coverage), all});
     }
     if (diamond) {
       auto discard = llvm::BasicBlock::Create(context, "diamond_discard", function, epilogue_bb);
@@ -1286,7 +1335,11 @@ llvm::Error convert_dxbc_pixel_shader(
       );
     };
     counts = builder.CreateAnd(counts, builder.CreateNot(call("air.simd_is_helper_thread", builder.getInt1Ty(), {})));
-    llvm::Value *run = builder.CreateZExt(counts, builder.getInt32Ty());
+    // Metal does a SIMD-group function once for all samples if its operand is the same for each, and then the lane that
+    // adds may be one without a run for the sample. sample_id >> 8 is always 0
+    llvm::Value *run = builder.CreateAdd(
+        builder.CreateZExt(counts, builder.getInt32Ty()), builder.CreateLShr(function->getArg(sample), 8)
+    );
     auto runs = call("air.simd_sum.u.i32", builder.getInt32Ty(), run);
     auto before = call("air.simd_prefix_exclusive_sum.u.i32", builder.getInt32Ty(), run);
     auto add = llvm::BasicBlock::Create(context, "count_runs", function, epilogue_bb);
@@ -1307,6 +1360,7 @@ llvm::Error convert_dxbc_pixel_shader(
   ctx.pso_sample_mask = pso_sample_mask;
   ctx.pso_single_raster_sample = pso_data && pso_data->single_raster_sample;
   ctx.pso_forced_samples = forced != 0;
+  ctx.pso_early_stores = needs_ends && pso_data && pso_data->tests == SM50_PIXEL_TESTS_ATOMIC_STORES;
 
   for (auto &effect : prologue)
     effect(ctx);
@@ -1557,7 +1611,7 @@ llvm::Error convert_dxbc_compute_shader(
   llvm::raw_null_ostream nulldbg{};
   llvm::air::AIRBuilder air(options.flags, builder, nulldbg);
 
-  setup_metal_version(module, coherent_texture);
+  setup_metal_version(module, options.flags, coherent_texture);
   setup_temp_register(shader_info, resource_map, types, module, builder);
   setup_immediate_constant_buffer(shader_info, resource_map, air);
 
@@ -1700,7 +1754,7 @@ llvm::Error convert_dxbc_vertex_shader(
   air.RasterScale = function->getArg(raster_scale);
   LoadViewInstance(air, function, view_idx, !rasterization_disabled);
 
-  setup_metal_version(module);
+  setup_metal_version(module, options.flags);
 
   resource_map.vertex_id_with_base = function->getArg(vertex_idx);
   if (draw) {
@@ -1818,7 +1872,7 @@ llvm::Error convert_dxbc_vertex_shader(
 
 llvm::Error convertDXBC(
   sm50_shader_t pShader, const char *name, llvm::LLVMContext &context,
-  llvm::Module &module, SM50_SHADER_COMPILATION_ARGUMENT_DATA *pArgs
+  llvm::Module &module, SM50_SHADER_COMPILATION_ARGUMENT_DATA *pArgs, bool loops_may_wait
 ) {
   using namespace microsoft;
 
@@ -1827,7 +1881,7 @@ llvm::Error convertDXBC(
   switch (pShaderInternal->shader_type) {
   case microsoft::D3D10_SB_PIXEL_SHADER:
     return convert_dxbc_pixel_shader(
-      pShaderInternal, name, context, module, pArgs
+      pShaderInternal, name, context, module, pArgs, loops_may_wait
     );
   case microsoft::D3D10_SB_VERTEX_SHADER:
     return convert_dxbc_vertex_shader(
@@ -2182,7 +2236,7 @@ static int SM50InitializeUncached(
   }
   for (auto &[range_id, uav] : shader_info->uavMap) {
     auto access =
-      uav.written ? (uav.read ? MemoryAccess::read_write : MemoryAccess::write)
+      uav.written ? (uav.fenced() ? MemoryAccess::read_write : MemoryAccess::write)
                   : MemoryAccess::read;
     auto attr_index = GetArgumentIndex(SM50BindingType::UAV, range_id);
     if (uav.resource_type != ResourceType::NonApplicable) {
@@ -2298,6 +2352,7 @@ static int SM50InitializeUncached(
     pRefl->GroupsStateAcrossBarrier = sm50_shader->groups_meet_in_loop;
     pRefl->DeviceAtomics64 = sm50_shader->device_atomics64;
     pRefl->DeviceAtomics64Native = sm50_shader->device_atomics64_native;
+    pRefl->UsesRayQuery = sm50_shader->uses_ray_query;
     // a mesh shader's conservative triangles: its outputs wait in threadgroup memory, 16 KB of it, for a mesh of its
     // triangles, three vertices each of its components and the conservative rasterizer's, each primitive its own
     // and four words. a group too large for one mesh runs once for each, which one that writes resources cannot
@@ -2494,6 +2549,7 @@ namespace {
 // what the compile entry points share: the error handed back on failure, the context and module a conversion fills,
 // and the module written as the caller's bitcode
 struct Compilation {
+  bool loops_may_wait = false;
   sm50_error_t *ppError;
   std::unique_ptr<SM50ErrorInternal> error = std::make_unique<SM50ErrorInternal>();
   llvm::raw_svector_ostream out{error->buf};
@@ -2519,11 +2575,6 @@ struct Compilation {
   Fail(llvm::Error err) {
     out << llvm::toString(std::move(err));
     return Fail();
-  }
-
-  int
-  Optimize(sm50_bitcode_t *ppBitcode) {
-    return mullion::runOptimizationPasses(*module, out) ? Write(ppBitcode) : Fail();
   }
 
   int
@@ -2649,27 +2700,34 @@ AIRCONV_API void SM50Destroy(sm50_shader_t pShader) {
 template <typename Convert>
 static int
 CompilePipelineStage(sm50_bitcode_t *ppBitcode, sm50_error_t *ppError, bool tessellation, Convert &&convert) {
-  Compilation c(ppError);
-  if (!ppBitcode) {
-    c.out << "ppBitcode can not be null";
-    return c.Fail();
+  for (bool retry = false;; retry = true) {
+    Compilation c(ppError);
+    c.loops_may_wait = retry;
+    if (!ppBitcode) {
+      c.out << "ppBitcode can not be null";
+      return c.Fail();
+    }
+    bool use_msad = false;
+    if (auto err = convert(c, use_msad)) {
+      int result = SM50_COMPILE_FAILED;
+      llvm::handleAllErrors(std::move(err), [&](const llvm::ErrorInfoBase &error) {
+        if (error.convertToErrorCode() == std::errc::no_such_file_or_directory)
+          result = SM50_COMPILE_UNRESOLVED;
+        error.log(c.out);
+      });
+      return c.Fail(result);
+    }
+    if (use_msad)
+      mullion::linkMSAD(*c.module);
+    mullion::linkSamplePos(*c.module);
+    if (tessellation)
+      mullion::linkTessellation(*c.module);
+    if (!mullion::runOptimizationPasses(*c.module, c.out))
+      return c.Fail();
+    if (retry || !c.module->getNamedMetadata("air.fragment") ||
+        llvm::none_of(*c.module, [](auto &f) { return f.hasFnAttribute(llvm::air::kIfLoopsEnd); }))
+      return c.Write(ppBitcode);
   }
-  bool use_msad = false;
-  if (auto err = convert(c, use_msad)) {
-    int result = SM50_COMPILE_FAILED;
-    llvm::handleAllErrors(std::move(err), [&](const llvm::ErrorInfoBase &error) {
-      if (error.convertToErrorCode() == std::errc::no_such_file_or_directory)
-        result = SM50_COMPILE_UNRESOLVED;
-      error.log(c.out);
-    });
-    return c.Fail(result);
-  }
-  if (use_msad)
-    mullion::linkMSAD(*c.module);
-  mullion::linkSamplePos(*c.module);
-  if (tessellation)
-    mullion::linkTessellation(*c.module);
-  return c.Optimize(ppBitcode);
 }
 
 AIRCONV_API int SM50Compile(
@@ -2683,7 +2741,7 @@ AIRCONV_API int SM50Compile(
       ~SpecializedScope() { mullion::dxbc::specialized_root_constants = nullptr; }
     } specialized_scope(mullion::dxbc::argument<SM50_SHADER_ROOT_CONSTANTS>(pArgs));
     use_msad = ((mullion::dxbc::SM50ShaderInternal *)pShader)->shader_info.use_msad;
-    return mullion::dxbc::convertDXBC(pShader, FunctionName, c.context, *c.module, pArgs);
+    return mullion::dxbc::convertDXBC(pShader, FunctionName, c.context, *c.module, pArgs, c.loops_may_wait);
   });
 }
 
@@ -2760,7 +2818,8 @@ AIRCONV_API int SM50CompileGeometryPipelineGeometry(
                             : SM50GeometryPayloadSize(
                                   pso_data ? pso_data->input_primitive : 0, pso_data && pso_data->strip_topology,
                                   vs->max_output_register
-                              )
+                              ),
+                     mullion::dxbc::common_arguments(pGeometryShaderArgs).flags
                  );
   });
 }

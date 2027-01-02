@@ -751,7 +751,10 @@ auto FunctionSignatureBuilder::CreateFunction(
           return get_llvm_type(target.type, context);
         },
         [&](const InputInputCoverage &) {
-          metadata_field.string("air.sample_mask_in")->argument("uint", "mtl_sample_mask");
+          metadata_field.string("air.sample_mask_in");
+          if (post_depth_coverage)
+            metadata_field.string("air.post_depth_coverage");
+          metadata_field.argument("uint", "mtl_sample_mask");
           return msl_uint.get_llvm_type(context);
         },
         [&](const InputPayload &payload) -> llvm::Type * {

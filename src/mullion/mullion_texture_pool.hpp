@@ -1,4 +1,5 @@
 #pragma once
+#include "mullion_api.hpp"
 #include "mullion_resident.hpp"
 #include "mullion_texture.hpp"
 #include "thread.hpp"
@@ -17,17 +18,17 @@ public:
       device_(device), count_(std::move(count)) {}
   // describes a new allocation for the pool, where it is large enough: the kernel wires a small one quickly, and Metal
   // suballocates it where the device's count shows nothing
-  static bool describe(TextureAllocation &allocation, const WMTTextureInfo &info);
+  static MULLION_API bool describe(TextureAllocation &allocation, const WMTTextureInfo &info);
   // keeps a described allocation, with a reference of its own. false where it does not
-  bool recycle(TextureAllocation *allocation) override;
+  MULLION_API bool recycle(TextureAllocation *allocation) override;
   // the latest given back of this description, or none
-  Rc<TextureAllocation> take(const WMTTextureInfo &info);
+  MULLION_API Rc<TextureAllocation> take(const WMTTextureInfo &info);
   // frees what was kept long enough: a cheap check, made with each frame or submission
-  void age();
+  MULLION_API void age();
   // frees everything. false where there was nothing
   bool drain() { return release(UINT64_MAX); }
   // the device goes: nothing more is kept
-  void close();
+  MULLION_API void close();
   // the working set counts pooled textures too: what runs out of memory is made again without them
   template <typename Make>
   HRESULT
@@ -57,7 +58,7 @@ private:
   };
   // counts the bytes entries_ has now, under the lock
   void holds(uint64_t bytes);
-  bool release(uint64_t before);
+  MULLION_API bool release(uint64_t before);
   void letGo(std::list<Entry> &freed);
 
   WMT::Device device_;

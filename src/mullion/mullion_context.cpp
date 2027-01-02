@@ -1161,7 +1161,7 @@ ArgumentEncodingContext::flushCommands(
     auto [_, buffer, offset, address] = queue_.AllocateArgumentBuffer(seqId, fill.length);
     fill.buffer = buffer;
     fill.offset = offset;
-    auto encoder = cmdbuf.blitCommandEncoderWithSampleBuffers(&sample, 1);
+    auto encoder = cmdbuf.blitCommandEncoder(&sample);
     encoder.encodeCommands(reinterpret_cast<const wmtcmd_blit_nop *>(&fill));
     return encoder;
   };
@@ -1384,7 +1384,7 @@ ArgumentEncodingContext::flushCommands(
         marshal(lib.MeshDispatchArguments(), data->mesh_dispatch_marshals);
         barrier(WMTRenderStagePreRaster);
       }
-      if (data->resolve_tessellation) {
+      if (data->resolve_mesh_grids) {
         // the attachment-free producer covers every indirect grid in the pass, including DrawAuto.
         WMTRenderPassInfo producer;
         WMT::InitializeRenderPassInfo(producer);
@@ -1797,7 +1797,7 @@ ArgumentEncodingContext::checkEncoderRelation(EncoderData *former, EncoderData *
       };
       prepend(r0->draw_auto_marshals, r1->draw_auto_marshals);
       prepend(r0->mesh_dispatch_marshals, r1->mesh_dispatch_marshals);
-      r1->resolve_tessellation |= r0->resolve_tessellation;
+      r1->resolve_mesh_grids |= r0->resolve_mesh_grids;
       if (!r1->so_scratch) {
         r1->so_scratch = r0->so_scratch;
         r1->so_scratch_va = r0->so_scratch_va;
@@ -1989,7 +1989,7 @@ PassRecorder<ArgumentEncodingContext>::endPass() {
 template <>
 void
 PassRecorder<ArgumentEncodingContext>::startBlitPass() {
-  ctx.startBlitPass()->fence_wait.set(ctx.encoder_last->id);
+  ctx.startBlitPass();
 }
 
 template <>

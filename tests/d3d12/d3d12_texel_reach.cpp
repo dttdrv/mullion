@@ -1,11 +1,11 @@
 // contract: a typed buffer view reads the buffer's elements from its FirstElement on, wherever in the buffer that is:
 // "FirstElement: the index of the first element to be accessed by the view" (D3D12_BUFFER_SRV), and a view holds at
 // most 2^D3D12_REQ_BUFFER_RESOURCE_TEXEL_COUNT_2_TO_EXP elements, not a buffer.
-// Mullion reads a typed view through one Metal texture buffer over the whole buffer, at the view's first element
-// (Buffer::prepareAllocationViews), and Metal's texture buffers hold at most 2^28 texels (its feature set tables).
+// Metal's texture buffers hold at most 2^28 texels (its feature set tables). Mullion uses overlapping windows.
 // an R32 buffer one window past 2^28 elements is written through a raw view, element i holding i, then read through
 // a typed view whose window straddles 2^28, and through one past it
 #include "d3d12_test.hpp"
+#include "../clear_view_calls.hpp"
 
 static const char hlsl[] = R"hlsl(
 cbuffer C : register(b0) { uint first; }
@@ -62,13 +62,18 @@ main(int argc, char **argv) {
   CHECK(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&allocator)));
   CHECK(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocator.Get(), nullptr, IID_PPV_ARGS(&list)));
   CHECK(list->Close());
-  // a window that straddles Metal's limit, and one wholly past it
-  for (UINT64 first : {metal_texels - span / 2, metal_texels}) {
+  // first use the later window twice. visit the first and then return to the later one.
+  clear_values::ViewCalls calls(GetModuleHandleA("winemetal.dll"));
+  const struct { UINT64 first; UINT added; } windows[] = {
+      {metal_texels - span / 2, 1}, {metal_texels, 0}, {0, 1}, {metal_texels + 1 - span, 0}
+  };
+  for (auto [first, added] : windows) {
     step("a typed view of elements %llu to %llu", (unsigned long long)first, (unsigned long long)(first + span - 1));
     D3D12_SHADER_RESOURCE_VIEW_DESC view{DXGI_FORMAT_R32_UINT, D3D12_SRV_DIMENSION_BUFFER,
                                          D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING};
     view.Buffer = {first, UINT(span)};
     device->CreateShaderResourceView(whole.Get(), &view, heap->GetCPUDescriptorHandleForHeapStart());
+    calls.buffer(added);
     CHECK(forget(readback.Get()));
     CHECK(allocator->Reset());
     CHECK(list->Reset(allocator.Get(), fill_pso.Get()));

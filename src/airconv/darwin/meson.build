@@ -27,7 +27,7 @@ llvm_deps_darwin = run_command(llvm_config, '--link-static', '--libs', component
 system_libs = run_command(llvm_config, '--link-static', '--system-libs', components,
                           check : true).stdout().strip().split()
 # a relocated LLVM can name a system library by path and another in the same directory by -l
-system_dirs = []
+system_dirs = [native_llvm_path / 'lib']
 foreach lib : system_libs
   if fs.is_absolute(lib)
     system_dirs += fs.parent(lib)

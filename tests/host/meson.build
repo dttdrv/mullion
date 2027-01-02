@@ -111,6 +111,12 @@ test('host_geometry_packing',
                 dependencies : airconv_host_dep,
                 cpp_args : ['-w'], override_options : ['cpp_std=c++20'], native : true),
      suite : 'host', timeout : 120)
+test('host_switch_meld',
+     executable('host_switch_meld', 'switch_meld.cpp',
+                include_directories : llvm_include_path_darwin,
+                dependencies : airconv_host_dep,
+                cpp_args : ['-w'], override_options : ['cpp_std=c++20'], native : true),
+     suite : 'host', timeout : 120)
 test('host_dxil_header',
      executable('host_dxil_header', 'dxil_header.cpp', dependencies : airconv_host_dep,
                 cpp_args : ['-w'], override_options : ['cpp_std=c++20'], native : true),
@@ -186,7 +192,7 @@ test('host_admission', find_program('python3', native : true),
 test('host_frames', find_program('python3', native : true),
      args : files('frames.py') + [meson.project_source_root() / 'tools/frames.py'], suite : 'host')
 test('host_perf_results', find_program('python3', native : true), args : files('perf_results.py'), suite : 'host')
-test('host_metal_target', find_program('python3', native : true), args : [files('metal_target.py'), d3d11_dll, macos_min],
+test('host_metal_target', find_program('python3', native : true), args : [files('metal_target.py'), mullion_lib, macos_min],
      suite : 'host')
 # the option names in src/ and in mullion.conf held against each other in both directions, over this tree and over
 # fixtures that must fail -- a guard nobody showed failing is a guard nobody can trust

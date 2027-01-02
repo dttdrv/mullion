@@ -90,6 +90,11 @@ for role in head integration; do
   )
   python3 .github/check-arm64x.py "$dlls"/*.dll
   [[ $(lipo -archs "$dlls/unix/winemetal.so") == arm64 ]] || exit 1
+  # older PR heads embedded the HUD and its version in both renderers.
+  versioned=(d3d11 d3d12core)
+  if jq -e 'any(.[]; endswith("/mullion.dll"))' "$role/build/meson-info/intro-installed.json" >/dev/null; then
+    versioned=(mullion)
+  fi
   (
     cd "$out"
     jq -e '[.host.c, .host.cpp, .build.c, .build.cpp] | all(.id == "clang" and (.version | startswith("23.")))' intro-compilers.json
@@ -98,7 +103,7 @@ for role in head integration; do
     for lib in d3d9 d3d10core d3d11 d3d12 d3d12core dxgi nvapi64 nvngx winemetal; do
       test -s "src/artifact/$lib.dll"
     done
-    for lib in d3d11 d3d12core; do
+    for lib in "${versioned[@]}"; do
       LC_ALL=C grep -aFq "$(cut -d' ' -f1 source)" "src/artifact/$lib.dll"
     done
     manifest > SHA256SUMS

@@ -39,16 +39,7 @@ struct StatisticsBlock {
   StatisticsBlock *next;
 };
 
-struct AccelerationStructure;
-struct AccelerationStructureInputs;
-
-// a build or a copy fills a structure when the queue gets to it: its inputs are then `kept`, or those `from` has
-struct AccelerationStructureFilled {
-  AccelerationStructure *structure;
-  AccelerationStructureInputs *kept;
-  AccelerationStructure *from;
-  AccelerationStructureFilled *next;
-};
+struct AccelerationStructureFilled;
 struct AccelerationStructureEncoderData : EncoderData {
   wmtcmd_accelerationstructure_nop cmd_head;
   wmtcmd_base *cmd_tail;

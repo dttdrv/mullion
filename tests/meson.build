@@ -32,7 +32,7 @@ configure_file(input : 'host/resource_cases.py', output : 'resource_cases.hpp',
 tessellation_budget = ['MULLION_MAX_MESH_THREADGROUPS=2097152']
 
 # as the library builds D3D12 (src/meson.build)
-test_d3d12 = get_option('enable_d3d12')
+test_d3d12 = get_option('enable_d3d12') and cpu_family != 'x86'
 if test_d3d12
   levels = run_command(cpp.cmd_array() + ['-E', '-P', '-x', 'c++', '-include', 'd3dcommon.h', '/dev/null'],
                        check: true).stdout().split('enum D3D_FEATURE_LEVEL')[1].split('{')[1].split('}')[0]

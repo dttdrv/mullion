@@ -1,7 +1,7 @@
 # rounds source byte offsets down to DWORDs
 --- a/src/d3d12/d3d12_command_list.cpp
 +++ b/src/d3d12/d3d12_command_list.cpp
-@@ -2995,7 +2995,7 @@
+@@ -3089,7 +3089,7 @@
      obj_handle_t dst = to->buffer();
      if (ExtendCopy(src, SrcOffset, dst, DstOffset, ByteCount))
        return;

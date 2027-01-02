@@ -8,6 +8,8 @@ winemetal_unix_src = [
   'diagnostics.c',
   'airconv_bridge.c',
   'cache.c',
+  'metal3_backend.c',
+  'metal3_commands.c',
 ]
 
 if wine_build_path != ''

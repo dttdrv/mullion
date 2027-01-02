@@ -1,15 +1,14 @@
 # a device leaves the archive files other converter versions wrote
---- a/src/d3d12/d3d12_device.cpp
-+++ b/src/d3d12/d3d12_device.cpp
-@@ -766,11 +766,6 @@
-       // did not of those before
-       auto pipelines = ShaderCacheDirectory() + "pipelines_400_";
-       archive_path_ = str::format(pipelines, "v", kMullionShaderCacheVersion, "1_");
--      WMT::Reference<WMT::DispatchData> found(WMTRemoveOtherVersions(pipelines.c_str(), archive_path_.c_str()));
--      std::vector<WMTArchiveFile> files(found.getBytes(nullptr, 0) / sizeof(WMTArchiveFile));
--      found.getBytes(files.data(), files.size() * sizeof(WMTArchiveFile));
--      for (auto [file, bytes] : files)
--        archive_files_.emplace(file, bytes);
-       open_limit_ = std::min(kOpenShardBytes, memory::Limit(GetMTLDevice()) / 128);
-       try {
-         archive_writer_ = mullion::thread([this] { WriteArchive(); });
+--- a/src/mullion/mullion_archive.cpp
++++ b/src/mullion/mullion_archive.cpp
+@@ -80,10 +80,5 @@
+   // did not of those before
+   auto pipelines = ShaderCacheDirectory() + str::format("pipelines_", ShaderMetalVersion(), "_");
+   archive_path_ = str::format(pipelines, "v", kMullionShaderCacheVersion, "1_");
+-  WMT::Reference<WMT::DispatchData> found(WMTRemoveOtherVersions(pipelines.c_str(), archive_path_.c_str()));
+-  std::vector<WMTArchiveFile> files(found.getBytes(nullptr, 0) / sizeof(WMTArchiveFile));
+-  found.getBytes(files.data(), files.size() * sizeof(WMTArchiveFile));
+-  for (auto [file, bytes] : files)
+-    archive_files_.emplace(file, bytes);
+   open_limit_ = std::min(kOpenShardBytes, memory::Limit(device_) / 128);
+ }

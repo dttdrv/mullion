@@ -5,8 +5,8 @@
  
  void STDMETHODCALLTYPE
  MTLD3D10Device::DrawAuto() {
--  d3d11_context_->DrawAuto();
-+  d3d11_context_->Draw(1, 0);
+-  RecordAuto(d3d11_context_);
++  RecordVertices(d3d11_context_, 1, 0);
  }
  
  void STDMETHODCALLTYPE

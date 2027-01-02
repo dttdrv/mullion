@@ -24,7 +24,6 @@
 #include "mullion_sampler.hpp"
 #include "log/log.hpp"
 #include "log/trace.hpp"
-#include "wsi_platform.hpp"
 #include <bit>
 #include <set>
 
@@ -46,26 +45,6 @@ TraceSampler(const D3D12_SAMPLER_DESC &d, bool custom) {
   if (seen.insert(line).second)
     TRACE_IN(Shader, line);
 }
-
-// a heap's descriptors where the CPU alone reads them. a 32-bit process's handles point into them, so there they share
-// no page with anything else (DescriptorHandles)
-#ifdef _WIN64
-template <typename T> using DescriptorVector = std::vector<T>;
-#else
-template <typename T> struct PageAllocator {
-  using value_type = T;
-  T *
-  allocate(size_t count) {
-    auto pages = wsi::aligned_malloc(align(count * sizeof(T), MULLION_PAGE_SIZE), MULLION_PAGE_SIZE);
-    if (!pages)
-      throw std::bad_alloc();
-    return static_cast<T *>(pages);
-  }
-  void deallocate(T *pages, size_t) { wsi::aligned_free(pages); }
-  bool operator==(const PageAllocator &) const = default;
-};
-template <typename T> using DescriptorVector = std::vector<T, PageAllocator<T>>;
-#endif
 
 struct SRVTextureGPUStorage {
   uint64_t resource_id;
@@ -94,24 +73,38 @@ ResidencyTile(WMT::Device device, Texture *texture) {
 
 using UAVTextureGPUStorage = SRVTextureGPUStorage;
 
-// a typed buffer view: its texture, then (element count << 32) | its first element in the texture. padding[1] is
-// the view's first byte in memory, for a shader that declares the slot structured or raw, as games give a typed
-// R32 view to a StructuredBuffer<uint> (Hogwarts Legacy's tile lists; dxbc_binding_rootsig's GetBufferDescriptor
-// tells the two apart by the upper half of the metadata, which a structured or raw view's byte length leaves 0)
+static uint64_t
+AtomicStore(WMTPixelFormat format, bool atomic) {
+  auto pixel = ORIGINAL_FORMAT(format);
+  return atomic && (pixel == WMTPixelFormatR32Uint || pixel == WMTPixelFormatR32Sint) ? SM50_UAV_ATOMIC_STORE : 0;
+}
+
+// the same view can be read through a raw or structured slot. its first byte also keys atomics across windows.
 struct UAVTexelBufferGPUStorage {
   uint64_t resource_id;
-  uint64_t metadata;
-  uint64_t padding[2];
+  uint64_t metadata; // (element count << 32) | first texel
+  uint64_t byte_length_and_flags;
+  uint64_t first_byte;
 };
 
 using SRVTexelBufferGPUStorage = UAVTexelBufferGPUStorage;
 
+// a raw or structured view: its first byte, its byte length, its counter's address. `raw` tells it from a typed
+// view's descriptor to a shader that declares the slot typed, and says the texels that shader reads (RawTexels)
 struct UAVBufferGPUStorage {
   uint64_t pointer;
   uint64_t metadata;
   uint64_t counter_pointer;
-  uint64_t padding;
+  uint64_t raw;
 };
+
+// SM50_TEXEL_BUFFER_RAW for a view of `stride` bytes to an element, 0 for a raw view: a texel of one 32-bit
+// component, or for a structured view of the most of four whose size divides its stride
+static uint64_t
+RawTexels(uint32_t stride) {
+  uint32_t components = !stride ? 1 : !(stride % 16) ? 4 : !(stride % 12) ? 3 : !(stride % 8) ? 2 : 1;
+  return SM50_TEXEL_BUFFER_RAW | (components - 1);
+}
 
 using SRVBufferGPUStorage = UAVBufferGPUStorage;
 
@@ -172,8 +165,8 @@ TextureType(D3D12_SRV_DIMENSION dimension) {
 static void *
 MapDescriptorBuffer(MTLD3D12Device *device, size_t bytes, Rc<Buffer> &buffer) {
   Rc<Buffer> storage = new Buffer(bytes, device->GetMTLDevice());
-  storage->rename(storage->allocate(BufferAllocationFlag::MapOnRequest));
-  auto mapped = storage->current()->Map();
+  storage->rename(storage->allocate({}));
+  auto mapped = storage->current()->mappedMemory(0);
   if (mapped) {
     device->RegisterVA(storage->current());
     buffer = std::move(storage);
@@ -232,13 +225,11 @@ public:
       if (!mapped_argument_buffer_)
         return FAIL(E_OUTOFMEMORY);
     }
-    NameHandles(mapped_argument_buffer_, descriptors_.size() * sizeof(ShaderVisibleDescriptorGPUStorage));
 
     return S_OK;
   };
 
   ~MTLD3D12DescriptorHeapImpl() {
-    ForgetHandles();
     if (!descriptors_.empty())
       VirtualFree(descriptors_.data(), 0, MEM_RELEASE);
     if (buffer_) {
@@ -349,9 +340,30 @@ public:
       gpu_storage.UAVTexture.padding[0] = texture_view.allocation->gpuResourceID;
       gpu_storage.UAVTexture.padding[1] = std::bit_cast<uint64_t>(
           std::array<uint32_t, 2>{uint32_t(View.array_start), uint32_t(View.mip_start)}
-      );
+      ) | AtomicStore(Texture->pixelFormat(View), Texture->usage() & WMTTextureUsageShaderAtomic);
     }
     return S_OK;
+  }
+
+  void
+  AddTexelBuffer(UAVTexelBufferGPUStorage &storage, Buffer *buffer, BufferViewKey view, const BufferSlice &slice) {
+    if (!buffer) {
+      storage = {};
+      return;
+    }
+    auto allocation = buffer->current();
+    auto [texture, first] = buffer->view_(view, allocation, slice.firstElement);
+    uint32_t low = texture.gpu_resource_id ? uint32_t(first)
+                                           : SM50_TEXEL_BUFFER_METADATA_SPARSE | uint32_t(ORIGINAL_FORMAT(view.format()));
+    storage.resource_id = texture.gpu_resource_id;
+    storage.metadata = (uint64_t(slice.elementCount) << 32) | low;
+    storage.byte_length_and_flags = slice.byteLength | AtomicStore(view.format(), view.write() && texture.atomic);
+    storage.first_byte = allocation->gpuAddress() + slice.byteOffset;
+    if (!slice.byteLength) {
+      // even an empty typed view must not present its texture ID as a buffer pointer
+      storage.metadata |= SM50_TEXTURE_METADATA_UNBOUND;
+      storage.first_byte = device_->GetNullBuffer();
+    }
   }
 
   virtual HRESULT
@@ -360,25 +372,9 @@ public:
       return FAIL(E_INVALIDARG);
     auto &cpu_storage = descriptors_[Index];
     cpu_storage.type = ShaderVisibleDescriptorType::UAVTexelBuffer;
-    std::construct_at(&cpu_storage.UAVTexelBuffer, UAVBuffer, Slice.firstElement, Slice.elementCount, View.index);
-    if (mapped_argument_buffer_) { 
-      auto &gpu_storage = mapped_argument_buffer_[Index];
-      if (UAVBuffer) {
-        auto [buffer_view, first] = UAVBuffer->view_(View, UAVBuffer->current(), Slice.firstElement);
-        uint32_t low = buffer_view.gpu_resource_id
-            ? uint32_t(first)
-            : (SM50_TEXEL_BUFFER_METADATA_SPARSE | uint32_t(ORIGINAL_FORMAT(UAVBuffer->pixelFormat(View))));
-        gpu_storage.UAVTexelBuffer.resource_id = buffer_view.gpu_resource_id;
-        gpu_storage.UAVTexelBuffer.metadata = ((uint64_t)Slice.elementCount << 32) | low;
-        gpu_storage.UAVTexelBuffer.padding[0] = UAVBuffer->current()->gpuAddress();
-        gpu_storage.UAVTexelBuffer.padding[1] = UAVBuffer->current()->gpuAddress() + Slice.byteOffset;
-      } else {
-        gpu_storage.UAVTexelBuffer.resource_id = 0;
-        gpu_storage.UAVTexelBuffer.metadata = 0;
-        gpu_storage.UAVTexelBuffer.padding[0] = 0;
-        gpu_storage.UAVTexelBuffer.padding[1] = 0;
-      }
-    }
+    std::construct_at(&cpu_storage.UAVTexelBuffer, UAVBuffer, Slice.firstElement, Slice.elementCount, View);
+    if (mapped_argument_buffer_)
+      AddTexelBuffer(mapped_argument_buffer_[Index].UAVTexelBuffer, UAVBuffer, View, Slice);
     return S_OK;
   }
 
@@ -400,6 +396,7 @@ public:
         gpu_storage.UAVBuffer.metadata = 0;
         gpu_storage.UAVBuffer.counter_pointer = 0;
       }
+      gpu_storage.UAVBuffer.raw = RawTexels(Range.byteStride);
     }
     return S_OK;
   }
@@ -409,22 +406,8 @@ public:
       return FAIL(E_INVALIDARG);
     auto &cpu_storage = descriptors_[Index];
     cpu_storage.type = ShaderVisibleDescriptorType::SRVTexelBuffer;
-    if (mapped_argument_buffer_) { 
-      auto &gpu_storage = mapped_argument_buffer_[Index];
-      if (Buffer) {
-        auto [buffer_view, first] = Buffer->view_(View, Buffer->current(), Slice.firstElement);
-        uint32_t low = buffer_view.gpu_resource_id
-            ? uint32_t(first)
-            : (SM50_TEXEL_BUFFER_METADATA_SPARSE | uint32_t(ORIGINAL_FORMAT(Buffer->pixelFormat(View))));
-        gpu_storage.UAVTexelBuffer.resource_id = buffer_view.gpu_resource_id;
-        gpu_storage.UAVTexelBuffer.metadata = ((uint64_t)Slice.elementCount << 32) | low;
-        gpu_storage.UAVTexelBuffer.padding[1] = Buffer->current()->gpuAddress() + Slice.byteOffset;
-      } else {
-        gpu_storage.UAVTexelBuffer.resource_id = 0;
-        gpu_storage.UAVTexelBuffer.metadata = 0;
-        gpu_storage.UAVTexelBuffer.padding[1] = 0;
-      }
-    }
+    if (mapped_argument_buffer_)
+      AddTexelBuffer(mapped_argument_buffer_[Index].SRVTexelBuffer, Buffer, View, Slice);
     return S_OK;
   }
 
@@ -441,7 +424,8 @@ public:
     return S_OK;
   }
 
-  virtual HRESULT AddShaderResourceView(UINT Index, Buffer *Buffer, BufferSlice Slice) {
+  virtual HRESULT
+  AddShaderResourceView(UINT Index, Buffer *Buffer, BufferSlice Slice, UINT Stride) {
     if (Index >= descriptors_.size())
       return FAIL(E_INVALIDARG);
     auto &cpu_storage = descriptors_[Index];
@@ -455,6 +439,7 @@ public:
         gpu_storage.SRVBuffer.pointer = device_->GetNullBuffer();
         gpu_storage.SRVBuffer.metadata = 0;
       }
+      gpu_storage.SRVBuffer.raw = RawTexels(Stride);
     }
     return S_OK;
   }
@@ -471,9 +456,12 @@ public:
       auto &gpu_storage = mapped_argument_buffer_[Index];
       gpu_storage.ZeroFilled = {{}};
       if (pDesc->ViewDimension == D3D12_SRV_DIMENSION_BUFFER &&
-          (pDesc->Format == DXGI_FORMAT_UNKNOWN || pDesc->Buffer.Flags & D3D12_BUFFER_SRV_FLAG_RAW))
+          (pDesc->Format == DXGI_FORMAT_UNKNOWN || pDesc->Buffer.Flags & D3D12_BUFFER_SRV_FLAG_RAW)) {
+        // a raw view of no bytes, which a typed slot reads as one
         gpu_storage.SRVBuffer.pointer = device_->GetNullBuffer();
-      else
+        gpu_storage.SRVBuffer.raw =
+            RawTexels(pDesc->Buffer.Flags & D3D12_BUFFER_SRV_FLAG_RAW ? 0 : pDesc->Buffer.StructureByteStride);
+      } else
         AddUnboundTexture(gpu_storage, TextureType(pDesc->ViewDimension), pDesc->Format, false);
     }
     return S_OK;
@@ -491,9 +479,12 @@ public:
       auto &gpu_storage = mapped_argument_buffer_[Index];
       gpu_storage.ZeroFilled = {{}};
       if (pDesc->ViewDimension == D3D12_UAV_DIMENSION_BUFFER &&
-          (pDesc->Format == DXGI_FORMAT_UNKNOWN || pDesc->Buffer.Flags & D3D12_BUFFER_UAV_FLAG_RAW))
+          (pDesc->Format == DXGI_FORMAT_UNKNOWN || pDesc->Buffer.Flags & D3D12_BUFFER_UAV_FLAG_RAW)) {
+        // a raw view of no bytes, which a typed slot reads as one
         gpu_storage.UAVBuffer.pointer = device_->GetNullBuffer();
-      else
+        gpu_storage.UAVBuffer.raw =
+            RawTexels(pDesc->Buffer.Flags & D3D12_BUFFER_UAV_FLAG_RAW ? 0 : pDesc->Buffer.StructureByteStride);
+      } else
         // a multisample one is a view of planes, a 2D array (SM50_TEXTURE_MULTISAMPLE_METADATA_PLANE_COUNT)
         AddUnboundTexture(
             gpu_storage,
@@ -521,6 +512,8 @@ public:
     auto stand_in = device_->GetLib().UnboundTexture(type, sample, write);
     gpu_storage.SRVTexture.resource_id = stand_in.id;
     gpu_storage.SRVTexture.metadata = SM50_TEXTURE_METADATA_UNBOUND;
+    if (type == WMTTextureTypeTextureBuffer)
+      gpu_storage.SRVTexture.padding[1] = device_->GetNullBuffer();
   }
 
   virtual ShaderVisibleDescriptorCPUStorage const &
@@ -561,14 +554,11 @@ class MTLD3D12RenderTargetDescriptorHeapImpl final : public MTLD3D12Pageable<MTL
 
   D3D12_DESCRIPTOR_HEAP_DESC desc_;
 
-  DescriptorVector<MTL_RENDER_TARGET_DESC> render_targets_;
-  static_assert(sizeof(MTL_RENDER_TARGET_DESC) >= kDescriptorStep);
+  std::vector<MTL_RENDER_TARGET_DESC> render_targets_;
 
 public:
   MTLD3D12RenderTargetDescriptorHeapImpl(MTLD3D12Device *pDevice) :
       MTLD3D12Pageable<MTLD3D12RenderTargetDescriptorHeap>(pDevice) {}
-
-  ~MTLD3D12RenderTargetDescriptorHeapImpl() { ForgetHandles(); }
 
   HRESULT
   Initialize(const D3D12_DESCRIPTOR_HEAP_DESC *pDesc) {
@@ -581,7 +571,6 @@ public:
       if (pDesc->Flags & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE)
         return FAIL(E_INVALIDARG);
       render_targets_.resize(pDesc->NumDescriptors);
-      NameHandles(render_targets_.data(), render_targets_.size() * kDescriptorStep);
       break;
     }
     default:
@@ -663,7 +652,7 @@ class MTLD3D12SamplerDescriptorHeapImpl final : public MTLD3D12Pageable<MTLD3D12
   std::vector<uint32_t> slot_emulations_;
 
   // the descriptors of a heap no shader reads
-  DescriptorVector<SamplerGPUStorage> storage_;
+  std::vector<SamplerGPUStorage> storage_;
   Rc<Buffer> buffer_;
   SamplerGPUStorage *mapped_argument_buffer_ = nullptr;
   uint64_t argument_buffer_gpu_address_ = 0;
@@ -726,7 +715,6 @@ public:
       storage_.resize(samplers_.size() * 2);
       mapped_argument_buffer_ = storage_.data();
     }
-    NameHandles(mapped_argument_buffer_, samplers_.size() * sizeof(SamplerGPUStorage));
     borders_ = reinterpret_cast<SM50_SAMPLER_BORDER *>(mapped_argument_buffer_ + samplers_.size());
 
     // Direct3D leaves a descriptor nothing has written undefined. a sampler of no Metal sampler state is not one a
@@ -757,7 +745,6 @@ public:
   };
 
   ~MTLD3D12SamplerDescriptorHeapImpl() {
-    ForgetHandles();
     if (buffer_) {
       // as the descriptor heap's (~MTLD3D12DescriptorHeapImpl)
       device_->UnregisterVA(buffer_->current());

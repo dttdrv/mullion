@@ -9,6 +9,12 @@
 
 namespace mullion {
 
+bool
+ShaderValidationEnabled() {
+  auto validation = env::getEnvVar("MTL_SHADER_VALIDATION");
+  return !validation.empty() && validation != "0";
+}
+
 std::string
 GetVersionDescriptionText(uint32_t ApiVersion, uint32_t FeatureLevel) {
   std::string feature_level_text = "UNKNOWN";
@@ -49,17 +55,26 @@ GetVersionDescriptionText(uint32_t ApiVersion, uint32_t FeatureLevel) {
 
 bool
 HasMetal4(WMT::Device device) {
-  static const bool has = [&] {
-    if (device.supportsFamily(WMTGPUFamilyMetal4))
-      return true;
-    ERR("Mullion needs Metal 4: a Mac with Apple silicon and macOS 26 or later");
-    return false;
+  if (device.supportsFamily(ShaderMetalVersion() < 400 ? WMTGPUFamilyApple7 : WMTGPUFamilyMetal4))
+    return true;
+  ERR("Mullion needs Apple silicon and macOS 15 or later");
+  return false;
+}
+
+uint32_t
+ShaderMetalVersion() {
+  static const uint32_t version = [] {
+    uint64_t major = 0;
+    WMTGetOSVersion(&major, nullptr, nullptr);
+    return major >= 26 ? 400u : 320u;
   }();
-  return has;
+  return version;
 }
 
 SM50_SHADER_FLAG
 GPUShaderFlags(WMT::Device device) {
+  // the host's language is not a workaround MULLION_SHADER_FLAGS may replace: an override keeps those flags alone
+  uint32_t host = ShaderMetalVersion() < 400 ? SM50_SHADER_FLAG_METAL32 : 0;
   auto given = env::getEnvVar("MULLION_SHADER_FLAGS");
   if (!given.empty()) {
     char *end;
@@ -70,7 +85,7 @@ GPUShaderFlags(WMT::Device device) {
                            SM50_SHADER_FLAG_COHERENT_GROUP_SYNC | SM50_SHADER_FLAG_TOUCH_INDIRECT_BUFFERS;
     if (end != given.c_str() && !*end && errno != ERANGE &&
         !(flags & ~static_cast<unsigned long>(known)) && given.find('-') == std::string::npos)
-      return SM50_SHADER_FLAG(flags);
+      return SM50_SHADER_FLAG(flags | host);
     ERR("Invalid MULLION_SHADER_FLAGS '", given, "'; using device defaults");
   }
   uint32_t flags = 0;
@@ -82,7 +97,7 @@ GPUShaderFlags(WMT::Device device) {
   if (!device.supportsFamily(WMTGPUFamilyApple9))
     flags |= SM50_SHADER_FLAG_COLLAPSE_CULLED_LINES | SM50_SHADER_FLAG_COHERENT_GROUP_SYNC |
              SM50_SHADER_FLAG_TOUCH_INDIRECT_BUFFERS;
-  return SM50_SHADER_FLAG(flags);
+  return SM50_SHADER_FLAG(flags | host);
 }
 
 uint64_t

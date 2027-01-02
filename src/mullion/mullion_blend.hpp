@@ -2,10 +2,16 @@
 
 #include "config/config.hpp"
 #include "d3d12.h"
+#include "ftl.hpp"
 #include "mullion_format.hpp"
 #include "mullion_state.hpp"
+#include "util_hash.hpp"
+#include "log/log.hpp"
+#include <array>
 #include <bit>
 #include <cfloat>
+#include <functional>
+#include <type_traits>
 
 namespace mullion {
 
@@ -67,6 +73,17 @@ BlendReplaces(const WMTColorAttachmentBlendInfo &color) {
           replaces(color.alpha_blend_operation, color.src_alpha_blend_factor, color.dst_alpha_blend_factor));
 }
 
+// the normalized blend equation, independent of the attachment format and public state object
+struct BlendTarget {
+  uint8_t SrcBlend, DestBlend, BlendOp, SrcBlendAlpha, DestBlendAlpha, BlendOpAlpha, RenderTargetWriteMask;
+  uint8_t BlendEnable : 1;
+  uint8_t LogicOpEnable : 1;
+  uint8_t LogicOp : 6;
+
+  bool operator==(const BlendTarget &) const = default;
+};
+static_assert(std::has_unique_object_representations_v<BlendTarget>);
+
 // logic ops exclude both independent and fixed-function blending (D3D11.3 17.7)
 template <typename Desc>
 inline void
@@ -86,7 +103,8 @@ SetRenderTargetBlend(WMTColorAttachmentBlendInfo &color, Desc desc, SM50_SHADER_
     return;
   }
 
-  NormalizeBlendWeights(desc);
+  if constexpr (!std::is_same_v<Desc, BlendTarget>)
+    NormalizeBlendWeights(desc);
   color.blending_enabled = true;
   color.rgb_blend_operation = kBlendOpMap[desc.BlendOp];
   color.alpha_blend_operation = kBlendOpMap[desc.BlendOpAlpha];
@@ -121,5 +139,80 @@ SetRenderTargetBlend(WMTColorAttachmentBlendInfo &color, Desc desc, SM50_SHADER_
       shader.mode = SM50_BLEND_PRECISE;
   }
 }
+
+class BlendBinding {
+  std::array<BlendTarget, D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT> targets_{};
+  bool independent_;
+
+  uint32_t count(uint32_t attachments) const {
+    return independent_ ? std::min<uint32_t>(attachments, targets_.size()) : 1;
+  }
+
+public:
+  bool alpha_to_coverage, dual_source;
+
+  explicit BlendBinding(const auto &desc)
+      : independent_(desc.IndependentBlendEnable), alpha_to_coverage(desc.AlphaToCoverageEnable),
+        dual_source(DualSourceBlend(desc.RenderTarget[0])) {
+    for (unsigned i = 0; i < count(targets_.size()); ++i) {
+      auto source = desc.RenderTarget[i];
+      auto &target = targets_[i];
+      target.RenderTargetWriteMask = source.RenderTargetWriteMask;
+      if (source.BlendEnable) {
+        NormalizeBlendWeights(source);
+        target.BlendEnable = true;
+        target.SrcBlend = source.SrcBlend;
+        target.DestBlend = source.DestBlend;
+        target.BlendOp = source.BlendOp;
+        target.SrcBlendAlpha = source.SrcBlendAlpha;
+        target.DestBlendAlpha = source.DestBlendAlpha;
+        target.BlendOpAlpha = source.BlendOpAlpha;
+      } else if (source.LogicOpEnable) {
+        target.LogicOpEnable = true;
+        target.LogicOp = source.LogicOp;
+      }
+    }
+  }
+
+  bool operator==(const BlendBinding &) const = default;
+
+  uint64_t PipelineHash(uint32_t attachments) const {
+    HashState hash;
+    hash.add(unsigned(independent_) | unsigned(alpha_to_coverage) << 1 | unsigned(dual_source) << 2);
+    for (unsigned i = 0; i < count(attachments); ++i)
+      hash.add(std::hash<uint64_t>{}(std::bit_cast<uint64_t>(targets_[i])));
+    return hash;
+  }
+
+  bool PipelineEqual(const BlendBinding *other, uint32_t attachments) const {
+    return independent_ == other->independent_ && alpha_to_coverage == other->alpha_to_coverage &&
+           dual_source == other->dual_source &&
+           std::equal(targets_.begin(), targets_.begin() + count(attachments), other->targets_.begin());
+  }
+
+  struct Hash {
+    size_t operator()(const BlendBinding &state) const { return state.PipelineHash(state.targets_.size()); }
+  };
+
+  SM50_SHADER_BLEND
+  Apply(WMTColorAttachmentBlendInfo *colors, uint32_t count, uint32_t valid, const FormatCapabilities &caps) const {
+    SM50_SHADER_BLEND blend{};
+    for (uint32_t i = 0; i < count; ++i) {
+      if (!(valid & (1u << i)))
+        continue;
+      const auto &target = targets_[independent_ ? i : 0];
+      auto &color = colors[i];
+      color.write_mask = RenderTargetWriteMask(color.pixel_format, target.RenderTargetWriteMask);
+      if (color.pixel_format == WMTPixelFormatInvalid)
+        continue;
+      if (target.BlendEnable && !any_bit_set(caps[color.pixel_format] & FormatCapability::Blend)) {
+        WARN("Blending is enabled on RTV of non-blendable format ", color.pixel_format);
+        continue;
+      }
+      SetRenderTargetBlend(color, target, blend, i);
+    }
+    return blend;
+  }
+};
 
 } // namespace mullion

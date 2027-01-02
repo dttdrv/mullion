@@ -6,6 +6,22 @@
 
 namespace mullion {
 
+inline void
+AppendIndexedDraw(
+    auto &heap, WMTPrimitiveType primitive, WMTIndexType type, obj_handle_t buffer, uint64_t offset,
+    uint32_t count, uint32_t instances, int32_t base_vertex, uint32_t base_instance
+) {
+  auto &cmd = RecordCommand<wmtcmd_render_draw_indexed>(heap, WMTRenderCommandDrawIndexed);
+  cmd.primitive_type = primitive;
+  cmd.index_type = type;
+  cmd.index_count = count;
+  cmd.index_buffer = buffer;
+  cmd.index_buffer_offset = offset;
+  cmd.instance_count = instances;
+  cmd.base_vertex = base_vertex;
+  cmd.base_instance = base_instance;
+}
+
 template <bool Indexed>
 auto &
 AppendIndirectDraw(auto &heap, WMTPrimitiveType primitive, uint64_t address) {
@@ -43,7 +59,7 @@ AppendResolvedTessellationDraw(
     auto &heap, RenderEncoderData &pass, const Tessellation &tessellation, const uint32_t *grid
 ) {
   assert(tessellation.max_object_threadgroups && grid);
-  pass.resolve_tessellation = true;
+  pass.resolve_mesh_grids = true;
   auto &cmd = RecordCommand<wmtcmd_render_mullion_tessellation_resolved>(
       heap, WMTRenderCommandMullionTessellationResolved
   );

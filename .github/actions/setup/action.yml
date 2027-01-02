@@ -31,7 +31,7 @@ runs:
     - id: llvm
       uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
-        key: llvm-darwin-${{ env.LLVM_VERSION }}-arm64-${{ env.NATIVE_LLVM }}-noassert
+        key: llvm-darwin-${{ env.LLVM_VERSION }}-arm64-${{ env.NATIVE_LLVM }}-noassert-${{ hashFiles('macos-min.txt') }}
         path: ./toolchains/llvm-darwin-arm64
 
     - if: github.event_name != 'schedule' || steps.wine.outputs.cache-hit != 'true' || steps.llvm.outputs.cache-hit != 'true'
@@ -96,10 +96,12 @@ runs:
         echo "::group::Mullion setup-llvm-darwin-arm64"
         llvm=$(brew --prefix "$NATIVE_LLVM")
         SDKROOT=$(xcrun --sdk macosx --show-sdk-path)
-        export SDKROOT CC="$llvm/bin/clang" CXX="$llvm/bin/clang++"
+        export SDKROOT CC="$llvm/bin/clang" CXX="$llvm/bin/clang++" MACOSX_DEPLOYMENT_TARGET="$(<macos-min.txt)"
         cmake -B ./toolchains/llvm-darwin-arm64-build -S ./toolchains/llvm-project/llvm \
           -DCMAKE_INSTALL_PREFIX="$(pwd)/toolchains/llvm-darwin-arm64" \
           -DCMAKE_OSX_ARCHITECTURES=arm64 \
+          -DCMAKE_OSX_DEPLOYMENT_TARGET="$(<macos-min.txt)" \
+          -DCMAKE_OSX_SYSROOT="$SDKROOT" \
           -DLLVM_HOST_TRIPLE=arm64-apple-darwin \
           -DLLVM_ENABLE_ASSERTIONS=Off \
           -DLLVM_ENABLE_ZSTD=Off \

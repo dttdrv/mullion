@@ -8,5 +8,5 @@
 -          state, MTLSizeMake(grid[0], grid[1], grid[2]), body->max_object_threadgroups,
 +          state, MTLSizeMake(grid[0] - !!grid[0], grid[1], grid[2]), body->max_object_threadgroups,
            MTLSizeMake(body->threads_per_patch, 32 / body->threads_per_patch, 1), MTLSizeMake(32, 1, 1),
-           WMTRenderStageObject, TessellationOrigin
+           WMTRenderStageObject, TessellationOrigin, NULL
        );

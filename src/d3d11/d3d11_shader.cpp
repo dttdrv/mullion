@@ -47,11 +47,18 @@ static std::unique_ptr<CompiledShader>
 compile_task(MTLD3D11Device *pDevice, ManagedShader shader, const char *prefix, Sha1HashState &h, Proc &&proc) {
   auto digest = h.final();
   auto name = prefix + shader->sha1().string().substr(0, 8) + "_" + digest.string();
-  return std::make_unique<CompiledShader>([=, proc = std::forward<Proc>(proc)] {
+  return std::make_unique<CompiledShader>([=, proc = std::forward<Proc>(proc)](Sha1Digest &archive_key) {
     auto pool = WMT::MakeAutoreleasePool();
+    auto &cache = ShaderCache::getInstance();
+    if (cache.getWriter() || cache.getReader()) {
+      Sha1HashState key;
+      key.update(shader->sha1());
+      key.update(digest);
+      key.update(name.data(), name.size());
+      archive_key = key.final();
+    }
     auto function =
-        ShaderCache::getInstance()
-            .getFunction(
+        cache.getFunction(
                 pDevice->GetMTLDevice(), std::make_pair(shader->sha1(), digest), name.c_str(),
                 [&] {
                   // DXBC has no wave operations: no SIMD width
@@ -141,7 +148,7 @@ CreateVariantShader(MTLD3D11Device *pDevice, ManagedShader shader,
   h.update(state.unorm24_depth);
   h.update(state.diamond_lines);
   h.update(state.depth_bias);
-  h.update(state.late_tests);
+  h.update(state.tests);
   h.update(state.blend);
   h.update(variant.omitted_sampler_emulations);
 

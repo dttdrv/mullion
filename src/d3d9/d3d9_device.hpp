@@ -9,6 +9,7 @@
 #include "d3d9_buffer.hpp"
 #include "d3d9_common.hpp"
 #include "d3d9_direct3d.hpp"
+#include "../d3d11/d3d11_context_interface.hpp"
 #include "d3d9_device_state.hpp"
 #include "d3d9_constants.hpp"
 #include "d3d9_ff_program.hpp"
@@ -679,6 +680,7 @@ private:
                       bool linear);
   HRESULT ensure_blit_objects();
   void release_blit_objects();
+  void bind_blit_states(DepthStencilBinding depth, UINT ref);
   HRESULT read_surface(ID3D11Texture2D *source, UINT subresource, IDirect3DSurface9 *destination,
                        D3DFORMAT display_format);
   ID3D11Texture2D *blit_scratch(UINT width, UINT height, DXGI_FORMAT format,
@@ -747,10 +749,7 @@ private:
   // chain belongs to the device that made it
   ComPtr<IDXGIFactory2> factory_;
   ComPtr<ID3D11Device> d3d11_device_;
-  ComPtr<ID3D11DeviceContext> context_;
-  // the same context, as the one that clears a part of a view (ID3D11DeviceContext1::ClearView): D3D11's own
-  // ClearRenderTargetView and ClearDepthStencilView clear the whole of it
-  ComPtr<ID3D11DeviceContext1> context1_;
+  ComPtr<IMTLD3D11DeviceContext> context_;
   std::unique_ptr<MTLD3D9SwapChain> swap_chain_;
   std::vector<MTLD3D9SwapChain *> additional_chains_;
   // the resources a Reset rebuilds on the device it makes (the managed pool): each registers itself when it is made and
@@ -979,14 +978,12 @@ private:
   std::unordered_map<VertexElements, ComPtr<IDirect3DVertexShader9>, VertexElements::Hash> declaration_passthroughs_;
   // the vertices or indices a primitive count is made of, with whether this milestone draws the topology at all
   static bool topology_count(D3DPRIMITIVETYPE type, UINT primitive_count, UINT &count);
-  // the triangle list a D3DPT_TRIANGLEFAN draw is expanded into, in index_ring_ (D3D11 has no fan topology)
-  HRESULT bind_fan_triangle_list(const void *indices, UINT index_size, UINT start_index, UINT primitive_count);
+  HRESULT upload_fan(const void *indices, UINT index_size, UINT start_index, UINT primitive_count);
   static bool needs_wide_strip(D3DPRIMITIVETYPE type, UINT index_size, UINT min_vertex, UINT vertex_count);
-  HRESULT bind_wide_strip(const uint16_t *indices, UINT count);
+  HRESULT upload_wide_strip(const uint16_t *indices, UINT count);
   // whether a primitive count is within D3DCAPS9::MaxPrimitiveCount
   bool primitive_count_fits(UINT primitive_count) const;
   HRESULT upload_up_vertices(const void *data, UINT first, UINT count, UINT stride);
-  static D3D11_PRIMITIVE_TOPOLOGY topology_of(D3DPRIMITIVETYPE type);
   HRESULT draw_vertices(D3DPRIMITIVETYPE type, UINT primitive_count, UINT count, UINT start_vertex);
   // a rectangle's stencil: D3D11's ClearView writes depth of a DSV, not stencil, so a partial stencil clear is a draw
   // that replaces the stencil under each rectangle. it binds the backend's own objects, as stretch_blit does: a clear
@@ -999,9 +996,7 @@ private:
   ComPtr<ID3D11PixelShader> blit_pixel_shader_;
   ComPtr<ID3D11SamplerState> blit_point_sampler_, blit_linear_sampler_;
   ComPtr<ID3D11Buffer> blit_constants_;
-  ComPtr<ID3D11BlendState> blit_blend_;
-  ComPtr<ID3D11DepthStencilState> blit_depth_, stencil_fill_;
-  ComPtr<ID3D11RasterizerState> blit_raster_;
+  DepthStencilBinding blit_depth_{}, stencil_fill_{};
   ComPtr<ID3D11Texture2D> blit_scratch_;
 };
 

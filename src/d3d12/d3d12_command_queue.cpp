@@ -70,9 +70,9 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
 
   using MetalCommandBuffer = WMT::Metal4CommandBuffer;
   SubmissionQueue submit_;
-  // an event that reaches a command buffer's sequence number once its work is done, where something waits for
-  // that: a Signal has the queue signal it. a signal costs the GPU some 17 us (tests/native/completion_signal), so no
-  // commit does. shared with a Signal behind a closed gate, which can open after the queue is gone
+  // a present signals this event at its own commit, before any work for the next frame. otherwise
+  // a later Signal can keep the earlier frame in the swap chain's latency count until both finish.
+  // a closed gate shares the event because it can outlive the queue.
   struct Completion {
     WMT::Reference<WMT::MTL4CommandQueue> queue;
     WMT::Reference<WMT::SharedEvent> event;
@@ -91,16 +91,6 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
     }
   };
   std::shared_ptr<Completion> completion_;
-  // Metal 4 builds acceleration structures from Apple9 on. before it a classic queue, made at the first build, does:
-  // `batch` runs between the work of the command buffer before it and that of the one it is for (BeginStructures)
-  struct ClassicStructures {
-    WMT::Reference<WMT::CommandQueue> queue;
-    WMT::Reference<WMT::Fence> fence;
-    WMT::Reference<WMT::SharedEvent> done;
-    WMT::Reference<WMT::CommandBuffer> batch;
-    WMT::ResidencySet tiles;
-  };
-  std::optional<ClassicStructures> classic_;
   // a Wait came after the last command buffer: set and cleared under mutex_commit_, read by Signal before it takes it
   std::atomic<bool> waited_ = false;
   std::atomic<uint64_t> targets_ready_ = 0;
@@ -431,17 +421,21 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
     mullion::mutex mutex;
     std::atomic<bool> closed;
     bool cancelled = false;
-    std::vector<std::pair<WMT::Reference<MetalCommandBuffer>, uint64_t *>> buffers;
+    struct CommitInfo {
+      uint64_t *time;
+      bool present;
+    };
+    std::vector<std::pair<WMT::Reference<MetalCommandBuffer>, CommitInfo>> buffers;
     // the device, whose residency set changes are committed before each command buffer
     MTLD3D12Device *device = nullptr;
 
     void
-    Commit(MetalCommandBuffer buffer, uint64_t *committed, const Prepare &prepare) {
+    Commit(MetalCommandBuffer buffer, CommitInfo info, const Prepare &prepare) {
       // a mapping also changes the CPU's sparse address table. subsequent lists need it before they can encode.
       if (prepare)
         wait_while(closed, true);
       std::lock_guard<mullion::mutex> lock(mutex);
-      closed ? (void)buffers.emplace_back(buffer, committed) : Run(buffer, committed, prepare);
+      closed ? (void)buffers.emplace_back(buffer, info) : Run(buffer, info, prepare);
     }
 
     void
@@ -524,15 +518,15 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
 
     std::vector<std::function<void()>>
     Release() {
-      for (auto &[buffer, committed] : std::exchange(buffers, {}))
-        Run(buffer, committed);
+      for (auto &[buffer, info] : std::exchange(buffers, {}))
+        Run(buffer, info);
       closed = false;
       closed.notify_all();
       return cancelled ? std::vector<std::function<void()>>{} : std::exchange(after, {});
     }
 
     void
-    Run(MetalCommandBuffer buffer, uint64_t *committed, const Prepare &prepare = {}) {
+    Run(MetalCommandBuffer buffer, CommitInfo info, const Prepare &prepare = {}) {
       if (cancelled)
         return;
       // a removed device runs nothing more (D3D12: work submitted to one is dropped): after a GPU hang or fault the
@@ -544,8 +538,8 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
       }
       if (!buffer)
         return;
-      if (committed)
-        *committed = diag::Now();
+      if (info.time)
+        *info.time = diag::Now();
       // another queue can map tiles while this buffer waits behind the gate
       auto tiles = device ? device->CommitResidency() : WMT::ResidencySet{};
       FLIGHT_HEAVY(Gpu, "command buffer %#llx commits", buffer.handle);
@@ -553,7 +547,7 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
       // for its error feedback, without having put the operation on the queue.
       if (prepare && !buffer.feedback().error)
         prepare(buffer, tiles);
-      buffer.commit(tiles);
+      buffer.commit(tiles, info.present);
     }
   };
   std::shared_ptr<Gate> gate_ = std::make_shared<Gate>();
@@ -625,7 +619,7 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
       return true;
     case EncoderType::Render: {
       auto render = static_cast<const RenderEncoderData *>(pass);
-      return !render->omitted && !render->resolve_tessellation;
+      return !render->omitted && !render->resolve_mesh_grids;
     }
     // a flag of the command buffer's, which EncodeParallel carries to the next where it ends one
     case EncoderType::Settle:
@@ -694,7 +688,7 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
   static bool
   Continues(const RenderEncoderData *x, const RenderEncoderData *y, uint32_t scissors, uint32_t viewports) {
     if (!x || !y || y->overlap == PassOverlap::Ordered || x->stamps || y->stamps ||
-        x->resolve_tessellation || y->resolve_tessellation)
+        x->resolve_mesh_grids || y->resolve_mesh_grids)
       return false;
     auto same = [](auto &p, auto &q) {
       return p.attachment.texture().handle == q.attachment.texture().handle &&
@@ -909,7 +903,7 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
   struct Unresolved {
     D3D12_GPU_VIRTUAL_ADDRESS destination;
     std::shared_ptr<AccelerationStructure> structure;
-    std::shared_ptr<const AccelerationStructureInputs> inputs;
+    uint64_t generation;
     D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS described;
     std::vector<D3D12_RAYTRACING_INSTANCE_DESC> instances;
   };
@@ -1028,19 +1022,21 @@ private:
     if (!tiling.texture)
       return SpareBufferTile{};
     auto &mapped = resource->mapped_tiles;
-    auto bound = std::find(mapped.begin(), mapped.end(), true);
+    auto bound = std::ranges::find_if(mapped, [](auto tile) { return tile != 0; });
     if (bound == mapped.end())
       return tiling.place(0);
     auto at = tiling.place(bound - mapped.begin());
     return WMTSparseTextureMappingCopy{at.origin, at.size, at.level, at.slice, at.origin, at.level, at.slice};
   }
 
+  // `mirror` maps the twins' tiles after the texture's own, and its refresh is copied once the mappings are made
   template <typename Source, typename Operation>
   void
-  Map(const Tiling &tiling, MTLD3D12Resource *dst, Source *src, std::vector<Operation> operations, Settlement settle) {
+  Map(const Tiling &tiling, MTLD3D12Resource *dst, Source *src, std::vector<Operation> operations, Settlement settle,
+      MTLD3D12Resource::TileMirror mirror) {
     constexpr bool copy = std::is_same_v<Source, MTLD3D12Resource>;
     auto work = [this, texture = tiling.texture, dst = Com(dst), src = Com(src), pending = std::move(operations),
-                 settle]() mutable {
+                 settle, mirror = std::move(mirror)]() mutable {
       if (FAILED(device_->RemovedReason()))
         return;
       // prepare the spare before the gate commits residency. nothing in a mapping submitted to Metal
@@ -1065,7 +1061,7 @@ private:
         }
       }
       auto update = [this, texture, dst = std::move(dst), src = std::move(src), spare, settle, ops = std::move(pending),
-                     tiles = std::move(ranges)](WMT::MTL4CommandQueue queue) mutable {
+                     tiles = std::move(ranges), twins = std::move(mirror.map)](WMT::MTL4CommandQueue queue) mutable {
         // the slot holds both owners until retirement. Metal consumes the ranges during the call.
         auto operations = std::move(ops);
         auto ranges = std::move(tiles);
@@ -1083,6 +1079,8 @@ private:
               queue.updateMappings(target, true, spare, std::array{*tile});
             }
           }
+          if (twins)
+            twins(queue);
           return;
         }
         auto target = dst->buffer->current();
@@ -1108,6 +1106,9 @@ private:
         return;
       }
       TRACE_IN(Resource, "queue ", this, ": tile mapping queued; queues: ", QueuesInFlight());
+      // this command buffer follows its own tile mappings.
+      if (!mirror.refresh.empty() && scope.inflight->cmdbuf)
+        RefreshTwins(*scope.inflight, mirror.refresh);
       scope.inflight->prepare = [this, update = std::move(update)](MetalCommandBuffer marker, auto) mutable {
         // order the resource-state stage against both neighbours. each wait follows its signal on this queue.
         submit_.queue.signalEvent(mapped_, ++mapping_value_);
@@ -1133,14 +1134,11 @@ private:
   std::atomic_uint64_t inflight_cmdbuf_stop_ = 0;
 
   std::shared_ptr<GPURecordTotals> record_totals_;
-  std::shared_ptr<GPURecordChecks> own_checks_;
 
   struct InflightCommandBuffer {
     WMT::Reference<MetalCommandBuffer> cmdbuf{};
     // first clears it waits for, on the device's own queue
     WMT::Reference<MetalCommandBuffer> clears{};
-    // classic structure builds it waits for, whose failure sets the event to its largest value
-    WMT::SharedEvent structures{};
     MTLD3D12Device::SparseMappingTable sparse_mappings;
     std::shared_ptr<Gate> gate{};
     std::shared_ptr<GPURecordChecks> records{};
@@ -1164,6 +1162,7 @@ private:
     };
     std::vector<Resolve> resolves{};
     RecordedLists recorded;
+    std::vector<RetiredAccelerationStructure> replaced;
     Prepare prepare;
     // MULLION_D3D12_GPU_ERRORS: the passes with indirect commands and where their resolvers keep their largest numbers
     std::vector<std::pair<std::string, const RenderEncoderData::Most *>> most{};
@@ -1175,37 +1174,50 @@ private:
     diag::DebugGroups groups{};
   };
 
-  // the slot's command buffer begins behind a batch of classic structure builds, which begins behind the slot before it
-  bool
-  BeginStructures(InflightCommandBuffer &slot) {
-    auto &classic = *classic_;
-    if (!classic.queue) {
-      auto device = device_->GetMTLDevice();
-      ClassicStructures made{device.newCommandQueue(kCommandQueueSize), device.newFence(), device.newSharedEvent()};
-      if (!made.queue || !made.fence || !made.done)
-        return false;
-      MTLCommandQueue_addResidencySet(made.queue, device_->GetGlobalResidencySet());
-      classic = std::move(made);
-    }
-    classic.batch = classic.queue.commandBuffer();
-    if (!classic.batch)
-      return false;
-    auto seq = inflight_cmdbuf_seq_.load(std::memory_order_relaxed);
-    classic.batch.encodeWaitForEvent(completion_->event, seq - 1);
-    slot.structures = classic.done;
-    slot.prepare = [this, seq](MetalCommandBuffer marker, WMT::ResidencySet tiles) {
-      // the first sparse heap can come after the queue
-      if (tiles && !classic_->tiles) {
-        MTLCommandQueue_addResidencySet(classic_->queue, tiles);
-        classic_->tiles = tiles;
+  // blit barriers let every tile reuse the same scratch page. a row is at most 4096 blocks of 16 bytes.
+  HostBuffer refresh_staging_;
+
+  void
+  RefreshTwins(InflightCommandBuffer &inflight, const std::vector<MTLD3D12Resource::TileRefresh> &refresh) {
+    constexpr uint32_t page = D3D12_TILED_RESOURCE_TILE_SIZE_IN_BYTES;
+    if (!refresh_staging_) {
+      refresh_staging_ =
+          HostBuffer(device_->GetMTLDevice(), page, WMTResourceStorageModePrivate, HostBuffer::Initial::Overwrite);
+      if (!refresh_staging_) {
+        device_->LoseDevice(E_OUTOFMEMORY);
+        return;
       }
-      completion_->Signal(seq - 1);
-      classic_->batch.commitSignaling(classic_->done, seq);
-      marker.encodeWaitForEvent(classic_->done, seq);
-    };
-    // the event covers every pass before
-    ConsumeWaits();
-    return true;
+    }
+    auto blit = inflight.cmdbuf.blitCommandEncoder();
+    WaitAll([&](WMT::Fence fence) { blit.waitForFence(fence); });
+    for (auto &copy : refresh) {
+      const uint32_t band = page / copy.bytes_per_row;
+      for (uint32_t row = 0; row < copy.rows; row += band) {
+        const uint32_t rows = std::min(band, copy.rows - row), image = copy.bytes_per_row * rows, from_y = row * 4,
+                       to_y = row * copy.to_block_height;
+        wmtcmd_blit_copy_from_texture_to_buffer out{.type = WMTBlitCommandCopyFromTextureToBuffer};
+        out.src = copy.from.handle;
+        out.level = copy.from_level;
+        out.slice = copy.slice;
+        out.origin = {copy.from_origin.x, copy.from_origin.y + from_y, copy.from_origin.z};
+        out.size = {copy.from_size.width, std::min<uint64_t>(rows * 4, copy.from_size.height - from_y), 1};
+        out.dst = refresh_staging_.buffer.handle;
+        out.bytes_per_row = copy.bytes_per_row;
+        out.bytes_per_image = image;
+        blit.encodeCommands((const wmtcmd_blit_nop *)&out);
+        wmtcmd_blit_copy_from_buffer_to_texture in{.type = WMTBlitCommandCopyFromBufferToTexture};
+        in.src = refresh_staging_.buffer.handle;
+        in.bytes_per_row = copy.bytes_per_row;
+        in.bytes_per_image = image;
+        in.size = {copy.to_size.width, std::min<uint64_t>(rows * copy.to_block_height, copy.to_size.height - to_y), 1};
+        in.dst = copy.to.handle;
+        in.level = copy.to_level;
+        in.slice = copy.slice;
+        in.origin = {copy.to_origin.x, copy.to_origin.y + to_y, copy.to_origin.z};
+        blit.encodeCommands((const wmtcmd_blit_nop *)&in);
+      }
+    }
+    blit.endSegment();
   }
 
   struct ProfileBuffer {
@@ -1327,9 +1339,9 @@ private:
       }
       Trace("waits for command buffer ", internal_seq);
       Watched(internal_seq);
-      // the queue's event says the work is done, where a Signal had it signaled; the buffer's feedback comes
-      // some 3 us later, and is what a buffer with no Signal after it yet is waited for by, and what reads it now: the
-      // profile, for its GPU times, and a dumped frame, for its status
+      // a later Signal lets the completion thread wait on the queue's event. a present reaches its own
+      // value before the next frame, even when the Signal comes after that frame. the profile and a
+      // dumped frame still need feedback for the GPU times and status.
       profile_ || inflight.settles || completion_->signaled.load(std::memory_order_acquire) < internal_seq
           ? inflight.cmdbuf.waitUntilCompleted()
           : inflight.cmdbuf.waitForGPU();
@@ -1343,8 +1355,6 @@ private:
         if (inflight.clears.status() == WMTCommandBufferStatusError)
           device_->LoseDevice();
       }
-      if (inflight.structures && inflight.structures.signaledValue() == UINT64_MAX)
-        device_->LoseDevice();
       if (record_totals_)
         CompareGPURecords(inflight.records, record_totals_);
       // GetDeviceRemovedReason must not consume the feedback count between observing a pending buffer and listing it.
@@ -1558,12 +1568,10 @@ private:
             str::format("D3D12 encoders: render=", feedback.render_passes, " compute=", feedback.compute_passes)
         );
       }
-      inflight->gate->Commit(
-          ended,
-          queue->profile_ ? &queue->profile_->buffers[queue->inflight_cmdbuf_seq_.load() % kCommandQueueSize].committed
-                          : nullptr,
-          inflight->prepare
-      );
+      auto committed = queue->profile_
+                           ? &queue->profile_->buffers[queue->inflight_cmdbuf_seq_.load() % kCommandQueueSize].committed
+                           : nullptr;
+      inflight->gate->Commit(ended, {committed, bool(inflight->latency)}, inflight->prepare);
       FLIGHT_HEAVY(Gpu, "queue %p: command buffer %llu is %#llx", queue, queue->inflight_cmdbuf_seq_.load(), ended.handle);
       if (!inflight->resolves.empty())
         queue->readback_seq_ = queue->inflight_cmdbuf_seq_.load(std::memory_order_relaxed);
@@ -1706,9 +1714,6 @@ public:
          D3D12_COMMONSHADER_SAMPLER_SLOT_COUNT, WMTMetal4SharedRaster}
     );
     completion_->queue = submit_.queue;
-    // Metal feature set tables: "Address-driven acceleration structure builds", from Apple9
-    if (!metal_device.supportsFamily(WMTGPUFamilyApple9))
-      classic_.emplace();
     timestamp_frequency_ = MTLDevice_queryTimestampFrequency(metal_device);
     if (!submit_.queue)
       return FAIL(E_FAIL);
@@ -1805,8 +1810,13 @@ public:
     D3D12_TILE_RANGE_FLAGS range_flag = D3D12_TILE_RANGE_FLAG_NONE;
     UINT range_size = ~0u, range_offset = 0;
     std::vector<WMTSparseTextureMapping> operations;
-    auto &mapped = static_cast<MTLD3D12Resource *>(resource)->mapped_tiles;
+    std::vector<uint32_t> changed;
+    auto dst = static_cast<MTLD3D12Resource *>(resource);
+    if (dst->dense_tiles)
+      return;
+    auto &mapped = dst->mapped_tiles;
     mapped.resize(tiling.texture ? tiling.total : 0);
+    uint64_t first_tile = 0;
     for (UINT region = 0, region_tile = 0, range = 0, range_tile = 0; region < region_count && range < range_count;) {
       if (!range_tile) {
         range_flag = range_flags ? range_flags[range] : D3D12_TILE_RANGE_FLAG_NONE;
@@ -1822,9 +1832,15 @@ public:
         auto tile = tiling.index(coordinate, size, region_tile);
         auto op = tiling.place(tile);
         op.mode = range_flag == D3D12_TILE_RANGE_FLAG_NULL ? WMTSparseMappingModeUnmap : WMTSparseMappingModeMap;
-        if (tiling.texture)
-          mapped[tile] = op.mode == WMTSparseMappingModeMap;
         op.heap_tile = range_flag == D3D12_TILE_RANGE_FLAG_REUSE_SINGLE_TILE ? range_offset : range_offset + range_tile;
+        if (operations.empty() && heap)
+          first_tile = static_cast<MTLD3D12Heap *>(heap)->PrepareTiles();
+        if (tiling.texture) {
+          const auto at = op.mode == WMTSparseMappingModeMap ? first_tile + op.heap_tile : 0;
+          // naming a tile at its existing address keeps pending writes through its cast views.
+          if (std::exchange(mapped[tile], at) != at && dst->BlockViews())
+            changed.push_back(tile);
+        }
         auto *last = operations.empty() ? nullptr : &operations.back();
         if (last && last->mode == op.mode && last->level == op.level && last->slice == op.slice &&
             last->origin.y == op.origin.y && last->origin.z == op.origin.z &&
@@ -1839,14 +1855,10 @@ public:
       if (++region_tile == size.NumTiles)
         region++, region_tile = 0;
     }
-    // a texture with all its memory has nothing to map in Metal (MTLD3D12Resource::dense_tiles)
-    if (operations.empty() || static_cast<MTLD3D12Resource *>(resource)->dense_tiles)
+    if (operations.empty())
       return;
-    if (heap)
-      static_cast<MTLD3D12Heap *>(heap)->PrepareTiles();
-    auto dst = static_cast<MTLD3D12Resource *>(resource);
     auto settle = operations.back().mode == WMTSparseMappingModeUnmap ? Settle(tiling, dst) : Settlement{};
-    Map(tiling, dst, static_cast<MTLD3D12Heap *>(heap), std::move(operations), settle);
+    Map(tiling, dst, static_cast<MTLD3D12Heap *>(heap), std::move(operations), settle, dst->MirrorTiles(changed));
   };
 
   void STDMETHODCALLTYPE CopyTileMappings(
@@ -1865,15 +1877,20 @@ public:
     auto src = static_cast<MTLD3D12Resource *>(src_resource), dst = static_cast<MTLD3D12Resource *>(dst_resource);
     src->mapped_tiles.resize(source.texture ? source.total : 0);
     dst->mapped_tiles.resize(source.texture ? destination.total : 0);
-    const auto mapped = src->mapped_tiles;
+    const auto snapshot = src == dst ? src->mapped_tiles : std::vector<uint64_t>{};
+    const auto &mapped = src == dst ? snapshot : src->mapped_tiles;
     bool unmaps = false;
+    std::vector<uint32_t> changed;
     for (UINT n = 0; n < region_size->NumTiles; n++) {
       auto from_tile = source.index(*src_region_start_coordinate, *region_size, n);
       auto to_tile = destination.index(*dst_region_start_coordinate, *region_size, n);
       auto from = source.place(from_tile), to = destination.place(to_tile);
       operations.push_back({from.origin, from.size, from.level, from.slice, to.origin, to.level, to.slice});
-      if (source.texture)
-        unmaps |= !(dst->mapped_tiles[to_tile] = mapped[from_tile]);
+      if (source.texture) {
+        unmaps |= !mapped[from_tile];
+        if (std::exchange(dst->mapped_tiles[to_tile], mapped[from_tile]) != mapped[from_tile] && dst->BlockViews())
+          changed.push_back(to_tile);
+      }
     }
     // regions of one resource may overlap, with the result of a copy through a temporary one. Metal copies the tiles
     // in order, so a copy to later tiles goes from its last tile back, as memmove does
@@ -1886,7 +1903,7 @@ public:
       return;
     // a copy of a tile that is not mapped unmaps; which of a buffer's are is not kept here
     auto settle = unmaps || !source.texture ? Settle(destination, dst) : Settlement{};
-    Map(destination, dst, src, std::move(operations), settle);
+    Map(destination, dst, src, std::move(operations), settle, dst->MirrorTiles(changed));
   };
 
   // overlays (Streamline, capture layers, the Social Club overlay of GTA V Enhanced) detour ExecuteCommandLists
@@ -1947,6 +1964,8 @@ public:
     auto scope = StartCommitting();
     bool encoded = Encode(scope, recorded, targets);
     // the lists' allocators stay, and count the lists as pending, until the last command buffer of theirs completes
+    if (!scope.inflight->recorded.empty())
+      recorded.emplace_back(std::move(scope.inflight->recorded.front()));
     scope.inflight->recorded = std::move(recorded);
     if (!encoded)
       return;
@@ -1979,10 +1998,7 @@ public:
     static const bool isolate = !env::getEnvVar("MULLION_D3D12_ISOLATE").empty();
     MetalCommandBuffer cmdbuf = scope.inflight->cmdbuf;
     auto available = [&] { return bool(cmdbuf); };
-    // the pass before was a structure pass of the slot's classic batch
-    bool batched = false;
     auto restart = [&] {
-      batched = false;
       scope.Start();
       cmdbuf = scope.inflight->cmdbuf;
       return available();
@@ -2004,8 +2020,7 @@ public:
     };
     // whether the queue has run a build or a copy into the structure at the address
     auto built = [&](D3D12_GPU_VIRTUAL_ADDRESS address) {
-      auto structure = device_->LookupAccelerationStructure(address);
-      return structure && structure->built;
+      return device_->LookupAccelerationStructure(address) != nullptr;
     };
     auto resolved = [&](const std::vector<D3D12_RAYTRACING_INSTANCE_DESC> &instances) {
       return std::ranges::all_of(instances, [&](auto &instance) {
@@ -2021,19 +2036,17 @@ public:
                       std::span<const ListJoin> following = {}) -> bool {
       auto records = record_totals_
                          ? static_cast<MTLD3D12CommandAllocatorImpl *>(allocator)->GPURecordsFor(current) : nullptr;
-      // records commands on the queue's list, which is free once what it recorded before has run, as are that
-      // recording's buffers, and encodes them here
+      // append to one private recording per command buffer. its RecordedList keeps the allocator's
+      // commands and uploads alive without a GPU wait between independent copies.
       auto record = [&](decltype(LaterEncoderData::command) command, auto &&commands) -> HRESULT {
         HRESULT hr;
-        if (own_allocator_) {
-          // the queue's waits completed its last recording; the completion thread may not have compared it
-          if (record_totals_)
-            CompareGPURecords(own_checks_, record_totals_);
-          hr = own_allocator_->Reset();
-          if (FAILED(hr))
-            return hr;
-        } else {
-          hr = device_->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&own_allocator_));
+        if (scope.inflight->recorded.empty()) {
+          if (own_allocator_ && !static_cast<MTLD3D12CommandAllocator *>(own_allocator_.ptr())->pending) {
+            hr = own_allocator_->Reset();
+          } else {
+            own_allocator_ = nullptr;
+            hr = device_->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&own_allocator_));
+          }
           if (FAILED(hr))
             return hr;
         }
@@ -2044,14 +2057,13 @@ public:
         if (FAILED(hr))
           return hr;
         auto list = static_cast<MTLD3D12GraphicsCommandList *>(own_list_.ptr());
-        auto &staged = list->staged_structures.emplace();
-        own_instances_ = nullptr;
+        list->resolving_structures = true;
         hr = commands(list);
         if (HRESULT closed = list->Close(); FAILED(closed)) {
           // Reset of a list whose Close failed only repeats its error
           own_list_ = nullptr;
-          // an exhausted postbuild query leaves its output untouched and the allocator reusable
-          if (closed == E_OUTOFMEMORY && command == LaterEncoderData::Information) {
+          // an exhausted query on a fresh allocator leaves its output untouched.
+          if (closed == E_OUTOFMEMORY && command == LaterEncoderData::Information && scope.inflight->recorded.empty()) {
             ERR("CommandQueue: private postbuild information recording exhausted: ", closed);
             return S_FALSE;
           }
@@ -2059,12 +2071,10 @@ public:
         }
         if (FAILED(hr))
           return hr;
-        if (!staged.empty())
-          device_->PublishAccelerationStructures(std::move(staged));
+        if (scope.inflight->recorded.empty())
+          scope.inflight->recorded.emplace_back(list);
         own++;
-        bool encoded = encode(encode, list->entry, static_cast<MTLD3D12CommandAllocator *>(own_allocator_.ptr()));
-        if (record_totals_)
-          own_checks_ = scope.inflight->records;
+        bool encoded = encode(encode, list->entry, list->recorded_on);
         own--;
         return encoded ? S_OK : E_FAIL;
       };
@@ -2095,28 +2105,20 @@ public:
             return false;
           Trace("pass ", current->id, " of kind ", uint32_t(current->type), " starts");
         }
-        const bool classic = classic_ && current->type == EncoderType::AccelerationStructure;
-        if (classic && !batched) {
-          scope.End();
-          if (!restart())
-            return false;
-          if (!BeginStructures(*scope.inflight)) {
-            device_->LoseDevice(E_OUTOFMEMORY);
-            return false;
-          }
-        }
         if (record_totals_ && current->type != EncoderType::Render && current->type != EncoderType::Compute)
           SnapshotGPURecords(records, current, "unlabelled", scope.inflight->records);
-        // one readback for the whole pass. only a finite mesh byte budget requires CPU-sized draws.
-        if (current->type == EncoderType::Render && static_cast<RenderEncoderData *>(current)->resolve_tessellation) {
+        // one readback for the whole pass. a predicate alone writes its grids in an earlier pass.
+        if (current->type == EncoderType::Render && static_cast<RenderEncoderData *>(current)->resolve_mesh_grids) {
           auto data = static_cast<RenderEncoderData *>(current);
-          assert(!open.encoder.handle && data->before_head.next.get());
-          PassSync all;
-          WaitAll([&](WMT::Fence fence) { all.waits[all.wait_count++] = fence; });
+          assert(!open.encoder.handle);
           auto resolved = scope.inflight->cmdbuf;
-          if (!ResolveCommands(cmdbuf, sparse_mappings, *scope.inflight, all, data->omitted,
-                               [&](auto each) { each(data); }))
-            return false;
+          if (data->before_head.next.get()) {
+            PassSync all;
+            WaitAll([&](WMT::Fence fence) { all.waits[all.wait_count++] = fence; });
+            if (!ResolveCommands(cmdbuf, sparse_mappings, *scope.inflight, all, data->omitted,
+                                 [&](auto each) { each(data); }))
+              return false;
+          }
           if (!settle() || resolved.status() != WMTCommandBufferStatusCompleted) {
             device_->LoseDevice();
             return false;
@@ -2139,15 +2141,16 @@ public:
         if (profile_ && !Repeats(current) &&
             (current->type == EncoderType::Clear || current->type == EncoderType::Render ||
              current->type == EncoderType::Blit || current->type == EncoderType::Compute ||
-             current->type == EncoderType::Resolve || current->type == EncoderType::AccelerationStructure)) {
+             current->type == EncoderType::Resolve ||
+             (current->type == EncoderType::AccelerationStructure &&
+              static_cast<AccelerationStructureEncoderData *>(current)->cmd_head.next.ptr))) {
           auto &buffer = profile_->buffers[inflight_cmdbuf_seq_.load() % kCommandQueueSize];
           if (!scope.inflight->samples && buffer.passes.empty())
             scope.inflight->samples = pool.Take(device_->GetMTLDevice(), false);
           auto count = current->type == EncoderType::Render ? WMTRenderTimestampSamples : WMTTimestampSamplesPerStage;
           uint32_t first = ~0u;
           // queries keep their slots; extra profile passes stay unsampled instead of splitting a command buffer.
-          // a classic encoder cannot write a counter heap
-          if (!classic && scope.inflight->samples && !open.encoder.handle &&
+          if (scope.inflight->samples && !open.encoder.handle &&
               count <= pool.limit - buffer.samples -
                            std::min<uint64_t>(scope.inflight->sampled.size() + queries, pool.limit)) {
             buffer.samples += count;
@@ -2201,33 +2204,24 @@ public:
           // which structures are built is the device's, and another queue's builds change it
           wait_while(gate_->closed, true);
           auto data = static_cast<AccelerationStructureEncoderData *>(current);
-          for (auto filled = data->filled; filled; filled = filled->next) {
-            auto &structure = *filled->structure;
-            structure.built = true;
-            if (filled->kept)
-              structure.inputs = filled->kept->shared_from_this();
-            else if (filled->from)
-              structure.inputs = filled->from->inputs;
-            else
-              structure.inputs = nullptr;
-          }
-          if (classic) {
-            auto encoder = classic_->batch.accelerationStructureCommandEncoder();
-            if (batched)
-              encoder.waitForFence(classic_->fence);
+          // compute builds have already encoded the work. only their input history remains.
+          if (data->cmd_head.next.ptr) {
+            auto encoder = attachment.sample_buffer ? cmdbuf.accelerationStructureCommandEncoder(attachment)
+                                                    : cmdbuf.accelerationStructureCommandEncoder();
+            if (!encoder) {
+              device_->LoseDevice(E_OUTOFMEMORY);
+              return false;
+            }
+            PassSync all;
+            WaitAll([&](WMT::Fence fence) { all.waits[all.wait_count++] = fence; });
+            encoder.waitForFences(all.waits, all.wait_count);
             encoder.encodeCommands(&data->cmd_head);
-            encoder.updateFence(classic_->fence);
-            encoder.endEncoding();
-            batched = current->next && current->next->type == EncoderType::AccelerationStructure;
-            break;
+            encoder.endSegment();
           }
-          auto encoder = attachment.sample_buffer ? cmdbuf.accelerationStructureCommandEncoder(attachment)
-                                                  : cmdbuf.accelerationStructureCommandEncoder();
-          PassSync all;
-          WaitAll([&](WMT::Fence fence) { all.waits[all.wait_count++] = fence; });
-          encoder.waitForFences(all.waits, all.wait_count);
-          encoder.encodeCommands(&data->cmd_head);
-          encoder.endSegment();
+          if (!device_->PublishAccelerationStructures(data->filled, scope.inflight->replaced)) {
+            device_->LoseDevice(E_OUTOFMEMORY);
+            return false;
+          }
           break;
         }
         case EncoderType::Upscale: {
@@ -2315,10 +2309,13 @@ public:
           auto data = static_cast<LaterEncoderData *>(current);
           if (data->command != LaterEncoderData::Copy ||
               data->mode != D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_DESERIALIZE) {
-            if (!settle())
+            wait_while(gate_->closed, true);
+            // only a native compact copy reads a GPU result here. a deserialization reads below.
+            if (data->command == LaterEncoderData::Copy &&
+                data->mode == D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_COMPACT &&
+                !device_->ComputeRays() && !settle())
               return false;
-            // reset the private allocator and wait for its prior use once per independent run. an unresolved
-            // scene may need to be rebuilt immediately after a particular mesh, so keep its boundaries.
+            // an unresolved scene can require rebuilding immediately after a particular mesh.
             auto last = data;
             auto replay = [&](MTLD3D12GraphicsCommandList *list) {
               data->Record(list);
@@ -2335,9 +2332,12 @@ public:
               return S_OK;
             };
             auto hr = record(data->command, replay);
-            if (hr == E_OUTOFMEMORY && last != data) {
-              // an arena too small for the run may still hold each command separately
-              together = false;
+            if (hr == E_OUTOFMEMORY && (last != data || !scope.inflight->recorded.empty())) {
+              // append ran out of arena space. retire the earlier work before retrying a single command.
+              if (!scope.inflight->recorded.empty() && !settle())
+                return false;
+              if (last != data)
+                together = false;
               last = data;
               hr = record(data->command, replay);
             }
@@ -2386,7 +2386,7 @@ public:
           if (!rebuild(desc, placed))
             return false;
           if (auto structure = waits ? device_->LookupAccelerationStructure(data->destination) : nullptr)
-            unresolved_.push_back({data->destination, structure, structure->inputs, desc.Inputs, std::move(instances)});
+            unresolved_.push_back({data->destination, structure, structure->generation, desc.Inputs, std::move(instances)});
           break;
         }
         }
@@ -2397,7 +2397,7 @@ public:
         for (size_t i = 0; !own && i < unresolved_.size();) {
           auto &waiting = unresolved_[i];
           bool there = device_->LookupAccelerationStructure(waiting.destination) == waiting.structure &&
-                       waiting.structure->inputs == waiting.inputs;
+                       waiting.structure->generation == waiting.generation;
           if (there && !resolved(waiting.instances)) {
             i++;
             continue;
@@ -2579,7 +2579,7 @@ public:
         }
       };
       bool before_any = false, omitted_any = false;
-      if (!data->resolve_tessellation) {
+      if (!data->resolve_mesh_grids) {
         befores([&](auto pass) { before_any |= !!pass->before_head.next.get(), omitted_any |= !!pass->omitted; });
         if (before_any && !ResolveCommands(cmdbuf, sparse_mappings, inflight, sync, omitted_any, befores))
           return false;
@@ -2901,6 +2901,8 @@ public:
   // a deserialized build gets its scratch from the recording like any other build
   HRESULT
   Place(D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC &desc, const std::vector<D3D12_RAYTRACING_INSTANCE_DESC> &instances) {
+    // every rebuild follows a readback or a wait for the unresolved scene's prior work.
+    own_instances_ = nullptr;
     if (instances.empty())
       return S_OK;
     D3D12_HEAP_PROPERTIES props{D3D12_HEAP_TYPE_UPLOAD};

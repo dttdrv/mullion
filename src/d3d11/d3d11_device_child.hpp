@@ -46,16 +46,16 @@ protected:
     // These are the final-release cases observed by Wine's D3D10 test_state_refcounting.
     // Rasterizer states deliberately remain bound. D3D11 devices retain their existing binding rules.
     if constexpr (((std::is_base_of_v<ID3D11SamplerState, Base>) || ...)) {
-      if (m_parent->GetDirectXVersion() == 10)
+      if (m_parent->api() == ImmediateApi::D3D10)
         m_parent->GetImmediateContextPrivate()->UnbindReleasedD3D10(D3D10UnbindKind::Sampler);
     } else if constexpr (((std::is_base_of_v<ID3D11ShaderResourceView, Base>) || ...)) {
-      if (m_parent->GetDirectXVersion() == 10)
+      if (m_parent->api() == ImmediateApi::D3D10)
         m_parent->GetImmediateContextPrivate()->UnbindReleasedD3D10(D3D10UnbindKind::ShaderResourceView);
     } else if constexpr (((std::is_base_of_v<ID3D11RenderTargetView, Base>) || ...)) {
-      if (m_parent->GetDirectXVersion() == 10)
+      if (m_parent->api() == ImmediateApi::D3D10)
         m_parent->GetImmediateContextPrivate()->UnbindReleasedD3D10(D3D10UnbindKind::RenderTargetView);
     } else if constexpr (((std::is_base_of_v<ID3D11Query, Base>) || ...)) {
-      if (m_parent->GetDirectXVersion() == 10)
+      if (m_parent->api() == ImmediateApi::D3D10)
         m_parent->GetImmediateContextPrivate()->UnbindReleasedD3D10(D3D10UnbindKind::Predicate);
     }
   }

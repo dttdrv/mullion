@@ -282,36 +282,27 @@ RenderState::get(D3DRENDERSTATETYPE state, DWORD *out) const {
 }
 
 HRESULT
-RenderState::apply(ID3D11Device *device, ID3D11DeviceContext *context) {
+RenderState::apply(ID3D11Device *device, IMTLD3D11DeviceContext *context) try {
   if (changed(Binding::Rasterizer)) {
-    auto &object = rasterizers_[{
-        value(D3DRS_FILLMODE), value(D3DRS_CULLMODE), value(D3DRS_DEPTHBIAS), value(D3DRS_SLOPESCALEDEPTHBIAS),
-        std::bit_cast<DWORD>(depth_bias_scale_), depth_clip_
-    }];
-    if (!object) {
-      // D3D9's viewport is a clip rectangle as well as a place: D3D11's scissor is the only thing that clips a draw to
-      // one, so it is on for every frame
-      D3D11_RASTERIZER_DESC desc{};
-      desc.FillMode = fill_of(value(D3DRS_FILLMODE));
-      desc.CullMode = cull_of(value(D3DRS_CULLMODE));
-      desc.FrontCounterClockwise = TRUE;
-      // D3D9's bias is a depth, D3D11's a count of the depth buffer's smallest steps (DXVK BindDepthBias with
-      // GetDepthBufferRValue's scale for the bound depth format)
-      const float bias = std::bit_cast<float>(value(D3DRS_DEPTHBIAS));
-      const float slope = std::bit_cast<float>(value(D3DRS_SLOPESCALEDEPTHBIAS));
-      const float scaled = bias * depth_bias_scale_;
-      desc.DepthBias = std::isfinite(scaled) ? (INT)std::clamp(std::lround(scaled), -0x7FFFFFFFL, 0x7FFFFFFFL) : 0;
-      desc.DepthBiasClamp = 0.0f;
-      desc.SlopeScaledDepthBias = std::isfinite(slope) ? slope : 0.0f;
-      desc.DepthClipEnable = depth_clip_;
-      desc.ScissorEnable = TRUE;
-      desc.MultisampleEnable = FALSE;
-      desc.AntialiasedLineEnable = FALSE;
-      if (FAILED(device->CreateRasterizerState(&desc, &object)))
-        return D3DERR_INVALIDCALL;
-      object->Release();
-    }
-    context->RSSetState(object);
+    // D3D9's viewport is a clip rectangle as well as a place: D3D11's scissor is the only thing that clips a draw to
+    // one, so it is on for every frame
+    D3D11_RASTERIZER_DESC desc{};
+    desc.FillMode = fill_of(value(D3DRS_FILLMODE));
+    desc.CullMode = cull_of(value(D3DRS_CULLMODE));
+    desc.FrontCounterClockwise = TRUE;
+    // D3D9's bias is a depth, D3D11's a count of the depth buffer's smallest steps (DXVK BindDepthBias with
+    // GetDepthBufferRValue's scale for the bound depth format)
+    const float bias = std::bit_cast<float>(value(D3DRS_DEPTHBIAS));
+    const float slope = std::bit_cast<float>(value(D3DRS_SLOPESCALEDEPTHBIAS));
+    const float scaled = bias * depth_bias_scale_;
+    desc.DepthBias = std::isfinite(scaled) ? (INT)std::clamp(std::lround(scaled), -0x7FFFFFFFL, 0x7FFFFFFFL) : 0;
+    desc.DepthBiasClamp = 0.0f;
+    desc.SlopeScaledDepthBias = std::isfinite(slope) ? slope : 0.0f;
+    desc.DepthClipEnable = depth_clip_;
+    desc.ScissorEnable = TRUE;
+    desc.MultisampleEnable = FALSE;
+    desc.AntialiasedLineEnable = FALSE;
+    BindRasterizer(context, desc);
   }
   if (changed(Binding::DepthStencil)) {
     auto &object = depth_stencils_[{
@@ -321,7 +312,7 @@ RenderState::apply(ID3D11Device *device, ID3D11DeviceContext *context) {
         value(D3DRS_CCW_STENCILFAIL), value(D3DRS_CCW_STENCILZFAIL), value(D3DRS_CCW_STENCILPASS),
         value(D3DRS_CCW_STENCILFUNC)
     }];
-    if (!object) {
+    if (!object.states) {
       D3D11_DEPTH_STENCIL_DESC desc{};
       desc.DepthEnable = value(D3DRS_ZENABLE) != FALSE;
       // a depth test that is off writes nothing either, as D3D9's does
@@ -344,11 +335,11 @@ RenderState::apply(ID3D11Device *device, ID3D11DeviceContext *context) {
         desc.FrontFace.StencilPassOp = static_cast<D3D11_STENCIL_OP>(value(D3DRS_CCW_STENCILPASS));
         desc.FrontFace.StencilFunc = comparison_of(value(D3DRS_CCW_STENCILFUNC));
       }
-      if (FAILED(device->CreateDepthStencilState(&desc, &object)))
-        return D3DERR_INVALIDCALL;
-      object->Release();
+      object = ResolveDepthStencil(device, desc);
+      if (!object.states)
+        return E_OUTOFMEMORY;
     }
-    context->OMSetDepthStencilState(object, stencil_ref());
+    BindDepthStencil(context, object, stencil_ref());
   }
   if (changed(Binding::Blend)) {
     auto &object = blends_[{
@@ -358,11 +349,11 @@ RenderState::apply(ID3D11Device *device, ID3D11DeviceContext *context) {
         value(D3DRS_COLORWRITEENABLE2), value(D3DRS_COLORWRITEENABLE3), value(D3DRS_ADAPTIVETESS_Y), multisampled_
     }];
     if (!object) {
-      D3D11_BLEND_DESC desc{};
+      D3D11_BLEND_DESC1 desc{};
       desc.AlphaToCoverageEnable = multisampled_ && value(D3DRS_ADAPTIVETESS_Y) == kAlphaToCoverageOn;
       // D3D9's blend equation is one for every target, but its write mask is per target
       desc.IndependentBlendEnable = TRUE;
-      D3D11_RENDER_TARGET_BLEND_DESC target{};
+      D3D11_RENDER_TARGET_BLEND_DESC1 target{};
       target.BlendEnable = value(D3DRS_ALPHABLENDENABLE) != FALSE;
       blend_pair_of(value(D3DRS_SRCBLEND), value(D3DRS_DESTBLEND), target.SrcBlend, target.DestBlend);
       target.BlendOp = blend_op_of(value(D3DRS_BLENDOP));
@@ -382,18 +373,20 @@ RenderState::apply(ID3D11Device *device, ID3D11DeviceContext *context) {
         desc.RenderTarget[i] = target;
         desc.RenderTarget[i].RenderTargetWriteMask = i < std::size(masks) ? UINT8(value(masks[i])) : 0;
       }
-      if (FAILED(device->CreateBlendState(&desc, &object)))
-        return D3DERR_INVALIDCALL;
-      object->Release();
+      object = ResolveBlend(device, desc);
+      if (!object)
+        return E_OUTOFMEMORY;
     }
     // D3DRS_BLENDFACTOR is a D3DCOLOR: ARGB, eight bits each
     const DWORD factor = value(D3DRS_BLENDFACTOR);
     const FLOAT factors[4] = {((factor >> 16) & 0xFF) / 255.0f, ((factor >> 8) & 0xFF) / 255.0f,
                               (factor & 0xFF) / 255.0f, ((factor >> 24) & 0xFF) / 255.0f};
-    context->OMSetBlendState(object, factors, value(D3DRS_MULTISAMPLEMASK));
+    BindBlend(context, object, factors, value(D3DRS_MULTISAMPLEMASK));
   }
   dirty_.reset();
   return S_OK;
+} catch (const std::bad_alloc &) {
+  return E_OUTOFMEMORY;
 }
 
 } // namespace mullion::d3d9

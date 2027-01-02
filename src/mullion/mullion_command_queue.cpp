@@ -126,13 +126,13 @@ CommandQueue::ProfilePass(EncoderData *pass, diag::ProfileBuffer *&profiled) {
   return attachment;
 }
 
-CommandQueue::CommandQueue(WMT::Device device) :
+CommandQueue::CommandQueue(WMT::Device device, InternalCommandLibrary &commands) :
     device(device),
     staging_allocator(device),
     copy_temp_allocator({device, WMTResourceHazardTrackingModeUntracked | WMTResourceStorageModePrivate}),
     argbuf_allocator(device),
     reftracker_storage_allocator({}),
-    cmd_library(device),
+    cmd_library(commands),
     argument_encoding_ctx(*this, device, cmd_library),
     initializer(device),
     counter_pool(device) {

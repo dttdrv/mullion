@@ -12,6 +12,7 @@
 // use in the process's heaps (HeapWalk) than 1 KB a pipeline over 256 that have none. a container that takes a page
 // for its first name takes 4 KB a pipeline, 130 MB of a game that makes 32,000 of them
 #include "d3d12_test.hpp"
+#include "d3d12_heap_bytes.hpp"
 #include <psapi.h>
 #include <algorithm>
 
@@ -32,35 +33,6 @@ uint ps(float4 pos : SV_Position, out float depth : SV_Depth) : SV_Target {
   return value;
 }
 )hlsl";
-
-// the bytes of the blocks in use in the process's heaps
-static HRESULT
-heap_bytes(INT64 &bytes) {
-  std::vector<HANDLE> heaps;
-  for (;;) {
-    DWORD count = GetProcessHeaps(heaps.size(), heaps.data());
-    if (!count)
-      return E_FAIL;
-    // a short buffer receives no handles. retry if another thread created a heap.
-    bool complete = count <= heaps.size();
-    heaps.resize(count);
-    if (complete)
-      break;
-  }
-  bytes = 0;
-  for (HANDLE heap : heaps) {
-    if (!HeapLock(heap))
-      return E_FAIL;
-    PROCESS_HEAP_ENTRY entry{};
-    while (HeapWalk(heap, &entry))
-      if (entry.wFlags & PROCESS_HEAP_ENTRY_BUSY)
-        bytes += entry.cbData;
-    DWORD end = GetLastError();
-    if (!HeapUnlock(heap) || end != ERROR_NO_MORE_ITEMS)
-      return E_FAIL;
-  }
-  return bytes ? S_OK : E_FAIL;
-}
 
 // `code` with `bytes` of private data in a part of its own (DxilContainer.h: a part's name and size, then its data),
 // signed again

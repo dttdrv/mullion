@@ -14,11 +14,11 @@
 #include "mullion_format.hpp"
 #include "mullion_pacing.hpp"
 #include "mullion_presenter.hpp"
-#include "log/log.hpp"
+#include "dxgi_internal.hpp"
 #include "util_string.hpp"
 #include "wsi_monitor.hpp"
 
-namespace mullion {
+namespace mullion::dxgi {
 
 DXGI_MODE_DESC1 ConvertDisplayMode(const wsi::WsiMode &WsiMode) {
   DXGI_MODE_DESC1 dxgiMode = {};
@@ -467,7 +467,7 @@ public:
         continue;
 
       // Skip modes with incompatible formats
-      if (devMode.bitsPerPixel != GetMonitorFormatBpp(EnumFormat))
+      if (devMode.bitsPerPixel != GetMonitorFormatBpp<Logger>(EnumFormat))
         continue;
 
       if (pDesc != nullptr) {
@@ -716,4 +716,4 @@ Com<IDXGIOutput> CreateOutput(IMTLDXGIAdapter *pAadapter, HMONITOR monitor, Dxgi
   return Com<IDXGIOutput>::transfer(new MTLDXGIOutputImpl(pAadapter, monitor, options));
 };
 
-} // namespace mullion
+} // namespace mullion::dxgi

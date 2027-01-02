@@ -1,4 +1,3 @@
-#include "mullion_router_policy.hpp"
 #include "DXBCParser/BlobContainer.h"
 #include "DXBCParser/DXBCUtils.h"
 #include "com/com_guid.hpp"
@@ -22,7 +21,6 @@
 #include "dxgi_interfaces.h"
 #include "../d3d10/d3d10_device.hpp"
 #include "mullion_command_queue.hpp"
-#include "mullion_device.hpp"
 #include "mullion_format.hpp"
 #include "ftl.hpp"
 #include "d3d11_resource.hpp"
@@ -31,6 +29,8 @@
 #include <algorithm>
 #include <atomic>
 #include <memory>
+#include <optional>
+#include <mutex>
 #include <map>
 #include <d3d11sdklayers.h>
 #include <deque>
@@ -381,37 +381,35 @@ private:
 };
 class MTLD3D11DeviceImpl final : public MTLD3D11Device, public IMTLD3D11DeviceExt, public IMTLSwapChainFactory,
                                 public DeviceRemovalListener {
-friend class MTLD3D11DXGIDevice;
+friend class ImmediateContainer;
 public:
   MTLD3D11DeviceImpl(
       MTLDXGIObject<IMTLDXGIDevice> *container, IMTLDXGIAdapter *pAdapter, D3D_FEATURE_LEVEL FeatureLevel,
-      UINT FeatureFlags, Device &device
+      ImmediateOptions options, ImmediateDevice &device
   ) :
       MTLD3D11Device(FeatureLevel < D3D_FEATURE_LEVEL_10_1
                         ? VertexInputLimits{D3D10_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT,
                                             D3D10_IA_VERTEX_INPUT_STRUCTURE_ELEMENT_COUNT}
                         : VertexInputLimits{D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT,
-                                            D3D11_IA_VERTEX_INPUT_STRUCTURE_ELEMENT_COUNT}),
+                                            D3D11_IA_VERTEX_INPUT_STRUCTURE_ELEMENT_COUNT},
+                     device, options),
       container_(container),
       feature_level_(FeatureLevel),
-      feature_flags_(FeatureFlags),
-      features_(container->GetMTLDevice()),
+      features_(GetMTLDevice()),
       sampler_states_(this),
       rasterizer_states_(this),
       depthstencil_states_(this),
-      device_(device),
       d3dmt_(static_cast<ID3D11Device *>(this), mutex) {
     format_caps = FormatCapabilities(GetMTLDevice());
     texture_pool = std::make_shared<TexturePool>(
-        container->GetMTLDevice(), [pAdapter](int64_t delta) { pAdapter->PooledMemory(delta); }
+        GetMTLDevice(), [pAdapter](int64_t delta) { pAdapter->PooledMemory(delta); }
     );
     commandlist_pool_ = InitializeCommandListPool(this);
     pipeline_cache_ = InitializePipelineCache(this);
-    rasterizer_states_.CreateStateObject(&kDefaultRasterizerDesc, &default_rasterizer_state_);
-    default_rasterizer_state_->Release();
     context_ = InitializeImmediateContext(this, device_.queue());
-    d3d10_ = std::make_unique<MTLD3D10Device>(this, context_.get());
-    if (FeatureFlags & D3D11_CREATE_DEVICE_DEBUG)
+    if (options.api == ImmediateApi::D3D10)
+      mutex.set_protected(!(options.flags & D3D11_CREATE_DEVICE_SINGLETHREADED));
+    if (options.flags & D3D11_CREATE_DEVICE_DEBUG)
       info_queue_ = std::make_unique<D3D11InfoQueue>(container);
     is_traced_ = !!::GetModuleHandle("dxgitrace.dll");
   }
@@ -426,8 +424,6 @@ public:
   ULONG STDMETHODCALLTYPE Release() override { return container_->Release(); }
 
   bool IsTraced() override { return is_traced_; }
-
-  IMTLD3D11RasterizerState *GetDefaultRasterizerState() override { return default_rasterizer_state_; }
 
   HRESULT STDMETHODCALLTYPE
   CreateBuffer(const D3D11_BUFFER_DESC *pDesc,
@@ -499,10 +495,22 @@ public:
   HRESULT
   CreateTexture(const Desc *pDesc, const D3D11_SUBRESOURCE_DATA *pInitialData, typename tag::COM_IMPL **ppTexture) {
     InitReturnPtr(ppTexture);
-    if (!pDesc || (pDesc->MiscFlags & D3D11_RESOURCE_MISC_TILED))
+    if (!pDesc)
       return E_INVALIDARG;
     typename tag::DESC1 desc;
     UpgradeDescription(pDesc, desc);
+    auto hr = CreateTextureResource<tag>(desc, pInitialData, ppTexture);
+    if (FAILED(hr) && Logger::logLevel() <= LogLevel::Warn)
+      ReportTextureFailure(desc, pInitialData != nullptr, hr);
+    return hr;
+  }
+
+  template <typename tag>
+  HRESULT
+  CreateTextureResource(const typename tag::DESC1 &desc, const D3D11_SUBRESOURCE_DATA *pInitialData,
+                        typename tag::COM_IMPL **ppTexture) {
+    if (desc.MiscFlags & D3D11_RESOURCE_MISC_TILED)
+      return E_INVALIDARG;
     if constexpr (requires { desc.SampleDesc; })
       if (desc.SampleDesc.Count > 1 && pInitialData)
         return E_INVALIDARG;
@@ -953,7 +961,7 @@ public:
     return feature_level_;
   }
 
-  UINT STDMETHODCALLTYPE GetCreationFlags() override { return feature_flags_ & ~router::layer_mask; }
+  UINT STDMETHODCALLTYPE GetCreationFlags() override { return options_.flags; }
 
   HRESULT STDMETHODCALLTYPE GetDeviceRemovedReason() override {
     return removed_.load(std::memory_order_acquire);
@@ -1025,7 +1033,7 @@ public:
 
     if (!pFeatureLevels || !FeatureLevels || SDKVersion != D3D11_SDK_VERSION ||
         (Flags & ~D3D11_1_CREATE_DEVICE_CONTEXT_STATE_SINGLETHREADED) ||
-        ((feature_flags_ & D3D11_CREATE_DEVICE_SINGLETHREADED) &&
+        ((options_.flags & D3D11_CREATE_DEVICE_SINGLETHREADED) &&
          !(Flags & D3D11_1_CREATE_DEVICE_CONTEXT_STATE_SINGLETHREADED)) ||
         (EmulatedInterface != __uuidof(ID3D10Device) && EmulatedInterface != __uuidof(ID3D10Device1) &&
          EmulatedInterface != __uuidof(ID3D11Device) && EmulatedInterface != __uuidof(ID3D11Device1)))
@@ -1284,12 +1292,16 @@ public:
   HRESULT STDMETHODCALLTYPE CreateDeferredContext3(
     UINT ContextFlags, ID3D11DeviceContext3 **ppDeferredContext) override {
     InitReturnPtr(ppDeferredContext);
-    if (feature_flags_ & D3D11_CREATE_DEVICE_SINGLETHREADED)
+    if (options_.flags & D3D11_CREATE_DEVICE_SINGLETHREADED)
       return DXGI_ERROR_INVALID_CALL;
     if (ContextFlags)
       return E_INVALIDARG;
-    *ppDeferredContext = std::move(mullion::CreateDeferredContext(this, ContextFlags));
-    return S_OK;
+    try {
+      *ppDeferredContext = mullion::CreateDeferredContext(this, ContextFlags);
+      return S_OK;
+    } catch (const std::bad_alloc &) {
+      return E_OUTOFMEMORY;
+    }
   }
 
   void STDMETHODCALLTYPE
@@ -1322,10 +1334,6 @@ public:
     ERR("ReadFromSubresource: the device does not map default textures");
   }
 
-  WMT::Device STDMETHODCALLTYPE GetMTLDevice() override {
-    return container_->GetMTLDevice();
-  }
-
   MTLCompiledGraphicsPipeline *
   GraphicsPipeline(const MTL_GRAPHICS_PIPELINE_DESC &desc) override {
     return pipeline_cache_->GraphicsPipeline(desc);
@@ -1335,8 +1343,6 @@ public:
   ComputePipeline(ManagedShader shader) override {
     return pipeline_cache_->ComputePipeline(shader);
   }
-
-  Device &GetMullionDevice() override { return device_; };
 
   void CreateCommandList(ID3D11CommandList** pCommandList) final {
     commandlist_pool_->CreateCommandList(pCommandList);
@@ -1348,12 +1354,6 @@ public:
 
   virtual IMTLD3D11DeviceContext *GetImmediateContextPrivate() final {
     return context_.get();
-  };
-
-  virtual unsigned int GetDirectXVersion() final {
-    if (feature_flags_ & router::d3d10_layer)
-      return 10;
-    return feature_flags_ & router::d3d9_layer ? 9 : 11;
   };
 
   HRESULT STDMETHODCALLTYPE RegisterDeviceRemovedEvent(HANDLE event, DWORD *cookie) final {
@@ -1452,7 +1452,6 @@ private:
 
   MTLDXGIObject<IMTLDXGIDevice> *container_;
   D3D_FEATURE_LEVEL feature_level_;
-  UINT feature_flags_;
   std::atomic<HRESULT> removed_ = S_OK;
   mullion::mutex removal_mutex_;
   DWORD removal_cookie_ = 0;
@@ -1464,41 +1463,32 @@ private:
 
   StateObjectCache<D3D11_SAMPLER_DESC, D3D11SamplerState> sampler_states_;
   StateObjectCache<D3D11_RASTERIZER_DESC2, IMTLD3D11RasterizerState> rasterizer_states_;
-  IMTLD3D11RasterizerState *default_rasterizer_state_;
   StateObjectCache<D3D11_DEPTH_STENCIL_DESC, IMTLD3D11DepthStencilState> depthstencil_states_;
 
   std::unique_ptr<MTLD3D11CommandListPoolBase> commandlist_pool_;
   std::unique_ptr<MTLD3D11PipelineCacheBase> pipeline_cache_;
 
-  Device& device_;
-  /** ensure destructor called first */
+  // the context must release its lists before the pools disappear
   std::unique_ptr<MTLD3D11DeviceContextBase> context_;
-  std::unique_ptr<MTLD3D10Device> d3d10_;
-  std::atomic<bool> d3d10_interfaces_ = GetDirectXVersion() == 10;
+  std::once_flag init_d3d10_;
+  std::optional<MTLD3D10Device> d3d10_;
+  std::atomic<bool> d3d10_interfaces_ = api() == ImmediateApi::D3D10;
   D3D11Multithread d3dmt_;
   std::unique_ptr<D3D11InfoQueue> info_queue_;
 };
 
-/**
- * \brief D3D11 device container
- *
- * Stores all the objects that contribute to the D3D11
- * device implementation, including the DXGI device.
- */
-class MTLD3D11DXGIDevice final : public MTLDXGIObject<IMTLDXGIDevice> {
+// all interfaces share this identity. the queue drains before the context and pools disappear.
+class ImmediateContainer final : public MTLDXGIObject<IMTLDXGIDevice> {
 public:
   friend class MTLDXGIMetalLayerFactory;
 
-  MTLD3D11DXGIDevice(std::unique_ptr<Device> &&device, IMTLDXGIAdapter *adapter,
-                     D3D_FEATURE_LEVEL feature_level, UINT feature_flags)
-      : adapter_(adapter), device(std::move(device)),
-        cmd_queue_(this->device->queue()),
-        d3d11_device_(this, adapter, feature_level, feature_flags,
-                      *this->device.get()) {
-    cmd_queue_.device_failed = [this] { d3d11_device_.DeviceRemoved(DXGI_ERROR_DEVICE_HUNG); };
+  ImmediateContainer(
+      WMT::Device metal, IMTLDXGIAdapter *adapter, D3D_FEATURE_LEVEL level, ImmediateOptions options
+  ) : adapter_(adapter), device_(metal), d3d11_device_(this, adapter, level, options, device_) {
+    device_.queue().device_failed = [this] { d3d11_device_.DeviceRemoved(DXGI_ERROR_DEVICE_HUNG); };
   }
 
-  ~MTLD3D11DXGIDevice() {
+  ~ImmediateContainer() {
     // a failing buffer retired during destruction must not signal the application's events.
     {
       std::lock_guard lock(d3d11_device_.removal_mutex_);
@@ -1506,9 +1496,12 @@ public:
     }
     // submitted work can still be consumed through the D3D12 device
     if (on12_)
-      cmd_queue_.StopEncoding();
+      device_.queue().StopEncoding();
     // queued command lists must release their private references before their pool is destroyed
-    cmd_queue_.Shutdown();
+    device_.queue().Shutdown();
+    // at process exit Wine has already stopped the compiler threads
+    if (this_thread::isInModuleDetachment())
+      (void)d3d11_device_.pipeline_cache_.release();
   }
 
   HRESULT
@@ -1537,7 +1530,10 @@ public:
     if (riid == __uuidof(ID3D10Device) || riid == __uuidof(ID3D10Device1)) {
       if (!d3d11_device_.d3d10_interfaces_)
         return E_NOINTERFACE;
-      *ppvObject = ref_and_cast<ID3D10Device>(d3d11_device_.d3d10_.get());
+      std::call_once(d3d11_device_.init_d3d10_, [this] {
+        d3d11_device_.d3d10_.emplace(&d3d11_device_, d3d11_device_.context_.get());
+      });
+      *ppvObject = ref_and_cast<ID3D10Device>(&*d3d11_device_.d3d10_);
       return S_OK;
     }
 
@@ -1654,14 +1650,14 @@ public:
   HRESULT STDMETHODCALLTYPE SetMaximumFrameLatency(UINT MaxLatency) override {
     if (MaxLatency > 16)
       return DXGI_ERROR_INVALID_CALL;
-    cmd_queue_.SetMaxLatency(MaxLatency);
+    device_.queue().SetMaxLatency(MaxLatency);
     return S_OK;
   }
 
   HRESULT STDMETHODCALLTYPE GetMaximumFrameLatency(UINT *pMaxLatency) override {
     if (!pMaxLatency)
       return DXGI_ERROR_INVALID_CALL;
-    *pMaxLatency = cmd_queue_.GetMaxLatency();
+    *pMaxLatency = device_.queue().GetMaxLatency();
     return S_OK;
   }
 
@@ -1686,7 +1682,7 @@ public:
   void STDMETHODCALLTYPE Trim() override { WARN("DXGIDevice3::Trim: no-op"); };
 
   WMT::Device STDMETHODCALLTYPE GetMTLDevice() override {
-    return adapter_->GetMTLDevice();
+    return device_.device();
   }
 
   HRESULT STDMETHODCALLTYPE CreateSwapChain(
@@ -1698,7 +1694,8 @@ public:
                                  ppSwapChain);
   }
 
-  // makes this a device D3D11On12CreateDevice made on a D3D12 device
+  MTLD3D11Device *interfaces() { return &d3d11_device_; }
+
   void
   AttachD3D11On12(IMTLD3D11On12Source2 *source, ID3D12Device *d3d12, ID3D12CommandQueue *queue) {
     d3d11_device_.shares_with_d3d12 = true;
@@ -1710,8 +1707,7 @@ public:
 
 private:
   Com<IMTLDXGIAdapter> adapter_;
-  std::unique_ptr<Device> device;
-  CommandQueue &cmd_queue_;
+  ImmediateDevice device_;
   MTLD3D11DeviceImpl d3d11_device_;
   // last, so it goes first: it holds the D3D12 device and queue
   std::unique_ptr<D3D11On12Device> on12_;
@@ -1739,25 +1735,25 @@ MTLD3D11Device::TakeFormatViewMoves() {
   return std::exchange(format_view_moves_, {});
 }
 
-Com<IMTLDXGIDevice> CreateD3D11Device(std::unique_ptr<Device> &&device,
-                                      IMTLDXGIAdapter *adapter,
-                                      D3D_FEATURE_LEVEL feature_level,
-                                      UINT feature_flags) {
-  return Com<IMTLDXGIDevice>::transfer(new MTLD3D11DXGIDevice(
-      std::move(device), adapter, feature_level, feature_flags));
-};
+Com<MTLD3D11Device>
+CreateImmediateContainer(IMTLDXGIAdapter *adapter, D3D_FEATURE_LEVEL level, ImmediateOptions options) {
+  auto *device = new ImmediateContainer(adapter->GetMTLDevice(), adapter, level, options);
+  return Com<MTLD3D11Device>::transfer(device->interfaces());
+}
 
 HRESULT
 CreateD3D11On12Device(
     IMTLD3D11On12Source2 *source, ID3D12Device *d3d12, ID3D12CommandQueue *queue, D3D_FEATURE_LEVEL feature_level,
-    UINT flags, ID3D11Device **ppDevice
+    ImmediateOptions options, MTLD3D11Device **ppDevice
 ) {
   Com<IMTLDXGIAdapter> adapter;
   if (FAILED(source->GetAdapter(IID_PPV_ARGS(&adapter))))
     return E_INVALIDARG;
-  auto device = Com<MTLD3D11DXGIDevice>::transfer(new MTLD3D11DXGIDevice(
-      std::make_unique<Device>(source->GetMTLDevice()), adapter.ptr(), feature_level, flags));
+  auto device = Com<ImmediateContainer>::transfer(new ImmediateContainer(
+      source->GetMTLDevice(), adapter.ptr(), feature_level, options));
   device->AttachD3D11On12(source, d3d12, queue);
-  return device->QueryInterface(IID_PPV_ARGS(ppDevice));
+  *ppDevice = ref(device->interfaces());
+  return S_OK;
 }
+
 } // namespace mullion

@@ -17,6 +17,7 @@
  */
 
 #pragma once
+#include "mullion_api.hpp"
 
 #include "Metal.hpp"
 #include "mullion_deptrack.hpp"
@@ -27,11 +28,12 @@
 #include "thread.hpp"
 #include "util_flags.hpp"
 #include "util_svector.hpp"
+#include <atomic>
 #include <memory>
 
 namespace mullion {
 
-BufferPages AllocateBufferPages(WMTBufferInfo &info);
+MULLION_API BufferPages AllocateBufferPages(WMTBufferInfo &info);
 
 // a Metal buffer, zero at first, whose `memory` the CPU reads or writes unless it is private. a 32-bit process cannot
 // address Metal's own memory: there a shared one is over pages of the process's, which must outlast its GPU work too
@@ -43,7 +45,7 @@ struct HostBuffer {
   HostBuffer() = default;
   enum class Initial { Zero, Overwrite };
   // empty when there is no memory for it
-  HostBuffer(
+  MULLION_API HostBuffer(
       WMT::Device device, uint64_t length, WMTResourceOptions options = WMTResourceStorageModeShared,
       Initial initial = Initial::Zero
   );
@@ -69,38 +71,26 @@ enum class BufferAllocationFlag : uint32_t {
   GpuManaged = 4,
   /* will allocate at least one page of memory and try to suballocate from that */
   SuballocateFromOnePage = 5,
-  /* an application's resource, which a 32-bit process has an address for only from Map to Unmap (BufferAllocation::Map) */
-  MapOnRequest = 6,
-};
-
-struct BufferViewKey {
-  union {
-    struct {
-      uint32_t index;
-      uint32_t valid_bits;
-    };
-    uint64_t impl_;
-  };
-
-  BufferViewKey() {
-    impl_ = 0;
-  }
-  BufferViewKey(uint64_t impl) {
-    impl_ = impl;
-  }
-  BufferViewKey(uint32_t index, std::nullopt_t ensure_correct_constructor) {
-    this->index = index;
-    valid_bits = ~0u;
-  }
-  operator uint64_t() const {
-    return impl_;
-  }
 };
 
 struct BufferViewDescriptor {
   WMTPixelFormat format;
   // a written view: Metal reads some formats' texture buffers only
   bool write = false;
+};
+
+// the D12 CPU descriptor has one word for a typed view, including its format swizzle.
+struct BufferViewKey {
+  static constexpr uint32_t written = 1u << 31;
+  uint32_t bits = 0;
+
+  BufferViewKey() = default;
+  BufferViewKey(uint64_t word) : bits(uint32_t(word)) {}
+  explicit BufferViewKey(BufferViewDescriptor desc) : bits(uint32_t(desc.format) | (desc.write ? written : 0)) {}
+
+  WMTPixelFormat format() const { return WMTPixelFormat(bits & ~written); }
+  bool write() const { return bits & written; }
+  operator uint64_t() const { return bits; }
 };
 
 class Buffer;
@@ -114,14 +104,13 @@ struct BufferView {
   WMT::Reference<WMT::Texture> texture;
   uint64_t gpu_resource_id;
   uint64_t suballocation_texel;
+  bool atomic = false;
   MULLION_RESOURCE_RESIDENCY_STATE residency{};
-  // the windows after this one, of an allocation wider than kTextureBufferWidth texels
-  std::vector<std::unique_ptr<BufferView>> windows;
+  const BufferViewKey key;
+  const uint64_t start;
 
-  BufferView(WMT::Reference<WMT::Texture> &&texture, uint64_t gpu_resource_id, uint64_t suballocation_texel) :
-      texture(std::move(texture)),
-      gpu_resource_id(gpu_resource_id),
-      suballocation_texel(suballocation_texel) {}
+  BufferView(BufferViewKey key, uint64_t start, uint64_t texels) :
+      gpu_resource_id(0), suballocation_texel(texels), key(key), start(start) {}
 };
 
 class BufferAllocation final : public Allocation {
@@ -150,17 +139,6 @@ public:
   hostAddress() const noexcept {
     return info_.memory.address();
   }
-
-  // "The first call to Map allocates a CPU virtual address range for the resource. The last call to Unmap deallocates
-  // the CPU virtual address range" (ID3D12Resource::Map): so in a 32-bit process, whose addresses run out. null when
-  // it has none left
-#ifdef __i386__
-  void *Map();
-  void Unmap();
-#else
-  void *Map() noexcept { return mappedMemory_; }
-  void Unmap() noexcept {}
-#endif
 
   uint64_t
   gpuAddress() const noexcept {
@@ -233,23 +211,16 @@ private:
       WMT::Reference<WMT::Buffer> &&buffer, const WMTBufferInfo &info, Flags<BufferAllocationFlag> flags
   );
   void free();
-#ifdef __i386__
-  ~BufferAllocation();
-#endif
 
   BufferAllocation(const BufferAllocation &) = delete;
   BufferAllocation(BufferAllocation &&) = delete;
 
-#ifdef __i386__
-  // Map's view of the buffer's memory, and how many times it is mapped
-  mullion::mutex view_mutex_;
-  void *view_ = nullptr;
-  uint32_t view_offset_ = 0, maps_ = 0;
-#endif
   WMT::Reference<WMT::Buffer> obj_;
   WMTBufferInfo info_;
-  uint32_t version_ = 0;
   Flags<BufferAllocationFlag> flags_;
+  // views never move or expire before the allocation that owns them.
+  mullion::mutex views_mutex_;
+  std::atomic<BufferView *> last_view_{nullptr};
   small_vector<std::unique_ptr<BufferView>, 1> cached_view_;
   void *mappedMemory_;
   uint64_t gpuAddress_;
@@ -263,7 +234,7 @@ private:
 
 class Buffer : public RcObject<Buffer> {
 public:
-  BufferViewKey createView(BufferViewDescriptor const &);
+  BufferViewKey createView(BufferViewDescriptor desc) const { return BufferViewKey(desc); }
 
   constexpr BufferAllocation *
   current() {
@@ -272,50 +243,43 @@ public:
 
   // names: how many the allocation holds, for a buffer that suballocates; none asks for a page's worth.
   // memory: the application's own pages to wrap, kept for the allocation's life
-  Rc<BufferAllocation> allocate(Flags<BufferAllocationFlag> flags, uint32_t names = 0, std::shared_ptr<void> memory = {});
+  MULLION_API Rc<BufferAllocation> allocate(Flags<BufferAllocationFlag> flags, uint32_t names = 0, std::shared_ptr<void> memory = {});
   static constexpr auto placement_options = WMTResourceHazardTrackingModeUntracked;
-  Rc<BufferAllocation> place(WMT::Heap heap, uint64_t offset);
+  MULLION_API Rc<BufferAllocation> place(WMT::Heap heap, uint64_t offset);
   // a placement sparse buffer, whose tiles are mapped to heaps later
-  Rc<BufferAllocation> allocate(Flags<BufferAllocationFlag> flags, WMTSparsePageSize page_size);
+  MULLION_API Rc<BufferAllocation> allocate(Flags<BufferAllocationFlag> flags, WMTSparsePageSize page_size);
   // an allocation of a Metal buffer another API made, at its GPU address and with its CPU mapping or none
   // (D3D11On12's wrapped resources)
-  Rc<BufferAllocation>
+  MULLION_API Rc<BufferAllocation>
   wrap(WMT::Reference<WMT::Buffer> &&buffer, const WMTBufferInfo &info, Flags<BufferAllocationFlag> flags);
 
-  Rc<BufferAllocation> rename(Rc<BufferAllocation> &&newAllocation);
+  MULLION_API Rc<BufferAllocation> rename(Rc<BufferAllocation> &&newAllocation);
 
   Buffer(uint64_t length, WMT::Device device) : length_(length), device_(device) {}
 
-  WMT::Texture view(BufferViewKey key);
-  WMT::Texture view(BufferViewKey key, BufferAllocation *allocation);
+  MULLION_API WMT::Texture view(BufferViewKey key);
+  MULLION_API WMT::Texture view(BufferViewKey key, BufferAllocation *allocation);
 
-  BufferView const &view_(BufferViewKey key); 
-  BufferView const &view_(BufferViewKey key, BufferAllocation *allocation);
+  MULLION_API BufferView const &view_(BufferViewKey key);
+  MULLION_API BufferView const &view_(BufferViewKey key, BufferAllocation *allocation);
   // the window that holds a view whose first texel is `texel`, and that texel's index in it
-  std::pair<BufferView &, uint64_t> view_(BufferViewKey key, BufferAllocation *allocation, uint64_t texel);
+  MULLION_API std::pair<BufferView &, uint64_t> view_(BufferViewKey key, BufferAllocation *allocation, uint64_t texel);
 
   constexpr uint64_t
   length() {
     return length_;
   };
 
-  // under the lock createView takes to add a view, which may move the descriptors
-  WMTPixelFormat pixelFormat(BufferViewKey view) {
-    std::shared_lock<mullion::shared_mutex> lock(mutex_);
-    return viewDescriptors_[view.index].format;
-  }
+  WMTPixelFormat pixelFormat(BufferViewKey view) const { return view.format(); }
 
 private:
-  void prepareAllocationViews(BufferAllocation *allocation);
-  BufferView &cachedView(BufferViewKey key, BufferAllocation *allocation);
+  BufferView &cachedView(BufferViewKey key, BufferAllocation *allocation, uint64_t start);
+  BufferView &makeView(BufferViewKey key, BufferAllocation *allocation, uint64_t start);
 
   uint64_t length_;
 
   Rc<BufferAllocation> current_;
-  uint32_t version_ = 0;
 
-  small_vector<BufferViewDescriptor, 1> viewDescriptors_;
-  mullion::shared_mutex mutex_;
   WMT::Device device_;
 };
 

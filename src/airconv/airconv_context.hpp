@@ -21,4 +21,6 @@ void linkSamplePos(llvm::Module &M);
 
 void linkTessellation(llvm::Module &M);
 
+bool linkRayQuery(llvm::Module &M);
+
 } // namespace mullion

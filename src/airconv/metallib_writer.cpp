@@ -25,6 +25,29 @@ struct InputAttribute {
 
 llvm::Error MetallibWriter::Write(llvm::Module &module, raw_ostream &OS) {
 
+  auto read_number = [](const MDOperand &operand, uint16_t &out) {
+    auto *constant = mdconst::dyn_extract_or_null<ConstantInt>(operand.get());
+    if (!constant || constant->getValue().getActiveBits() > 16)
+      return false;
+    out = uint16_t(constant->getZExtValue());
+    return true;
+  };
+  uint16_t air_major = 0, air_minor = 0, language_major = 0, language_minor = 0;
+  auto tuple = [&](StringRef name) -> MDTuple * {
+    auto *node = module.getNamedMetadata(name);
+    return node && node->getNumOperands() == 1 ? dyn_cast<MDTuple>(node->getOperand(0)) : nullptr;
+  };
+  auto *air_tuple = tuple("air.version");
+  auto *language_tuple = tuple("air.language_version");
+  auto language = language_tuple && language_tuple->getNumOperands() >= 3
+                      ? dyn_cast_or_null<MDString>(language_tuple->getOperand(0).get())
+                      : nullptr;
+  if (!air_tuple || air_tuple->getNumOperands() < 2 || !read_number(air_tuple->getOperand(0), air_major) ||
+      !read_number(air_tuple->getOperand(1), air_minor) || !language || language->getString() != "Metal" ||
+      !read_number(language_tuple->getOperand(1), language_major) ||
+      !read_number(language_tuple->getOperand(2), language_minor))
+    return createStringError(inconvertibleErrorCode(), "the module has no valid air.version and air.language_version");
+
   SmallVector<char, 0> public_metadata;
   SmallVector<char, 0> private_metadata;
   SmallVector<char, 0> function_def;
@@ -71,10 +94,10 @@ llvm::Error MetallibWriter::Write(llvm::Module &module, raw_ostream &OS) {
                                    .BitcodeOffset = 0,
                                })
                             << value(MTLB_VERS_TAG{
-                                   .airVersionMajor = 2,
-                                   .airVersionMinor = 6,
-                                   .languageVersionMajor = 3,
-                                   .languageVersionMinor = 1,
+                                   .airVersionMajor = air_major,
+                                   .airVersionMinor = air_minor,
+                                   .languageVersionMajor = language_major,
+                                   .languageVersionMinor = language_minor,
                                });
         if (type == FunctionType::Vertex && fn->getNumOperands() > 3) {
           // !{"air.patch", domain}, and the control points, if any: !"air.patch_control_point", i32 count

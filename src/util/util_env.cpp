@@ -20,13 +20,11 @@
 #endif
 
 #include "util_env.hpp"
-#include <cstring>
 #include "unknwn.h"
 
 namespace mullion::env {
 
 std::string getEnvVar(const char *name) {
-  std::string value;
 #ifdef _WIN32
   std::wstring wide_name = str::tows(name);
   for (;;) {
@@ -37,19 +35,13 @@ std::string getEnvVar(const char *name) {
     DWORD len = ::GetEnvironmentVariableW(wide_name.c_str(), result.data(), size);
     if (!len)
       return "";
-    if (len < size) {
-      value = str::fromws(result.data());
-      break;
-    }
+    if (len < size)
+      return str::fromws(result.data());
   }
 #else
   const char *result = std::getenv(name);
-  value = result ? result : "";
+  return result ? result : "";
 #endif
-  // a variable that had DXMT's name still answers to it
-  if (value.empty() && !std::strncmp(name, "MULLION_", 8))
-    return getEnvVar(("DXMT_" + std::string(name + 8)).c_str());
-  return value;
 }
 
 bool metalVR() {

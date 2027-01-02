@@ -99,13 +99,13 @@ public:
         },
         air::to_air_scaler_type(Iter->second.scaler_type)
     );
-    auto MemoryAccess = Iter->second.written ? (Iter->second.read ? Texture::MemoryAccess::acesss_readwrite
-                                                                  : Texture::MemoryAccess::access_write)
+    auto MemoryAccess = Iter->second.written ? (Iter->second.fenced() ? Texture::MemoryAccess::acesss_readwrite
+                                                                      : Texture::MemoryAccess::access_write)
                                              : Texture::MemoryAccess::access_read;
 
     return TextureDescirptor{
         Handle,  Metadata, Iter->second.global_coherent, ResourceKind, ResourceKindLogical, MemoryAccess, SampleType,
-        nullptr, true
+        nullptr, true, Iter->second.written && !Iter->second.read
     };
   }
 

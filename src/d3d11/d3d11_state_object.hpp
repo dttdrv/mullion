@@ -7,11 +7,32 @@
 #include "thread.hpp"
 #include "util_hash.hpp"
 #include "mullion_sampler.hpp"
+#include "mullion_state.hpp"
 #include "mullion_command.hpp"
+
+namespace mullion {
+constexpr D3D11_RASTERIZER_DESC2 kDefaultRasterizerDesc = {
+    .FillMode = D3D11_FILL_SOLID,
+    .CullMode = D3D11_CULL_BACK,
+    .FrontCounterClockwise = FALSE,
+    .DepthBias = 0,
+    .DepthBiasClamp = 0.0f,
+    .SlopeScaledDepthBias = 0.0f,
+    .DepthClipEnable = TRUE,
+    .ScissorEnable = FALSE,
+    .MultisampleEnable = FALSE,
+    .AntialiasedLineEnable = FALSE,
+    .ForcedSampleCount = 0,
+    .ConservativeRaster = D3D11_CONSERVATIVE_RASTERIZATION_MODE_OFF,
+};
+
+constexpr RasterizerBinding kDefaultRasterizer{kDefaultRasterizerDesc, 0, 1};
+} // namespace mullion
 
 DEFINE_COM_INTERFACE("03629ed8-bcdd-4582-8997-3817209a34f4",
                      IMTLD3D11RasterizerState)
     : public ID3D11RasterizerState2 {
+  mullion::RasterizerBinding binding = mullion::kDefaultRasterizer;
   virtual void SetupRasterizerState(wmtcmd_render_setrasterizerstate& cmd) = 0;
   // the depth bias Metal is given, for a depth attachment of `format`, where `biased` primitives rasterize
   virtual mullion::MetalDepthBias DepthBias(mullion::DepthBiasFormat format, bool biased) = 0;
@@ -31,6 +52,7 @@ DEFINE_COM_INTERFACE("03629ed8-bcdd-4582-8997-3817209a34f4",
 DEFINE_COM_INTERFACE("b01aaffa-b4d3-478a-91be-6195f215aaba",
                      IMTLD3D11DepthStencilState)
     : public ID3D11DepthStencilState {
+  mullion::DepthStencilBinding binding;
   virtual WMT::DepthStencilState GetDepthStencilState(uint32_t planar_flags, uint32_t readonly_flags) = 0;
   virtual bool IsEnabled() = 0;
 };
@@ -38,6 +60,7 @@ DEFINE_COM_INTERFACE("b01aaffa-b4d3-478a-91be-6195f215aaba",
 DEFINE_COM_INTERFACE("279a1d66-2fc1-460c-a0a7-a7a5f2b7a48f",
                      IMTLD3D11BlendState)
     : public ID3D11BlendState1 {
+  const mullion::BlendBinding *binding;
   virtual bool IsDualSourceBlending() = 0;
   virtual bool IsAlphaToCoverage() = 0;
   virtual SM50_SHADER_BLEND
@@ -181,37 +204,26 @@ public:
   HRESULT CreateStateObject(const DESC *pDesc, Object **ppRet);
 
 private:
-  // the one object of `desc`, made by `make` the first time; one it fails to make (null) is not kept
+  // the object borrows its description from the map key. rehash preserves references and only failures are erased.
   template <typename Make>
   HRESULT
-  Find(const DESC &desc, Object **ppRet, Make &&make) {
-    auto &object = cache[desc];
-    if (!object && !(object = make())) {
-      cache.erase(desc);
+  Find(const DESC &desc, Object **ppRet, Make &&make) try {
+    auto [entry, fresh] = cache.try_emplace(desc);
+    auto &object = entry->second;
+    if (fresh && !(object = make(entry->first))) {
+      cache.erase(entry);
       return E_FAIL;
     }
     *ppRet = ref(object.get());
     return S_OK;
+  } catch (const std::bad_alloc &) {
+    cache.erase(desc);
+    return E_OUTOFMEMORY;
   }
 
   MTLD3D11Device *device;
   std::unordered_map<DESC, std::unique_ptr<ManagedDeviceChild<Object>>> cache;
   mullion::mutex mutex_cache;
-};
-
-constexpr D3D11_RASTERIZER_DESC2 kDefaultRasterizerDesc = {
-    .FillMode = D3D11_FILL_SOLID,
-    .CullMode = D3D11_CULL_BACK,
-    .FrontCounterClockwise = FALSE,
-    .DepthBias = 0,
-    .DepthBiasClamp = 0.0f,
-    .SlopeScaledDepthBias = 0.0f,
-    .DepthClipEnable = TRUE,
-    .ScissorEnable = FALSE,
-    .MultisampleEnable = FALSE,
-    .AntialiasedLineEnable = FALSE,
-    .ForcedSampleCount = 0,
-    .ConservativeRaster = D3D11_CONSERVATIVE_RASTERIZATION_MODE_OFF,
 };
 
 constexpr D3D11_RENDER_TARGET_BLEND_DESC1 kDefaultRenderTargetBlendDesc = {

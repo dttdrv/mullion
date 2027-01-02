@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: LGPL-2.1-or-later
 #pragma once
+#include "mullion_api.hpp"
 
 #include "mullion_async_ring.hpp"
 #include "mullion_presenter.hpp"
@@ -7,14 +8,14 @@
 
 namespace mullion {
 
-bool AsyncPresentEnabled();
+MULLION_API bool AsyncPresentEnabled();
 
 class AsyncPresenter final : public RcObject<AsyncPresenter> {
 public:
-  explicit AsyncPresenter(Rc<Presenter> presenter);
-  ~AsyncPresenter();
+  explicit MULLION_API AsyncPresenter(Rc<Presenter> presenter);
+  MULLION_API ~AsyncPresenter();
 
-  bool isAsyncEligible(double after, const Presenter::PresentState &state, bool occluded) const;
+  MULLION_API bool isAsyncEligible(double after, const Presenter::PresentState &state, bool occluded) const;
 
   // a cancelled producer releases its reservation without advancing the GPU timeline
   class Slot : public AsyncPresentRing::Slot {
@@ -47,12 +48,12 @@ public:
 
   using Write = std::optional<Slot>;
 
-  Write acquireSlot(const Presenter::PresentState &state);
-  void syncBarrier();
+  MULLION_API Write acquireSlot(const Presenter::PresentState &state);
+  MULLION_API void syncBarrier();
 
 private:
-  void publishSlot(const Slot &slot);
-  void abortSlot(const Slot &slot);
+  MULLION_API void publishSlot(const Slot &slot);
+  MULLION_API void abortSlot(const Slot &slot);
   enum class PresentStatus { Committed, Retry, Drop };
 
   void drain(std::unique_lock<mutex> &layer, unsigned count);

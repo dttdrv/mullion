@@ -118,7 +118,7 @@ HRESULT MTLD3D9SwapChain::copy_to_front(const RECT *source, const RECT *destinat
     context->ResolveSubresource(presentation_target_.Get(), 0, back->texture(), 0,
                                 to_dxgi_format(parameters_.BackBufferFormat));
     // a multisampled chain is D3DSWAPEFFECT_DISCARD's, so its samples need no store
-    device_.context1_->DiscardResource(back->texture());
+    device_.context_->DiscardResource(back->texture());
     return S_OK;
   }
   if (!source && !destination) {
@@ -218,7 +218,7 @@ HRESULT STDMETHODCALLTYPE MTLD3D9SwapChain::Present(const RECT *source, const RE
     return D3DERR_WASSTILLDRAWING;
   // before the resolve, while the pass that drew the depth is the last one and can still leave out its store
   if (auto *depth = device_.depth_stencil_; implicit() && depth && depth->undefined_after_present())
-    device_.context1_->DiscardResource(depth->texture());
+    device_.context_->DiscardResource(depth->texture());
   if (presentation_target_) {
     if (HRESULT hr = copy_to_front(source, destination, window ? window : parameters_.hDeviceWindow); FAILED(hr))
       return hr;

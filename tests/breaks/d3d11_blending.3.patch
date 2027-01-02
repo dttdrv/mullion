@@ -1,8 +1,12 @@
 # use the red blend constant in the alpha channel
---- a/src/d3d11/d3d11_context_impl.cpp
-+++ b/src/d3d11/d3d11_context_impl.cpp
-@@ -6313,3 +6313,3 @@
-         cmd.blue = b;
--        cmd.alpha = a;
-+        cmd.alpha = r;
-         cmd.stencil_ref = cmd.back_stencil_ref = stencil_ref;
+--- a/src/mullion/mullion_command_context.hpp
++++ b/src/mullion/mullion_command_context.hpp
+@@ -239,7 +239,7 @@
+     cmd.red = factor[0];
+     cmd.green = factor[1];
+     cmd.blue = factor[2];
+-    cmd.alpha = factor[3];
++    cmd.alpha = factor[0];
+   }
+
+   void

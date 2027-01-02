@@ -1,16 +1,18 @@
 #pragma once
 
-#include "airconv_ray.h"
+#include "airconv_bvh.h"
 #include "d3d12_device.hpp"
 
 namespace mullion {
 
-// what the memory of a Direct3D 12 acceleration structure starts with. the GPU finds a structure by its address
-// through it: a top-level build for its instances' structures, a shader for the one it traces
-struct AccelerationStructureHeader {
-  uint64_t structure; // the Metal structure's resource ID
-  uint64_t instances; // of a top-level structure: the GPU address of its instances as Metal built them
-};
+// Metal feature set tables: "Address-driven acceleration structure builds", distinct from tracing rays. their native
+// Metal 4 build and stream commands are macOS 26's; macOS 15's Metal 3.2 builds the compute BVH instead
+inline bool
+AddressDrivenBuilds(WMT::Device device) {
+  return device.supportsFamily(WMTGPUFamilyApple9) && device.supportsFamily(WMTGPUFamilyMetal4);
+}
+
+using AccelerationStructureHeader = SM50_RAY_HEADER;
 
 static_assert(sizeof(AccelerationStructureHeader) == SM50_NULL_ACCELERATION_STRUCTURE_HEADER_SIZE);
 
@@ -47,6 +49,10 @@ struct AccelerationStructureInputs : std::enable_shared_from_this<AccelerationSt
   uint32_t
   count() const {
     return top() ? instance_count : geometries.size();
+  }
+  uint64_t
+  geometryTable() const {
+    return geometries.empty() ? 0 : data.address + size;
   }
   ~AccelerationStructureInputs();
 };
@@ -91,11 +97,13 @@ VisualizationLayout(bool top, uint64_t count, uint64_t data_size) {
   return {top, count, data_size, sizeof(D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_TOOLS_VISUALIZATION_HEADER)};
 }
 
-// what serialized structures of this layout say they are from (DXR, "CheckDriverMatchingIdentifier"): inputs are
-// rebuilt, so any device takes them
-constexpr D3D12_SERIALIZED_DATA_DRIVER_MATCHING_IDENTIFIER kSerializedIdentifier = {
-    {0x9d3c1f52, 0x6a0e, 0x4b7d, {0x8e, 0x21, 0x4d, 0x55, 0x4c, 0x4c, 0x49, 0x4f}}, {1}
-};
+// both paths rebuild from the same inputs, but the caller reserves DeserializedSizeInBytes before the rebuild.
+// the serialized destination must also match whether the mesh embeds primitive data.
+inline D3D12_SERIALIZED_DATA_DRIVER_MATCHING_IDENTIFIER
+SerializedIdentifier(MTLD3D12Device *device) {
+  return {{0x9d3c1f52, 0x6a0e, 0x4b7d, {0x8e, 0x21, 0x4d, 0x55, 0x4c, 0x4c, 0x49, 0x4f}},
+          {3, device->ComputeRays(), device->keep_structure_inputs}};
+}
 
 // the addresses a geometry has, in the order their data is kept
 inline std::array<D3D12_GPU_VIRTUAL_ADDRESS *, 3>
@@ -191,8 +199,9 @@ DeserializedInputs(
 }
 
 // the Metal side of a Direct3D 12 acceleration structure, which the device keeps by GPU address
-struct AccelerationStructure {
+struct AccelerationStructure : std::enable_shared_from_this<AccelerationStructure> {
   MTLD3D12Device *device;
+  D3D12_GPU_VIRTUAL_ADDRESS address;
   Resident<WMT::AccelerationStructure> structure;
   // a top-level structure's instances, as MTLIndirectAccelerationStructureInstanceDescriptor
   Resident<WMT::Buffer> instances;
@@ -200,19 +209,25 @@ struct AccelerationStructure {
   uint64_t size = 0;
   uint32_t instance_capacity = 0;
   CompactedSize compacted_size;
-  // what the queue has run of it so far: whether a build or a copy has filled it, and of what inputs. lists are
-  // recorded in any order, so only the queue knows
-  bool built = false;
+  // an unresolved scene is superseded even by an in-place rebuild.
+  uint64_t generation = 0;
   std::shared_ptr<const AccelerationStructureInputs> inputs;
 
-  AccelerationStructure(MTLD3D12Device *device, uint64_t size, uint32_t instance_count);
+  AccelerationStructure(MTLD3D12Device *device, uint64_t size, uint32_t instance_count, uint64_t address);
   ~AccelerationStructure();
+};
+
+// a build or a copy fills a structure when the queue gets to it: its inputs are then `kept`, or those `from` has
+struct AccelerationStructureFilled {
+  AccelerationStructure *structure;
+  AccelerationStructureInputs *kept;
+  AccelerationStructure *from;
+  AccelerationStructureFilled *next;
 };
 
 // a smaller mesh can take more Metal scratch than the one the application queried. use only one aligned
 // slot of the application's scratch and let the recording supply larger ranges.
 constexpr uint64_t kAccelerationStructureScratch = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BYTE_ALIGNMENT;
-constexpr uint64_t kAccelerationStructureInstanceSize = sizeof(SM50_RAY_INSTANCE);
 
 // the size of a structure as Direct3D 12 has it: Metal's, at the alignment of structures, and never less than a header
 constexpr uint64_t
@@ -225,38 +240,102 @@ AccelerationStructureSize(uint64_t size) {
 
 // the vertex formats ray tracing takes (DXR spec, D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC): a position is the first
 // three components, or two with z = 0
-inline WMTAttributeFormat
+struct PositionFormat {
+  WMTAttributeFormat metal;
+  SM50_BVH_FORMAT compute;
+};
+
+inline PositionFormat
 AccelerationStructureVertexFormat(DXGI_FORMAT Format) {
   switch (Format) {
   case DXGI_FORMAT_R32G32_FLOAT:
-    return WMTAttributeFormatFloat2;
+    return {WMTAttributeFormatFloat2, SM50_BVH_FLOAT2};
   case DXGI_FORMAT_R32G32B32_FLOAT:
-    return WMTAttributeFormatFloat3;
+    return {WMTAttributeFormatFloat3, SM50_BVH_FLOAT3};
   case DXGI_FORMAT_R16G16_FLOAT:
-    return WMTAttributeFormatHalf2;
+    return {WMTAttributeFormatHalf2, SM50_BVH_HALF2};
   case DXGI_FORMAT_R16G16B16A16_FLOAT:
-    return WMTAttributeFormatHalf3;
+    return {WMTAttributeFormatHalf3, SM50_BVH_HALF3};
   case DXGI_FORMAT_R16G16_SNORM:
-    return WMTAttributeFormatShort2Normalized;
+    return {WMTAttributeFormatShort2Normalized, SM50_BVH_SNORM16_2};
   case DXGI_FORMAT_R16G16B16A16_SNORM:
-    return WMTAttributeFormatShort3Normalized;
+    return {WMTAttributeFormatShort3Normalized, SM50_BVH_SNORM16_3};
   case DXGI_FORMAT_R16G16_UNORM:
-    return WMTAttributeFormatUShort2Normalized;
+    return {WMTAttributeFormatUShort2Normalized, SM50_BVH_UNORM16_2};
   case DXGI_FORMAT_R16G16B16A16_UNORM:
-    return WMTAttributeFormatUShort3Normalized;
+    return {WMTAttributeFormatUShort3Normalized, SM50_BVH_UNORM16_3};
   case DXGI_FORMAT_R8G8_SNORM:
-    return WMTAttributeFormatChar2Normalized;
+    return {WMTAttributeFormatChar2Normalized, SM50_BVH_SNORM8_2};
   case DXGI_FORMAT_R8G8B8A8_SNORM:
-    return WMTAttributeFormatChar3Normalized;
+    return {WMTAttributeFormatChar3Normalized, SM50_BVH_SNORM8_3};
   case DXGI_FORMAT_R8G8_UNORM:
-    return WMTAttributeFormatUChar2Normalized;
+    return {WMTAttributeFormatUChar2Normalized, SM50_BVH_UNORM8_2};
   case DXGI_FORMAT_R8G8B8A8_UNORM:
-    return WMTAttributeFormatUChar3Normalized;
+    return {WMTAttributeFormatUChar3Normalized, SM50_BVH_UNORM8_3};
   case DXGI_FORMAT_R10G10B10A2_UNORM:
-    return WMTAttributeFormatUInt1010102Normalized;
+    return {WMTAttributeFormatUInt1010102Normalized, SM50_BVH_UNORM10};
   default:
-    return WMTAttributeFormatInvalid;
+    return {WMTAttributeFormatInvalid, SM50_BVH_INVALID};
   }
+}
+
+inline uint64_t
+GeometryPrimitiveCount(const D3D12_RAYTRACING_GEOMETRY_DESC &desc) {
+  if (desc.Type == D3D12_RAYTRACING_GEOMETRY_TYPE_PROCEDURAL_PRIMITIVE_AABBS)
+    return desc.AABBs.AABBCount;
+  auto &t = desc.Triangles;
+  return (t.IndexFormat == DXGI_FORMAT_UNKNOWN ? t.VertexCount : t.IndexCount) / 3;
+}
+
+inline SM50_BVH_GEOMETRY
+GeometryRecord(const D3D12_RAYTRACING_GEOMETRY_DESC &desc, uint32_t end) {
+  bool box = desc.Type == D3D12_RAYTRACING_GEOMETRY_TYPE_PROCEDURAL_PRIMITIVE_AABBS;
+  auto &t = desc.Triangles;
+  SM50_BVH_GEOMETRY record{};
+  auto &data = box ? desc.AABBs.AABBs : t.VertexBuffer;
+  record.end = end;
+  record.vertices = data.StartAddress;
+  record.stride = AccelerationStructureStride(data);
+  record.flags = desc.Flags & D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE ? SM50_BVH_OPAQUE : 0;
+  if (box) {
+    record.flags |= SM50_BVH_BOX;
+  } else {
+    record.transform = t.Transform3x4;
+    record.vertex_count = t.VertexCount;
+    record.format = AccelerationStructureVertexFormat(t.VertexFormat).compute;
+    if (t.IndexFormat != DXGI_FORMAT_UNKNOWN) {
+      record.indices = t.IndexBuffer;
+      record.index_stride = t.IndexFormat == DXGI_FORMAT_R16_UINT ? sizeof(uint16_t) : sizeof(uint32_t);
+    }
+  }
+  return record;
+}
+
+// a packed tree needs no scratch or compaction. one node represents an empty root.
+struct ComputeStructureLayout {
+  uint64_t size;
+  uint32_t count;
+};
+
+inline ComputeStructureLayout
+ComputeStructure(
+    const D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS &inputs, bool retained, SM50_BVH_GEOMETRY *records
+) {
+  bool top = inputs.Type == D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL;
+  uint64_t count = top ? inputs.NumDescs : 0;
+  for (UINT i = 0; !top && i < inputs.NumDescs; ++i) {
+    auto &desc = inputs.DescsLayout == D3D12_ELEMENTS_LAYOUT_ARRAY ? inputs.pGeometryDescs[i] : *inputs.ppGeometryDescs[i];
+    count += GeometryPrimitiveCount(desc);
+    if (records)
+      records[i] = GeometryRecord(desc, (uint32_t)count);
+  }
+  if (count > UINT32_MAX / 2)
+    return {};
+  uint64_t nodes = count ? 2 * count - 1 : 1;
+  uint64_t payload = top ? sizeof(SM50_BVH_INVERSE) + sizeof(SM50_RAY_INSTANCE)
+                         : retained ? 0 : sizeof(SM50_BVH_PRIMITIVE);
+  return {AccelerationStructureSize(sizeof(AccelerationStructureHeader) + nodes * sizeof(SM50_BVH_NODE) + count * payload),
+          (uint32_t)count};
 }
 
 // a prebuild query can give placeholder addresses. only a build binds the geometry and converted instance buffers
@@ -285,6 +364,7 @@ AccelerationStructureInfo(
     auto allocation = buffers && address ? device->LookupBufferByVA(address, &offset, *buffers) : nullptr;
     buffer = allocation ? allocation->buffer().handle : 0;
   };
+  info.triangles.set(nullptr);
   info.geometries.set(geometries);
   // Metal builds no structure of no geometries: an empty one has a geometry of no triangles, in the null buffer
   info.geometry_count = std::max(inputs.NumDescs, 1u);
@@ -306,7 +386,7 @@ AccelerationStructureInfo(
     }
     auto &triangles = desc.Triangles;
     at(triangles.VertexBuffer.StartAddress, geometry.buffer, geometry.offset);
-    geometry.vertex_format = AccelerationStructureVertexFormat(triangles.VertexFormat);
+    geometry.vertex_format = AccelerationStructureVertexFormat(triangles.VertexFormat).metal;
     geometry.count = triangles.VertexCount / 3;
     if (triangles.IndexFormat != DXGI_FORMAT_UNKNOWN) {
       at(triangles.IndexBuffer, geometry.index_buffer, geometry.index_offset);
@@ -314,6 +394,14 @@ AccelerationStructureInfo(
       geometry.count = triangles.IndexCount / 3;
     }
     at(triangles.Transform3x4, geometry.transform_buffer, geometry.transform_offset);
+    if (geometry.count) {
+      bool packed = triangles.IndexFormat == DXGI_FORMAT_UNKNOWN && !triangles.Transform3x4 &&
+                    geometry.vertex_format == WMTAttributeFormatFloat3 && geometry.stride == 3 * sizeof(float);
+      if (!device->keep_structure_inputs) {
+        info.primitive_data = true;
+        geometry.vertices = packed ? WMTAccelerationStructureVerticesPacked : WMTAccelerationStructureVerticesGather;
+      }
+    }
   }
   return info;
 }

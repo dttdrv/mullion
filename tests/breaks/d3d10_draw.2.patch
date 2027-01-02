@@ -5,8 +5,8 @@
  MTLD3D10Device::DrawInstanced(
      UINT VertexCountPerInstance, UINT InstanceCount, UINT StartVertexLocation, UINT StartInstanceLocation
  ) {
--  d3d11_context_->DrawInstanced(VertexCountPerInstance, InstanceCount, StartVertexLocation, StartInstanceLocation);
-+  d3d11_context_->DrawInstanced(VertexCountPerInstance, InstanceCount, StartVertexLocation, 0);
+-  RecordVertices(d3d11_context_, VertexCountPerInstance, StartVertexLocation, InstanceCount, StartInstanceLocation);
++  RecordVertices(d3d11_context_, VertexCountPerInstance, StartVertexLocation, InstanceCount, 0);
  }
  
  void STDMETHODCALLTYPE

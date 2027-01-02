@@ -21,7 +21,7 @@
 #include "com/com_object.hpp"
 #include "com/com_pointer.hpp"
 #include "d3d12_device.hpp"
-#include "d3d12_device_child.hpp"
+#include "d3d12_pipeline.hpp"
 #include "mullion_sampler.hpp"
 #include "util_math.hpp"
 #include "util_md5.hpp"
@@ -447,8 +447,10 @@ CalculateRootSignatureQwordOffsets(const D3D12_ROOT_SIGNATURE_DESC1 &Desc) {
   return slots;
 }
 
-class MTLD3D12RootSignatureImpl : public MTLD3D12DeviceChild<MTLD3D12RootSignature> {
+class MTLD3D12RootSignatureImpl : public MTLD3D12PipelineObject<MTLD3D12RootSignature> {
 
+  // its end uses the device, which the application may have released before a pipeline or list let the signature go
+  Com<MTLD3D12Device, false> kept_device_;
   std::vector<uint8_t> blob_;
   LPCWSTR subobject_;
   std::vector<uint32_t> qword_offsets_;
@@ -470,7 +472,8 @@ public:
   MTLD3D12RootSignatureImpl(
       MTLD3D12Device *pDevice, const void *pBytecode, SIZE_T BytecodeLength, LPCWSTR Subobject = nullptr
   ) :
-      MTLD3D12DeviceChild<MTLD3D12RootSignature>(pDevice),
+      MTLD3D12PipelineObject<MTLD3D12RootSignature>(pDevice),
+      kept_device_(pDevice),
       subobject_(Subobject) {
     blob_.resize(BytecodeLength);
     memcpy(blob_.data(), pBytecode, BytecodeLength);
@@ -745,7 +748,7 @@ public:
 
   HRESULT STDMETHODCALLTYPE
   QueryInterface(REFIID riid, void **ppvObject) {
-    return QueryObject<MTLD3D12DeviceChild, ID3D12RootSignature>(this, "D3D12RootSignature", riid, ppvObject);
+    return QueryObject<MTLD3D12PipelineObject, ID3D12RootSignature>(this, "D3D12RootSignature", riid, ppvObject);
   }
 
   UINT

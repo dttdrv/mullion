@@ -1,0 +1,12 @@
+# Metal 4: a present without a drawable has no signal of its own
+--- a/src/winemetal/unix/metal_encoders.c
++++ b/src/winemetal/unix/metal_encoders.c
+@@ -1272,7 +1272,7 @@
+   if (state->drawable)
+     [state->queue waitForDrawable:state->drawable];
+   [state->queue commit:&state->buffer count:1 options:options];
+-  if (present)
++  if (present && state->drawable)
+     [state->queue signalEvent:state->event value:state->value];
+   if (state->drawable) {
+     [state->queue signalDrawable:state->drawable];

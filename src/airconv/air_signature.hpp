@@ -652,6 +652,7 @@ public:
   const std::vector<FunctionInput> &Inputs() const { return inputs; }
   const std::vector<FunctionOutput> &Outputs() const { return outputs; }
   bool EarlyFragmentTests() const { return early_fragment_tests; }
+  void UsePostDepthCoverage() { post_depth_coverage = true; }
   void UseLateFragmentTests() { early_fragment_tests = false; }
   // a fragment function's inputs at the centroid at the center instead
   void CenterCentroids();
@@ -669,6 +670,7 @@ private:
   std::vector<MeshVertexOutput> mesh_vertex_outputs;
   std::vector<MeshPrimitiveOutput> mesh_primitive_outputs;
   bool early_fragment_tests = false;
+  bool post_depth_coverage = false;
   uint32_t max_work_group_size = 0;
   uint32_t max_mesh_work_group_size = 0;
 };

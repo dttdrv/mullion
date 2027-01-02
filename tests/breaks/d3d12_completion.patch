@@ -2,10 +2,10 @@
 # family native
 --- a/src/d3d12/d3d12_command_queue.cpp
 +++ b/src/d3d12/d3d12_command_queue.cpp
-@@ -1299,9 +1299,8 @@
-       // the queue's event says the work is done, where a Signal had it signaled; the buffer's feedback comes
-       // some 3 us later, and is what a buffer with no Signal after it yet is waited for by, and what reads it now: the
-       // profile, for its GPU times, and a dumped frame, for its status
+@@ -1334,9 +1334,8 @@
+       // a later Signal lets the completion thread wait on the queue's event. a present reaches its own
+       // value before the next frame, even when the Signal comes after that frame. the profile and a
+       // dumped frame still need feedback for the GPU times and status.
 -      profile_ || inflight.settles || completion_->signaled.load(std::memory_order_acquire) < internal_seq
 -          ? inflight.cmdbuf.waitUntilCompleted()
 -          : inflight.cmdbuf.waitForGPU();

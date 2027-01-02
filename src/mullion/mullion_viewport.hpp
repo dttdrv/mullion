@@ -36,13 +36,55 @@ template <typename Viewport> struct Viewports {
     return std::max<size_t>(set.size(), 1);
   }
 
-  // Metal's, with depth ranges moved by the `offset` that D24's constant bias takes (ToMetalDepthBias), and what the
+  // in clip mode Metal limits biased depth to [0,1] instead of this viewport (D3D11.3 15.6). if the whole clipped
+  // interval reaches one endpoint, the viewport transform can supply it without changing clipping or early depth.
+  // only when no shader reads the unclamped z, and for every viewport since Metal takes one bias for all of them.
+  static MetalDepthBias
+  ClipBias(std::span<const Viewport> views, DepthBiasFormat format, MetalDepthBias b) {
+    float constant = format == DepthBiasFormat::Unorm24 ? b.offset : b.bias;
+    if (!constant || views.empty() || (views.size() == 1 && views[0].MinDepth == 0 && views[0].MaxDepth == 1) ||
+        !std::isfinite(b.slope) || (constant > 0 ? b.slope < 0 : b.slope > 0))
+      return b;
+    bool subrange = false;
+    for (auto &v : views) {
+      subrange |= v.MinDepth != 0 || v.MaxDepth != 1;
+      float bound = constant;
+      if (format == DepthBiasFormat::Float) {
+        // the smallest possible unit is at MinDepth. a subnormal unit flushes before multiplication.
+        uint32_t exponent = std::bit_cast<uint32_t>(v.MinDepth) >> 23;
+        if (exponent <= 23 || v.MinDepth <= 0)
+          return b;
+        bound *= std::bit_cast<float>((exponent - 23) << 23);
+      } else if (format == DepthBiasFormat::Unorm16) {
+        // Metal adds a unit toward the sign, so its argument is a conservative lower bound.
+        bound *= 1.0f / UINT16_MAX;
+      }
+      if (format != DepthBiasFormat::Unorm24) {
+        if (b.clamp > 0)
+          bound = std::min(b.clamp, bound);
+        else if (b.clamp < 0)
+          bound = std::max(b.clamp, bound);
+      }
+      if (constant > 0 ? v.MinDepth + bound < v.MaxDepth : v.MaxDepth + bound > v.MinDepth)
+        return b;
+    }
+    if (!subrange)
+      return b;
+    return {.endpoint = constant > 0 ? MetalDepthBias::Endpoint::Maximum : MetalDepthBias::Endpoint::Minimum};
+  }
+
+  // Metal's, with depth ranges moved by the bias (ToMetalDepthBias, ClipBias), and what the
   // stage before the rasterizer does to its positions for them. `largest` is the API's largest target
   ViewportTransform
-  ToMetal(std::span<WMTViewport> metal, double offset, uint32_t largest) const {
+  ToMetal(std::span<WMTViewport> metal, MetalDepthBias bias, uint32_t largest) const {
     const auto converted = metal.first(distinct());
     for (uint32_t i = 0; i < converted.size(); i++) {
       auto v = (*this)[i];
+      if (bias.endpoint == MetalDepthBias::Endpoint::Minimum)
+        v.MaxDepth = v.MinDepth;
+      else if (bias.endpoint == MetalDepthBias::Endpoint::Maximum)
+        v.MinDepth = v.MaxDepth;
+      double offset = bias.offset;
       converted[i] = {v.TopLeftX, v.TopLeftY, v.Width, v.Height, v.MinDepth + offset, v.MaxDepth + offset};
     }
     auto transform = set.empty() ? ViewportTransform{} : EnlargeViewports(converted, largest);

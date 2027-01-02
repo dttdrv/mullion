@@ -1175,6 +1175,7 @@ enum WMTRenderCommandType : uint16_t {
   WMTRenderCommandSetLabel,
   WMTRenderCommandSetLocalPSO,
   WMTRenderCommandMullionTessellationResolved,
+  WMTRenderCommandMullionMeshResolved,
 };
 
 struct wmtcmd_render_nop {
@@ -1588,6 +1589,17 @@ struct wmtcmd_render_mullion_tessellation_resolved {
   struct WMTConstMemoryPointer grid;
   uint32_t threads_per_patch;
   uint32_t max_object_threadgroups;
+};
+
+struct wmtcmd_render_mullion_mesh_resolved {
+  enum WMTRenderCommandType type;
+  uint16_t reserved[3];
+  struct WMTMemoryPointer next;
+  struct WMTConstMemoryPointer grid;
+  struct WMTSize object_threadgroup_size;
+  struct WMTSize mesh_threadgroup_size;
+  struct WMTConstMemoryPointer raster_scale;
+  uint64_t max_mesh_threadgroups;
 };
 
 struct wmtcmd_render_mullion_tessellation_mesh_draw_indirect {
@@ -2138,12 +2150,18 @@ struct WMTIndirectCommandBufferInfo {
 };
 
 /* acceleration structures. instances' matrices are column-major 3x4, Metal's default; a geometry's transform is
-   row-major (MTLMatrixLayoutRowMajor, as Direct3D's are) unless transform_column_major */
+   row-major, as in Direct3D */
 enum WMTAccelerationStructureUsage : uint32_t {
   WMTAccelerationStructureUsageRefit = 1 << 0,
   WMTAccelerationStructureUsagePreferFastBuild = 1 << 1,
   WMTAccelerationStructureUsagePreferFastIntersection = 1 << 4,
   WMTAccelerationStructureUsageMinimizeMemory = 1 << 5,
+};
+
+enum WMTAccelerationStructureVertices : uint8_t {
+  WMTAccelerationStructureVerticesNone,
+  WMTAccelerationStructureVerticesPacked,
+  WMTAccelerationStructureVerticesGather,
 };
 
 struct WMTAccelerationStructureGeometry {
@@ -2159,21 +2177,30 @@ struct WMTAccelerationStructureGeometry {
   enum WMTIndexType index_type;
   bool opaque;
   bool no_duplicate_any_hit;
-  bool transform_column_major;
+  enum WMTAccelerationStructureVertices vertices;
   bool scratch;
   uint8_t padding[3];
 };
 
 STATIC_ASSERT(sizeof(WMTAccelerationStructureGeometry) == 72);
 
+struct WMTAccelerationStructureTriangles {
+  obj_handle_t buffer;
+  uint64_t offset;
+};
+
 struct WMTAccelerationStructureInfo {
   struct WMTMemoryPointer geometries; // WMTAccelerationStructureGeometry, of a primitive structure
   uint32_t geometry_count;
   uint32_t instance_count;
-  obj_handle_t instance_buffer; // MTLIndirectAccelerationStructureInstanceDescriptor, of an instance structure
+  union {
+    obj_handle_t instance_buffer; // MTLIndirectAccelerationStructureInstanceDescriptor
+    struct WMTConstMemoryPointer triangles; // WMTAccelerationStructureTriangles for gathered geometries
+  };
   uint32_t usage; // WMTAccelerationStructureUsage
   bool instances;
-  uint8_t padding[3];
+  bool primitive_data;
+  uint8_t padding[2];
   // out, of MTLDevice_accelerationStructureSizes
   uint64_t size;
   uint64_t build_scratch_size;

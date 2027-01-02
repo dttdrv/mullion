@@ -221,7 +221,7 @@ private:
   CaptureState capture_state;
 
 public:
-  InternalCommandLibrary cmd_library;
+  InternalCommandLibrary &cmd_library;
   ArgumentEncodingContext argument_encoding_ctx;
   WMT::Reference<WMT::SharedEvent> event;
   std::uint64_t current_event_seq_id = 0;
@@ -232,7 +232,7 @@ public:
   CounterPool counter_pool;
   diag::TimestampSamples timestamp_samples;
 
-  CommandQueue(WMT::Device device);
+  CommandQueue(WMT::Device device, InternalCommandLibrary &commands);
   bool WaitForUpload(uint64_t seq);
 
   WMT::MTL4CommandQueue

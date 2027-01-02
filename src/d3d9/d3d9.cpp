@@ -22,7 +22,7 @@ create(UINT sdk_version, bool extended, const D3D9ON12_ARGS *args, UINT count, I
   // the high bit asks for the debug runtime (d3d9.h), and programs of the first Direct3D 9 SDK pass 31
   const UINT sdk = sdk_version & ~0x80000000u;
   if ((sdk != D3D_SDK_VERSION && sdk != 31) || (count && !args) ||
-      !router::offered(router::Request{router::Api::D3D9, extended, count != 0}))
+      !router::offered({router::Api::D3D9, extended, count != 0}, Logger::log))
     return D3DERR_NOTAVAILABLE;
   try {
     return d3d9::create_direct3d(extended, args, count, out);

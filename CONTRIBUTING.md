@@ -1,11 +1,14 @@
 # Contributing
 
-Mullion takes bug reports, results from games and code. Its code follows [CODE.md](docs/CODE.md), and
-[TESTING.md](docs/TESTING.md) describes how to build and run the tests. Both apply to every contributor, maintainers
-included.
+For a bug or a performance regression, [choose a report form](https://github.com/dttdrv/mullion/issues/new/choose).
+For a fix, start from `main` and open a pull request. Discuss a new feature or a change to the architecture in an issue first.
 
-Mullion is a fork of [DXMT](https://github.com/3Shain/dxmt). Report problems with Mullion here. Mullion does not
-forward contributions to DXMT.
+| If you want to | Start here |
+| --- | --- |
+| Report a game that renders incorrectly | [Capture the problem](#1-reporting-a-problem) and [collect a log](docs/DEBUGGING.md) |
+| Change the renderer or shader compiler | [Find the code](docs/ARCHITECTURE.md) and read the [coding rules](docs/CODE.md) |
+| Check a fix | [Build the tests](docs/TESTING.md#2-building-the-tests) and [compare the results](#3-showing-that-it-works) |
+| Submit a change | [Describe the change](#4-pull-requests) and [respond to review](#6-review) |
 
 ## 1. Reporting a problem
 
@@ -102,10 +105,10 @@ answer to another family's, so a change for one GPU's own behaviour still needs 
 **3.7 CI checks what a Mac without a GPU can.** [CI](.github/workflows/ci.yml) checks the workflows, scripts and
 fault patches. For code changes it builds the ARM64X and i386 DLLs and the native arm64 bridge with LLVM 23,
 packages the archive and runs the [affected host tests](.github/host-tests.py) with assertions. A second run
-checks a subset under AddressSanitizer and UndefinedBehaviorSanitizer. A warning
-that marks undefined behaviour, or a call into an API newer than macOS 26 without an availability check, fails the
-build. CI compares compiler and linker warnings, packaged files and exported names against main. A new
-warning fails the check. The archive comparison lists retired Intel libraries separately.
+checks a subset under AddressSanitizer and UndefinedBehaviorSanitizer. The build fails on warnings about
+undefined behaviour or unguarded calls to APIs newer than the [macOS deployment target](macos-min.txt).
+CI compares compiler and linker warnings, packaged files and exported names against main. A new warning
+fails the check. The archive comparison lists retired Intel libraries separately.
 
 The host summary lists exclusions separately. A selected test that skips or returns no result fails the
 check. GitHub's Macs build the Windows test programs but have no GPU Mullion runs on. Run the GPU checks

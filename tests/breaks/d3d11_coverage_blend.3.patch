@@ -1,17 +1,17 @@
 # drop alpha-to-coverage only on precise floating-point targets
 --- a/src/d3d11/d3d11_pipeline.cpp
 +++ b/src/d3d11/d3d11_pipeline.cpp
-@@ -248,11 +248,11 @@ MTLCompiledGraphicsPipeline::Rasterize(Info &info, WMT::Function pixel) const {
+@@ -298,11 +298,11 @@
      info.depth_pixel_format = desc.DepthStencilFormat;
    if (DepthStencilPlanarFlags(desc.DepthStencilFormat) & 2)
      info.stencil_pixel_format = desc.DepthStencilFormat;
--  desc.BlendState->SetupMetalPipelineDescriptor(
-+  auto blend = desc.BlendState->SetupMetalPipelineDescriptor(
-       (WMTRenderPipelineBlendInfo *)&info, targets_,
-       desc.PixelShader ? desc.PixelShader->reflection().PSValidRenderTargets : 0
+-  desc.BlendState->Apply(
++  auto blend = desc.BlendState->Apply(
+       info.colors, targets_, desc.PixelShader ? desc.PixelShader->reflection().PixelShader.ValidRenderTargets : 0,
+       device_->format_caps
    );
 -  info.alpha_to_coverage_enabled = Coverage() == AlphaToCoverage::Metal;
 +  info.alpha_to_coverage_enabled = Coverage() == AlphaToCoverage::Metal && blend.mode != SM50_BLEND_PRECISE;
    info.raster_sample_count = desc.SampleCount;
  }
- 
+

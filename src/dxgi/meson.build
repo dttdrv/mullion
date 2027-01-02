@@ -1,19 +1,11 @@
 dxgi_res = wrc_generator.process('version.rc')
 
-dxgi_src = [
-  'dxgi_adapter.cpp',
-  'dxgi_factory.cpp',
-  'dxgi_output.cpp',
-  'dxgi_options.cpp',
-  'dxgi.cpp',
-]
-
 dxgi_ld_args      = ['-L' + windows_native_install_dir] # a nice trick to force relink
 dxgi_link_depends = []
 
-dxgi_dll = shared_library('dxgi', dxgi_src, dxgi_res,
+dxgi_dll = shared_library('dxgi', 'dxgi_loader.cpp', dxgi_res,
   name_prefix         : '',
-  dependencies        : [ mullion_dep, util_dep, winemetal_dep ],
+  dependencies        : [ mullion_dep ],
   include_directories : [ mullion_include_path ],
   install             : true,
   install_dir         : windows_native_install_dir,
@@ -32,7 +24,7 @@ dxgi_builtin = custom_target('postprocess_libdxgi',
   input : dxgi_dll,
   output: 'dxgi.dll.postproc',
   command : [ winebuild, '--builtin', '@INPUT@' ],
-  depends : winemetal_builtin,
+  depends : mullion_builtin,
   build_by_default : true
 )
 endif

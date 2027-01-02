@@ -5,6 +5,7 @@
 #include "d3d12.h"
 #include <algorithm>
 #include <cstdint>
+#include <optional>
 
 namespace mullion {
 
@@ -153,24 +154,10 @@ ToMetalDepthStencil(const auto &desc, uint8_t back_read_mask, uint8_t back_write
 // a depth stencil state for each view it may be bound with: a plane the view lacks is not tested, and one it binds
 // read-only keeps its values (D3D11_DSV_FLAG, D3D12_DSV_FLAGS; bit 0 is depth and bit 1 stencil in both arguments)
 class DepthStencilStates {
-  WMT::Reference<WMT::DepthStencilState> states_[4][4];
+  friend class Device;
+  WMT::DepthStencilState states_[4][4];
 
 public:
-  DepthStencilStates(WMT::Device device, const WMTDepthStencilInfo &info) {
-    for (uint32_t planes = 0; planes < 4; planes++)
-      for (uint32_t readonly = 0; readonly < 4; readonly++) {
-        auto effective = info;
-        if (!(planes & 1))
-          effective.depth_compare_function = WMTCompareFunctionAlways;
-        effective.depth_write_enabled &= (planes & ~readonly & 1) != 0;
-        effective.front_stencil.enabled &= (planes & 2) != 0;
-        effective.back_stencil.enabled &= (planes & 2) != 0;
-        if (readonly & 2)
-          effective.front_stencil.write_mask = effective.back_stencil.write_mask = 0;
-        states_[planes][readonly] = device.newDepthStencilState(effective);
-      }
-  }
-
   WMT::DepthStencilState
   Get(uint32_t planes, uint32_t readonly) const {
     return states_[planes & 3][readonly & 3];
@@ -179,7 +166,7 @@ public:
 
 // what the rasterizer takes of either API's description as it is
 template <typename State>
-inline void
+constexpr void
 SetRasterizer(State &state, const auto &desc) {
   state.fill_mode = unsigned(desc.FillMode) == D3D12_FILL_MODE_SOLID ? WMTTriangleFillModeFill : WMTTriangleFillModeLines;
   state.cull_mode = unsigned(desc.CullMode) == D3D12_CULL_MODE_BACK    ? WMTCullModeBack
@@ -190,26 +177,56 @@ SetRasterizer(State &state, const auto &desc) {
   state.winding = desc.FrontCounterClockwise ? WMTWindingCounterClockwise : WMTWindingClockwise;
 }
 
-// adjacency and patch lists draw points: a geometry or tessellation stage expands them
-inline bool
-to_metal_primitive_type(D3D_PRIMITIVE_TOPOLOGY topo, WMTPrimitiveType &primitive, uint32_t &control_point_num) {
-  control_point_num = topo >= D3D_PRIMITIVE_TOPOLOGY_1_CONTROL_POINT_PATCHLIST &&
-                              topo <= D3D_PRIMITIVE_TOPOLOGY_32_CONTROL_POINT_PATCHLIST
-                          ? topo - D3D_PRIMITIVE_TOPOLOGY_1_CONTROL_POINT_PATCHLIST + 1
-                          : 0;
-  switch (topo) {
-  case D3D_PRIMITIVE_TOPOLOGY_POINTLIST:
-  case D3D_PRIMITIVE_TOPOLOGY_LINELIST:
-  case D3D_PRIMITIVE_TOPOLOGY_LINESTRIP:
-  case D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST:
-  case D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP:
-    primitive = WMTPrimitiveType(topo - D3D_PRIMITIVE_TOPOLOGY_POINTLIST);
-    return true;
-  default:
-    primitive = WMTPrimitiveTypePoint;
-    return control_point_num ||
-           (topo >= D3D_PRIMITIVE_TOPOLOGY_LINELIST_ADJ && topo <= D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP_ADJ);
+struct RasterizerBinding {
+  WMTCullMode cull_mode;
+  WMTDepthClipMode depth_clip_mode;
+  WMTTriangleFillMode fill_mode;
+  WMTWinding winding;
+  float bias, slope, clamp;
+  uint32_t forced_samples, raster_samples;
+  bool multisample, scissor;
+
+  constexpr RasterizerBinding(const auto &desc, uint32_t forced, uint32_t samples)
+      : bias(float(desc.DepthBias)), slope(desc.SlopeScaledDepthBias), clamp(desc.DepthBiasClamp),
+        forced_samples(forced), raster_samples(samples), multisample(desc.MultisampleEnable), scissor(desc.ScissorEnable) {
+    SetRasterizer(*this, desc);
   }
-}
+
+  bool wireframe() const { return fill_mode == WMTTriangleFillModeLines; }
+
+  // MeshDepthBias needs any bias without a depth target, and unclipped constant bias with one.
+  uint32_t pipelineKey() const {
+    const bool unclipped_bias = bias != 0 && depth_clip_mode == WMTDepthClipModeClamp;
+    return forced_samples << 4 | unsigned(multisample) << 3 | unsigned(wireframe()) << 2 |
+           unsigned(unclipped_bias) << 1 | unsigned(bias != 0 || slope != 0);
+  }
+
+  bool operator==(const RasterizerBinding &) const = default;
+};
+
+// preserve the API value for queries and lower it once at bind time.
+class InputTopology {
+  struct Raster {
+    WMTPrimitiveType primitive;
+    uint8_t control_points;
+  };
+
+  D3D_PRIMITIVE_TOPOLOGY value_;
+  std::optional<Raster> raster_;
+
+public:
+  constexpr InputTopology(D3D_PRIMITIVE_TOPOLOGY value = D3D_PRIMITIVE_TOPOLOGY_UNDEFINED) : value_(value) {
+    if (value >= D3D_PRIMITIVE_TOPOLOGY_POINTLIST && value <= D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP)
+      raster_ = Raster{WMTPrimitiveType(value - D3D_PRIMITIVE_TOPOLOGY_POINTLIST), 0};
+    else if (value >= D3D_PRIMITIVE_TOPOLOGY_LINELIST_ADJ && value <= D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP_ADJ)
+      raster_ = Raster{WMTPrimitiveTypePoint, 0};
+    else if (value >= D3D_PRIMITIVE_TOPOLOGY_1_CONTROL_POINT_PATCHLIST &&
+             value <= D3D_PRIMITIVE_TOPOLOGY_32_CONTROL_POINT_PATCHLIST)
+      raster_ = Raster{WMTPrimitiveTypePoint, uint8_t(value - D3D_PRIMITIVE_TOPOLOGY_1_CONTROL_POINT_PATCHLIST + 1)};
+  }
+
+  constexpr operator D3D_PRIMITIVE_TOPOLOGY() const { return value_; }
+  constexpr auto raster() const { return raster_; }
+};
 
 } // namespace mullion

@@ -68,7 +68,7 @@
   OWN(MTLHeap_newTexture, newTexture, Texture, (MB_REF(WMTTextureInfo, info), MB_DEF(uint64_t, offset, ~0ull)))
 
 #define MB_COMMANDENCODER_CALLS(OWN, BORROW, RET, VOID, S_OWN, S_BORROW) \
-  VOID(MTLCommandEncoder_endEncoding, endEncoding, ()) \
+  MB_RETIRED(MTLCommandEncoder_endEncoding) \
   VOID(MTLCommandEncoder_setLabel, setLabel, (MB_OBJ(String, label)))
 
 #define MB_COMPUTEPIPELINESTATE_CALLS(OWN, BORROW, RET, VOID, S_OWN, S_BORROW) \
@@ -95,18 +95,18 @@
   VOID(MTLResidencySet_requestResidency, requestResidency, ())
 
 #define MB_COMMANDBUFFER_CALLS(OWN, BORROW, RET, VOID, S_OWN, S_BORROW) \
-  VOID(MTLCommandBuffer_commit, commit, ()) \
-  VOID(MTLCommandBuffer_commitSignaling, commitSignaling, (MB_OBJ(SharedEvent, event), MB_VAL(uint64_t, value))) \
+  MB_RETIRED(MTLCommandBuffer_commit) \
+  MB_RETIRED(MTLCommandBuffer_commitSignaling) \
   VOID(MTLCommandBuffer_pushDebugGroup, pushDebugGroup, (MB_OBJ(String, name))) \
   VOID(MTLCommandBuffer_popDebugGroup, popDebugGroup, ()) \
-  VOID(MTLCommandBuffer_waitUntilCompleted, waitUntilCompleted, ()) \
-  VOID(MTLCommandBuffer_encodeWaitForEvent, encodeWaitForEvent, (MB_OBJ(Event, event), MB_VAL(uint64_t, value))) \
-  BORROW(MTLCommandBuffer_accelerationStructureCommandEncoder, accelerationStructureCommandEncoder, AccelerationStructureCommandEncoder, ())
+  MB_RETIRED(MTLCommandBuffer_waitUntilCompleted) \
+  MB_RETIRED(MTLCommandBuffer_encodeWaitForEvent) \
+  MB_RETIRED(MTLCommandBuffer_accelerationStructureCommandEncoder)
 
 #define MB_MTL4COMMANDBUFFER_CALLS(OWN, BORROW, RET, VOID, S_OWN, S_BORROW) \
   VOID(MTL4CommandBuffer_waitForEvent, encodeWaitForEvent, (MB_OBJ(Event, event), MB_VAL(uint64_t, value))) \
   VOID(MTL4CommandBuffer_orderAliases, orderAliases, (MB_DEF(bool, inside, false))) \
-  VOID(MTL4CommandBuffer_commit, commit, (MB_OBJ(ResidencySet, tiles))) \
+  VOID(MTL4CommandBuffer_commit, commit, (MB_OBJ(ResidencySet, tiles), MB_VAL(bool, present))) \
   VOID(MTL4CommandBuffer_waitUntilCompleted, waitUntilCompleted, ()) \
   VOID(MTL4CommandBuffer_waitForGPU, waitForGPU, ()) \
   RET(MTL4CommandBuffer_feedback, feedback, struct WMTMetal4Feedback, ())
@@ -114,9 +114,6 @@
 #define MB_MTL4COMMANDQUEUE_CALLS(OWN, BORROW, RET, VOID, S_OWN, S_BORROW) \
   OWN(MTL4CommandBuffer_new, newCommandBuffer, Metal4CommandBuffer, (MB_OBJ(Fence, fence), MB_OBJ(SharedEvent, event), MB_VAL(uint64_t, value), MB_VAL(struct WMTMetal4BindingLayout, bindings))) \
   RET(MTL4CommandQueue_feedback, feedbackCounts, struct WMTMetal4QueueFeedback, ())
-
-#define MB_COMMANDQUEUE_CALLS(OWN, BORROW, RET, VOID, S_OWN, S_BORROW) \
-  BORROW(MTLCommandQueue_commandBuffer, commandBuffer, CommandBuffer, ())
 
 #define MB_LIBRARY_CALLS(OWN, BORROW, RET, VOID, S_OWN, S_BORROW) \
   OWN(MTLLibrary_newFunction, newFunction, Function, (MB_PTR(const char *, name))) \
@@ -146,7 +143,7 @@
       (MB_VAL(uint64_t, length), MB_VAL(enum WMTResourceOptions, options), MB_VAL(enum WMTSparsePageSize, page_size),  \
        MB_OUT(uint64_t, gpu_address)))                                                                                 \
   OWN(MTLDevice_newMTL4CommandQueue, newMTL4CommandQueue, MTL4CommandQueue, ())                                        \
-  OWN(MTLDevice_newCommandQueue, newCommandQueue, CommandQueue, (MB_VAL(uint64_t, maxCommandBufferCount)))             \
+  MB_RETIRED(MTLDevice_newCommandQueue) \
   OWN(MTLDevice_newSharedEvent, newSharedEvent, SharedEvent, ())                                                       \
   OWN(MTLDevice_newSharedEventWithMachPort, newSharedEventWithMachPort, SharedEvent, (MB_VAL(mach_port_t, mach_port))) \
   OWN(MTLDevice_newBuffer, newBuffer, Buffer, (MB_REF(WMTBufferInfo, info)))                                           \
@@ -242,7 +239,7 @@
   MB_COMMANDBUFFER_CALLS(OWN, BORROW, RET, VOID, S_OWN, S_BORROW) \
   MB_MTL4COMMANDBUFFER_CALLS(OWN, BORROW, RET, VOID, S_OWN, S_BORROW) \
   MB_MTL4COMMANDQUEUE_CALLS(OWN, BORROW, RET, VOID, S_OWN, S_BORROW) \
-  MB_COMMANDQUEUE_CALLS(OWN, BORROW, RET, VOID, S_OWN, S_BORROW) \
+  MB_RETIRED(MTLCommandQueue_commandBuffer) \
   MB_LIBRARY_CALLS(OWN, BORROW, RET, VOID, S_OWN, S_BORROW) \
   MB_BINARYARCHIVE_CALLS(OWN, BORROW, RET, VOID, S_OWN, S_BORROW) \
   MB_DEVICE_CALLS(OWN, BORROW, RET, VOID, S_OWN, S_BORROW) \
@@ -258,8 +255,7 @@
   R(NSAutoreleasePool_alloc_init, obj_handle_t, ())                                                                    \
   R(NSObject_description, obj_handle_t, (MB_VAL(obj_handle_t, nserror)))                                               \
   R(NSString_alloc_init, obj_handle_t, (MB_PTR(const char *, data), MB_VAL(enum WMTStringEncoding, encoding)))         \
-  D(MTLAccelerationStructureCommandEncoder_encodeCommands,                                                             \
-    (MB_VAL(obj_handle_t, encoder), MB_PTR(const struct wmtcmd_base *, cmd_head)))                                     \
+  MB_RETIRED(MTLAccelerationStructureCommandEncoder_encodeCommands) \
   D(MTLTexture_replaceRegion,                                                                                          \
     (MB_VAL(obj_handle_t, texture), MB_VAL(struct WMTOrigin, origin), MB_VAL(struct WMTSize, size),                    \
      MB_VAL(uint64_t, level), MB_VAL(uint64_t, slice), MB_VAL(struct WMTMemoryPointer, data),                          \
@@ -377,7 +373,7 @@
   X(WMTFlightWrite)                                                                                                    \
   R(WMTTraceWrite, bool,                                                                                               \
     (MB_PTR(const char *, directory), MB_PTR(const char *, lines), MB_VAL(uint64_t, length),                           \
-     MB_VAL(bool, encoder_errors), MB_VAL(bool, memory_samples)))                                                      \
+     MB_VAL(bool, reserved), MB_VAL(bool, memory_samples)))                                                      \
   R(WMTRemoveOtherVersions, obj_handle_t, (MB_PTR(const char *, stem), MB_PTR(const char *, kept)))                    \
   D(WMTGetMemoryState, (MB_PTR(uint64_t *, pressure), MB_PTR(uint64_t *, available)))                                  \
   R(WMTSetThreadQoS, bool, (MB_VAL(uint32_t, level)))                                                                  \
@@ -397,7 +393,6 @@
     (MB_VAL(obj_handle_t, buffer), MB_PTR(const struct WMTRenderPassInfo *, render),                                   \
      MB_PTR(struct WMTSampleBufferAttachmentInfo *, samples), MB_PTR(const struct wmtcmd_render_nop *, commands),      \
      MB_VAL(obj_handle_t, update)))                                                                                    \
-  R(MTLBuffer_mapContents, uint64_t, (MB_VAL(obj_handle_t, buffer), MB_PTR(void *, target), MB_VAL(uint64_t, size)))   \
   R(MTLDevice_newBufferWithMemory, obj_handle_t,                                                                       \
     (MB_VAL(obj_handle_t, device), MB_REF(WMTBufferInfo, info), MB_REF(WMTBufferBacking, backing)))
 
@@ -459,6 +454,8 @@
 #define MB_D(name, ...) WMTUnix_##name,
 #define MB_X(name)      WMTUnix_##name,
 #define MB_T(name)      WMTUnix_##name,
+// retired slots keep the same indexes in both Wine tables and diagnostic counters
+#define MB_RETIRED(name) WMTUnix_##name,
 enum WMTUnixCall {
   WMT_EXPAND_CALLS WMTUnixCallCount
 };
@@ -466,5 +463,7 @@ enum WMTUnixCall {
 #undef MB_D
 #undef MB_X
 #undef MB_T
+#undef MB_RETIRED
+#define MB_RETIRED(name)
 
 #endif

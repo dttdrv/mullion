@@ -2,8 +2,8 @@
 --- a/src/mullion/mullion_info.cpp
 +++ b/src/mullion/mullion_info.cpp
 @@ -76,18 +76,8 @@
- SM50_SHADER_FLAG
- GPUShaderFlags(WMT::Device device) {
+   // the host's language is not a workaround MULLION_SHADER_FLAGS may replace: an override keeps those flags alone
+   uint32_t host = ShaderMetalVersion() < 400 ? SM50_SHADER_FLAG_METAL32 : 0;
    auto given = env::getEnvVar("MULLION_SHADER_FLAGS");
 -  if (!given.empty()) {
 -    char *end;
@@ -14,11 +14,11 @@
 -                           SM50_SHADER_FLAG_COHERENT_GROUP_SYNC | SM50_SHADER_FLAG_TOUCH_INDIRECT_BUFFERS;
 -    if (end != given.c_str() && !*end && errno != ERANGE &&
 -        !(flags & ~static_cast<unsigned long>(known)) && given.find('-') == std::string::npos)
--      return SM50_SHADER_FLAG(flags);
+-      return SM50_SHADER_FLAG(flags | host);
 -    ERR("Invalid MULLION_SHADER_FLAGS '", given, "'; using device defaults");
 -  }
 +  if (!given.empty())
-+    return SM50_SHADER_FLAG(std::strtoul(given.c_str(), nullptr, 0));
++    return SM50_SHADER_FLAG(std::strtoul(given.c_str(), nullptr, 0) | host);
    uint32_t flags = 0;
    if (!device.supportsFamily(WMTGPUFamilyApple8))
      flags |= SM50_SHADER_FLAG_NO_ATOMIC_MINMAX64;

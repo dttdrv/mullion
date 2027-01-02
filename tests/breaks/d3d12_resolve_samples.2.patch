@@ -1,0 +1,12 @@
+# a resolve gets a pass of its own at any sample count
+--- a/src/d3d12/d3d12_command_list.cpp
++++ b/src/d3d12/d3d12_command_list.cpp
+@@ -5630,7 +5630,7 @@
+           if (!color.attachment || color.store_action != WMTStoreActionStore || color.resolve_attachment ||
+               color.attachment->allocation != source.allocation || !(color.attachment->key == source.key))
+             continue;
+-          if (src->texture->sampleCount() >= 8 && workaround::Enabled(workaround::Id::ResolveSamples) &&
++          if (src->texture->sampleCount() >= 2 && workaround::Enabled(workaround::Id::ResolveSamples) &&
+               (std::ranges::any_of(render->colors, loads) || loads(render->depth) || loads(render->stencil))) {
+             workaround::Acted(workaround::Id::ResolveSamples, "a resolve of 8 samples got a pass of its own");
+             break;

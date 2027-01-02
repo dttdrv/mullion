@@ -1,0 +1,12 @@
+# no pipeline is specialized: the jobs are dropped before they begin.
+--- a/src/d3d12/d3d12_pipeline_graphics.cpp
++++ b/src/d3d12/d3d12_pipeline_graphics.cpp
+@@ -2633,6 +2633,8 @@
+     if (!CompileJob::Queue(specialize_job, CompileJob::Priority::Background)) {
+       specialize_job.reset();
+       budget.fetch_add(1, std::memory_order_relaxed);
++    } else {
++      specialize_job->Drop();
+     }
+   } catch (const std::bad_alloc &) {
+     // the generic pipeline remains usable. try again only after another stable run.

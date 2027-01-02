@@ -91,6 +91,9 @@ public:
   // a multisample texture's plane count, nonzero where it is a 2D array of a layer per slice and sample, read where
   // SingleSample holds (SM50_TEXTURE_MULTISAMPLE_METADATA_PLANE_COUNT)
   Value *Planes = nullptr;
+  // a texture the shader stores to and never reads: its fences are for the order of a thread's stores alone, and are
+  // marked StoreFenceMetadata
+  bool StoresOnly = false;
 };
 
 enum class Signedness { DontCare, Signed, Unsigned };
@@ -185,6 +188,9 @@ public:
       const Texture &Texture, Value *Handle, Value *Pos, Value *ArrayIndex, Value *CubeFace, Value *Level,
       Value *ValVec4, bool DeviceCoherent = false
   );
+  // an integer texel's store as an atomic, which the texture must be made for (WMTTextureUsageShaderAtomic). no texture
+  // fence orders an access after it: OrderReadsPass and OrderStoresAfterAtomicsPass put those that do
+  void CreateAtomicStore(const Texture &Texture, Value *Handle, Value *Pos, Value *ArrayIndex, Value *ValVec4);
 
   std::pair<Value *, Value *> CreateAtomicCmpXchg(
       const Texture &Texture, Value *Handle, Value *Pos, Value *CmpVec4, Value *NewVec4, Value *ArrayIndex = nullptr
@@ -201,6 +207,12 @@ public:
         getTextureInfo(Texture.kind).is_depth ? ArrayRef<Value *>{} : Component
     );
   }
+
+  // Metal 26's compiler miscompiles an AIR sample whose i8 status result is unused: a pipeline without indirect
+  // command buffers reads zero from the texture, and one with them can be refused with AGXMetal Code=3 "Fragment
+  // shader cannot be used with indirect command buffers". One volatile store of the first sample's status keeps it
+  // live in the shader; the stored value has no semantic effect.
+  void KeepSampleStatus(Value *Status);
 
   Value *CreateTextureQuery(const Texture &Texture, Value *Handle, Texture::Query Query, Value *Level);
 
@@ -697,6 +709,7 @@ protected:
       Value *Reference, ArrayRef<Value *> Before, Value *Offset, ArrayRef<Value *> After
   );
 
+  Function *StatusSinkFunction = nullptr;
   Signedness
   getTexelSign(const Texture &Texture) {
     switch (Texture.sample_type) {

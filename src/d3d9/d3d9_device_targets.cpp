@@ -176,10 +176,10 @@ MTLD3D9Device::Clear(DWORD count, const D3DRECT *rects, DWORD flags, D3DCOLOR co
       if (covered == Cover::None)
         continue;
       render_target_objects_[at]->invalidate_readback();
-      if (covered == Cover::Whole || !context1_)
+      if (covered == Cover::Whole)
         context_->ClearRenderTargetView(render_target_views_[at].Get(), rgba);
       else
-        context1_->ClearView(render_target_views_[at].Get(), rgba, regions.data(), (UINT)regions.size());
+        context_->ClearView(render_target_views_[at].Get(), rgba, regions.data(), (UINT)regions.size());
     }
   }
   if (clear_depth || clear_stencil) {
@@ -199,14 +199,8 @@ MTLD3D9Device::Clear(DWORD count, const D3DRECT *rects, DWORD flags, D3DCOLOR co
     } else {
       // the depth of the rectangles, through the backend's clear of part of a view (ID3D11DeviceContext1::ClearView,
       // whose depth-stencil branch clears the depth of each rectangle it is given, at the depth it is given)
-      if (clear_depth) {
-        if (context1_) {
-          context1_->ClearView(dsv, &depth, regions.data(), (UINT)regions.size());
-        } else {
-          ERR_ONCE("D3D9: clearing the depth of part of a surface needs the context's ClearView, which this device's "
-                   "Direct3D 11 context has not.");
-        }
-      }
+      if (clear_depth)
+        context_->ClearView(dsv, &depth, regions.data(), (UINT)regions.size());
       if (clear_stencil)
         return clear_stencil_rects(regions.data(), (UINT)regions.size(), (UINT8)stencil);
     }
@@ -776,11 +770,8 @@ MTLD3D9Device::clear_stencil_rects(const D3D11_RECT *rects, UINT count, UINT8 st
     return hr;
   state_.render().invalidate();
   context_->OMSetRenderTargets(0, nullptr, depth_stencil_view_.Get());
-  context_->OMSetBlendState(blit_blend_.Get(), nullptr, 0xFFFFFFFF);
-  context_->OMSetDepthStencilState(stencil_fill_.Get(), stencil);
-  context_->RSSetState(blit_raster_.Get());
+  bind_blit_states(stencil_fill_, stencil);
   context_->IASetInputLayout(nullptr);
-  context_->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
   context_->VSSetShader(blit_vertex_shader_.Get(), nullptr, 0);
   ID3D11Buffer *constants = blit_constants_.Get();
   context_->VSSetConstantBuffers(0, 1, &constants);
@@ -790,7 +781,7 @@ MTLD3D9Device::clear_stencil_rects(const D3D11_RECT *rects, UINT count, UINT8 st
     const D3D11_VIEWPORT viewport{(float)rect.left, (float)rect.top, (float)(rect.right - rect.left),
                                   (float)(rect.bottom - rect.top), 0.0f, 1.0f};
     context_->RSSetViewports(1, &viewport);
-    context_->Draw(4, 0);
+    RecordVertices(context_.Get(), D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP, 4, 0);
   }
   return S_OK;
 }

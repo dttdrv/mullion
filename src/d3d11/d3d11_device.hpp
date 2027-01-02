@@ -5,7 +5,8 @@
 #include "d3d11_3.h"
 #include "d3d11_multithread.hpp"
 #include "dxgi_interfaces.h"
-#include "mullion_device.hpp"
+#include "mullion_immediate.hpp"
+#include "mullion_immediate_device.hpp"
 #include "mullion_format.hpp"
 #include "mullion_heartbeat.hpp"
 #include "mullion_memory.hpp"
@@ -17,7 +18,6 @@
 #include <vector>
 
 struct MTL_GRAPHICS_PIPELINE_DESC;
-struct IMTLD3D11RasterizerState;
 
 namespace mullion {
 
@@ -36,27 +36,24 @@ public:
     }
   };
 
-  explicit MTLD3D11Device(VertexInputLimits limits) : vertex_inputs(limits) {}
+  MTLD3D11Device(VertexInputLimits limits, ImmediateDevice &device, ImmediateOptions options)
+      : vertex_inputs(limits), device_(device), options_(options) {}
   const VertexInputLimits vertex_inputs;
 
-  virtual WMT::Device STDMETHODCALLTYPE GetMTLDevice() = 0;
+  WMT::Device GetMTLDevice() const { return device_.device(); }
+  ImmediateDevice &GetMullionDevice() const { return device_; }
+  ImmediateApi api() const { return options_.api; }
 
   virtual MTLCompiledGraphicsPipeline *GraphicsPipeline(const MTL_GRAPHICS_PIPELINE_DESC &desc) = 0;
   virtual MTLCompiledComputePipeline *ComputePipeline(Shader *shader) = 0;
 
   virtual bool IsTraced() = 0;
 
-  virtual IMTLD3D11RasterizerState *GetDefaultRasterizerState() = 0;
-
-  virtual Device& GetMullionDevice() = 0;
-
   virtual void CreateCommandList(ID3D11CommandList** pCommandList) = 0;
 
   FormatCapabilities format_caps;
 
   virtual IMTLD3D11DeviceContext *GetImmediateContextPrivate() = 0;
-
-  virtual unsigned int GetDirectXVersion() = 0;
 
   d3d11_device_mutex mutex;
   bool shares_with_d3d12 = false;
@@ -81,6 +78,10 @@ public:
     }
   } texture_pool_close{this};
 
+protected:
+  ImmediateDevice &device_;
+  const ImmediateOptions options_;
+
 private:
   mullion::mutex format_view_mutex_;
   std::vector<std::pair<Rc<Texture>, Rc<TextureAllocation>>> format_view_moves_; // under format_view_mutex_
@@ -89,8 +90,8 @@ private:
 
 D3D_FEATURE_LEVEL GetMaxFeatureLevel();
 
-Com<IMTLDXGIDevice> CreateD3D11Device(std::unique_ptr<Device> &&device,
-                                      IMTLDXGIAdapter *pAdapter,
-                                      D3D_FEATURE_LEVEL FeatureLevel,
-                                      UINT Flags);
+Com<MTLD3D11Device> CreateImmediateContainer(
+    IMTLDXGIAdapter *adapter, D3D_FEATURE_LEVEL level, ImmediateOptions options
+);
+
 } // namespace mullion

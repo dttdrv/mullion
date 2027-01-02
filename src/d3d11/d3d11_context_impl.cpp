@@ -29,8 +29,10 @@
 #include <unordered_map>
 #include "d3d11_annotation.hpp"
 #include "mullion_draw.hpp"
+#include "mullion_command_context.hpp"
 #include "mullion_geometry.hpp"
 #include "mullion_state.hpp"
+#include "mullion_immediate.hpp"
 #include "mullion_viewport.hpp"
 #include "d3d11_context.hpp"
 #include "d3d11_device_child.hpp"
@@ -459,7 +461,7 @@ public:
     }
 
     if (riid == __uuidof(IMTLD3D11ContextExt) || riid == __uuidof(IMTLD3D11ContextExt1) ||
-        (riid == __uuidof(IMTLD3D11ContextExt2) && device->GetDirectXVersion() == 9 && immediate)) {
+        (riid == __uuidof(IMTLD3D11ContextExt2) && device->api() == ImmediateApi::D3D9 && immediate)) {
       *ppvObject = ref(&ext_);
       return S_OK;
     }
@@ -1219,18 +1221,16 @@ public:
   // draw's arguments). `encode` takes the status, the Metal primitive and the patch's control points
   template <bool Indexed, typename Encode>
   void
-  DrawCall(ID3D11Buffer *args, Encode &&encode) {
-    std::lock_guard<mutex_t> lock(mutex);
+  DrawCallLocked(ID3D11Buffer *args, Encode &&encode) {
     PredicatedOperation operation(this);
     if (operation.skipped)
       return;
-    WMTPrimitiveType primitive;
-    uint32_t control_points;
-    if (!to_metal_primitive_type(state_.InputAssembler.Topology, primitive, control_points))
+    auto raster = state_.InputAssembler.Topology.raster();
+    if (!raster)
       return;
     auto status = PreDraw<Indexed>(args);
     if (status != DrawCallStatus::Invalid)
-      encode(status, primitive, control_points);
+      encode(status, raster->primitive, raster->control_points);
   }
 
   static void
@@ -1256,7 +1256,30 @@ public:
   DrawDirect(DirectDraw draw) {
     if (unlikely(!draw.count || !draw.instances))
       return;
-    DrawCall<Indexed>(nullptr, [&](DrawCallStatus status, WMTPrimitiveType primitive, uint32_t control_points) {
+    std::lock_guard<mutex_t> lock(mutex);
+    DrawDirectLocked<Indexed>(draw);
+  }
+
+  // D9 supplies the complete primitive with each nonempty draw.
+  void
+  DrawPrimitive(D3D_PRIMITIVE_TOPOLOGY topology, DirectDraw draw) requires(immediate) {
+    std::lock_guard<mutex_t> lock(mutex);
+    SetTopology(topology);
+    DrawDirectLocked<false>(draw);
+  }
+
+  void
+  DrawPrimitive(D3D_PRIMITIVE_TOPOLOGY topology, IndexSource indices, DirectDraw draw) requires(immediate) {
+    std::lock_guard<mutex_t> lock(mutex);
+    SetIndexBuffer(indices.buffer, indices.format, indices.offset);
+    SetTopology(topology);
+    DrawDirectLocked<true>(draw);
+  }
+
+  template <bool Indexed>
+  void
+  DrawDirectLocked(DirectDraw draw) {
+    DrawCallLocked<Indexed>(nullptr, [&](DrawCallStatus status, WMTPrimitiveType primitive, uint32_t control_points) {
       CountDraw(draw.count, draw.instances);
       if (status == DrawCallStatus::Tessellation)
         return TessellationDraw<Indexed>(control_points, draw);
@@ -1280,15 +1303,10 @@ public:
             );
           enc.bumpVisibilityResultOffset();
           enc.resolveRenderPassBarrier();
-          auto &cmd = RecordCommand<wmtcmd_render_draw_indexed>(enc, WMTRenderCommandDrawIndexed);
-          cmd.primitive_type = primitive;
-          cmd.index_count = draw.count;
-          cmd.index_type = index_type;
-          cmd.index_buffer = index_buffer;
-          cmd.index_buffer_offset = index_offset + index_sub_offset;
-          cmd.base_vertex = draw.base_vertex;
-          cmd.base_instance = draw.start_instance;
-          cmd.instance_count = draw.instances;
+          AppendIndexedDraw(
+              enc, primitive, index_type, index_buffer, index_offset + index_sub_offset, draw.count, draw.instances,
+              draw.base_vertex, draw.start_instance
+          );
         });
       } else {
         EmitRasterDraw([=](ArgumentEncodingContext &enc) {
@@ -1305,7 +1323,8 @@ public:
   template <bool Indexed>
   void
   DrawIndirect(ID3D11Buffer *args, UINT args_offset) {
-    DrawCall<Indexed>(args, [&](DrawCallStatus status, WMTPrimitiveType primitive, uint32_t control_points) {
+    std::lock_guard<mutex_t> lock(mutex);
+    DrawCallLocked<Indexed>(args, [&](DrawCallStatus status, WMTPrimitiveType primitive, uint32_t control_points) {
       auto bindable = GetResourceCommon(args);
       if (!bindable)
         return;
@@ -1639,15 +1658,17 @@ public:
 
   void
   STDMETHODCALLTYPE
-  DrawAuto() override {
+  DrawAuto() override { RecordAuto(); }
+
+  void
+  RecordAuto() {
     std::lock_guard<mutex_t> lock(mutex);
     PredicatedOperation operation(this);
     if (operation.skipped)
       return;
 
-    WMTPrimitiveType Primitive;
-    uint32_t ControlPointCount;
-    if (!to_metal_primitive_type(state_.InputAssembler.Topology, Primitive, ControlPointCount))
+    auto raster = state_.InputAssembler.Topology.raster();
+    if (!raster)
       return;
     auto &vertex_buffers = state_.InputAssembler.VertexBuffers;
     if (!vertex_buffers.test_bound(0) || !vertex_buffers[0].Stride)
@@ -1659,7 +1680,7 @@ public:
     if (status == DrawCallStatus::Invalid)
       return;
     EncodeDrawIndirect<false>(
-        status, Primitive, ControlPointCount,
+        status, raster->primitive, raster->control_points,
         [offset = slot.Offset, stride = slot.Stride, vertices = slot.Buffer->buffer(),
          filled = slot.Buffer->streamOutputFilled()](ArgumentEncodingContext &enc) -> IndirectArguments {
           auto arguments = enc.allocateTempBuffer1(sizeof(MULLION_DRAW_ARGUMENTS), 16);
@@ -1898,9 +1919,12 @@ public:
   STDMETHODCALLTYPE
   IASetIndexBuffer(ID3D11Buffer *pIndexBuffer, DXGI_FORMAT Format, UINT Offset) override {
     std::lock_guard<mutex_t> lock(mutex);
-    if (EmulatesD3D10())
-      return;
+    if (!EmulatesD3D10())
+      SetIndexBuffer(pIndexBuffer, Format, Offset);
+  }
 
+  void
+  SetIndexBuffer(ID3D11Buffer *pIndexBuffer, DXGI_FORMAT Format, UINT Offset) {
     auto pBuffer = GetResourceCommon(pIndexBuffer);
     // the buffer, format and offset the context has are bound already
     if (pBuffer && state_.InputAssembler.IndexBuffer.ptr() == pBuffer &&
@@ -1936,9 +1960,12 @@ public:
   STDMETHODCALLTYPE
   IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY Topology) override {
     std::lock_guard<mutex_t> lock(mutex);
-    if (EmulatesD3D10())
-      return;
+    if (!EmulatesD3D10())
+      SetTopology(Topology);
+  }
 
+  void
+  SetTopology(D3D_PRIMITIVE_TOPOLOGY Topology) {
     if (state_.InputAssembler.Topology != Topology) {
       state_.InputAssembler.Topology = Topology;
       InvalidateRenderPipeline();
@@ -2617,6 +2644,12 @@ public:
   void
   STDMETHODCALLTYPE
   OMSetBlendState(ID3D11BlendState *pBlendState, const FLOAT BlendFactor[4], UINT SampleMask) override {
+    auto *state = static_cast<IMTLD3D11BlendState *>(pBlendState);
+    SetBlend(state ? state->binding : nullptr, BlendFactor, SampleMask, state);
+  }
+
+  void
+  SetBlend(const BlendBinding *state, const FLOAT *BlendFactor, UINT SampleMask, ID3D11BlendState *source) {
     std::lock_guard<mutex_t> lock(mutex);
     if (EmulatesD3D10())
       return;
@@ -2626,13 +2659,14 @@ public:
     const float *factor = BlendFactor ? BlendFactor : ones;
     if (memcmp(om.BlendFactor, factor, sizeof(om.BlendFactor))) {
       memcpy(om.BlendFactor, factor, sizeof(om.BlendFactor));
-      dirty_state.set(DirtyState::BlendFactorAndStencilRef);
+      dirty_state.set(DirtyState::BlendFactor);
     }
-    if (om.BlendState == pBlendState && om.SampleMask == SampleMask)
+    om.BlendState = source;
+    if (om.blend == state && om.SampleMask == SampleMask)
       return;
-    if (om.BlendState != pBlendState) {
+    if (om.blend != state) {
       const UINT taken = TakenRTVs();
-      om.BlendState = static_cast<IMTLD3D11BlendState *>(pBlendState);
+      om.blend = state;
       if (TakenRTVs() != taken)
         InvalidateCurrentPass();
     }
@@ -2662,25 +2696,31 @@ public:
   void
   STDMETHODCALLTYPE
   OMSetDepthStencilState(ID3D11DepthStencilState *pDepthStencilState, UINT StencilRef) override {
+    auto *state = static_cast<IMTLD3D11DepthStencilState *>(pDepthStencilState);
+    SetDepthStencil(state ? state->binding : default_depth_stencil_state, StencilRef, state);
+  }
+
+  void
+  SetDepthStencil(DepthStencilBinding next, UINT stencil_ref, ID3D11DepthStencilState *source) {
     std::lock_guard<mutex_t> lock(mutex);
     if (EmulatesD3D10())
       return;
 
     auto &om = state_.OutputMerger;
-    if (om.DepthStencilState == pDepthStencilState && om.StencilRef == StencilRef)
-      return;
+    om.DepthStencilState = source;
     auto previous = DepthStencilState();
-    if (om.DepthStencilState != pDepthStencilState)
-      om.DepthStencilState = static_cast<IMTLD3D11DepthStencilState *>(pDepthStencilState);
-    om.StencilRef = StencilRef;
-    // the depth and stencil tests decide whether a pipeline without a pixel shader rasterizes, and whether one that
-    // asks for early tests gets them
-    auto next = DepthStencilState();
-    auto pixel = GetManagedShader<PipelineStage::Pixel>();
-    if (previous != next && (!pixel || pixel->reflection().PixelShader.EarlyTests) &&
-        previous->IsEnabled() != next->IsEnabled())
-      InvalidateRenderPipeline();
-    dirty_state.set(DirtyState::DepthStencilState);
+    if (std::exchange(om.StencilRef, stencil_ref) != stencil_ref)
+      dirty_state.set(DirtyState::StencilRef);
+    if (previous == next)
+      return;
+    om.depth_stencil = next;
+    if (previous.enabled != next.enabled) {
+      auto pixel = GetManagedShader<PipelineStage::Pixel>();
+      if (!pixel || pixel->reflection().PixelShader.EarlyTests)
+        InvalidateRenderPipeline();
+    }
+    if (previous.states != next.states)
+      dirty_state.set(DirtyState::DepthStencilState);
   }
 
   void
@@ -2707,25 +2747,32 @@ public:
   void
   STDMETHODCALLTYPE
   RSSetState(ID3D11RasterizerState *pRasterizerState) override {
+    auto *state = static_cast<IMTLD3D11RasterizerState *>(pRasterizerState);
+    SetRasterizerState(state ? state->binding : kDefaultRasterizer, state);
+  }
+
+  void
+  SetRasterizerState(const RasterizerBinding &next, IMTLD3D11RasterizerState *source) {
     std::lock_guard<mutex_t> lock(mutex);
     if (EmulatesD3D10())
       return;
 
-    if (state_.Rasterizer.RasterizerState.ptr() == pRasterizerState)
+    auto &rs = state_.Rasterizer;
+    if (source && rs.RasterizerState.ptr() == source)
       return;
-    auto state = static_cast<IMTLD3D11RasterizerState *>(pRasterizerState);
-    auto current = RasterizerState();
-    auto next = state ? state : default_rasterizer_state;
-    if (current->IsScissorEnabled() != next->IsScissorEnabled())
+    rs.RasterizerState = source;
+    const auto &current = rs.binding;
+    if (current == next)
+      return;
+    if (current.scissor != next.scissor)
       dirty_state.set(DirtyState::Scissors);
-    // the forced sample count is rasterized with the pass's sample count and positions
-    if (current->ForcedSampleCount() != next->ForcedSampleCount())
+    if (current.forced_samples != next.forced_samples)
       InvalidateCurrentPass(true);
-    // and a target-independent rasterizer's only in solid fill (TargetIndependent)
-    if (ChooseMeshRaster(RasterizedDraw(current)) != ChooseMeshRaster(RasterizedDraw(next)) ||
-        (next->ForcedSampleCount() > 1 && current->Wireframe() != next->Wireframe()))
+    if (current.pipelineKey() != next.pipelineKey() &&
+        (ChooseMeshRaster(RasterizedDraw(&current)) != ChooseMeshRaster(RasterizedDraw(&next)) ||
+         (next.forced_samples > 1 && current.wireframe() != next.wireframe())))
       InvalidateRenderPipeline();
-    state_.Rasterizer.RasterizerState = state;
+    rs.binding = next;
     dirty_state.set(DirtyState::RasterizerState);
   }
 
@@ -2815,8 +2862,8 @@ public:
     for (unsigned i = 0; i < NumRects; i++) {
       state_.Rasterizer.scissor_rects[i] = pRects[i];
     }
-    IMTLD3D11RasterizerState *current_rs = RasterizerState();
-    if (current_rs->IsScissorEnabled()) {
+    auto *current_rs = RasterizerState();
+    if (current_rs->scissor) {
       dirty_state.set(DirtyState::Scissors);
       // otherwise no need to update scissor because it's either already dirty
       // or duplicates viewports
@@ -3790,6 +3837,11 @@ public:
     auto shader = ShaderStage.Shader.ptr();
     auto next = shader ? shader->GetManagedShader() : nullptr;
     auto previous = std::exchange(ShaderStage.managed, next);
+    if constexpr (stage == PipelineStage::Pixel) {
+      if (depth_bias_.HasConstant() && (next && next->reflection().PixelShader.PositionDepth) !=
+                                           (previous && previous->reflection().PixelShader.PositionDepth))
+        dirty_state.set(DirtyState::RasterizerState);
+    }
     ShaderStage.interfaces = shader ? shader->GetInterfaces() : IMTLD3D11Shader::Interfaces{};
     if (next) {
       // the records include each slot's offset, access, null texture type and first constant row
@@ -3849,8 +3901,8 @@ public:
   template <PipelineStage Stage>
   void
   SetConstantBuffer(
-      UINT StartSlot, UINT NumBuffers, ID3D11Buffer *const *ppConstantBuffers, const UINT *pFirstConstant,
-      const UINT *pNumConstants
+      UINT StartSlot, UINT NumBuffers, auto ppConstantBuffers, const UINT *pFirstConstant = nullptr,
+      const UINT *pNumConstants = nullptr
   ) {
     static_assert(SM50_CONSTANT_BUFFER_ROWS == D3D11_REQ_CONSTANT_BUFFER_ELEMENT_COUNT);
     // a range is a multiple of 16 constants from a multiple of 16, no more than a shader is shown, and comes with
@@ -3892,7 +3944,8 @@ public:
   template <PipelineStage Stage>
   void
   GetConstantBuffer(
-      UINT StartSlot, UINT NumBuffers, ID3D11Buffer **ppConstantBuffers, UINT *pFirstConstant, UINT *pNumConstants
+      UINT StartSlot, UINT NumBuffers, auto **ppConstantBuffers, UINT *pFirstConstant = nullptr,
+      UINT *pNumConstants = nullptr
   ) {
     std::lock_guard<mutex_t> lock(mutex);
 
@@ -3942,7 +3995,7 @@ public:
 
   template <PipelineStage Stage>
   void
-  SetShaderResource(UINT StartSlot, UINT NumViews, ID3D11ShaderResourceView *const *ppShaderResourceViews) {
+  SetShaderResource(UINT StartSlot, UINT NumViews, auto ppShaderResourceViews) {
     if (!SRVBindingSet::holds(StartSlot, NumViews))
       return;
     std::lock_guard<mutex_t> lock(mutex);
@@ -3962,7 +4015,7 @@ public:
 
   template <PipelineStage Stage>
   void
-  GetShaderResource(UINT StartSlot, UINT NumViews, ID3D11ShaderResourceView **ppShaderResourceViews) {
+  GetShaderResource(UINT StartSlot, UINT NumViews, auto **ppShaderResourceViews) {
     std::lock_guard<mutex_t> lock(mutex);
 
     auto &ShaderStage = state_.ShaderStages[Stage];
@@ -3988,7 +4041,7 @@ public:
 
   template <PipelineStage Stage>
   void
-  SetSamplers(UINT StartSlot, UINT NumSamplers, ID3D11SamplerState *const *ppSamplers) {
+  SetSamplers(UINT StartSlot, UINT NumSamplers, auto ppSamplers) {
     if (!SamplerBindingSet::holds(StartSlot, NumSamplers))
       return;
     std::lock_guard<mutex_t> lock(mutex);
@@ -4011,7 +4064,7 @@ public:
 
   template <PipelineStage Stage>
   void
-  GetSamplers(UINT StartSlot, UINT NumSamplers, ID3D11SamplerState **ppSamplers) {
+  GetSamplers(UINT StartSlot, UINT NumSamplers, auto **ppSamplers) {
     std::lock_guard<mutex_t> lock(mutex);
     if constexpr (Stage == PipelineStage::Pixel)
       if (EmulatesD3D10())
@@ -5038,7 +5091,7 @@ public:
       state_.StreamOutput.Targets.set_dirty();
     state_.OutputMerger.UAVs.set_dirty();
     dirty_state.set(
-        DirtyState::BlendFactorAndStencilRef, DirtyState::RasterizerState, DirtyState::DepthStencilState,
+        DirtyState::BlendFactor, DirtyState::RasterizerState, DirtyState::DepthStencilState,
         DirtyState::Viewport, DirtyState::Scissors
     );
 
@@ -5075,7 +5128,7 @@ public:
       uint32_t render_target_height = state_.OutputMerger.RenderTargetHeight;
       bool uav_only = false;
       uint32_t sample_count = state_.OutputMerger.SampleCount;
-      IMTLD3D11RasterizerState *rs = RasterizerState();
+      auto *rs = RasterizerState();
       if (state_.OutputMerger.DSV) {
         dsv_info.Texture = state_.OutputMerger.DSV->texture();
         dsv_info.viewId = state_.OutputMerger.DSV->viewId();
@@ -5090,7 +5143,7 @@ public:
         pass_extent_ = so_only ? PassExtent::Pixel : PassExtent::Viewports;
         render_target_width = render_target_height = 1;
         sample_count = ForcedPassSamples(rs);
-        uint32_t forced = rs->ForcedSampleCount();
+        uint32_t forced = rs->forced_samples;
         forced_pass_samples_ = forced > 1 ? sample_count : 0;
         // a count past the GPU's pairs (16) is a target-independent rasterizer's alone
         if (forced > 1 && sample_count == 1 && !TargetIndependent()) {
@@ -5110,7 +5163,7 @@ public:
       allocated_encoder_argbuf_size_ = &pass[0].argument_bytes;
       pass_prelude_ = &pass[0].copies;
 
-      bool single_raster = !uav_only && rs->ForcedSampleCount() == 1;
+      bool single_raster = !uav_only && rs->forced_samples == 1;
       for (unsigned i = 0; i < taken; i++)
         if (auto &rtv = state_.OutputMerger.RTVs[i])
           WrittenInPass(rtv->resource_.ptr());
@@ -5266,8 +5319,8 @@ public:
 
   // a pass without targets can use paired raster samples even for counts no texture format supports.
   uint32_t
-  ForcedPassSamples(IMTLD3D11RasterizerState *rs) {
-    return TargetIndependent() ? 1 : rs->ForcedRasterSamples();
+  ForcedPassSamples(const RasterizerBinding *rs) {
+    return TargetIndependent() ? 1 : rs->raster_samples;
   }
   // a change of topology or shader can change a UAV-only pass's raster sample count.
   uint32_t forced_pass_samples_ = 0;
@@ -5297,15 +5350,16 @@ public:
 
   // the draw as the rasterizer's rules read it, under the rasterizer state `rs`
   RasterDraw
-  RasterizedDraw(IMTLD3D11RasterizerState *rs) {
+  RasterizedDraw(const RasterizerBinding *rs) {
     auto PS = GetManagedShader<PipelineStage::Pixel>(), GS = GetManagedShader<PipelineStage::Geometry>();
     RasterDraw draw{
         .samples = state_.OutputMerger.SampleCount,
-        .forced_samples = rs->ForcedSampleCount(),
-        .wireframe = rs->Wireframe(),
-        .multisample = rs->QuadrilateralLines(),
-        .biased = rs->Biased(),
-        .depth_view = bool(state_.OutputMerger.DSV)
+        .forced_samples = rs->forced_samples,
+        .wireframe = rs->wireframe(),
+        .multisample = rs->multisample,
+        .bias = MeshDepthBias(
+            rs->depth_clip_mode == WMTDepthClipModeClip, rs->bias != 0, rs->slope != 0, DepthFormat()
+        )
     };
     if (PS)
       draw.pixel = &PS->reflection().PixelShader;
@@ -5319,14 +5373,14 @@ public:
   uint32_t
   TargetIndependent() {
     auto rs = RasterizerState();
-    if (rs->ForcedSampleCount() <= 1 || state_.OutputMerger.DSV)
+    if (rs->forced_samples <= 1 || state_.OutputMerger.DSV)
       return 0;
     const auto &om = state_.OutputMerger;
     bool targets = std::any_of(om.RTVs, om.RTVs + std::min<size_t>(om.NumRTVs, std::size(om.RTVs)), [](auto &rtv) {
       return bool(rtv);
     });
-    uint32_t samples = rs->ForcedRasterSamples();
-    return TargetIndependentSamples(RasterizedDraw(rs), targets, samples == rs->ForcedSampleCount(), samples == 1);
+    uint32_t samples = rs->raster_samples;
+    return TargetIndependentSamples(RasterizedDraw(rs), targets, samples == rs->forced_samples, samples == 1);
   }
 
   // what the current pipeline's mesh stage does of the rasterizer's work. it draws quadrilateral and diamond lines as
@@ -5370,7 +5424,7 @@ public:
 
   bool
   Rasterizes(ManagedShader pixel, ManagedShader last) {
-    return pixel || (last->reflection().PositionOutput && DepthStencilState()->IsEnabled());
+    return pixel || (last->reflection().PositionOutput && DepthStencilState().enabled);
   }
 
   template <PipelineStage Type>
@@ -5408,14 +5462,17 @@ public:
     // stream output alone that also rasterizes draws a second time, as an ordinary pipeline
     const bool raster_pass = stream_pass_ == StreamPass::Rasterize;
     Desc.SOLayout = raster_pass ? nullptr : StreamOutputLayout();
-    Desc.GSPassthrough = GS && !Desc.SOLayout ? GS->reflection().GeometryShader.GSPassThrough : ~0u;
+    const auto geometry_mesh = GS ? ChooseMeshRaster(RasterizedDraw(RasterizerState())) : MeshRaster{};
+    Desc.GSPassthrough = GS && !Desc.SOLayout && !geometry_mesh.biased_triangles
+                             ? GS->reflection().GeometryShader.GSPassThrough
+                             : ~0u;
     auto last = Desc.DomainShader ? Desc.DomainShader : Desc.VertexShader;
     if (GS && Desc.GSPassthrough == ~0u)
       last = GS;
     const auto &targets = pass_targets_;
     Desc.NumColorAttachments = targets.colors_count;
     std::ranges::copy(targets.colors, Desc.ColorAttachmentFormats);
-    Desc.BlendState = state_.OutputMerger.BlendState ? state_.OutputMerger.BlendState : default_blend_state;
+    Desc.BlendState = state_.OutputMerger.blend ? state_.OutputMerger.blend : default_blend_state;
     Desc.DepthStencilFormat = targets.depth_stencil;
     Desc.DepthUnorm24 = targets.unorm24 && PS && PS->reflection().PixelShader.DepthOutput;
     Desc.TopologyClass = to_metal_primitive_topology(state_.InputAssembler.Topology);
@@ -5429,13 +5486,13 @@ public:
     bool attached = targets.depth_stencil != WMTPixelFormatInvalid ||
                     std::ranges::any_of(targets.colors, [](auto format) { return format != WMTPixelFormatInvalid; });
     Desc.SampleMask = attached ? state_.OutputMerger.SampleMask : ~0u;
-    IMTLD3D11RasterizerState *rs = RasterizerState();
+    auto *rs = RasterizerState();
     // its sample lies at the pixel center, and the targets' samples with it (D3D11.3 3.5.6.2)
-    Desc.SingleRasterSample = attached && rs->ForcedSampleCount() == 1;
+    Desc.SingleRasterSample = attached && rs->forced_samples == 1;
     Desc.CenteredSamples = Desc.SingleRasterSample || targets.centered;
     // the targets' samples, or a pass without targets' (ForcedPassSamples), are pairs of D3D's (RasterSampleCount)
     uint32_t pass_samples = attached ? targets.samples : ForcedPassSamples(rs);
-    Desc.PairedSamples = attached ? targets.paired : pass_samples > 1 && pass_samples < rs->ForcedSampleCount();
+    Desc.PairedSamples = attached ? targets.paired : pass_samples > 1 && pass_samples < rs->forced_samples;
     // a sample is kept where either of its two is
     if (Desc.PairedSamples && Desc.SampleMask != ~0u) {
       uint32_t kept = 0;
@@ -5446,8 +5503,8 @@ public:
     Desc.LateTests = Desc.PixelShader &&
                      PixelShaderTestsLate(
                          PS->reflection().PixelShader, pass_samples,
-                         targets.depth_stencil != WMTPixelFormatInvalid && DepthStencilState()->IsEnabled(),
-                         Desc.BlendState->IsAlphaToCoverage(), Desc.SampleMask
+                         targets.depth_stencil != WMTPixelFormatInvalid && DepthStencilState().enabled,
+                         Desc.BlendState->alpha_to_coverage, Desc.SampleMask
                      );
     Desc.ForcedSamples = raster_pass || Desc.SOLayout || !Desc.PixelShader ? 0 : TargetIndependent();
     // at more than one raster sample, a pixel shader whose runs are seen tests the last pre-raster stage's clip
@@ -5456,7 +5513,7 @@ public:
     // shader after tessellation still clips in Metal. a target-independent rasterizer's shader clips the forced samples
     Desc.ClipDistances = Desc.PixelShader && !(Desc.DomainShader && GS) &&
                                  (Desc.ForcedSamples ||
-                                  (std::max(pass_samples, rs->ForcedSampleCount()) > 1 &&
+                                  (std::max(pass_samples, rs->forced_samples) > 1 &&
                                    (Desc.PixelShader->reflection().UAVSlotMask ||
                                     Desc.PixelShader->reflection().PixelShader.HasCoverageInput)))
                              ? last->reflection().ClipDistances
@@ -5466,8 +5523,9 @@ public:
     Desc.InputPrimitive = !GS && (Desc.SOLayout || Desc.PassThrough) ? to_input_primitive(state_.InputAssembler.Topology) : 0;
     // or a geometry shader's emitted lines and wireframe triangles, and triangles to bias, but for a target-independent
     // rasterizer's, whose conservative mesh stage leaves the bias to Metal (as D3D12's conservative pipelines)
-    auto mesh = GS || Desc.PassThrough ? ChooseMeshRaster(RasterizedDraw(rs)) : MeshRaster{};
-    mesh.biased_triangles &= !Desc.ForcedSamples;
+    auto mesh = GS ? geometry_mesh : Desc.PassThrough ? ChooseMeshRaster(RasterizedDraw(rs)) : MeshRaster{};
+    if (Desc.ForcedSamples)
+      mesh.biased_triangles = SM50_TRIANGLE_BIAS_NATIVE;
     Desc.Mesh = mesh;
     // the mesh stage clips a diamond line by its distances
     if (mesh.diamond_lines)
@@ -5514,11 +5572,12 @@ public:
     ManagedShader vertex;
     ManagedShader pixel;
     ManagedInputLayout layout;
-    IMTLD3D11BlendState *blend;
-    IMTLD3D11RasterizerState *rasterizer;
+    const BlendBinding *blend;
+    uint32_t rasterizer;
     D3D11_PRIMITIVE_TOPOLOGY topology;
     UINT sample_mask;
     bool rasterizes;
+    bool depth_stencil_tested;
     uint32_t sampler_emulations;
     bool operator==(const OrdinaryDraw &) const = default;
   };
@@ -5529,7 +5588,7 @@ public:
   UINT
   TakenRTVs() {
     auto &om = state_.OutputMerger;
-    return om.NumRTVs > 1 && om.BlendState && om.BlendState->IsDualSourceBlending() ? 1 : om.NumRTVs;
+    return om.NumRTVs > 1 && om.blend && om.blend->dual_source ? 1 : om.NumRTVs;
   }
 
   PassTargets
@@ -5559,11 +5618,12 @@ public:
         .vertex = vertex,
         .pixel = pixel,
         .layout = state_.InputAssembler.layout,
-        .blend = state_.OutputMerger.BlendState ? state_.OutputMerger.BlendState : default_blend_state,
-        .rasterizer = RasterizerState(),
+        .blend = state_.OutputMerger.blend ? state_.OutputMerger.blend : default_blend_state,
+        .rasterizer = RasterizerState()->pipelineKey(),
         .topology = state_.InputAssembler.Topology,
         .sample_mask = state_.OutputMerger.SampleMask,
         .rasterizes = Rasterizes(pixel, vertex),
+        .depth_stencil_tested = pixel && pixel->reflection().PixelShader.EarlyTests && DepthStencilState().enabled,
         .sampler_emulations = PixelSamplerEmulations(),
     };
   }
@@ -5583,10 +5643,10 @@ public:
     state.add((size_t)draw.pixel);
     state.add((size_t)draw.layout);
     state.add((size_t)draw.blend);
-    state.add((size_t)draw.rasterizer);
+    state.add(draw.rasterizer);
     state.add(draw.topology);
     state.add(draw.sample_mask);
-    state.add(draw.rasterizes);
+    state.add(unsigned(draw.rasterizes) | unsigned(draw.depth_stencil_tested) << 1);
     state.add(draw.sampler_emulations);
     return (*recent_draws_)[state % recent_draws_->size()];
   }
@@ -5645,7 +5705,7 @@ public:
     if (std::exchange(encoder->clips, desc.RasterizationEnabled) != desc.RasterizationEnabled)
       encoder->statistics_bound = false;
     if (!desc.PixelShader || desc.GeometryShader || desc.SampleCount != 1 || desc.ForcedSamples ||
-        desc.BlendState->IsAlphaToCoverage() || !(desc.SampleMask & 1) ||
+        desc.BlendState->alpha_to_coverage || !(desc.SampleMask & 1) ||
         encoder->visibility_result_count >= VisibilityResultOffsetBumpState::kPixelSegments - 1)
       return true;
     auto &shader = desc.PixelShader->reflection().PixelShader;
@@ -5746,7 +5806,8 @@ public:
     }
     auto GS = GetManagedShader<PipelineStage::Geometry>();
     if ((StreamOutputLayout() && stream_pass_ != StreamPass::Rasterize) ||
-        (GS && GS->reflection().GeometryShader.GSPassThrough == ~0u) || PassesPrimitivesThrough())
+        (GS && (GS->reflection().GeometryShader.GSPassThrough == ~0u ||
+                ChooseMeshRaster(RasterizedDraw(RasterizerState())).biased_triangles)) || PassesPrimitivesThrough())
       return geometry();
 
     if (!SwitchToRenderEncoder()) {
@@ -5790,10 +5851,24 @@ public:
                    cmdbuf_state == CommandBufferState::RenderPipelineReady ||
                    cmdbuf_state == CommandBufferState::TessellationRenderPipelineReady ||
                    cmdbuf_state == CommandBufferState::GeometryRenderPipelineReady;
-    if (!in_pass || dirty_state.any(DirtyState::RasterizerState)) {
-      auto bias = RasterizerState()->DepthBias(DepthBiasFormatOf(DepthFormat()), !unbiased);
-      if (std::exchange(depth_bias_, bias).offset != bias.offset)
+    if (!in_pass || dirty_state.any(DirtyState::RasterizerState) ||
+        (dirty_state.any(DirtyState::Viewport) && depth_bias_.HasConstant())) {
+      const auto &rs = state_.Rasterizer.binding;
+      auto format = DepthBiasFormatOf(DepthFormat());
+      auto bias = ToMetalDepthBias(rs.bias, rs.slope, rs.clamp, format, !unbiased,
+                                   rs.depth_clip_mode == WMTDepthClipModeClamp);
+      if (bias.HasConstant() && state_.OutputMerger.DSV && rs.depth_clip_mode == WMTDepthClipModeClip) {
+        auto ps = GetManagedShader<PipelineStage::Pixel>();
+        if (!ps || !ps->reflection().PixelShader.PositionDepth)
+          bias = Viewports<D3D11_VIEWPORT>::ClipBias(
+              {state_.Rasterizer.viewports, state_.Rasterizer.NumViewports}, format, bias
+          );
+      }
+      auto previous = std::exchange(depth_bias_, bias);
+      if (previous.MovesViewport(bias))
         dirty_state.set(DirtyState::Viewport);
+      if (previous.endpoint != bias.endpoint)
+        dirty_state.set(DirtyState::RasterizerState);
     }
     if (NeedsEarlierPixels<IndexedDraw>(pArgs))
       InvalidateCurrentPass(true);
@@ -5846,49 +5921,38 @@ public:
         UseWrappedView(dsv, dsv->readonlyFlags() != DepthStencilPlanarFlags(dsv->pixelFormat()));
     }
     if (dirty_state.any(DirtyState::DepthStencilState)) {
-      IMTLD3D11DepthStencilState *state = DepthStencilState();
+      auto *state = DepthStencilState().states;
       EmitST([state, stencil_ref = state_.OutputMerger.StencilRef](ArgumentEncodingContext& enc) {
         auto encoder = enc.currentRenderEncoder();
         auto &cmd = RecordCommand<wmtcmd_render_setdsso>(enc, WMTRenderCommandSetDSSO);
-        cmd.dsso = state->GetDepthStencilState(encoder->dsv_planar_flags, encoder->dsv_readonly_flags);
+        cmd.dsso = state->Get(encoder->dsv_planar_flags, encoder->dsv_readonly_flags);
         cmd.stencil_ref = cmd.back_stencil_ref = stencil_ref;
+      });
+    } else if (dirty_state.any(DirtyState::StencilRef)) {
+      EmitST([ref = state_.OutputMerger.StencilRef](ArgumentEncodingContext &enc) {
+        PassRecorder{enc}.setStencilReference(ref, ref);
       });
     }
     if (dirty_state.any(DirtyState::RasterizerState)) {
-      IMTLD3D11RasterizerState *state = RasterizerState();
-      // where the mesh stage biases (diamond lines, biased triangles), Metal is given none: its bias reaches the pixel
-      // shader's z without a depth attachment too
-      EmitST([state, lines = mesh_raster_.quad_lines || mesh_raster_.diamond_lines,
-              clamped = mesh_raster_.diamond_lines || mesh_forced_,
-              bias = mesh_raster_.diamond_lines || mesh_raster_.biased_triangles
-                         ? MetalDepthBias{}
-                         : depth_bias_](ArgumentEncodingContext &enc) {
-        auto &cmd = RecordCommand<wmtcmd_render_setrasterizerstate>(enc, WMTRenderCommandSetRasterizerState);
-        state->SetupRasterizerState(cmd);
-        cmd.depth_bias = bias.bias;
-        cmd.scole_scale = bias.slope;
-        cmd.depth_bias_clamp = bias.clamp;
+      const auto &rs = state_.Rasterizer.binding;
+      // the mesh stage biases diamond lines and biased triangles itself, and clips the extended hulls.
+      MetalRasterizer raster{
+          rs.cull_mode, mesh_raster_.diamond_lines || mesh_forced_ ? WMTDepthClipModeClamp : rs.depth_clip_mode,
+          rs.fill_mode, rs.winding,
+          mesh_raster_.diamond_lines || mesh_raster_.biased_triangles ? MetalDepthBias{} : depth_bias_
+      };
+      EmitST([raster, lines = mesh_raster_.quad_lines || mesh_raster_.diamond_lines](ArgumentEncodingContext &enc) {
+        auto &cmd = RecordRasterizer(enc, raster);
         if (lines)
           RasterizeAsLines(cmd);
-        // a diamond line's or a conservative rasterizer's mesh stage clips depth itself, and its quadrilateral's or
-        // hull's depth goes past the line's ends or the polygon's
-        if (clamped)
-          cmd.depth_clip_mode = WMTDepthClipModeClamp;
       });
     }
-    if (dirty_state.any(DirtyState::BlendFactorAndStencilRef)) {
-      auto factor = state_.OutputMerger.BlendFactor;
-      EmitST([r = factor[0], g = factor[1], b = factor[2], a = factor[3],
-            stencil_ref = state_.OutputMerger.StencilRef](ArgumentEncodingContext &enc) {
-        auto &cmd = RecordCommand<wmtcmd_render_setblendcolor>(enc, WMTRenderCommandSetBlendFactorAndStencilRef);
-        cmd.red = r;
-        cmd.green = g;
-        cmd.blue = b;
-        cmd.alpha = a;
-        cmd.stencil_ref = cmd.back_stencil_ref = stencil_ref;
+    if (dirty_state.any(DirtyState::BlendFactor)) {
+      EmitST([factor = std::to_array(state_.OutputMerger.BlendFactor)](ArgumentEncodingContext &enc) {
+        PassRecorder{enc}.setBlendFactor(factor);
       });
     }
-    IMTLD3D11RasterizerState *current_rs = RasterizerState();
+    auto *current_rs = RasterizerState();
     const Viewports<D3D11_VIEWPORT> viewports{
         {state_.Rasterizer.viewports, state_.Rasterizer.NumViewports},
         render_pass_width_,
@@ -5897,9 +5961,9 @@ public:
     };
     bool viewports_dirty = dirty_state.any(DirtyState::Viewport);
     if (viewports_dirty) {
-      double offset = mesh_raster_.diamond_lines || mesh_raster_.biased_triangles ? 0 : depth_bias_.offset;
+      auto bias = mesh_raster_.diamond_lines || mesh_raster_.biased_triangles ? MetalDepthBias{} : depth_bias_;
       auto metal = AllocateCommandData<WMTViewport>(viewports.count());
-      auto transform = viewports.ToMetal(metal.span(), offset, D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION);
+      auto transform = viewports.ToMetal(metal.span(), bias, D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION);
       pass_viewports_ += metal.size();
       EmitST([metal = std::move(metal)](ArgumentEncodingContext& enc) {
         auto &cmd = RecordCommand<wmtcmd_render_setviewports>(enc, WMTRenderCommandSetViewports);
@@ -5932,11 +5996,11 @@ public:
       auto scissors = AllocateCommandData<WMTScissorRect>(viewports.count());
       // without the scissor test a viewport's own holds
       std::array<D3D11_RECT, SM50_VIEWPORTS> whole;
-      if (!current_rs->IsScissorEnabled())
+      if (!current_rs->scissor)
         whole.fill({0, 0, LONG(render_pass_width_), LONG(render_pass_height_)});
       viewports.ToMetalScissors(
           scissors.span(),
-          current_rs->IsScissorEnabled() ? std::span<const D3D11_RECT>{state_.Rasterizer.scissor_rects, state_.Rasterizer.NumScissorRects}
+          current_rs->scissor ? std::span<const D3D11_RECT>{state_.Rasterizer.scissor_rects, state_.Rasterizer.NumScissorRects}
                                          : std::span<const D3D11_RECT>{whole},
           !floored_viewports_
       );
@@ -5954,13 +6018,10 @@ public:
     if ((mesh_forced_ || mesh_raster_.diamond_lines || mesh_raster_.biased_triangles) &&
         dirty_state.any(DirtyState::Viewport, DirtyState::RasterizerState)) {
       auto data = AllocateCommandData<SM50_CONSERVATIVE_VIEWPORTS>(1);
-      wmtcmd_render_setrasterizerstate rs{};
-      current_rs->SetupRasterizerState(rs);
-      D3D11_RASTERIZER_DESC desc;
-      current_rs->GetDesc(&desc);
+      const auto &rs = state_.Rasterizer.binding;
       viewports.WriteConservative(
           *data.data(), rs.depth_clip_mode == WMTDepthClipModeClip, rs.winding, rs.cull_mode,
-          std::array{float(desc.DepthBias), desc.SlopeScaledDepthBias, desc.DepthBiasClamp, DepthBiasUnit(DepthFormat())}
+          std::array{rs.bias, rs.slope, rs.clamp, DepthBiasUnit(DepthFormat())}
       );
       EmitST([data = std::move(data)](ArgumentEncodingContext &enc) {
         auto &bytes = RecordCommand<wmtcmd_render_setbytes>(enc, WMTRenderCommandSetMeshBytes);
@@ -6121,17 +6182,16 @@ protected:
   ContextInternalState &ctx_state;
   ContextInternalState::device_mutex_t &mutex;
 
-  IMTLD3D11RasterizerState *default_rasterizer_state;
-  IMTLD3D11DepthStencilState *default_depth_stencil_state;
+  DepthStencilBinding default_depth_stencil_state;
 
-  // the states a draw takes: the ones set, or the defaults where none is
-  IMTLD3D11RasterizerState *
-  RasterizerState() {
-    return state_.Rasterizer.RasterizerState ? state_.Rasterizer.RasterizerState.ptr() : default_rasterizer_state;
+  const RasterizerBinding *
+  RasterizerState() const {
+    return &state_.Rasterizer.binding;
   }
-  IMTLD3D11DepthStencilState *
+  DepthStencilBinding
   DepthStencilState() {
-    return state_.OutputMerger.DepthStencilState ? state_.OutputMerger.DepthStencilState : default_depth_stencil_state;
+    auto state = state_.OutputMerger.depth_stencil;
+    return state.states ? state : default_depth_stencil_state;
   }
   DXGI_FORMAT
   DepthFormat() {
@@ -6140,13 +6200,14 @@ protected:
       state_.OutputMerger.DSV->GetDesc(&dsv);
     return dsv.Format;
   }
-  IMTLD3D11BlendState *default_blend_state;
+  const BlendBinding *default_blend_state;
 
 public:
   enum class DirtyState {
     DepthStencilState,
     RasterizerState,
-    BlendFactorAndStencilRef,
+    BlendFactor,
+    StencilRef,
     Viewport,
     Scissors,
     VisibilityQuery,
@@ -6173,14 +6234,12 @@ public:
       state_(),
       annotation_(this),
       ext_(this) {
-    default_rasterizer_state = pDevice->GetDefaultRasterizerState();
-    pDevice->CreateBlendState1(&kDefaultBlendDesc, (ID3D11BlendState1 **)&default_blend_state);
-    pDevice->CreateDepthStencilState(
-        &kDefaultDepthStencilDesc, (ID3D11DepthStencilState **)&default_depth_stencil_state
-    );
-    /* we don't need the extra reference as they are always valid */
-    default_blend_state->Release();
-    default_depth_stencil_state->Release();
+    default_blend_state = ResolveBlend(pDevice, kDefaultBlendDesc);
+    if (!default_blend_state)
+      throw std::bad_alloc();
+    default_depth_stencil_state = ResolveDepthStencil(pDevice, kDefaultDepthStencilDesc);
+    if (!default_depth_stencil_state.states)
+      throw std::bad_alloc();
 
     mesh_bytes_per_draw_ = m_parent->GetMullionDevice().meshBytesPerDraw();
     floored_viewports_ = pDevice->GetFeatureLevel() >= D3D_FEATURE_LEVEL_11_0;

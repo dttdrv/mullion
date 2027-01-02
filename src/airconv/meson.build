@@ -22,13 +22,17 @@ airconv_src = files([
  'metallib_writer.cpp',
  'nt/air_builder.cpp',
  'nt/dxbc_converter_base.cpp',
+ 'transforms/count_exchanges.cpp',
  'transforms/guard_out_of_bounds.cpp',
+ 'transforms/drop_texture_fences.cpp',
+ 'transforms/hoist_derivatives.cpp',
  'transforms/hoist_loads.cpp',
+ 'transforms/sample_broken_quads.cpp',
  'transforms/lower_16bit_texread.cpp',
  'transforms/merge_sample_branches.cpp',
  'transforms/merge_minmax_branches.cpp',
- 'transforms/order_texture_accesses.cpp',
  'transforms/simdgroup_implicit_membarrier.cpp',
+ 'transforms/waiting_loops.cpp',
 ])
 
 airconv_cli_src = files(['airconv_cli.cpp'])
@@ -72,5 +76,14 @@ airconv_shaders_ir = metalir_generator.process(
 airconv_shaders_header = hexdump_generator.process(airconv_shaders_ir)
 
 airconv_src += airconv_shaders_header
+
+ray_query_ir = custom_target('air_ray_query',
+  input: 'shaders/air_ray_query.metal',
+  depend_files: ['airconv_ray_query.h', 'airconv_bvh_read.h', 'airconv_bvh.h', 'airconv_ray.h'],
+  output: 'air_ray_query.air',
+  command: [xcrun, '-sdk', 'macosx', 'metal', '-std=metal3.1', '--target=air64-apple-macos14.0',
+            '-fno-fast-math', '-c', '@INPUT@', '-o', '@OUTPUT@'],
+)
+airconv_src += hexdump_generator.process(ray_query_ir)
 
 subdir('darwin')

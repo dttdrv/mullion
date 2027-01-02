@@ -1,0 +1,12 @@
+# a tile's memory is told by the heap's address, which a new heap has once an application releases the first
+--- a/src/d3d12/d3d12_command_queue.cpp
++++ b/src/d3d12/d3d12_command_queue.cpp
+@@ -1884,7 +1884,7 @@
+         if (operations.empty() && heap)
+           first_tile = static_cast<MTLD3D12Heap *>(heap)->PrepareTiles();
+         if (tiling.texture) {
+-          const auto at = op.mode == WMTSparseMappingModeMap ? first_tile + op.heap_tile : 0;
++          const auto at = op.mode == WMTSparseMappingModeMap ? reinterpret_cast<uintptr_t>(heap) + op.heap_tile : 0;
+           // naming a tile at its existing address keeps pending writes through its cast views.
+           if (std::exchange(mapped[tile], at) != at && dst->BlockViews())
+             changed.push_back(tile);

@@ -3,8 +3,8 @@
 // https://learn.microsoft.com/windows/win32/api/d3d12/ns-d3d12-d3d12_resource_uav_barrier).
 // timestamps sample "at the instant that the GPU is finished with all the preceding workload" (D3D11.3 functional
 // specification, 20.4.3). "Encodes a compute pass and other memory operations into a command buffer." (Apple,
-// MTL4ComputeCommandEncoder.h). a timestamp is sampled where its encoder ends, and one between draws where the open
-// render pass ends: the draws on both sides of it share the pass.
+// MTL4ComputeCommandEncoder.h). consecutive timestamps share the end of the first draw's pass. including the
+// second draw in that pass would charge its fragment work to the first draw.
 #include "d3d12_encoder_trace.hpp"
 #include "../../src/winemetal/winemetal.h"
 #include <algorithm>
@@ -252,7 +252,7 @@ main(int argc, char **argv) {
   if (argc > 2)
     return run(cs, vs, ps, 4096 + 1, UINT(made.size()));
   auto [render, compute] = count_encoders(std::string(argc > 1 ? argv[1] : "dxil") + " child");
-  expect(render == 1, "render passes: %u", render);
+  expect(render == 2, "render passes: %u", render);
   // the dispatches and copies before the draws share one encoder, the resolves and the texture's copy after them
   // another
   expect(compute == 2, "compute encoders: %u", compute);

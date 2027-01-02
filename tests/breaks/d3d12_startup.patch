@@ -4,6 +4,6 @@
 @@ -55,5 +55,4 @@
    template <typename T>
    static T fail(T code, const char *name, const char *function, const char *file, int line) {
--    warn(str::format(function, ": ", name, " (", file, ":", line, ")"));
+-    Channel::warn(str::format(function, ": ", name, " (", file, ":", line, ")"));
      return code;
    }

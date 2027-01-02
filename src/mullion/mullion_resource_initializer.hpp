@@ -17,6 +17,7 @@
  */
 
 #pragma once
+#include "mullion_api.hpp"
 #include "Metal.hpp"
 #include "mullion_buffer.hpp"
 #include "mullion_context.hpp"
@@ -35,11 +36,11 @@ constexpr size_t kResourceInitializerGpuUploadHeapAlignment = 256;
 
 class ResourceInitializer {
 public:
-  ResourceInitializer(WMT::Device device);
-  ~ResourceInitializer();
+  MULLION_API ResourceInitializer(WMT::Device device);
+  MULLION_API ~ResourceInitializer();
 
-  uint64_t initWithZero(const Texture *texture, TextureAllocation *allocation, uint32_t slice, uint32_t level);
-  uint64_t initWithData(
+  MULLION_API uint64_t initWithZero(const Texture *texture, TextureAllocation *allocation, uint32_t slice, uint32_t level);
+  MULLION_API uint64_t initWithData(
       const Texture *texture, TextureAllocation *allocation, uint32_t slice, uint32_t level, const void *data,
       size_t row_pitch, size_t depth_pitch, uint32_t format_flags
   );
@@ -48,9 +49,9 @@ public:
    * Flush pending works and return the event id to wait
    * 0 may be returned, meaning no work to wait
    */
-  uint64_t flushToWait();
+  MULLION_API uint64_t flushToWait();
 
-  bool wait(uint64_t seq_id);
+  MULLION_API bool wait(uint64_t seq_id);
 
   WMT::Event
   event() {

@@ -1,10 +1,10 @@
 # a pass with no targets rasterizes the forced count but its pipeline the description's count
 --- a/src/d3d12/d3d12_pipeline_graphics.cpp
 +++ b/src/d3d12/d3d12_pipeline_graphics.cpp
-@@ -1369,7 +1369,7 @@
-     // a description left at zero has one sample (Unreal Engine 5's pipelines; vkd3d-proton draws them so). a pass
-     // with no targets rasterizes the forced count (d3d12_command_list.cpp), and its pipeline with it, but for a
-     // target-independent rasterizer's one
+@@ -1260,7 +1260,7 @@
+     // a description left at zero has one sample (Unreal Engine 5's pipelines; vkd3d-proton draws them so). a pipeline
+     // with no targets rasterizes its forced count, but for a target-independent rasterizer's one, and otherwise the
+     // description's count; a pass that binds none of its targets rasterizes as many (d3d12_command_list.cpp)
 -    uint32_t samples = !rtv_mask && !dsv_mask && pDesc->RasterizerState.ForcedSampleCount
 +    uint32_t samples = false
                             ? (forced ? 1 : pDesc->RasterizerState.ForcedSampleCount)

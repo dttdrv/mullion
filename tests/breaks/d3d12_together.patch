@@ -1,7 +1,7 @@
 # groups that wait on coherent memory run all at once instead of in resident rounds
 --- a/src/d3d12/d3d12_pipeline_compute.cpp
 +++ b/src/d3d12/d3d12_pipeline_compute.cpp
-@@ -80,7 +80,7 @@
+@@ -85,7 +85,7 @@
      threadgroup_size = {ref_cs.ThreadgroupSize[0], ref_cs.ThreadgroupSize[1], ref_cs.ThreadgroupSize[2]};
      bool locks = ref_cs.DeviceAtomics64 &&
                   (!ref_cs.DeviceAtomics64Native || (device_->GetShaderFlags() & SM50_SHADER_FLAG_NO_ATOMIC_MINMAX64));

@@ -746,11 +746,9 @@ MTLD3D9Device::apply_frame_latency() {
 
 HRESULT
 MTLD3D9Device::create_backend() {
-  if (HRESULT hr = adapter_.create(&d3d11_device_); FAILED(hr))
+  if (HRESULT hr = adapter_.create(&d3d11_device_, &context_); FAILED(hr))
     return hr == E_OUTOFMEMORY ? hr : D3DERR_NOTAVAILABLE;
   apply_frame_latency();
-  d3d11_device_->GetImmediateContext(&context_);
-  context_.As(&context1_);
   caps_ = caps_of(adapter_ordinal_, d3d11_device_->GetFeatureLevel());
   if (behavior_flags_ & D3DCREATE_SOFTWARE_VERTEXPROCESSING)
     caps_.MaxVertexShaderConst = vertex_constants_.floats.registers();
@@ -825,7 +823,6 @@ MTLD3D9Device::discard_backend() {
   // a surviving reference to the removed D3D12 singleton would block the next creation on this adapter.
   for (auto *link = reset_targets_; link; link = link->next_)
     std::visit([](auto *target) { target->discard_device(); }, link->resource_);
-  context1_.Reset();
   context_.Reset();
   d3d11_device_.Reset();
 }

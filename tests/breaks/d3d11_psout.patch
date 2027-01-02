@@ -1,9 +1,8 @@
 # drops alpha-to-coverage even when the shader has no coverage output.
 --- a/src/d3d11/d3d11_pipeline.cpp
 +++ b/src/d3d11/d3d11_pipeline.cpp
-@@ -235,6 +235,6 @@
-       (WMTRenderPipelineBlendInfo *)&info, targets_,
-       desc.PixelShader ? desc.PixelShader->reflection().PSValidRenderTargets : 0
+@@ -303,5 +303,5 @@
+       device_->format_caps
    );
 -  info.alpha_to_coverage_enabled = Coverage() == AlphaToCoverage::Metal;
 +  info.alpha_to_coverage_enabled = false;

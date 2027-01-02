@@ -1,0 +1,12 @@
+# a query's draws are lost to the one around it, which counts only those made while it was the last begun
+--- a/src/d3d12/d3d12_command_list.cpp
++++ b/src/d3d12/d3d12_command_list.cpp
+@@ -1061,8 +1061,6 @@
+     auto query = std::ranges::find_if(running, [&](auto &q) { return q.heap == heap && q.index == index; });
+     if (query == running.end())
+       return false;
+-    if (query != running.begin())
+-      SumStreamQueries(query[-1], {query - 1, query + 1});
+     if (query + 1 != running.end())
+       SumStreamQueries(*query, {query, running.end()});
+     running.erase(query);

@@ -1,4 +1,5 @@
 #pragma once
+#include "mullion_api.hpp"
 // The format of a shared texture, which Direct3D 11 and Direct3D 12 share and which other processes read: a texture
 // made by either, or by another process, opens in either. MetalVR reads the bootstrap name in `mach_port_name` from
 // a handle's mapping to show an application's swapchain images (MetalVR's docs/METALSHARP_WINE.md).
@@ -69,16 +70,16 @@ ShareMappingName(uint64_t id, char (&out)[64]) {
 // share must be the same integer: the marker is bit 30, which both widths carry, so a truncated 64-bit GetSharedHandle
 // is still a legacy handle a 32-bit OpenSharedResource can name (not a width-local bit 62)
 inline constexpr uint64_t legacy_handle_marker = uint64_t(1) << 30;
-HANDLE LegacyShareHandle(uint64_t id);
+MULLION_API HANDLE LegacyShareHandle(uint64_t id);
 // the id a legacy handle is of, 0 for any other handle: no share's id is 0
-uint64_t LegacyShareId(HANDLE handle);
+MULLION_API uint64_t LegacyShareId(HANDLE handle);
 
 // a file mapping of `size` zero bytes for a new share, a texture's or a buffer's, named by `name_of` after its id,
 // which is random: one already in use anywhere in the session is drawn again. null where none can be made
-HANDLE CreateShareObject(void (&name_of)(uint64_t id, char (&out)[64]), uint64_t size, uint64_t &id);
+MULLION_API HANDLE CreateShareObject(void (&name_of)(uint64_t id, char (&out)[64]), uint64_t size, uint64_t &id);
 
 // a new bootstrap name, which a shared texture's Metal allocation or a shared event is registered under
-void MakeUniqueSharedName(char (&out)[54]);
+MULLION_API void MakeUniqueSharedName(char (&out)[54]);
 
 using SharedTextureDesc = std::variant<D3D11_TEXTURE1D_DESC, D3D11_TEXTURE2D_DESC1, D3D11_TEXTURE3D_DESC1>;
 
@@ -89,29 +90,29 @@ class TextureShare : public RcObject<TextureShare> {
 public:
   // makes a share of `texture`, a planar one's chroma plane included, whose allocations are Metal shared textures.
   // null, with the reason logged, where it cannot
-  static Rc<TextureShare> create(Texture &texture, const SharedTextureDesc &desc, DWORD granted_access);
+  static MULLION_API Rc<TextureShare> create(Texture &texture, const SharedTextureDesc &desc, DWORD granted_access);
   // the share `data` identifies, whose object is opened by its name or is `carried`'s
-  static Rc<TextureShare> join(const SharedTextureData &data, HANDLE carried = nullptr);
+  static MULLION_API Rc<TextureShare> join(const SharedTextureData &data, HANDLE carried = nullptr);
   // a share's identity, which the mapping of a handle or a name of it holds; false for a mapping of anything else
-  static bool read(HANDLE mapping, SharedTextureData &data);
+  static MULLION_API bool read(HANDLE mapping, SharedTextureData &data);
 
   // gives `texture`, and its chroma plane where it has one, the allocation the share is of
-  HRESULT import(Texture &texture) const;
+  MULLION_API HRESULT import(Texture &texture) const;
 
   // a new handle to the share's object, and the share's name where one is given and it has none yet
   // (IDXGIResource1::CreateSharedHandle and ID3D12Device::CreateSharedHandle)
-  HRESULT createHandle(const SECURITY_ATTRIBUTES *attributes, DWORD access, const WCHAR *name, HANDLE *handle);
+  MULLION_API HRESULT createHandle(const SECURITY_ATTRIBUTES *attributes, DWORD access, const WCHAR *name, HANDLE *handle);
 
   // the keyed mutex of the share, whose state its object holds: made with the share, and opened by a texture of it
-  Rc<KeyedMutex> createMutex(WMT::Device device);
-  Rc<KeyedMutex> openMutex(WMT::Device device) const;
+  MULLION_API Rc<KeyedMutex> createMutex(WMT::Device device);
+  MULLION_API Rc<KeyedMutex> openMutex(WMT::Device device) const;
 
   const SharedTextureData &
   identity() const {
     return data_;
   }
 
-  void decRef();
+  MULLION_API void decRef();
   ~TextureShare();
 
 private:

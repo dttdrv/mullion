@@ -1,5 +1,6 @@
 #pragma once
 #include "d3d9_common.hpp"
+#include "mullion_immediate.hpp"
 #include <array>
 #include <bit>
 #include <bitset>
@@ -125,7 +126,7 @@ public:
 
   HRESULT set(D3DRENDERSTATETYPE state, DWORD value);
   HRESULT get(D3DRENDERSTATETYPE state, DWORD *out) const;
-  HRESULT apply(ID3D11Device *device, ID3D11DeviceContext *context);
+  HRESULT apply(ID3D11Device *device, IMTLD3D11DeviceContext *context);
   bool changed() const { return dirty_.any(); }
   bool changed(Binding binding) const { return dirty_[size_t(binding)]; }
   void invalidate(Binding binding) { dirty_.set(size_t(binding)); }
@@ -215,14 +216,11 @@ private:
   bool depth_clip_ = true;
   bool multisampled_ = false;
   float depth_bias_scale_ = 16777216.0f;
-  // the D3D11 object of each combination of values drawn with, so a draw that returns to one only binds it. the D3D11
-  // device keeps each state it made but fails past D3D11_REQ_RASTERIZER_OBJECT_COUNT_PER_DEVICE referenced ones, which
-  // an animated depth bias reaches: these are not references
+  // borrowed from the device
   template <typename Object, size_t Values>
-  using Objects = std::unordered_map<std::array<DWORD, Values>, Object *, FixedKeyHash<std::array<DWORD, Values>>>;
-  Objects<ID3D11RasterizerState, 6> rasterizers_;
-  Objects<ID3D11DepthStencilState, 15> depth_stencils_;
-  Objects<ID3D11BlendState, 14> blends_;
+  using Objects = std::unordered_map<std::array<DWORD, Values>, Object, FixedKeyHash<std::array<DWORD, Values>>>;
+  Objects<DepthStencilBinding, 15> depth_stencils_;
+  Objects<const BlendBinding *, 14> blends_;
 };
 
 } // namespace mullion::d3d9

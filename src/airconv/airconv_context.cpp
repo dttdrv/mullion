@@ -43,14 +43,20 @@
 #include "air_denorm.h"
 #include "air_samplepos.h"
 #include "air_tessellation.h"
+#include "air_ray_query.h"
 
+#include "transforms/count_exchanges.hpp"
 #include "transforms/guard_out_of_bounds.hpp"
 #include "transforms/lower_16bit_texread.hpp"
 #include "transforms/merge_sample_branches.hpp"
 #include "transforms/merge_minmax_branches.hpp"
-#include "transforms/order_texture_accesses.hpp"
 #include "transforms/simdgroup_implicit_membarrier.hpp"
+#include "transforms/drop_texture_fences.hpp"
+#include "transforms/hoist_derivatives.hpp"
 #include "transforms/hoist_loads.hpp"
+#include "transforms/sample_broken_quads.hpp"
+#include "transforms/switch_meld.hpp"
+#include "transforms/waiting_loops.hpp"
 
 // dxbc_converter.hpp
 namespace mullion::dxbc {
@@ -424,7 +430,16 @@ runOptimizationPasses(llvm::Module &M, llvm::raw_ostream &Error) {
 
     GlobalCleanupPM.addPass(SimplifyCFGPass(SimplifyCFGOptions().convertSwitchRangeToICmp(true)));
 
+    GlobalCleanupPM.addPass(llvm::air::HoistDerivativesPass());
+    GlobalCleanupPM.addPass(llvm::air::SampleBrokenQuadsPass());
     GlobalCleanupPM.addPass(llvm::air::Lower16BitTexReadPass());
+    GlobalCleanupPM.addPass(llvm::air::DropTextureFencesPass());
+    GlobalCleanupPM.addPass(llvm::air::OrderStoresAfterAtomicsPass());
+    // behind the pass that removes fences, and before the one a fence can save another
+    GlobalCleanupPM.addPass(llvm::air::FenceCoherentReadsPass());
+    GlobalCleanupPM.addPass(llvm::air::OrderReadsPass());
+    GlobalCleanupPM.addPass(llvm::air::CheckLoopsPass());
+    GlobalCleanupPM.addPass(llvm::air::ReadPerSamplePass());
     GlobalCleanupPM.addPass(llvm::air::SimdgroupImplicitMemBarrierPass());
     GlobalCleanupPM.addPass(llvm::air::GuardOutOfBoundsPass());
 
@@ -454,9 +469,9 @@ runOptimizationPasses(llvm::Module &M, llvm::raw_ostream &Error) {
     };
     GlobalCleanupPM.addPass(AdaptiveEarlyCSEPass());
     GlobalCleanupPM.addPass(ADCEPass());
-    GlobalCleanupPM.addPass(llvm::air::OrderTextureAccessesPass());
     // loads move ahead of what uses them, at most 32 registers of values ahead: more, and Metal's compiler spills them
     GlobalCleanupPM.addPass(llvm::air::HoistLoadsPass(32));
+    GlobalCleanupPM.addPass(llvm::air::CountExchangesPass());
 
     MPM.addPass(createModuleToFunctionPassAdaptor(std::move(GlobalCleanupPM), true /* ? */));
   }
@@ -506,7 +521,7 @@ runOptimizationPasses(llvm::Module &M, llvm::raw_ostream &Error) {
   ContractOutsidePosition(M);
   AvoidNarrowedSignBitCounts(M);
   AvoidConstantDividends(M);
-  return true;
+  return !switch_meld::run(M) || !verifyModule(M, &Error);
 }
 
 void
@@ -597,6 +612,19 @@ linkDenorm(llvm::Module &M) {
 void
 linkSamplePos(llvm::Module &M) {
   linkShader(M, air_samplepos);
+}
+
+bool
+linkRayQuery(llvm::Module &M) {
+  linkShader(M, air_ray_query, true);
+  // several ray shaders can link into one pipeline. the query helpers belong to their own module.
+  for (auto &F : M)
+    if (F.getName().starts_with("mullion.ray_query.")) {
+      if (F.isDeclaration())
+        return false;
+      F.setLinkage(GlobalValue::InternalLinkage);
+    }
+  return true;
 }
 
 void

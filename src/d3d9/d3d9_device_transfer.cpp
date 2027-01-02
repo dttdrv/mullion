@@ -326,14 +326,8 @@ MTLD3D9Device::ColorFill(IDirect3DSurface9 *surface, const RECT *rect, D3DCOLOR 
     context_->ClearRenderTargetView(view, rgba);
     return S_OK;
   }
-  // a part of the surface is a clear of part of the view, which the 11.1 context has
-  if (!context1_) {
-    ERR_ONCE("D3D9: ColorFill of part of a surface needs the context's ClearView, which this device's Direct3D 11 "
-             "context has not.");
-    return D3DERR_INVALIDCALL;
-  }
   const D3D11_RECT region{(LONG)box.left, (LONG)box.top, (LONG)box.right, (LONG)box.bottom};
-  context1_->ClearView(view, rgba, &region, 1);
+  context_->ClearView(view, rgba, &region, 1);
   return S_OK;
 }
 
@@ -345,7 +339,7 @@ MTLD3D9Device::ColorFill(IDirect3DSurface9 *surface, const RECT *rect, D3DCOLOR 
 HRESULT
 MTLD3D9Device::ensure_blit_objects() {
   if (blit_vertex_shader_ && blit_pixel_shader_ && blit_point_sampler_ && blit_linear_sampler_ && blit_constants_ &&
-      blit_blend_ && blit_depth_ && stencil_fill_ && blit_raster_)
+      blit_depth_.states && stencil_fill_.states)
     return S_OK;
   HRESULT hr = d3d11_device_->CreateVertexShader(
       kBlitVertexShader, sizeof(kBlitVertexShader), nullptr, &blit_vertex_shader_
@@ -369,33 +363,35 @@ MTLD3D9Device::ensure_blit_objects() {
   constants.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
   if (SUCCEEDED(hr))
     hr = d3d11_device_->CreateBuffer(&constants, nullptr, &blit_constants_);
-  D3D11_BLEND_DESC blend{};
-  blend.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
-  if (SUCCEEDED(hr))
-    hr = d3d11_device_->CreateBlendState(&blend, &blit_blend_);
+  if (FAILED(hr)) {
+    ERR("D3D9: failed to create blit resources: 0x", std::hex, hr);
+    release_blit_objects();
+    return D3DERR_INVALIDCALL;
+  }
   D3D11_DEPTH_STENCIL_DESC depth{};
-  if (SUCCEEDED(hr))
-    hr = d3d11_device_->CreateDepthStencilState(&depth, &blit_depth_);
+  blit_depth_ = ResolveDepthStencil(d3d11_device_.Get(), depth);
   depth.StencilEnable = TRUE;
   depth.StencilReadMask = depth.StencilWriteMask = 0xFF;
   depth.FrontFace.StencilFunc = D3D11_COMPARISON_ALWAYS;
   depth.FrontFace.StencilFailOp = depth.FrontFace.StencilDepthFailOp = D3D11_STENCIL_OP_KEEP;
   depth.FrontFace.StencilPassOp = D3D11_STENCIL_OP_REPLACE;
   depth.BackFace = depth.FrontFace;
-  if (SUCCEEDED(hr))
-    hr = d3d11_device_->CreateDepthStencilState(&depth, &stencil_fill_);
-  D3D11_RASTERIZER_DESC raster{};
-  raster.FillMode = D3D11_FILL_SOLID;
-  raster.CullMode = D3D11_CULL_NONE;
-  raster.DepthClipEnable = TRUE;
-  if (SUCCEEDED(hr))
-    hr = d3d11_device_->CreateRasterizerState(&raster, &blit_raster_);
-  if (FAILED(hr)) {
-    ERR("D3D9: the objects StretchRect's scaled copy and a stencil clear draw with are not made: 0x", std::hex, hr);
+  stencil_fill_ = ResolveDepthStencil(d3d11_device_.Get(), depth);
+  if (!blit_depth_.states || !stencil_fill_.states) {
     release_blit_objects();
-    return D3DERR_INVALIDCALL;
+    return E_OUTOFMEMORY;
   }
   return S_OK;
+}
+
+void
+MTLD3D9Device::bind_blit_states(DepthStencilBinding depth, UINT ref) {
+  constexpr D3D11_RASTERIZER_DESC raster{
+      .FillMode = D3D11_FILL_SOLID, .CullMode = D3D11_CULL_NONE, .DepthClipEnable = TRUE
+  };
+  BindBlend(context_.Get(), nullptr, nullptr, ~0u);
+  BindDepthStencil(context_.Get(), depth, ref);
+  BindRasterizer(context_.Get(), raster);
 }
 
 // The blit's objects belong to the Direct3D 11 device that made them, so a Reset that makes a new device lets them go.
@@ -406,10 +402,7 @@ MTLD3D9Device::release_blit_objects() {
   blit_point_sampler_.Reset();
   blit_linear_sampler_.Reset();
   blit_constants_.Reset();
-  blit_blend_.Reset();
-  blit_depth_.Reset();
-  stencil_fill_.Reset();
-  blit_raster_.Reset();
+  blit_depth_ = stencil_fill_ = {};
   blit_scratch_.Reset();
 }
 
@@ -529,12 +522,9 @@ MTLD3D9Device::stretch_blit(IMTLD3D9Surface *source, const D3D11_BOX &box, IMTLD
                                 (float)(destination.bottom - destination.top), 0.0f, 1.0f};
   state_.render().invalidate();
   context_->OMSetRenderTargets(1, &target_view, nullptr);
-  context_->OMSetBlendState(blit_blend_.Get(), nullptr, 0xFFFFFFFF);
-  context_->OMSetDepthStencilState(blit_depth_.Get(), 0);
-  context_->RSSetState(blit_raster_.Get());
+  bind_blit_states(blit_depth_, 0);
   context_->RSSetViewports(1, &viewport);
   context_->IASetInputLayout(nullptr);
-  context_->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
   context_->VSSetShader(blit_vertex_shader_.Get(), nullptr, 0);
   ID3D11Buffer *constants = blit_constants_.Get();
   context_->VSSetConstantBuffers(0, 1, &constants);
@@ -543,7 +533,7 @@ MTLD3D9Device::stretch_blit(IMTLD3D9Surface *source, const D3D11_BOX &box, IMTLD
   context_->PSSetShaderResources(0, 1, resources);
   ID3D11SamplerState *sampler = linear ? blit_linear_sampler_.Get() : blit_point_sampler_.Get();
   context_->PSSetSamplers(0, 1, &sampler);
-  context_->Draw(4, 0);
+  RecordVertices(context_.Get(), D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP, 4, 0);
 
   // nothing of the blit stays bound for the draw that follows to find
   resources[0] = nullptr;

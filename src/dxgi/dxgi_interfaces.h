@@ -70,15 +70,3 @@ DEFINE_COM_INTERFACE("14d37310-be0f-4275-a5d0-bbff1e87300a", IMTLD3D11On12Source
 };
 
 static constexpr IID MULLION_NVEXT_GUID = mullion::guid::make_guid("ba0af616-4a43-4259-815c-db3b89829905");
-
-namespace mullion {
-enum class VendorExtension {
-  None,
-  Nvidia,
-};
-
-extern VendorExtension g_extension_enabled;
-// the vendor extension the configuration asks for, and what it needs of the prefix, once a process at the first
-// factory: not in DllMain, which runs before the program has set the environment the configuration reads
-void InitializeVendorExtension();
-} // namespace mullion

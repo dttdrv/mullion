@@ -34,6 +34,7 @@ namespace mullion {
 template <typename... Base> class ComObject : public Base... {
 
 public:
+  using Base::Base...;
   virtual ~ComObject() {}
 
   ULONG STDMETHODCALLTYPE AddRef() {

@@ -1,0 +1,12 @@
+# a tile the texture unmaps stays mapped in its twins
+--- a/src/d3d12/d3d12_texture.cpp
++++ b/src/d3d12/d3d12_texture.cpp
+@@ -514,7 +514,7 @@
+       bool want = false;
+       for (UINT i = tile.first; i < tile.first + tile.count && !want; i++)
+         want = mapped_tiles[i];
+-      if (want != bool(tile.page.heap)) {
++      if (want && !tile.page.heap) {
+         auto op = tile.at;
+         WMT::Object heap{};
+         if (want) {

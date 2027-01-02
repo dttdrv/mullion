@@ -306,7 +306,7 @@ struct RayExport {
 // the most shaders of one kind a dispatcher calls directly; it calls any more through the table
 constexpr size_t kMaxDirectRayCalls = 256;
 
-// a pipeline's dispatchers (mullion_command.metal, kRayFCIndex_DirectCalls), one for each kind of shader the runtime
+// a pipeline's dispatchers (mullion_ray.metal, kRayFCIndex_DirectCalls), one for each kind of shader the runtime
 // calls: a switch of direct calls of the shaders of that kind, by their slots (SM50CompileRayDispatcher), each a
 // library of its one function. a closest hit or miss shader that may trace, and a callable shader that may trace or
 // call one, is called through the table: a direct call would make the dispatcher reach itself. a dispatcher of no
@@ -1057,6 +1057,8 @@ public:
       return S_OK;
     // a state object that is made can dispatch rays: its pipeline is compiled here, where Direct3D 12 compiles one
     // and reports what cannot be, and not in the first DispatchRays
+    if (HRESULT hr = device_->EnsureNullScene(); FAILED(hr))
+      return hr;
     if (!MakePipeline(CallDepth()).pipeline)
       return FAIL(E_FAIL);
     if (device_->NamesPasses())
@@ -1187,7 +1189,8 @@ public:
           return library.newFunctionWithConstants(name, constants, std::size(constants), err);
         };
         WMT::Reference<WMT::Function> runtime[] = {
-            function("mullion_ray_trace"), function("mullion_ray_report_hit"), function("mullion_ray_call")
+            function(device_->ComputeRays() ? "mullion_compute_trace" : "mullion_ray_trace"),
+            function("mullion_ray_report_hit"), function("mullion_ray_call")
         };
         slots[SM50_RAY_FUNCTION_TRACE] = runtime[0];
         slots[SM50_RAY_FUNCTION_REPORT_HIT] = runtime[1];

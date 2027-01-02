@@ -4,8 +4,12 @@
 #include <cassert>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 
 namespace mullion {
+
+// the implicit context consumes its passes once. reusable lists also count work for the submission scheduler.
+enum class CommandModel : uint8_t { Implicit, Explicit };
 
 namespace ResourceAccess {
 constexpr int Read = 1 << 0;
@@ -16,22 +20,18 @@ constexpr int All = ReadWrite | UAV;
 constexpr int Attachment = 1 << 3; // a render pass's, not its shaders'
 }; // namespace ResourceAccess
 
-constexpr auto kLog2Lane = 6ull;
-constexpr auto kLane = 1 << kLog2Lane;
-constexpr auto kLaneMask = kLane - 1;
-constexpr auto kAllLaneMask = ~0ull >> (64 /* uint64_t */ - kLane);
-constexpr auto kParity = 4; // can also use 3, although power of 2 is nice
-constexpr auto kParityLane = kParity * kLane;
-
-static_assert(kLog2Lane <= 6);
-static_assert(kLane > 1);
-
 using LaneStorage = uint64_t;
 using EncoderId = uint64_t;
 
+constexpr LaneStorage kAllLaneMask = ~LaneStorage(0);
+constexpr auto kLane = std::numeric_limits<LaneStorage>::digits;
+constexpr auto kLaneMask = kLane - 1;
+constexpr auto kParity = 4;
+constexpr auto kParityLane = kParity * kLane;
+
 constexpr auto
 PARITY(EncoderId id) {
-  return (id >> kLog2Lane) % kParity;
+  return (id / kLane) % kParity;
 }
 
 constexpr auto
@@ -82,16 +82,6 @@ public:
   }
 
   constexpr bool
-  testAndSet(EncoderId id) {
-    auto P = PARITY(id);
-    auto LM = 1ull << LANE(id);
-    if (storage_[P] & LM)
-      return true;
-    storage_[P] |= LM;
-    return false;
-  }
-
-  constexpr bool
   intersectedWith(const FenceSet &set) const {
     for (int i = 0; i < kParity; i++) {
       if (storage_[i] & set.storage_[i])
@@ -134,16 +124,11 @@ public:
     return *this;
   }
 
-  // a direct wait already covers the older encoder on its lane. skip generations the queue never issued.
   void
-  includeOlder(EncoderId id) {
-    if (id < kParityLane + kLane)
-      return;
-    auto lanes = kAllLaneMask & ~laneMask();
+  includeOlder(EncoderId id, LaneStorage lanes) {
     auto prefix = kAllLaneMask >> (kLaneMask - LANE(id));
     storage_[PARITY(id - kLane)] |= lanes & prefix;
-    if (id >= kParityLane + 2 * kLane)
-      storage_[PARITY(id - 2 * kLane)] |= lanes & ~prefix;
+    storage_[PARITY(id - 2 * kLane)] |= lanes & ~prefix;
   }
 
   LaneStorage
@@ -296,10 +281,15 @@ private:
 
 class FenceLocalityCheck {
 public:
-  FenceSet collectAndSimplifyWaits(FenceSet strong_fences, EncoderId id, bool implicit_pre_raster_wait = false);
+  FenceSet collectAndSimplifyWaits(const FenceSet &strong_fences, EncoderId id, bool implicit_pre_raster_wait = false);
 
 private:
-  std::array<FenceSet, kParityLane> summary_;
+  // both masks run from the newest encoder at the high bit to the oldest at the low bit.
+  struct History {
+    LaneStorage ancestors;
+    LaneStorage frontier; // encoders in this prefix that no other encoder in it waits for
+  };
+  std::array<History, kLane> history_{};
 };
 
 } // namespace mullion

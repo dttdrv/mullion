@@ -1,4 +1,5 @@
 #pragma once
+#include "mullion_api.hpp"
 #include <cstring>
 #include "Metal.hpp"
 #include "mullion_resident.hpp"
@@ -107,18 +108,18 @@ class Presenter final : public RcObject<Presenter> {
 public:
   // without a layer (a Wine whose winemac.drv hides the Metal view exports), frames reach `window` through GDI; with
   // neither (a composition swap chain), nothing is shown
-  Presenter(
+  MULLION_API Presenter(
       WMT::Device device, WMT::MetalLayer layer, InternalCommandLibrary &lib, float scale_factor, uint8_t sample_count,
       HWND window
   );
 
-  bool changeLayerProperties(
+  MULLION_API bool changeLayerProperties(
       DXGI_FORMAT format, WMTColorSpace colorspace, double width, double height, uint8_t sample_count, WMTSize shown
   );
 
-  bool changeLayerColorSpace(WMTColorSpace colorspace);
+  MULLION_API bool changeLayerColorSpace(WMTColorSpace colorspace);
 
-  void changeGammaRamp(const MullionGammaRamp *gamma_ramp);
+  MULLION_API void changeGammaRamp(const MullionGammaRamp *gamma_ramp);
 
   // whether the back buffer holds linear values, which its format does not say
   void
@@ -137,7 +138,7 @@ public:
     std::optional<PresentConversion> conversion;
   };
 
-  PresentState synchronizeLayerProperties(uint64_t present_id);
+  MULLION_API PresentState synchronizeLayerProperties(uint64_t present_id);
 
   bool
   hasLayer() const {
@@ -145,7 +146,7 @@ public:
   }
 
   // borrowed from the caller's autorelease pool. a timeout skips this frame
-  WMT::MetalDrawable acquireDrawable(const PresentState &state);
+  MULLION_API WMT::MetalDrawable acquireDrawable(const PresentState &state);
 
   void
   schedule(WMT::Metal4CommandBuffer cmdbuf, WMT::MetalDrawable drawable, uint64_t number, double after) {
@@ -156,7 +157,7 @@ public:
       cmdbuf.presentDrawable(drawable);
   }
 
-  WMT::Reference<WMT::RenderPipelineState>
+  MULLION_API WMT::Reference<WMT::RenderPipelineState>
   newPresentPipeline(WMTPixelFormat format, std::span<const WMTFunctionConstant> constants = {});
 
   WMT::Device
@@ -167,7 +168,7 @@ public:
   // where a MetalFX scaler upscales `input` to: the layer's size on screen, in pixels, so a frame is shown at the
   // display's (in fullscreen) or the window's resolution. false while the layer has no size, or one smaller than the
   // input (the caller upscales by its factor then)
-  bool upscaleOutputSize(uint32_t input_width, uint32_t input_height, uint32_t &width, uint32_t &height);
+  MULLION_API bool upscaleOutputSize(uint32_t input_width, uint32_t input_height, uint32_t &width, uint32_t &height);
 
   // how later frames are put on the target (the swap chain's settings)
   void
@@ -222,17 +223,17 @@ public:
   // draws the oldest frame encoded without a layer, at least `after` seconds after the previous one (as
   // presentDrawableAfterMinimumDuration does); call it once that frame's command buffer has completed. without a
   // window (a composition swap chain) it only waits
-  void drawToWindow(double after);
+  MULLION_API void drawToWindow(double after);
 
   // the frames shown (IDXGISwapChain::GetFrameStatistics), counting refreshes at `refresh_rate` since the presenter
   // was made
-  HRESULT frameStatistics(DXGI_FRAME_STATISTICS *stats, double refresh_rate);
+  MULLION_API HRESULT frameStatistics(DXGI_FRAME_STATISTICS *stats, double refresh_rate);
 
 private:
-  WMT::Texture dropWindow(const char *reason);
-  WMT::Texture renderTarget(WMT::MetalDrawable drawable, const PresentState &state);
-  static WMT::String presentLabel(uint64_t seq_id, unsigned index, WMT::Texture target);
-  void readToWindow(WMT::Metal4CommandBuffer cmdbuf, const PresentState &state, unsigned *encoder_count);
+  MULLION_API WMT::Texture dropWindow(const char *reason);
+  MULLION_API WMT::Texture renderTarget(WMT::MetalDrawable drawable, const PresentState &state);
+  static MULLION_API WMT::String presentLabel(uint64_t seq_id, unsigned index, WMT::Texture target);
+  MULLION_API void readToWindow(WMT::Metal4CommandBuffer cmdbuf, const PresentState &state, unsigned *encoder_count);
 
   WMT::Device device_;
   WMT::MetalLayer layer_;

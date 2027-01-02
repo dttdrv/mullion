@@ -29,14 +29,18 @@ enum class LogLevel : uint32_t {
 
 using PFN_wineLogOutput = int(__cdecl *)(const char *);
 
-/**
- * \brief Logger
- *
- * Logger for one DLL. Creates a text file and
- * writes all log messages to that file.
- */
-class Logger {
+template <typename Channel> struct LogFailures {
+  // a failure an entry point returns, said where it is decided: the function, the code, and the source line whose
+  // condition is the reason
+  template <typename T>
+  static T fail(T code, const char *name, const char *function, const char *file, int line) {
+    Channel::warn(str::format(function, ": ", name, " (", file, ":", line, ")"));
+    return code;
+  }
+};
 
+// nvngx exports the out-of-line Logger entry points.
+class Logger : public LogFailures<Logger> {
 public:
   Logger(const std::string &file_name);
   ~Logger();
@@ -48,15 +52,10 @@ public:
   static void err(const std::string &message);
   static void log(LogLevel level, const std::string &message);
 
-  static LogLevel logLevel() { return s_instance.m_minLevel; }
+  static void log(LogLevel level, const char *message) { s_instance.emitMsg(level, message); }
+  void emitMsg(LogLevel level, const std::string &message);
 
-  // a failure an entry point returns, said where it is decided: the function, the code, and the source line whose
-  // condition is the reason
-  template <typename T>
-  static T fail(T code, const char *name, const char *function, const char *file, int line) {
-    warn(str::format(function, ": ", name, " (", file, ":", line, ")"));
-    return code;
-  }
+  static LogLevel logLevel() { return s_instance.m_minLevel; }
 
 private:
   static Logger s_instance;
@@ -69,8 +68,6 @@ private:
 
   bool m_initialized = false;
   PFN_wineLogOutput m_wineLogOutput = nullptr;
-
-  void emitMsg(LogLevel level, const std::string &message);
 
   std::string getFileName(const std::string &base);
 

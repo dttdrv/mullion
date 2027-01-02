@@ -3,15 +3,15 @@
 # family 9
 --- a/src/winemetal/unix/metal_encoders.c
 +++ b/src/winemetal/unix/metal_encoders.c
-@@ -799,11 +799,6 @@
-     return 0;
-   MullionMetal4Encoder *state = owner->pass;
-   if (state && state->encoder && !state->render) {
--    [(id<MTL4ComputeCommandEncoder>)state->encoder
--        barrierAfterEncoderStages:[(id<MTL4ComputeCommandEncoder>)state->encoder stages]
--              beforeEncoderStages:MTLStageDispatch | MTLStageBlit | MTLStageAccelerationStructure
--                visibilityOptions:inside ? MTL4VisibilityOptionDevice | MTL4VisibilityOptionResourceAlias
--                                         : MTL4VisibilityOptionDevice];
-     if (inside)
-       owner->order_aliases = false;
-     metal4_begin_samples(state, samples);
+@@ -1076,11 +1076,6 @@
+       return 0;
+     MullionMetal4Encoder *state = owner->pass;
+     if (state && state->encoder && !state->render) {
+-      [(id<MTL4ComputeCommandEncoder>)state->encoder
+-          barrierAfterEncoderStages:[(id<MTL4ComputeCommandEncoder>)state->encoder stages]
+-                beforeEncoderStages:MTLStageDispatch | MTLStageBlit | MTLStageAccelerationStructure
+-                  visibilityOptions:inside ? MTL4VisibilityOptionDevice | MTL4VisibilityOptionResourceAlias
+-                                           : MTL4VisibilityOptionDevice];
+       if (inside)
+         owner->order_aliases = false;
+       metal4_begin_samples(state, samples);

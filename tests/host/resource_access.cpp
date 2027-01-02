@@ -42,7 +42,7 @@ readers() {
   return wrong;
 }
 
-enum class History { Independent, Sparse, Dense, Render };
+enum class History { Independent, Sparse, Dense, Render, Mixed };
 
 static unsigned
 dependencies(History history) {
@@ -50,30 +50,33 @@ dependencies(History history) {
   FenceLocalityCheck scheduler;
   std::array<std::bitset<count>, count> ancestors{}, reference{};
   std::bitset<count> older;
-  unsigned missing = 0, unissued = 0, early = 0, total = 0;
+  unsigned missing = 0, unissued = 0, early = 0, redundant = 0, total = 0;
   for (unsigned i = 0; i < count; ++i) {
     if (i >= kLane)
       older.set(i - kLane);
     auto &required = reference[i];
     required = older;
     FenceSet direct;
-    const bool fragment = history == History::Render && (i & 1);
+    const bool fragment = (history == History::Render && (i & 1)) || (history == History::Mixed && i % 3 == 2);
     if (fragment) {
       required.set(i - 1);
       required |= reference[i - 1];
     }
     for (unsigned d = 1; d <= i && d < kLane; ++d) {
       if (history == History::Dense || (history == History::Sparse && (i + d * d) % kLane == 1) ||
-          (history == History::Render && d == kLane / 2)) {
+          (history == History::Render && d == kLane / 2) ||
+          (history == History::Mixed && (i * 3 + d * d) % kLane < i % kLane)) {
         direct.set(kParityLane + i - d);
         required.set(i - d);
         required |= reference[i - d];
       }
     }
     auto waits = scheduler.collectAndSimplifyWaits(direct, kParityLane + i, fragment);
+    std::bitset<count> explicit_edges, implied;
     auto reached = [&](unsigned prior) {
       ancestors[i].set(prior);
       ancestors[i] |= ancestors[prior];
+      implied |= reference[prior];
     };
     if (fragment)
       reached(i - 1);
@@ -82,22 +85,26 @@ dependencies(History history) {
       auto distance = 1 + (i + kParityLane - 1 - slot) % kParityLane;
       if (distance > i)
         ++unissued;
-      else
+      else {
+        explicit_edges.set(i - distance);
         reached(i - distance);
+      }
     });
+    redundant += (explicit_edges & implied).count();
+    redundant += fragment && explicit_edges.test(i - 1);
     missing += (required & ~ancestors[i]).count();
     early += (ancestors[i] & ~required).count();
   }
-  printf("schedule %u, %u encoders, %u waits, %u unissued, %u missing, %u unnecessarily ordered\n",
-         unsigned(history), count, total, unissued, missing, early);
-  return unissued + missing + early;
+  printf("schedule %u, %u encoders, %u waits, %u unissued, %u missing, %u unnecessarily ordered, %u redundant\n",
+         unsigned(history), count, total, unissued, missing, early, redundant);
+  return unissued + missing + early + redundant;
 }
 
 int
 main() {
   printf("resource tracker %zu bytes\n", sizeof(GenericAccessTracker));
   auto wrong = readers();
-  for (auto history : {History::Independent, History::Sparse, History::Dense, History::Render})
+  for (auto history : {History::Independent, History::Sparse, History::Dense, History::Render, History::Mixed})
     wrong += dependencies(history);
   printf("%s: %u wrong results\n", wrong ? "failed" : "passed", wrong);
   return wrong != 0;

@@ -2,10 +2,12 @@
 # family native
 --- a/src/d3d11/d3d11_context_impl.cpp
 +++ b/src/d3d11/d3d11_context_impl.cpp
-@@ -2853,5 +2853,5 @@
-     auto &om = state_.OutputMerger;
--    if (om.DepthStencilState == pDepthStencilState && om.StencilRef == StencilRef)
-+    if (om.DepthStencilState == pDepthStencilState)
+@@ -2707,6 +2707,8 @@
        return;
+
+     auto &om = state_.OutputMerger;
++    if (om.DepthStencilState == source && DepthStencilState() == next)
++      return;
+     om.DepthStencilState = source;
      auto previous = DepthStencilState();
-     if (om.DepthStencilState != pDepthStencilState)
+     if (std::exchange(om.StencilRef, stencil_ref) != stencil_ref)

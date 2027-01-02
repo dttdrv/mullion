@@ -6,7 +6,9 @@
 #include "mullion_format.hpp"
 #include "mullion_tessellation_templates.hpp"
 
-#include "mullion_command.h"
+#include "mullion_info.hpp"
+#include "mullion_command_32.h"
+#include "mullion_command_40.h"
 
 namespace mullion {
 
@@ -22,7 +24,10 @@ NewTessellationTemplates(WMT::Device device) {
 
 InternalCommandLibrary::InternalCommandLibrary(WMT::Device device) : device_(device) {
   WMT::Reference<WMT::Error> error;
-  library_ = device.newLibrary(mullion_command, mullion_command_len, error);
+  // visible functions must link against the shaders emitted for this host.
+  using Library = std::span<const unsigned char>;
+  auto code = ShaderMetalVersion() >= 400 ? Library(mullion_command_40) : Library(mullion_command_32);
+  library_ = device.newLibrary(code.data(), code.size(), error);
 
   if (error) {
     ERR("Failed to create internal command library: ", error.description().getUTF8String());

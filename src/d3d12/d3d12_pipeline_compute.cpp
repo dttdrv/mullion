@@ -124,9 +124,9 @@ public:
       HRESULT hr = Make(device_, "compute", {pDesc->CS}, [this, info, cs_func](auto &error) {
         primary_ = device_->compute_pipelines.Keep(archive_key);
         return bool(pso = primary_->Get([&] {
-          return device_->Archived(info, error, [&](auto &info, auto &error) {
-            return device_->GetMTLDevice().newComputePipelineState(info, error);
-          }, archive_key);
+          if (auto *archive = device_->GetMullionDevice().archive())
+            return archive->Create(info, error, {device_->ArchiveKey(archive_key), PipelineArchive::Match::Variants});
+          return device_->GetMTLDevice().newComputePipelineState(info, error);
         }));
       }, groups_work_together);
       if (FAILED(hr))

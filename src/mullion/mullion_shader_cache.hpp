@@ -1,4 +1,5 @@
 #pragma once
+#include "mullion_api.hpp"
 #include "Metal.hpp"
 #include "thread.hpp"
 #include "airconv_public.h"
@@ -64,7 +65,7 @@ ConvertLibrary(const char *name, Convert &&convert) {
 }
 
 // the function `name` of a converted library; null when Metal does not load it
-WMT::Reference<WMT::Function> LoadFunction(WMT::Device device, WMT::DispatchData library, const char *name);
+MULLION_API WMT::Reference<WMT::Function> LoadFunction(WMT::Device device, WMT::DispatchData library, const char *name);
 
 // a shader without SV_Depth can still write the rasterizer's clamped depth (dxbc_converter.cpp)
 inline bool
@@ -76,7 +77,7 @@ PixelShaderMayWriteDepth(
 
 // Metal drops the texture and typed buffer stores of a shader with early tests at more than one sample. they change
 // nothing without a depth or stencil test (`tested`), unless samples go later, which an occlusion query would no longer
-// count: SM50_PIXEL_SHADER_STATE's late_tests
+// count: SM50_PIXEL_TESTS_LATE_FOR_STORES
 inline bool
 PixelShaderTestsLate(
     const MTL_PIXEL_SHADER_REFLECTION &shader, uint32_t samples, bool tested, bool alpha_to_coverage,
@@ -129,7 +130,7 @@ PixelShaderOutputFormats(
 
 // where a program's caches are, in the user's cache directory when relative (the bridge's resolve_cache_dir): none
 // with MULLION_SHADER_CACHE=0
-std::string ShaderCacheDirectory();
+MULLION_API std::string ShaderCacheDirectory();
 
 // what SM50Initialize reports of a shader, which a pipeline reads before any of its functions is converted
 struct ShaderReflection {
@@ -139,11 +140,11 @@ struct ShaderReflection {
 };
 
 // that of the shader SM50Initialize made, which reported `reflection`
-ShaderReflection ReadShaderReflection(sm50_shader_t shader, const MTL_SHADER_REFLECTION &reflection);
+MULLION_API ShaderReflection ReadShaderReflection(sm50_shader_t shader, const MTL_SHADER_REFLECTION &reflection);
 
 class ShaderCache {
 public:
-  static ShaderCache &getInstance();
+  static MULLION_API ShaderCache &getInstance();
 
   // the store's writer and reader, null without a store (MULLION_SHADER_CACHE=0). any thread may use them at any
   // time: the bridge's reader gives each lookup a connection of its own, and its writer queues what it is given and
@@ -183,16 +184,16 @@ public:
   // the shader's converted functions, a pipeline is made without its bytecode being parsed at all. false when there
   // is none, and when what is stored is not a whole record. it is kept in the cache's table, which belongs to one
   // AIRCONV_VERSION: a change to what SM50Initialize reports raises that version
-  bool getReflection(const Sha1Digest &shader, ShaderReflection &reflection);
-  void setReflection(const Sha1Digest &shader, const ShaderReflection &reflection);
+  MULLION_API bool getReflection(const Sha1Digest &shader, ShaderReflection &reflection);
+  MULLION_API void setReflection(const Sha1Digest &shader, const ShaderReflection &reflection);
 
   // a D3D12 pipeline is made into a few Metal pipelines at most, which can be in as many files
   static constexpr size_t kMaxArchivedIn = WMTArchiveFileLimit;
   using ArchiveFiles = small_vector<uint64_t, 1>;
-  // the files of the pipeline archive that hold Metal pipelines made for this D3D12 pipeline, oldest first
-  ArchiveFiles archivedIn(const Sha1Digest &pipeline);
+  // the archive files for this pipeline key, oldest first
+  MULLION_API ArchiveFiles archivedIn(const Sha1Digest &pipeline);
   // consumes the scratch keys of one file
-  void setArchived(std::span<Sha1Digest> pipelines, uint64_t file);
+  MULLION_API void setArchived(std::span<Sha1Digest> pipelines, uint64_t file);
 
   ShaderCache();
   ShaderCache(const ShaderCache &copy) = delete;

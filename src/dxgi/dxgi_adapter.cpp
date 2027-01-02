@@ -10,7 +10,7 @@
 #include "dxgi_options.hpp"
 #include "util_string.hpp"
 #include "thread.hpp"
-#include "log/log.hpp"
+#include "dxgi_internal.hpp"
 #include "log/trace.hpp"
 #include "wsi_monitor.hpp"
 #include "dxgi_interfaces.h"
@@ -18,7 +18,7 @@
 #include "d3d10_1.h"
 #include "Metal.hpp"
 
-namespace mullion {
+namespace mullion::dxgi {
 
 const GUID kWineDXGIAdapterUUID = {0x17399d75,
                                    0x964e,
@@ -94,14 +94,8 @@ public:
     // applications know the vendors of PC graphics cards and some leave when they meet another (God of War Ragnarök
     // exits at startup unless it is AMD, Intel or NVIDIA: measured 2026-10-04 over eight IDs). the vendor is AMD's
     // unless the configuration names one (dxgi.customVendorId; Apple's own is 106b); the name is the GPU's
-    if (options_.customVendorId >= 0) {
-      desc_.VendorId = options_.customVendorId;
-    } else {
-      desc_.VendorId = 0x1002;
-      if (g_extension_enabled == VendorExtension::Nvidia) {
-        desc_.VendorId = 0x10DE;
-      }
-    }
+    const UINT default_vendor = nvidia_mode == NvidiaMode::Disabled ? 0x1002 : 0x10de;
+    desc_.VendorId = options_.customVendorId >= 0 ? UINT(options_.customVendorId) : default_vendor;
 
     // and a device of the vendor's, which applications look up in their tables
     // of PC GPUs, where a device ID of 0 is in none: NVIDIA's RTX 4080, the GPU
@@ -344,4 +338,4 @@ Com<IMTLDXGIAdapter> CreateAdapter(WMT::Device Device,
       new MTLDXGIAdapter(Device, pFactory, config));
 }
 
-} // namespace mullion
+} // namespace mullion::dxgi

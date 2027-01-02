@@ -3,7 +3,7 @@
 # <wine> is the directory that holds bin/wine, an arm64 Wine. the libraries go where Wine keeps its own, in
 # place of its Direct3D, and into each prefix named: a prefix made before them does not know the ones Wine did not have.
 # a CrossOver bottle gets a root of its own instead, which its CX_ROOT names: links to the files of CrossOver.app (or
-# app), with Mullion as the DXMT the bottle chooses. CrossOver.app stays as it is, so its updates keep this; to undo,
+# app) and Mullion in lib/mullion. CrossOver.app stays as it is, so its updates keep this. to undo,
 # put back the bottle's cxbottle.conf.before-mullion, and run this again after an update that adds files
 set -e
 here=$(cd "$(dirname "$0")" && pwd)
@@ -112,8 +112,10 @@ if [ "$1" = --crossover ]; then
     [ -z "$pending" ] || rm -f "$pending"
   }
   trap 'cleanup' EXIT
-  mkdir -p "$new/lib/dxmt"
-  # A name or a DXMT directory alone cannot identify the owner, even on legacy installs.
+  mkdir -p "$new/lib/mullion"
+  # CrossOver's dxmt selector prepends this path to Wine's search. keep the link valid across the swap.
+  ln -s mullion "$new/lib/dxmt"
+  # the same bottle marker covers earlier releases, which copied directly into CrossOver's backend path
   marker=.mullion-bottle-v1
   (cd -P "$bottles/$2" && pwd -P) > "$new/$marker"
   check_owner() {
@@ -125,11 +127,11 @@ if [ "$1" = --crossover ]; then
   }
   [ ! -e "$root" ] || check_owner "$root"
   for entry in "$cx"/* "$cx"/lib/*; do
-    case ${entry#"$cx"/} in lib | lib/dxmt) ;; *) ln -s "$entry" "$new/${entry#"$cx"/}" ;; esac
+    case ${entry#"$cx"/} in lib | lib/mullion | lib/dxmt) ;; *) ln -s "$entry" "$new/${entry#"$cx"/}" ;; esac
   done
-  cp -R "$here"/*-windows "$here"/*-unix "$new/lib/dxmt/"
+  cp -R "$here"/*-windows "$here"/*-unix "$new/lib/mullion/"
   [ -f "$backup" ] || cp "$conf" "$backup"
-  # the bottle's environment chooses DXMT and names the root, in place of what it said of either
+  # replace the bottle's choice of backend and root
   pending=$(mktemp "$conf.mullion.XXXXXX")
   # mktemp makes the file private (0600); the bottle's config keeps the mode it had
   chmod "$(stat -f %Lp "$conf")" "$pending"
@@ -366,11 +368,13 @@ for kind in "$here"/*-windows "$here"/*-unix; do
   arch=${kind##*/}
   [ -d "$wine/lib/wine/$arch" ] || continue
   stage "$wine/lib/wine/$arch" all "$kind"/*
-  # some Wines load their bundled Direct3D before lib/wine
-  for runtime in "$wine/lib/mullion/$arch" "$wine/lib/dxmt/$arch"; do
-    [ -d "$runtime" ] || continue
-    stage "$runtime" existing "$kind"/*
-  done
+  # some Wines load their bundled Direct3D first. CrossOver's path can already point at Mullion.
+  runtime="$wine/lib/mullion/$arch"
+  backend="$wine/lib/dxmt/$arch"
+  [ ! -d "$runtime" ] || stage "$runtime" existing "$kind"/*
+  if [ -d "$backend" ] && ! /bin/test "$backend" -ef "$runtime"; then
+    stage "$backend" existing "$kind"/*
+  fi
   case $kind in *-windows) copied=1 ;; esac
 done
 [ -n "$copied" ] || { echo "$wine has none of the architectures of $here in lib/wine" >&2; exit 1; }

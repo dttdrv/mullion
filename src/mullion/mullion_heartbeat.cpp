@@ -1,10 +1,12 @@
 #include "mullion_heartbeat.hpp"
+#include "mullion_archive.hpp"
 #include "mullion_memory.hpp"
 #include "mullion_resident.hpp"
 #include "log/log.hpp"
 #include "log/trace.hpp"
 #include "thread.hpp"
 #include "util_env.hpp"
+#include "util_module.hpp"
 #include <windows.h>
 #include <atomic>
 #include <chrono>
@@ -36,18 +38,13 @@ state() {
   return *instance;
 }
 
-void Beat();
-
-// the thread runs this module's code, and a program may unload the DLL once its devices are gone (FreeLibrary), while
-// the thread still runs: the residency set is watched for the process's life. from the first device on, the module stays
 bool
 enabled() {
   static const bool on = [] {
-    HMODULE module;
-    if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
-                           reinterpret_cast<LPCWSTR>(&Beat), &module))
+    HRESULT hr = KeepModuleLoaded();
+    if (SUCCEEDED(hr))
       return true;
-    WARN("residency heartbeat: off, as its module cannot be kept loaded: ", GetLastError());
+    WARN("residency heartbeat: off, as its module cannot be kept loaded: ", hr);
     return false;
   }();
   return on;
@@ -69,6 +66,8 @@ Beat() {
       for (auto &[id, idle_device] : s.watched)
         idle_device(keep);
     }
+    if (watching && !keep)
+      PipelineArchive::TrimIdleDevices();
     if (keep)
       residency::Commit(true);
     else

@@ -6,7 +6,12 @@
 // to 3". so once Present of frame i returns, frame i - 3 is no longer queued: its work, which the queue runs
 // before its Present, is done. each frame here is a dispatch of several milliseconds, a fence signal of the frame's
 // number and a Present at sync interval 0; a CPU that runs ahead finds the fence far behind.
+// with the object, a frame stays queued no longer than its own work and Present: the object is signaled while a much
+// longer dispatch that was submitted after the Present, with a fence signal of its own, still runs. that holds for the
+// frame of a minimized window too, which is not shown. the part with a window that is shown is skipped unless the
+// display shows it.
 #include "d3d12_test.hpp"
+#include <algorithm>
 #include <dxgi1_4.h>
 #include <thread>
 
@@ -68,7 +73,7 @@ main(int argc, char **argv) {
   const UINT frames = 12;
   std::vector<ComPtr<ID3D12CommandAllocator>> allocators(frames + 1);
   std::vector<ComPtr<ID3D12GraphicsCommandList>> lists(frames + 1);
-  auto record = [&](UINT frame, UINT iterations) -> HRESULT {
+  auto record = [&](UINT frame, UINT iterations, UINT dispatches = 1) -> HRESULT {
     HRESULT hr;
     if (FAILED(hr = device->CreateCommandAllocator(queue_desc.Type, IID_PPV_ARGS(&allocators[frame]))) ||
         FAILED(hr = device->CreateCommandList(0, queue_desc.Type, allocators[frame].Get(), pso.Get(),
@@ -78,22 +83,35 @@ main(int argc, char **argv) {
     list->SetComputeRootSignature(rs.Get());
     list->SetComputeRootUnorderedAccessView(0, values->GetGPUVirtualAddress());
     list->SetComputeRoot32BitConstant(1, iterations, 0);
-    list->Dispatch(threads / 64, 1, 1);
+    for (UINT i = 0; i < dispatches; i++) {
+      D3D12_RESOURCE_BARRIER barrier{D3D12_RESOURCE_BARRIER_TYPE_UAV};
+      barrier.UAV.pResource = values.Get();
+      list->ResourceBarrier(1, &barrier);
+      list->Dispatch(threads / 64, 1, 1);
+    }
     return list->Close();
   };
-  // a frame's dispatch of several milliseconds, measured on this GPU: what a frame takes is not this test's to know
+  // a frame's dispatch of several milliseconds, measured on this GPU: what a frame takes is not this test's to know.
+  // the shortest of a few runs, as the first ones find the GPU at a low clock
   step("time a dispatch");
   UINT iterations = 1u << 16;
+  double took;
+  LARGE_INTEGER frequency, start, end;
+  QueryPerformanceFrequency(&frequency);
   for (;;) {
     CHECK(record(0, iterations));
-    const ULONGLONG start = GetTickCount64();
-    CHECK(execute(device.Get(), queue.Get(), lists[0].Get()));
-    const ULONGLONG took = GetTickCount64() - start;
+    took = 1e9;
+    for (UINT i = 0; i < 4; i++) {
+      QueryPerformanceCounter(&start);
+      CHECK(execute(device.Get(), queue.Get(), lists[0].Get()));
+      QueryPerformanceCounter(&end);
+      took = std::min(took, 1e3 * (end.QuadPart - start.QuadPart) / frequency.QuadPart);
+    }
     if (took >= 8 || iterations >= 1u << 28)
       break;
     iterations <<= took < 2 ? 2 : 1;
   }
-  printf("a frame's dispatch: %u iterations\n", iterations);
+  printf("a frame's dispatch: %u iterations, %.1f ms\n", iterations, took);
 
   for (UINT frame = 1; frame <= frames; frame++) {
     step("frame %u", frame);
@@ -110,8 +128,78 @@ main(int argc, char **argv) {
   auto event = CreateEventA(nullptr, FALSE, FALSE, nullptr);
   CHECK(fence->SetEventOnCompletion(frames, event));
   WaitForSingleObject(event, INFINITE);
-  CloseHandle(event);
   swapchain = nullptr;
+
+  desc.Flags = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
+  UINT64 signaled = frames;
+  auto frame_and_work = [&](IDXGISwapChain1 *chain, HANDLE waitable) -> HRESULT {
+    HRESULT hr;
+    expect(WaitForSingleObject(waitable, 10000) == WAIT_OBJECT_0, "the object is not signaled before the Present");
+    // the frame's work lasts until the longer one is submitted
+    if (FAILED(hr = record(1, iterations, 4)) || FAILED(hr = record(2, iterations, 32)))
+      return hr;
+    for (UINT i = 1; i <= 2; i++) {
+      ID3D12CommandList *list = lists[i].Get();
+      queue->ExecuteCommandLists(1, &list);
+      if (FAILED(hr = queue->Signal(fence.Get(), ++signaled)) || (i == 1 && FAILED(hr = chain->Present(0, 0))))
+        return hr;
+    }
+    if (FAILED(hr = fence->SetEventOnCompletion(signaled, event)))
+      return hr;
+    expect(WaitForSingleObject(waitable, 10000) == WAIT_OBJECT_0, "the object is not signaled after the Present");
+    // a wait that succeeds resets the event
+    if (expect(WaitForSingleObject(event, 20) == WAIT_TIMEOUT, "the frame was queued until the work after it was done"))
+      WaitForSingleObject(event, INFINITE);
+    return S_OK;
+  };
+  step("a frame of a minimized window and the work after it");
+  auto minimized = CreateWindowA(wc.lpszClassName, wc.lpszClassName, WS_OVERLAPPEDWINDOW | WS_VISIBLE | WS_MINIMIZE, 400,
+                                 0, 160, 160, nullptr, nullptr, wc.hInstance, nullptr);
+  if (!expect(minimized && IsIconic(minimized), "could not create a minimized window"))
+    return verdict();
+  {
+    ComPtr<IDXGISwapChain1> hidden;
+    ComPtr<IDXGISwapChain2> hidden2;
+    CHECK(factory->CreateSwapChainForHwnd(queue.Get(), minimized, &desc, nullptr, nullptr, &hidden));
+    CHECK(hidden.As(&hidden2));
+    auto waitable = hidden2->GetFrameLatencyWaitableObject();
+    CHECK(frame_and_work(hidden.Get(), waitable));
+    CloseHandle(waitable);
+  }
+  DestroyWindow(minimized);
+
+  step("a frame and the work after it");
+  auto second = CreateWindowA(wc.lpszClassName, wc.lpszClassName, WS_OVERLAPPEDWINDOW | WS_VISIBLE, 200, 0, 160, 160,
+                              nullptr, nullptr, wc.hInstance, nullptr);
+  if (!expect(second != nullptr, "could not create the second window"))
+    return verdict();
+  CHECK(factory->CreateSwapChainForHwnd(queue.Get(), second, &desc, nullptr, nullptr, &swapchain));
+  ComPtr<IDXGISwapChain2> swapchain2;
+  CHECK(swapchain.As(&swapchain2));
+  auto waitable = swapchain2->GetFrameLatencyWaitableObject();
+  // a swap chain has statistics once a frame of it is shown
+  DXGI_FRAME_STATISTICS statistics{};
+  bool shown = false;
+  UINT presented = 0;
+  for (; presented < 64 && !shown; presented++) {
+    WaitForSingleObject(waitable, 10000);
+    CHECK(swapchain->Present(1, 0));
+    shown = SUCCEEDED(swapchain->GetFrameStatistics(&statistics));
+  }
+  printf("the display showed %s of the first %u frames\n", shown ? "one" : "none", presented);
+  if (!shown) {
+    if (trace::wrong)
+      return verdict();
+    // the run reads a skip from a last line that says so, and the exit status 77 (docs/TESTING.md 6.2)
+    printf("skipped: the display does not show the window (it is occluded, or the screen is locked)\n");
+    return 77;
+  }
+  CHECK(frame_and_work(swapchain.Get(), waitable));
+  CloseHandle(waitable);
+  CloseHandle(event);
+  swapchain2 = nullptr;
+  swapchain = nullptr;
+  DestroyWindow(second);
   queue = nullptr;
   DestroyWindow(window);
   return verdict();

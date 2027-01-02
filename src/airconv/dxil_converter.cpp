@@ -22,8 +22,10 @@
 #include "dxbc_converter.hpp"
 #include "dxil_bitcode.hpp"
 #include "nt/dxbc_converter_base.hpp"
-#include "airconv_ray.h"
+#include "airconv_ray_query.h"
 #include "DXBCParser/BlobContainer.h"
+#include "llvm/ADT/DepthFirstIterator.h"
+#include "llvm/Analysis/CFG.h"
 #include "llvm/Analysis/LoopInfo.h"
 #include "llvm/IR/Dominators.h"
 #include "llvm/IR/Constants.h"
@@ -919,7 +921,7 @@ parse(const std::string &bitcode, LLVMContext &context) {
   return module;
 }
 
-// a ray tracing shader's context, which its visible function takes: MullionRayContext in mullion_command.metal, field for
+// a ray tracing shader's context, which its visible function takes: MullionRayContext in mullion_ray.metal, field for
 // field
 enum RayContextField : unsigned {
   RayShaders,
@@ -1068,6 +1070,7 @@ if (auto resources = M.getNamedMetadata("dx.resources")) {
                ? call
                : nullptr;
   };
+  std::map<uint32_t, SmallVector<CallInst *, 2>> stores;
   for (auto &F : M) {
     if (!F.getName().starts_with("dx.op."))
       continue;
@@ -1098,10 +1101,62 @@ if (auto resources = M.getNamedMetadata("dx.resources")) {
         } else if (cls == UAV) {
           info.uavMap[id].read |= read;
           info.uavMap[id].written |= written;
+          if (how == TextureStore || how == TextureStoreSample ||
+              (how == BufferStore && info.uavMap[id].resource_type == shader::common::ResourceType::TextureBuffer))
+            stores[id].push_back(consumer);
         }
       }
     }
   }
+  // the blocks a thread can run after a block, which is one of them if it is in a loop. LLVM's query answers yes when
+  // it gives up, after 32 blocks, which would make two stores in a row share a loop
+  std::map<llvm::BasicBlock *, df_iterator_default_set<llvm::BasicBlock *>> after;
+  // whether one thread can run `to` after `from`; what a function that is called does, each of its calls does again
+  auto follows = [&](CallInst *from, CallInst *to) {
+    if (from->getFunction() != to->getFunction() || !from->getFunction()->use_empty())
+      return true;
+    auto block = from->getParent();
+    if (from != to && block == to->getParent() && from->comesBefore(to))
+      return true;
+    auto [reached, added] = after.try_emplace(block);
+    if (added)
+      for (auto next : successors(block))
+        for (auto seen : depth_first_ext(next, reached->second))
+          (void)seen;
+    return reached->second.count(to->getParent()) != 0;
+  };
+  // the ray generation shaders of a library, each of which a thread runs once
+  auto model = M.getNamedMetadata("dx.shaderModel");
+  auto stage = model ? cast<MDString>(model->getOperand(0)->getOperand(0))->getString() : "";
+  bool library = stage == "lib";
+  const bool loops = library || stage == "cs" || stage == "ps";
+  std::set<Function *> generators;
+  if (library)
+    for (auto entry : M.getNamedMetadata("dx.entryPoints")->operands())
+      if (auto kind = tag(dyn_cast_or_null<MDNode>(entry->getOperand(4).get()), 8);
+          kind && md_uint(*kind) == SM50_RAY_SHADER_RAY_GENERATION)
+        generators.insert(mdconst::extract_or_null<Function>(entry->getOperand(0)));
+  // whether the thread can run another shader after the store, of this library or of another, that stores to the
+  // texel: any other ray tracing shader returns to one, and may run again
+  auto shader_follows = [&](CallInst *store) {
+    if (!library)
+      return false;
+    if (!generators.count(store->getFunction()))
+      return true;
+    return any_of(instructions(store->getFunction()), [&](llvm::Instruction &I) {
+      auto call = dyn_cast<CallInst>(&I);
+      if (!call || isa<IntrinsicInst>(call) ||
+          (is_dx_op(call) && opcode(call) != TraceRay && opcode(call) != CallShader))
+        return false;
+      return isPotentiallyReachable(store, call);
+    });
+  };
+  // two stores that follow each other share a loop, or a function that is called
+  for (auto &[id, calls] : stores)
+    info.uavMap[id].stores_again = llvm::any_of(calls, [&](auto from) {
+      return shader_follows(from) ||
+             llvm::any_of(calls, [&](auto to) { return follows(from, to) && (loops || !follows(to, from)); });
+    });
 }
 
 // links into a library's module the functions it calls that another library of its state object defines, with their
@@ -1262,6 +1317,7 @@ read_dxil(
       auto call = cast<CallInst>(user);
       auto op = opcode(call);
       used_ops.insert(op);
+      info.evaluates_centroid |= op == EvalCentroid;
       if (op != EvalSnapped && op != EvalSampleIndex && op != EvalCentroid && op != AttributeAtVertex)
         continue;
       auto id = cast<ConstantInt>(call->getArgOperand(1))->getZExtValue();
@@ -1494,6 +1550,7 @@ read_dxil(
     if (used_ops.count(op) && !mesh_stage)
       declare(D3D10_SB_OPCODE_DCL_INPUT, type, 0, 0, D3D10_SB_NAME_UNDEFINED, 0, ~0u);
   info.discards = used_ops.count(Discard) != 0;
+  shader->uses_ray_query = used_ops.contains(RayQuery_TraceRayInline);
   if (used_ops.count(SampleIndex))
     shader->func_signature.DefineInput(air::InputSampleIndex{});
   // a SIMD group's lane and width are inputs of every Metal stage but vertex, for the operations that read them
@@ -1727,17 +1784,55 @@ convert_dxil(
   if (start)
     for (bool inlined = true; inlined;) {
       inlined = false;
-      for (auto &I : make_early_inc_range(instructions(*start)))
+      // all calls first: a function of several blocks splits the block of its call, and an iterator that is in there
+      // never comes to its end
+      SmallVector<CallInst *> found;
+      for (auto &I : instructions(*start))
         if (auto call = dyn_cast<CallInst>(&I);
-            call && call->getCalledFunction() && !call->getCalledFunction()->isDeclaration()) {
-          InlineFunctionInfo inlining;
-          if (!InlineFunction(*call, inlining).isSuccess())
-            return make_error<UnsupportedFeature>(
-                std::format("a call of {} cannot be inlined", call->getCalledFunction()->getName().str())
-            );
-          inlined = true;
-        }
+            call && call->getCalledFunction() && !call->getCalledFunction()->isDeclaration())
+          found.push_back(call);
+      for (auto call : found) {
+        InlineFunctionInfo inlining;
+        auto name = call->getCalledFunction()->getName().str();
+        if (!InlineFunction(*call, inlining).isSuccess())
+          return make_error<UnsupportedFeature>(std::format("a call of {} cannot be inlined", name));
+        inlined = true;
+      }
     }
+  // a block with a wave operation that then leaves its loop runs once per iteration, over the lanes that leave in it.
+  // DXC keeps it in the loop with a branch on `dx.break.cond[0] == 0`, which is always true (DXC's dx.break). folded,
+  // the block is behind the loop, and its operations run over every lane that was in it. so each such branch asks for
+  // whether a lane reaches it, which one always does. Metal folds what it knows of the mask, that its high bits are 0.
+  // a pixel shader's helper lanes ask for themselves, since not every GPU's ballot has them
+  if (auto zero = (*module)->getNamedGlobal("dx.break.cond"); zero && start) {
+    auto i64 = Type::getInt64Ty(ctx.llvm);
+    auto i1 = Type::getInt1Ty(ctx.llvm);
+    auto attributes = AttributeList::get(
+        ctx.llvm, {{~0U, Attribute::get(ctx.llvm, Attribute::Convergent)},
+                   {~0U, Attribute::get(ctx.llvm, Attribute::NoUnwind)},
+                   {~0U, Attribute::get(ctx.llvm, Attribute::WillReturn)}}
+    );
+    auto ballot =
+        (*module)->getOrInsertFunction("air.simd_ballot.i64", FunctionType::get(i64, {i1}, false), attributes);
+    for (auto &BB : *start) {
+      auto branch = dyn_cast<CondBrInst>(BB.getTerminator());
+      auto compare = branch ? dyn_cast<ICmpInst>(branch->getCondition()) : nullptr;
+      auto load = compare ? dyn_cast<LoadInst>(compare->getOperand(0)) : nullptr;
+      if (!load || load->getPointerOperand()->stripInBoundsConstantOffsets() != zero)
+        continue;
+      IRBuilder<> ir(branch);
+      auto none = ir.CreateICmpEQ(ir.CreateCall(ballot, {ir.getTrue()}), ir.getInt64(0));
+      if (shader->shader_type == D3D10_SB_PIXEL_SHADER) {
+        auto helper = (*module)->getOrInsertFunction(
+            "air.simd_is_helper_thread", FunctionType::get(i1, false), attributes
+        );
+        none = ir.CreateAnd(none, ir.CreateNot(ir.CreateCall(helper)));
+      }
+      branch->setCondition(
+          ir.CreateICmp(compare->getPredicate(), ir.CreateZExt(none, load->getType()), compare->getOperand(1))
+      );
+    }
+  }
   // LLVM's integer division and remainder by zero are undefined, as is INT_MIN / -1, and Apple's GPUs give the dividend
   // for a remainder by zero; D3D's give all ones (DXIL.rst, UDiv), as DXBC's udiv does here. a divisor that may be zero
   // (or -1, signed) divides as one when it is, and a quotient or remainder by zero is all ones
@@ -1971,7 +2066,7 @@ convert_dxil(
   }
 
   // a ray tracing shader's system values are fields of its context, and its calls of other shaders go through the
-  // pipeline's function table: the runtime's slots (mullion_command.metal) or, from there, the shaders'
+  // pipeline's function table: the runtime's slots (mullion_ray.metal) or, from there, the shaders'
   auto ray = ctx.resource.ray_context;
   auto ray_ty = ray ? ray_context_type(ctx.llvm) : nullptr;
   auto ray_field = [&](unsigned field) { return ctx.builder.CreateStructGEP(ray_ty, ray, field); };
@@ -1998,15 +2093,17 @@ convert_dxil(
     );
     return b.CreateIntToPtr(address, b.getPtrTy(1));
   };
+  const bool compute_rays = air.Has(SM50_SHADER_FLAG_COMPUTE_RAYS);
   // the runtime's functions are called by name, as a Metal function calls an extern [[visible]] one: every ray
   // tracing pipeline links them, and with no call through the table between them and the kernel, Metal can compile
-  // a trace into the kernel (mullion_command.metal, kRayFCIndex_DirectCalls)
+  // a trace into the kernel (mullion_ray.metal, kRayFCIndex_DirectCalls)
   auto ray_call = [&](uint32_t slot, Value *first, Value *second) {
     auto &b = ctx.builder;
     auto i8p = b.getPtrTy();
     auto ty = FunctionType::get(b.getVoidTy(), {ray->getType(), i8p, i8p}, false);
     auto untyped = [&](Value *v) -> Value * { return v ? b.CreateBitCast(v, i8p) : ConstantPointerNull::get(i8p); };
-    const char *runtime = slot == SM50_RAY_FUNCTION_TRACE        ? "mullion_ray_trace"
+    const char *trace = compute_rays ? "mullion_compute_trace" : "mullion_ray_trace";
+    const char *runtime = slot == SM50_RAY_FUNCTION_TRACE        ? trace
                           : slot == SM50_RAY_FUNCTION_REPORT_HIT ? "mullion_ray_report_hit"
                           : slot == SM50_RAY_FUNCTION_CALL       ? "mullion_ray_call"
                                                                  : nullptr;
@@ -2037,15 +2134,23 @@ convert_dxil(
   };
 
   // ray queries. DXIL's are handles: here the order they are allocated in, which still selects the query when a
-  // handle reaches an operation through a phi. Metal's are objects, allocated at the function's start and
-  // deallocated at its end, with what Metal does not keep for a query: its ray flags, and the address of its
-  // structure's instances (AccelerationStructureHeader in d3d12_acceleration_structure.hpp)
+  // handle reaches an operation through a phi. a compute query stores its flags and its instances' address
+  // (AccelerationStructureHeader in d3d12_acceleration_structure.hpp). keep them alongside a native query.
   struct RayQuery {
     Value *query, *flags, *instances, *constant_flags;
   };
   std::vector<RayQuery> ray_queries;
   auto ray_query_ty = PointerType::get(ctx.llvm, 0);
+  bool needs_query_library = false;
   auto ray_query_call = [&](const std::string &name, Type *ret, ArrayRef<Value *> args) {
+    if (compute_rays || name == "native_next") {
+      needs_query_library = true;
+      SmallVector<Type *, 8> types;
+      for (auto v : args)
+        types.push_back(v->getType());
+      auto callee = ctx.module.getOrInsertFunction("mullion.ray_query." + name, FunctionType::get(ret, types, false));
+      return ctx.builder.CreateCall(callee, args);
+    }
     // AIR query intrinsics use a thread pointer for the query and a device pointer for its scene.
     auto signature_type = [&](Type *type) {
       if (!type->isPointerTy())
@@ -2074,14 +2179,21 @@ convert_dxil(
     auto &b = ctx.builder;
     b.SetInsertPoint(&*ctx.function->getEntryBlock().getFirstInsertionPt());
     call->replaceAllUsesWith(b.getInt32(ray_queries.size()));
-    ray_queries.push_back({
-        ray_query_call("allocate", ray_query_ty, {}),
-        b.CreateAlloca(b.getInt32Ty()),
-        b.CreateAlloca(b.getInt64Ty()),
-        call->getArgOperand(1),
-    });
-    b.SetInsertPoint(epilogue);
-    ray_query_call("deallocate", b.getVoidTy(), {ray_queries.back().query});
+    RayQuery q;
+    q.constant_flags = call->getArgOperand(1);
+    if (compute_rays) {
+      static_assert(sizeof(MullionComputeQuery) % sizeof(uint64_t) == 0);
+      q.query = b.CreateAlloca(ArrayType::get(b.getInt64Ty(), sizeof(MullionComputeQuery) / sizeof(uint64_t)));
+      q.flags = b.CreateConstGEP1_64(b.getInt8Ty(), q.query, offsetof(MullionComputeQuery, flags));
+      q.instances = b.CreateConstGEP1_64(b.getInt8Ty(), q.query, offsetof(MullionComputeQuery, instances));
+    } else {
+      q.query = ray_query_call("allocate", ray_query_ty, {});
+      q.flags = b.CreateAlloca(b.getInt32Ty());
+      q.instances = b.CreateAlloca(b.getInt64Ty());
+      b.SetInsertPoint(epilogue);
+      ray_query_call("deallocate", b.getVoidTy(), {q.query});
+    }
+    ray_queries.push_back(q);
   }
   auto ray_query = [&](Value *handle, Value *RayQuery::*member) {
     Value *v = nullptr;
@@ -2426,14 +2538,15 @@ convert_dxil(
     auto lod = sample ? ir.getInt32(0) : ir.CreateExtractElement(coord, 3);
     // a multisample UAV's sample is a layer of its planes
     bool planes = dxbc.PlanesUAV(t);
-    auto [address, array] = dxbc.TexelAddress(t, coord, offset, sample ? nullptr : lod, planes ? sample : nullptr);
+    auto [address, array] =
+        dxbc.TexelAddress(t, coord, offset, sample ? nullptr : lod, planes ? sample : nullptr, true);
     auto taken = used(call);
     return dxbc.ReadTexel(t, address, array, planes ? nullptr : sample, lod, taken & 1u << 4, taken & kMaskAll);
   };
   auto texel_write = [&](Handle &h, Value *coord, CallInst *call, unsigned first, Value *sample = nullptr) {
     auto &t = *h.texture;
     const int32_t no_offset[3] = {};
-    auto [address, array] = dxbc.TexelAddress(t, coord, no_offset, nullptr, sample);
+    auto [address, array] = dxbc.TexelAddress(t, coord, no_offset, nullptr, sample, true);
     auto texel = air.getTexelType(t.Texture);
     Value *value = UndefValue::get(texel);
     for (unsigned i = 0; i < 4; i++) {
@@ -4213,10 +4326,14 @@ convert_dxil(
           auto i64 = ir.getInt64Ty();
           auto &t = *h.texture;
           auto [address, array] = dxbc.TexelAddress(t, texel_coord(call, first, ir.getInt32(0)), no_offset, nullptr);
-          Value *key = ir.CreateLoad(i64, t.Range);
+          bool buffer = t.Logical == Texture::texture_buffer;
+          Value *key = buffer ? dxbc.LoadTextureBufferLast(t) : ir.CreateLoad(i64, t.Range);
           auto n = isa<FixedVectorType>(address->getType()) ? cast<FixedVectorType>(address->getType())->getNumElements() : 1;
-          if (t.Logical == Texture::texture_buffer) {
-            key = ir.CreateAdd(key, ir.CreateMul(ir.CreateZExt(address, i64), ir.getInt64(sizeof(uint64_t))));
+          if (buffer) {
+            // word_at uses the same physical word through a raw or structured alias. the Metal texel address
+            // includes the view's offset in its texture window, but the shader index starts at the view.
+            auto bytes = float_texel ? sizeof(float) : sizeof(uint64_t);
+            key = ir.CreateAdd(key, ir.CreateMul(ir.CreateZExt(a(first), i64), ir.getInt64(bytes)));
             key = ir.CreateLShr(key, std::countr_zero(sizeof(uint64_t)));
           } else {
             auto origin = ir.CreateLoad(i64, ir.CreateConstGEP1_32(i64, t.Range, 1));
@@ -4856,7 +4973,6 @@ convert_dxil(
       // null structure, at address 0, misses every ray (DXR spec, "Additional SRV type"): it is the structure of
       // nothing, whose header is before the lock table
       auto i64 = ir.getInt64Ty();
-      auto structure_ty = ir.getPtrTy(1);
       auto address = ir.CreatePtrToInt(handles[a(2)].buffer->Pointer, i64);
       auto locks = atomic_locks();
       if (!locks)
@@ -4865,10 +4981,8 @@ convert_dxil(
       auto header = ir.CreateIntToPtr(
           ir.CreateSelect(ir.CreateICmpEQ(address, ir.getInt64(0)), nothing, address), ir.getPtrTy(1)
       );
-      auto structure = ir.CreateLoad(structure_ty, header);
-      ir.CreateStore(ir.CreateLoad(i64, ir.CreateConstGEP1_32(i64, header, 1)), ray_query(a(1), &RayQuery::instances));
+      auto instances = ir.CreateLoad(i64, ir.CreateConstGEP1_32(i64, header, 1));
       auto flags = ir.CreateOr(a(3), ray_query(a(1), &RayQuery::constant_flags));
-      ir.CreateStore(flags, ray_query(a(1), &RayQuery::flags));
       // RAY_FLAG's pairs are Metal's modes: 1 for the first flag, 2 for the second
       auto pair = [&](unsigned first) { return ir.CreateAnd(ir.CreateLShr(flags, std::countr_zero(first)), 3); };
       auto vector = [&](unsigned first) {
@@ -4877,6 +4991,17 @@ convert_dxil(
           v = ir.CreateInsertElement(v, a(first + i), i);
         return v;
       };
+      if (compute_rays) {
+        ray_query_call(
+            "reset", ir.getVoidTy(),
+            {ray_query(a(1), &RayQuery::query), vector(5), vector(9), a(8), a(12), ir.CreateLoad(i64, header),
+             instances, ir.CreateAnd(a(4), 0xff), flags}
+        );
+        break;
+      }
+      auto structure = ir.CreateLoad(ir.getPtrTy(1), header);
+      ir.CreateStore(instances, ray_query(a(1), &RayQuery::instances));
+      ir.CreateStore(flags, ray_query(a(1), &RayQuery::flags));
       // front faces wind clockwise for both; RAY_FLAG_CULL_BACK_FACING_TRIANGLES comes before the front flag,
       // Metal's front mode before its back mode
       auto cull = pair(0x10);
@@ -4892,6 +5017,16 @@ convert_dxil(
       break;
     }
     case RayQuery_Proceed:
+      if (!compute_rays) {
+        // only non-opaque triangles reach the edge rule. keep a hardware-only query when the type excludes them.
+        using Q = MullionComputeQuery;
+        auto flags = dyn_cast<ConstantInt>(ray_query(a(1), &RayQuery::constant_flags));
+        if (!flags || !(flags->getZExtValue() & (Q::force_opaque | Q::cull_non_opaque | Q::skip_triangles))) {
+          auto instances = ir.CreateLoad(ir.getInt64Ty(), ray_query(a(1), &RayQuery::instances));
+          ret = ray_query_call("native_next", ir.getInt1Ty(), {ray_query(a(1), &RayQuery::query), instances});
+          break;
+        }
+      }
       ret = ray_query_call("next", ir.getInt1Ty(), {ray_query(a(1), &RayQuery::query)});
       break;
     case RayQuery_Abort:
@@ -4916,7 +5051,7 @@ convert_dxil(
     case RayQuery_CandidateInstanceContributionToHitGroupIndex:
     case RayQuery_CommittedInstanceContributionToHitGroupIndex: {
       // the instance's intersection function table offset, in MTLIndirectAccelerationStructureInstanceDescriptor
-      constexpr auto instance_size = sizeof(SM50_RAY_INSTANCE);
+      auto instance_size = compute_rays ? sizeof(SM50_RAY_INSTANCE) : sizeof(SM50_NATIVE_INSTANCE);
       constexpr auto table_offset = offsetof(SM50_RAY_INSTANCE, intersection_function_table_offset);
       auto index = ray_query_call(
           op == RayQuery_CandidateInstanceContributionToHitGroupIndex ? "get_candidate_instance_id"
@@ -4940,7 +5075,10 @@ convert_dxil(
         );
       auto query = ray_query(a(1), &RayQuery::query);
       auto vector = getter->width ? FixedVectorType::get(ir.getFloatTy(), getter->width) : nullptr;
-      if (getter->matrix) {
+      if (getter->matrix && compute_rays) {
+        auto column = ray_query_call(getter->name, vector, {query, ir.CreateZExtOrTrunc(a(3), ir.getInt32Ty())});
+        ret = ir.CreateExtractElement(column, a(2));
+      } else if (getter->matrix) {
         auto columns = ray_query_call(getter->name, StructType::get(vector, vector, vector, vector), {query});
         Value *column = ir.CreateExtractValue(columns, 0);
         for (unsigned i = 1; i < 4; i++)
@@ -5217,6 +5355,8 @@ convert_dxil(
   for (auto &F : make_early_inc_range(ctx.module))
     if (F.getName().starts_with("dx.op.") && F.use_empty())
       F.eraseFromParent();
+  if (needs_query_library && !linkRayQuery(ctx.module))
+    return make_error<UnsupportedFeature>("could not link the ray query implementation");
   // the caller continues in the entry block
   ir.SetInsertPoint(&entry_bb);
   return body;
@@ -5396,7 +5536,7 @@ convert_dxil_mesh_stage(
   if (options.flags & SM50_SHADER_FLAG_TOUCH_INDIRECT_BUFFERS)
     binding_map->TouchIndirectBuffers(function, builder);
 
-  setup_metal_version(module);
+  setup_metal_version(module, options.flags);
   setup_temp_register(shader_info, resource_map, types, module, builder);
   setup_immediate_constant_buffer(shader_info, resource_map, air);
 
@@ -5510,7 +5650,7 @@ convert_dxil_ray_shader(
   llvm::IRBuilder<> builder(entry_bb);
   llvm::raw_null_ostream nulldbg{};
   llvm::air::AIRBuilder air(options.flags, builder, nulldbg);
-  setup_metal_version(module);
+  setup_metal_version(module, options.flags);
   setup_temp_register(shader_info, resource_map, types, module, builder);
   setup_immediate_constant_buffer(shader_info, resource_map, air);
 
@@ -5572,7 +5712,7 @@ convert_ray_dispatcher(
   };
   if (dispatcher >= SM50_RAY_DISPATCHER_COUNT)
     return llvm::make_error<UnsupportedFeature>("a ray tracing pipeline has no such dispatcher");
-  setup_metal_version(module);
+  setup_metal_version(module, host_shader_flags());
   auto context_ty = ray_context_type(context);
   llvm::Type *i8p = llvm::PointerType::get(context, 0), *i32 = llvm::Type::getInt32Ty(context);
   auto void_ty = llvm::Type::getVoidTy(context);

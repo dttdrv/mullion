@@ -1,0 +1,12 @@
+# a released pipeline leaves its specialization queued, which holds the device.
+--- a/src/d3d12/d3d12_pipeline_graphics.cpp
++++ b/src/d3d12/d3d12_pipeline_graphics.cpp
+@@ -1211,8 +1211,6 @@
+   ~MTLD3D12GraphicsPipelineStateImpl() {
+     if (deferred)
+       deferred->Cancel();
+-    if (specialize_job && specialize_job->Drop())
+-      specialize_budget.fetch_add(1, std::memory_order_relaxed);
+     if (!pipelines_.empty())
+       ReleaseAfterWorkInFlight(device_, std::move(pipelines_));
+   }

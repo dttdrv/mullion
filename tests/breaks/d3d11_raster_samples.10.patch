@@ -1,11 +1,11 @@
 # forced 1 pixel shaders read the targets' coverage
 --- a/src/d3d11/d3d11_context_impl.cpp
 +++ b/src/d3d11/d3d11_context_impl.cpp
-@@ -5787,7 +5787,7 @@
+@@ -5478,7 +5478,7 @@
      Desc.SampleMask = attached ? state_.OutputMerger.SampleMask : ~0u;
-     IMTLD3D11RasterizerState *rs = RasterizerState();
+     auto *rs = RasterizerState();
      // its sample lies at the pixel center, and the targets' samples with it (D3D11.3 3.5.6.2)
--    Desc.SingleRasterSample = attached && rs->ForcedSampleCount() == 1;
+-    Desc.SingleRasterSample = attached && rs->forced_samples == 1;
 +    Desc.SingleRasterSample = false;
      Desc.CenteredSamples = Desc.SingleRasterSample || targets.centered;
      // the targets' samples, or a pass without targets' (ForcedPassSamples), are pairs of D3D's (RasterSampleCount)

@@ -258,7 +258,7 @@ PopulateWMTTextureInfo(
   // a resolve reads its source's samples in a shader, whatever the resource allows the application's; and so does the
   // depth bounds test of a GPU without one its depth (d3d12_command_list.cpp, DepthBoundsSamples)
   if (!(Desc.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) || InfoOut.sample_count > 1 ||
-      ((Desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) && !Device->GetMTLDevice().supportsFamily(WMTGPUFamilyApple10)))
+      ((Desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) && Device->depth_bounds_mode == DepthBoundsMode::Shader))
     Usage |= WMTTextureUsageShaderRead;
   // and renders its destination, which D3D12 lets be any single-sampled texture of a format that resolves
   if (InfoOut.type == WMTTextureType2D || InfoOut.type == WMTTextureType2DArray)
@@ -377,6 +377,213 @@ SharedDesc12(const D3D11_TEXTURE2D_DESC1 &desc) {
   out.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
   out.Flags = ResourceFlagsOf(desc.BindFlags);
   return out;
+}
+
+// only a reserved, cross-family block cast needs a second set of tile mappings.
+struct D3D12BlockViews::Sparse {
+  struct Page {
+    WMT::Heap heap{};
+    uint32_t offset = 0;
+  };
+  struct Tile {
+    WMTSparseTextureMapping at;
+    UINT first, count; // backing tiles of the original, in D3D12 order
+    Page page{};
+    bool tail = false;
+  };
+  struct View {
+    WMT::Texture texture;
+    std::optional<UINT> blocks; // a block grid views a single mip
+    WMTSize shape;
+    std::vector<Tile> tiles;
+  };
+  MTLD3D12Device *device;
+  UINT packed;
+  std::vector<View> views;
+  std::vector<std::vector<std::pair<uint32_t, uint32_t>>> dependents;
+  std::vector<WMT::Reference<WMT::Heap>> heaps;
+  std::vector<Page> available;
+  uint32_t capacity = 0, taken = 0;
+  mullion::mutex mutex;
+
+  Sparse(MTLD3D12Device *device, const Tiling &tiling)
+      : device(device), packed(tiling.packed.NumStandardMips), dependents(tiling.total) {}
+
+  ~Sparse() {
+    for (auto &heap : heaps)
+      device->UnregisterTileHeap(heap);
+  }
+
+  Page
+  Take() {
+    if (!available.empty()) {
+      auto page = available.back();
+      available.pop_back();
+      return page;
+    }
+    if (taken == capacity) {
+      // start at one tile for streamed textures, then grow up to 64 MiB per allocation.
+      const auto count = std::clamp<uint32_t>(capacity * 2, 1, 1024);
+      WMTHeapInfo info{};
+      info.type = WMTHeapTypePlacement;
+      info.sparse_page_size = device->GetSparsePageSize();
+      info.size = uint64_t(count) * D3D12_TILED_RESOURCE_TILE_SIZE_IN_BYTES;
+      if (!memory::Admit(device->GetMTLDevice(), [&] { return uint64_t(info.size); }))
+        return {};
+      auto heap = device->GetMTLDevice().newHeap(info);
+      if (!heap)
+        return {};
+      heaps.push_back(std::move(heap));
+      if (!device->RegisterTileHeap(heaps.back())) {
+        heaps.pop_back();
+        return {};
+      }
+      capacity = count;
+      taken = 0;
+    }
+    return {heaps.back(), taken++};
+  }
+};
+
+D3D12BlockViews::D3D12BlockViews(bool writable, MTL_DXGI_FORMAT_DESC source) : writable(writable), source(source) {}
+D3D12BlockViews::~D3D12BlockViews() = default;
+
+// changing the backing of a tile replaces the cast views' contents. a subsequent UAV barrier copies them
+// back to the original, including blocks the shader did not touch.
+MTLD3D12Resource::TileMirror
+MTLD3D12Resource::MirrorTiles(std::span<const uint32_t> changed) {
+  if (changed.empty() || !block_views_ || !block_views_->sparse)
+    return {};
+  auto &sparse = *block_views_->sparse;
+  auto desc = GetDesc();
+  struct Update {
+    WMT::Texture texture;
+    WMT::Object heap;
+    std::vector<WMTSparseTextureMapping> operations;
+    bool onto_itself = false; // the tile of `operations` copied onto itself
+  };
+  std::vector<Update> updates;
+  TileMirror mirror;
+  std::lock_guard lock(sparse.mutex);
+  std::vector<std::pair<uint32_t, uint32_t>> touched;
+  for (auto tile : changed)
+    touched.insert(touched.end(), sparse.dependents[tile].begin(), sparse.dependents[tile].end());
+  std::ranges::sort(touched);
+  touched.erase(std::unique(touched.begin(), touched.end()), touched.end());
+  WMT::Texture own = texture->current()->texture();
+  // a packed level may span multiple mapped pages but needs only one refresh.
+  std::vector<std::tuple<uint32_t, uint32_t, uint32_t>> whole;
+  auto refresh = [&](const D3D12BlockViews::Sparse::View &twin, uint32_t level, uint32_t slice, WMTOrigin origin, WMTSize size) {
+    const UINT mip = twin.blocks.value_or(level);
+    const uint32_t width = std::max<uint32_t>(uint32_t(desc.Width >> mip), 1),
+                   height = std::max<uint32_t>(desc.Height >> mip, 1), unit = twin.blocks ? 1 : 4;
+    const uint32_t level_width = twin.blocks ? (width + 3) / 4 : width,
+                   level_height = twin.blocks ? (height + 3) / 4 : height;
+    if (!size.width) {
+      auto key = std::tuple{uint32_t(&twin - sparse.views.data()), level, slice};
+      if (std::ranges::count(whole, key))
+        return;
+      whole.push_back(key);
+      size = {level_width, level_height, 1};
+    }
+    if (origin.x >= level_width || origin.y >= level_height)
+      return;
+    size.width = std::min(size.width, level_width - origin.x);
+    size.height = std::min(size.height, level_height - origin.y);
+    // the texture's texels: 4 to a block, to the edge of a level that ends within a block
+    const uint32_t scale = twin.blocks ? 4 : 1, x = origin.x * scale, y = origin.y * scale;
+    TileRefresh copy{own, twin.texture, mip, level, slice};
+    copy.from_origin = {x, y, 0};
+    copy.from_size = {
+        std::min<uint64_t>(size.width * scale, width - x), std::min<uint64_t>(size.height * scale, height - y), 1
+    };
+    copy.to_origin = origin;
+    copy.to_size = size;
+    copy.bytes_per_row = (size.width + unit - 1) / unit * block_views_->source.BytesPerTexel;
+    copy.rows = (size.height + unit - 1) / unit;
+    copy.to_block_height = unit;
+    mirror.refresh.push_back(copy);
+  };
+  for (size_t n = 0; n < touched.size();) {
+    const uint32_t t = touched[n].first;
+    auto &twin = sparse.views[t];
+    WMT::Texture handle = twin.texture;
+    bool unmapped = false;
+    for (; n < touched.size() && touched[n].first == t; n++) {
+      auto &tile = twin.tiles[touched[n].second];
+      bool want = false;
+      for (UINT i = tile.first; i < tile.first + tile.count && !want; i++)
+        want = mapped_tiles[i];
+      if (want != bool(tile.page.heap)) {
+        auto op = tile.at;
+        WMT::Object heap{};
+        if (want) {
+          tile.page = sparse.Take();
+          if (!tile.page.heap) {
+            sparse.device->LoseDevice(E_OUTOFMEMORY);
+            return {};
+          }
+          op.mode = WMTSparseMappingModeMap;
+          op.heap_tile = tile.page.offset;
+          heap = tile.page.heap;
+        } else {
+          sparse.available.push_back(std::exchange(tile.page, {}));
+          op.mode = WMTSparseMappingModeUnmap;
+          unmapped = true;
+        }
+        if (updates.empty() || updates.back().onto_itself || updates.back().texture.handle != handle.handle ||
+            updates.back().heap.handle != heap.handle)
+          updates.push_back({handle, heap});
+        updates.back().operations.push_back(op);
+      }
+      if (!want)
+        continue;
+      if (tile.tail && twin.blocks)
+        refresh(twin, 0, tile.at.slice, {}, {});
+      else if (tile.tail)
+        for (UINT level = sparse.packed; level < desc.MipLevels; level++)
+          refresh(twin, level, tile.at.slice, {}, {});
+      else
+        refresh(
+            twin, tile.at.level, tile.at.slice,
+            {tile.at.origin.x * twin.shape.width, tile.at.origin.y * twin.shape.height, 0},
+            {twin.shape.width, twin.shape.height, 1}
+        );
+    }
+    if (!unmapped)
+      continue;
+    auto bound = std::ranges::find_if(twin.tiles, [](auto &tile) { return bool(tile.page.heap); });
+    if (bound != twin.tiles.end()) {
+      updates.push_back({handle, {}, {bound->at}, true});
+      continue;
+    }
+    auto at = twin.tiles[0].at;
+    at.mode = WMTSparseMappingModeMap;
+    auto spare = sparse.device->SpareTile();
+    if (!spare) {
+      sparse.device->LoseDevice(E_OUTOFMEMORY);
+      return {};
+    }
+    updates.push_back({handle, spare, {at}});
+    at.mode = WMTSparseMappingModeUnmap;
+    updates.push_back({handle, {}, {at}});
+  }
+  if (updates.empty())
+    return mirror;
+  mirror.map = [updates = std::move(updates)](WMT::MTL4CommandQueue queue) {
+    for (auto &update : updates) {
+      if (!update.onto_itself) {
+        queue.updateMappings(update.texture, true, update.heap, update.operations);
+        continue;
+      }
+      auto &at = update.operations[0];
+      queue.copyMappings(
+          update.texture, update.texture, true,
+          std::array{WMTSparseTextureMappingCopy{at.origin, at.size, at.level, at.slice, at.origin, at.level, at.slice}}
+      );
+    }
+  };
+  return mirror;
 }
 
 class MTLD3D12Texture : public MTLD3D12Pageable<MTLD3D12Resource> {
@@ -527,7 +734,7 @@ public:
           return E_INVALIDARG;
         texture_info = pTexture->texture_info;
       }
-      Rc<Texture> storage = new Texture(texture_info, device_->GetMTLDevice());
+      Rc<Texture> storage = new Texture(texture_info, device_->GetMTLDevice(), CommandModel::Explicit);
       WMT::Texture adopted;
       adopted.handle = pTexture ? pTexture->texture : NULL_OBJECT_HANDLE;
       // a small texture's memory is the kernel's to wire quickly, and Metal suballocates it where the device's count
@@ -624,26 +831,59 @@ public:
     }
     if (uncompressed.empty() && families.empty())
       return S_OK;
-    if (reserved_ || pTexture || desc_.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || IsCpuVisibleHeap(&heap_props_) ||
+    if (dense_tiles || pTexture || desc_.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || IsCpuVisibleHeap(&heap_props_) ||
         (heap_ && !heap_->private_storage) ||
         (writes && (desc_.Flags & D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS))) {
-      ERR("D3D12Texture: no twins for casts of a compressed texture that is reserved, not 2D, the CPU's or "
-          "simultaneously accessed");
+      ERR("D3D12Texture: unsupported compressed texture cast");
       return FAIL(E_INVALIDARG);
     }
     auto views = std::make_unique<D3D12BlockViews>(writes != 0, own);
-    auto make = [&](const D3D12_RESOURCE_DESC &desc, std::span<const DXGI_FORMAT> castable) -> Rc<Texture> {
+    using MirroredTile = D3D12BlockViews::Sparse::Tile;
+    auto tile_shape = [&](const WMTTextureInfo &info) {
+      return device_->GetMTLDevice().sparseTileSize(
+          info.type, info.pixel_format, info.sample_count, device_->GetSparsePageSize()
+      );
+    };
+    std::optional<Tiling> tiling;
+    WMTSize own_tile{};
+    std::pair<uint64_t, uint64_t> own_tail{};
+    if (reserved_) {
+      tiling.emplace(this);
+      views->sparse = std::make_unique<D3D12BlockViews::Sparse>(device_, *tiling);
+      own_tile = tile_shape(texture->info());
+      own_tail = texture->current()->texture().sparseTail();
+    }
+    auto make = [&](const D3D12_RESOURCE_DESC &desc, std::span<const DXGI_FORMAT> castable, std::optional<UINT> mip,
+                    auto &&mirror) -> Rc<Texture> {
       WMTTextureInfo info{};
-      if (FAILED(PopulateWMTTextureInfo(device_, info, desc, ~0u, castable)) ||
-          !memory::Admit(device, [&] { return device.heapTextureSizeAndAlign(info).size; }))
+      if (FAILED(PopulateWMTTextureInfo(device_, info, desc, ~0u, castable)))
         return nullptr;
-      Rc<Texture> twin = new Texture(info, device);
+      std::vector<MirroredTile> tiles;
+      WMTSize shape{};
+      if (tiling) {
+        info.placement_sparse_page_size = device_->GetSparsePageSize();
+        shape = tile_shape(info);
+        std::pair<uint64_t, uint64_t> tail;
+        if (!shape.width || !shape.height || !shape.depth || !device_->SparseTailHolds(info, desc.Format, tail))
+          return nullptr;
+        tiles = mirror(shape, tail);
+        if (tiles.empty())
+          return nullptr;
+      } else if (!memory::Admit(device, [&] { return device.heapTextureSizeAndAlign(info).size; }))
+        return nullptr;
+      Rc<Texture> twin = new Texture(info, device, CommandModel::Explicit);
       Flags<TextureAllocationFlag> flags;
       flags.set(TextureAllocationFlag::CpuInvisible);
       twin->rename(twin->allocate(flags));
       if (!twin->current()->texture())
         return nullptr;
       twin->current()->keep();
+      if (auto &sparse = views->sparse) {
+        for (uint32_t k = 0; k < tiles.size(); k++)
+          for (UINT i = tiles[k].first; i < tiles[k].first + tiles[k].count; i++)
+            sparse->dependents[i].emplace_back(uint32_t(sparse->views.size()), k);
+        sparse->views.push_back({twin->current()->texture(), mip, shape, std::move(tiles)});
+      }
       return twin;
     };
     if (!uncompressed.empty()) {
@@ -660,7 +900,38 @@ public:
         desc.Flags = writes;
         desc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
         desc.Alignment = 0;
-        auto block = make(desc, uncompressed);
+        // standard tiles map one for one. a packed mip shares the tail of its array slice.
+        auto blocks = [&](WMTSize shape, std::pair<uint64_t, uint64_t> tail) {
+          std::vector<MirroredTile> tiles;
+          const bool packed = mip >= tiling->packed.NumStandardMips;
+          const bool same = !packed && tail.first && shape.width * 4 == own_tile.width &&
+                            shape.height * 4 == own_tile.height && shape.depth == 1;
+          const UINT width = UINT((desc.Width + shape.width - 1) / shape.width),
+                     height = UINT((desc.Height + shape.height - 1) / shape.height),
+                     tail_tiles = UINT(
+                         (tail.second + D3D12_TILED_RESOURCE_TILE_SIZE_IN_BYTES - 1) /
+                         D3D12_TILED_RESOURCE_TILE_SIZE_IN_BYTES
+                     );
+          for (UINT slice = 0; slice < desc_.DepthOrArraySize; slice++) {
+            auto &sub = tiling->subresources[slice * desc_.MipLevels + mip];
+            UINT first = packed ? tiling->packed.StartTileIndexInOverallResource + slice * tiling->packed_per_slice
+                                : sub.StartTileIndexInOverallResource;
+            UINT count = packed ? tiling->packed_per_slice : sub.WidthInTiles * sub.HeightInTiles;
+            if (!same && !packed && count > 1)
+              return std::vector<MirroredTile>{};
+            if (!tail.first)
+              for (UINT x = 0; x < tail_tiles; x++)
+                tiles.push_back({{0, {x, 0, 0}, {1, 1, 1}, 0, slice}, first, count, {}, true});
+            else
+              for (UINT y = 0; y < height; y++)
+                for (UINT x = 0; x < width; x++)
+                  tiles.push_back(
+                      {{0, {x, y, 0}, {1, 1, 1}, 0, slice}, same ? first + y * width + x : first, same ? 1 : count}
+                  );
+          }
+          return tiles;
+        };
+        auto block = make(desc, uncompressed, mip, blocks);
         if (!block)
           return FAIL(E_OUTOFMEMORY);
         views->blocks.push_back(std::move(block));
@@ -679,7 +950,18 @@ public:
         return FAIL(E_INVALIDARG);
       std::vector<DXGI_FORMAT> casts;
       std::ranges::copy_if(castable_, std::back_inserter(casts), [&](auto f) { return DXGIFormatType(f) == family; });
-      auto twin = make(desc, casts);
+      // a twin of another compressed format, tiled as the texture is, has its tiles
+      auto same = [&](WMTSize shape, std::pair<uint64_t, uint64_t> tail) {
+        std::vector<MirroredTile> tiles;
+        if (shape.width == own_tile.width && shape.height == own_tile.height && shape.depth == own_tile.depth &&
+            tail == own_tail)
+          for (UINT tile = 0; tile < tiling->total; tile++) {
+            auto at = tiling->place(tile);
+            tiles.push_back({at, tile, 1, {}, at.level >= tiling->packed.NumStandardMips});
+          }
+        return tiles;
+      };
+      auto twin = make(desc, casts, std::nullopt, same);
       if (!twin)
         return FAIL(E_OUTOFMEMORY);
       views->twins.push_back({family, metal, std::move(twin)});
@@ -741,7 +1023,7 @@ public:
     // within the working set, as the texture they are of (CreateCommittedResource)
     if (!memory::Admit(device_->GetMTLDevice(), [&] { return device_->GetMTLDevice().heapTextureSizeAndAlign(info).size; }))
       return FAIL(E_OUTOFMEMORY);
-    Rc<Texture> planes = new Texture(info, device_->GetMTLDevice());
+    Rc<Texture> planes = new Texture(info, device_->GetMTLDevice(), CommandModel::Explicit);
     Flags<TextureAllocationFlag> flags;
     flags.set(TextureAllocationFlag::CpuInvisible);
     planes->rename(planes->allocate(flags));
@@ -775,7 +1057,7 @@ public:
     desc_.Alignment = desc_.SampleDesc.Count > 1 ? D3D12_DEFAULT_MSAA_RESOURCE_PLACEMENT_ALIGNMENT
                                                  : D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
     share_ = TextureShare::join(data, carried);
-    Rc<Texture> storage = new Texture(texture_info, device_->GetMTLDevice());
+    Rc<Texture> storage = new Texture(texture_info, device_->GetMTLDevice(), CommandModel::Explicit);
     if (HRESULT hr = share_->import(*storage); FAILED(hr))
       return FAIL(hr);
     storage->current()->keep();

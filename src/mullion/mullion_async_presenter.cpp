@@ -307,7 +307,7 @@ AsyncPresenter::present(AsyncPresentRing::Slot &slot, bool &logged_error) {
     return PresentStatus::Retry;
   }
   presenter_->schedule(cmdbuf, drawable, slot.present_id, 0);
-  cmdbuf.commit({});
+  cmdbuf.commit({}, false);
   if (!committed(cmdbuf.status())) {
     if (!std::exchange(logged_error, true))
       ERR("async present could not commit the drawable copy");

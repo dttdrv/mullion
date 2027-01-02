@@ -20,7 +20,7 @@ namespace mullion::d3d9 {
 
 // the vertices (or indices, which are one per vertex of a primitive) a primitive count is made of, for every topology
 // D3D9 accepts. D3DPT_TRIANGLEFAN has no D3D11 primitive and is counted like a strip -- n primitives have n + 2
-// vertices -- and drawn as the triangle list it expands to (bind_fan_triangle_list below).
+// vertices before upload_fan expands it into a triangle list.
 bool
 MTLD3D9Device::topology_count(D3DPRIMITIVETYPE type, UINT primitive_count, UINT &count) {
   // the vertices (or indices) a primitive count is made of, in 64 bits: a count near UINT_MAX must be refused,
@@ -128,31 +128,25 @@ MTLD3D9Device::bind_ring_vertices(UINT stride) {
   dirty_streams_ |= 1;
 }
 
-D3D11_PRIMITIVE_TOPOLOGY
-MTLD3D9Device::topology_of(D3DPRIMITIVETYPE type) {
-  switch (type) {
-  case D3DPT_POINTLIST:
-    return D3D11_PRIMITIVE_TOPOLOGY_POINTLIST;
-  case D3DPT_LINELIST:
-    return D3D11_PRIMITIVE_TOPOLOGY_LINELIST;
-  case D3DPT_LINESTRIP:
-    return D3D11_PRIMITIVE_TOPOLOGY_LINESTRIP;
-  case D3DPT_TRIANGLELIST:
-    return D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
-  case D3DPT_TRIANGLESTRIP:
-    return D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP;
-  default:
-    return D3D11_PRIMITIVE_TOPOLOGY_UNDEFINED;
-  }
+static D3D_PRIMITIVE_TOPOLOGY
+topology_of(D3DPRIMITIVETYPE type) {
+  // topology_count validated the type and the caller expanded any fan.
+  static_assert(UINT(D3DPT_POINTLIST) == D3D_PRIMITIVE_TOPOLOGY_POINTLIST &&
+                UINT(D3DPT_LINELIST) == D3D_PRIMITIVE_TOPOLOGY_LINELIST &&
+                UINT(D3DPT_LINESTRIP) == D3D_PRIMITIVE_TOPOLOGY_LINESTRIP &&
+                UINT(D3DPT_TRIANGLELIST) == D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST &&
+                UINT(D3DPT_TRIANGLESTRIP) == D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+  return static_cast<D3D_PRIMITIVE_TOPOLOGY>(type);
 }
 
-// The triangle list a D3DPT_TRIANGLEFAN draw is: D3D11 has no fan primitive, so the fan's indices are expanded into the
-// list (v0,v1,v2), (v0,v2,v3), ... and drawn as a triangle list, which keeps every triangle the application asked for.
-// `indices` is the application's index array, or this device's copy of its index buffer, at `index_size` bytes each;
-// a non-indexed fan passes nullptr and its indices are the vertices from 0. The list is 32 bits wide whatever the
-// source, so a 16-bit fan is not narrowed.
+static IndexSource
+uploaded_indices(const UploadRing &ring, DXGI_FORMAT format = DXGI_FORMAT_R32_UINT) {
+  return {ring.buffer(), format, ring.offset()};
+}
+
+// a 32-bit triangle list for a fan, sequential when indices is null.
 HRESULT
-MTLD3D9Device::bind_fan_triangle_list(const void *indices, UINT index_size, UINT start_index, UINT primitive_count) {
+MTLD3D9Device::upload_fan(const void *indices, UINT index_size, UINT start_index, UINT primitive_count) {
   auto *list = static_cast<uint32_t *>(
       index_ring_.map(d3d11_device_.Get(), context_.Get(), (uint64_t)primitive_count * 3 * sizeof(uint32_t))
   );
@@ -182,7 +176,6 @@ MTLD3D9Device::bind_fan_triangle_list(const void *indices, UINT index_size, UINT
     list[at * 3 + 2] = previous;
   }
   index_ring_.unmap(context_.Get());
-  context_->IASetIndexBuffer(index_ring_.buffer(), DXGI_FORMAT_R32_UINT, index_ring_.offset());
   return S_OK;
 }
 
@@ -195,7 +188,7 @@ MTLD3D9Device::needs_wide_strip(D3DPRIMITIVETYPE type, UINT index_size, UINT min
 }
 
 HRESULT
-MTLD3D9Device::bind_wide_strip(const uint16_t *indices, UINT count) {
+MTLD3D9Device::upload_wide_strip(const uint16_t *indices, UINT count) {
   auto *wide = static_cast<uint32_t *>(
       index_ring_.map(d3d11_device_.Get(), context_.Get(), uint64_t(count) * sizeof(uint32_t))
   );
@@ -203,7 +196,6 @@ MTLD3D9Device::bind_wide_strip(const uint16_t *indices, UINT count) {
     return D3DERR_INVALIDCALL;
   std::copy_n(indices, count, wide);
   index_ring_.unmap(context_.Get());
-  context_->IASetIndexBuffer(index_ring_.buffer(), DXGI_FORMAT_R32_UINT, index_ring_.offset());
   return S_OK;
 }
 
@@ -646,13 +638,12 @@ MTLD3D9Device::draw_vertices(D3DPRIMITIVETYPE type, UINT primitive_count, UINT c
   if (state_.render().point_fill())
     type = D3DPT_POINTLIST;
   if (type == D3DPT_TRIANGLEFAN) {
-    if (HRESULT hr = bind_fan_triangle_list(nullptr, 0, 0, primitive_count); FAILED(hr))
+    if (HRESULT hr = upload_fan(nullptr, 0, 0, primitive_count); FAILED(hr))
       return hr;
-    context_->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-    context_->DrawIndexed(primitive_count * 3, 0, start_vertex);
+    RecordIndices(context_.Get(), D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, uploaded_indices(index_ring_), primitive_count * 3,
+                  0, start_vertex);
   } else {
-    context_->IASetPrimitiveTopology(topology_of(type));
-    context_->Draw(count, start_vertex);
+    RecordVertices(context_.Get(), topology_of(type), count, start_vertex);
   }
   return S_OK;
 }
@@ -700,28 +691,30 @@ MTLD3D9Device::DrawIndexedPrimitive(
     return hr;
   if (state_.render().point_fill())
     type = D3DPT_POINTLIST;
+  IndexSource source;
   if (type == D3DPT_TRIANGLEFAN) {
-    if (FAILED(hr = bind_fan_triangle_list(index_buffer_->contents(), index_size, start_index, primitive_count)))
+    if (FAILED(hr = upload_fan(index_buffer_->contents(), index_size, start_index, primitive_count)))
       return hr;
+    source = uploaded_indices(index_ring_);
     type = D3DPT_TRIANGLELIST;
     count = primitive_count * 3;
     start_index = 0;
   } else if (needs_wide_strip(type, index_size, min_vertex, vertex_count)) {
     const auto *indices = reinterpret_cast<const uint16_t *>(index_buffer_->contents()) + start_index;
-    if (FAILED(hr = bind_wide_strip(indices, count)))
+    if (FAILED(hr = upload_wide_strip(indices, count)))
       return hr;
+    source = uploaded_indices(index_ring_);
     start_index = 0;
   } else {
     if (FAILED(hr = index_buffer_->consume({start, end})))
       return hr;
-    context_->IASetIndexBuffer(index_buffer_->buffer(), index_size == 4 ? DXGI_FORMAT_R32_UINT : DXGI_FORMAT_R16_UINT, 0);
+    source = {index_buffer_->buffer(), index_size == 4 ? DXGI_FORMAT_R32_UINT : DXGI_FORMAT_R16_UINT, 0};
   }
-  context_->IASetPrimitiveTopology(topology_of(type));
 
   // stream zero carries the draw count even when the declaration does not use it.
   const UINT setting = stream_freq_[0];
   const UINT instances = (setting & D3DSTREAMSOURCE_INDEXEDDATA) ? std::max(1u, setting & ~kStreamFlags) : 1;
-  context_->DrawIndexedInstanced(count, instances, start_index, base_vertex, 0);
+  RecordIndices(context_.Get(), topology_of(type), source, count, start_index, base_vertex, instances);
   return S_OK;
 }
 
@@ -808,7 +801,8 @@ MTLD3D9Device::DrawIndexedPrimitiveUP(
     type = D3DPT_POINTLIST;
   const UINT index_size = index_format == D3DFMT_INDEX32 ? 4 : 2;
   const bool wide_strip = needs_wide_strip(type, index_size, min_vertex_idx, vertex_count);
-  if (type != D3DPT_TRIANGLEFAN && !wide_strip) {
+  const bool expand = type == D3DPT_TRIANGLEFAN || wide_strip;
+  if (!expand) {
     const uint64_t bytes = uint64_t(count) * index_size;
     void *staged = index_ring_.map(d3d11_device_.Get(), context_.Get(), bytes);
     if (!staged)
@@ -822,18 +816,15 @@ MTLD3D9Device::DrawIndexedPrimitiveUP(
     return hr;
   bind_ring_vertices(stride);
   if (type == D3DPT_TRIANGLEFAN) {
-    hr = bind_fan_triangle_list(index_data, index_size, 0, primitive_count);
+    hr = upload_fan(index_data, index_size, 0, primitive_count);
     type = D3DPT_TRIANGLELIST;
     count = primitive_count * 3;
   } else if (wide_strip) {
-    hr = bind_wide_strip(static_cast<const uint16_t *>(index_data), count);
-  } else {
-    context_->IASetIndexBuffer(index_ring_.buffer(), index_size == 4 ? DXGI_FORMAT_R32_UINT : DXGI_FORMAT_R16_UINT,
-                               index_ring_.offset());
+    hr = upload_wide_strip(static_cast<const uint16_t *>(index_data), count);
   }
   if (SUCCEEDED(hr)) {
-    context_->IASetPrimitiveTopology(topology_of(type));
-    context_->DrawIndexed(count, 0, -INT(min_vertex_idx));
+    auto format = expand || index_size == 4 ? DXGI_FORMAT_R32_UINT : DXGI_FORMAT_R16_UINT;
+    RecordIndices(context_.Get(), topology_of(type), uploaded_indices(index_ring_, format), count, 0, -INT(min_vertex_idx));
   }
   // Following any DrawIndexedPrimitiveUP call, stream 0 and the index buffer are NULL (Microsoft Learn)
   clear_stream(0);
@@ -1093,11 +1084,10 @@ MTLD3D9Device::ProcessVertices(UINT source_start, UINT destination_index, UINT v
 
     auto *ctx = context_.Get();
     const UINT offset = 0;
-    ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_POINTLIST);
     ctx->PSSetShader(nullptr, nullptr, 0);
     ctx->GSSetShader(program->stream_output.Get(), nullptr, 0);
     ctx->SOSetTargets(1, vertex_readback_.output.GetAddressOf(), &offset);
-    ctx->Draw(vertex_count, source_start);
+  RecordVertices(ctx, D3D_PRIMITIVE_TOPOLOGY_POINTLIST, vertex_count, source_start);
     ctx->SOSetTargets(0, nullptr, nullptr);
     ctx->GSSetShader(nullptr, nullptr, 0);
 

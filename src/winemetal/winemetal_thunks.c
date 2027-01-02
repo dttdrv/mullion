@@ -56,7 +56,10 @@ static struct WMTDiagCall diag_calls[WMTUnixCallCount];
 #define MB_D(name, ...) #name,
 #define MB_X(name)      #name,
 #define MB_T(name)      #name,
+#undef MB_RETIRED
+#define MB_RETIRED(name) #name,
 static const char *const call_names[] = {WMT_EXPAND_CALLS};
+#undef MB_RETIRED
 #undef MB_R
 #undef MB_D
 #undef MB_X

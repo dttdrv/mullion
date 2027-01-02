@@ -101,7 +101,7 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
     virtual const Sha1Digest &sha1() { return sha1_; };
 
     void
-    EndCompiles(void (CompileJob::*end)()) {
+    EndCompiles(auto end) {
       for (auto &[_, compiled] : variants.made)
         ((*compiled->compile.job).*end)();
     }
@@ -370,9 +370,10 @@ public:
     drop(compute_);
     graphics_.made.clear();
     compute_.made.clear();
-    for (auto end : {&CompileJob::Drop, &CompileJob::Cancel})
-      for (auto &[_, shader] : shaders_)
-        shader->EndCompiles(end);
+    for (auto &[_, shader] : shaders_)
+      shader->EndCompiles(&CompileJob::Drop);
+    for (auto &[_, shader] : shaders_)
+      shader->EndCompiles(&CompileJob::Cancel);
   }
 };
 

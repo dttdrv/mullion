@@ -1,8 +1,12 @@
 # ignore per-target color write masks.
---- a/src/d3d11/d3d11_state_object.cpp
-+++ b/src/d3d11/d3d11_state_object.cpp
-@@ -229,3 +229,3 @@
-       auto &attachment_desc = info->colors[rt];
--      attachment_desc.write_mask = RenderTargetWriteMask(attachment_desc.pixel_format, renderTarget.RenderTargetWriteMask);
-+      attachment_desc.write_mask = WMTColorWriteMaskAll;
-       if (attachment_desc.pixel_format == WMTPixelFormatInvalid)
+--- a/src/mullion/mullion_blend.hpp
++++ b/src/mullion/mullion_blend.hpp
+@@ -202,7 +202,7 @@
+         continue;
+       const auto &target = targets_[independent_ ? i : 0];
+       auto &color = colors[i];
+-      color.write_mask = RenderTargetWriteMask(color.pixel_format, target.RenderTargetWriteMask);
++      color.write_mask = WMTColorWriteMaskAll;
+       if (color.pixel_format == WMTPixelFormatInvalid)
+         continue;
+       if (target.BlendEnable && !any_bit_set(caps[color.pixel_format] & FormatCapability::Blend)) {

@@ -1,12 +1,12 @@
 # UAV-only rasterization loses its forced sample count.
 --- a/src/d3d11/d3d11_context_impl.cpp
 +++ b/src/d3d11/d3d11_context_impl.cpp
-@@ -5402,7 +5402,7 @@
+@@ -5136,7 +5136,7 @@
          }
          pass_extent_ = so_only ? PassExtent::Pixel : PassExtent::Viewports;
          render_target_width = render_target_height = 1;
 -        sample_count = ForcedPassSamples(rs);
 +        sample_count = 1;
-         uint32_t forced = rs->ForcedSampleCount();
+         uint32_t forced = rs->forced_samples;
          forced_pass_samples_ = forced > 1 ? sample_count : 0;
          // a count past the GPU's pairs (16) is a target-independent rasterizer's alone

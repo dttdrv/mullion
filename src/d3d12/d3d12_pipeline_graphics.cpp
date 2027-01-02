@@ -72,14 +72,14 @@ PixelShaderVaryings(const D3D12_SHADER_BYTECODE &PS) {
 static RasterDraw
 RasterizedDraw(const D3D12_GRAPHICS_PIPELINE_STATE_DESC &desc, bool mesh_shader, const MTL_PIXEL_SHADER_REFLECTION &pixel) {
   const auto &rasterizer = desc.RasterizerState;
+  constexpr UINT dynamic_depth_bias = 0x4; // D3D12_PIPELINE_STATE_FLAG_DYNAMIC_DEPTH_BIAS
   RasterDraw draw{
       .pixel = desc.PS.pShaderBytecode ? &pixel : nullptr,
       .samples = desc.SampleDesc.Count,
       .forced_samples = rasterizer.ForcedSampleCount,
       .wireframe = rasterizer.FillMode == D3D12_FILL_MODE_WIREFRAME,
       .multisample = bool(rasterizer.MultisampleEnable),
-      .biased = rasterizer.DepthBias || rasterizer.SlopeScaledDepthBias != 0,
-      .depth_view = desc.DSVFormat != DXGI_FORMAT_UNKNOWN
+      .bias = MeshDepthBias(rasterizer, desc.DSVFormat, UINT(desc.Flags) & dynamic_depth_bias)
   };
   if (!mesh_shader && !desc.GS.pShaderBytecode && !desc.HS.pShaderBytecode)
     switch (desc.PrimitiveTopologyType) {
@@ -106,7 +106,7 @@ TargetIndependent(WMT::Device device, const D3D12_GRAPHICS_PIPELINE_STATE_DESC &
       desc.RTVFormats, desc.RTVFormats + std::min<size_t>(desc.NumRenderTargets, std::size(desc.RTVFormats)),
       [](DXGI_FORMAT format) { return format != DXGI_FORMAT_UNKNOWN; }
   );
-  return targets || !draw.depth_view
+  return targets || desc.DSVFormat == DXGI_FORMAT_UNKNOWN
              ? TargetIndependentSamples(draw, targets, device.supportsTextureSampleCount(draw.forced_samples))
              : 0;
 }
@@ -292,6 +292,10 @@ MTLD3D12PipelineState::InitializeShader(
     }
     stored = ReadShaderReflection(*ppShader, *pRefl);
     cache.setReflection(digest, stored);
+  }
+  if (pRefl->UsesRayQuery) {
+    if (HRESULT hr = Device->EnsureNullScene(); FAILED(hr))
+      return hr;
   }
   if (signature.samplers == MTLD3D12RootSignature::Samplers::Fixed || sampler_slots == ~0ull)
     return S_OK;
@@ -489,10 +493,10 @@ CompileFunction(
     }
     case SM50_SHADER_PSO_PIXEL_SHADER: {
       auto &[mask, dual, depth, formats, statistics, coverage, centered, single, paired, clips,
-             culls, cull_depth, blend, bounds, late, conservative, coarse, rate, quads, diamonds, biased, hull,
+             culls, cull_depth, blend, bounds, tests, conservative, coarse, rate, quads, diamonds, biased, hull,
              forced, programmable, unorm24] = ((SM50_SHADER_PSO_PIXEL_SHADER_DATA *)arg)->state;
       hash(mask, dual, depth, formats, statistics, coverage, centered, single, paired, clips, culls, cull_depth,
-           blend, bounds, late, conservative, coarse, rate, quads, diamonds, biased, hull, forced, programmable,
+           blend, bounds, tests, conservative, coarse, rate, quads, diamonds, biased, hull, forced, programmable,
            unorm24);
       break;
     }
@@ -596,6 +600,14 @@ CompileFunction(
 // the root constants of the specialized pipeline being made on this thread (ObserveConstants)
 thread_local const std::shared_ptr<const MTLD3D12PipelineState::RootConstants> *creating_specialized = nullptr;
 
+bool
+Specializing() {
+  return creating_specialized;
+}
+
+// how many more pipelines are specialized. a pending compile reserves one, and only a published pipeline keeps it
+static std::atomic<unsigned> specialize_budget = 512;
+
 class MTLD3D12GraphicsPipelineStateImpl : public MTLD3D12PipelineObject<MTLD3D12GraphicsPipelineState> {
 protected:
   MTL_SHADER_REFLECTION ref_vs;
@@ -642,9 +654,9 @@ protected:
   template <typename Info>
   WMT::Reference<WMT::RenderPipelineState>
   MetalPipeline(const Info &info, WMT::Reference<WMT::Error> &error) {
-    return device_->Archived(info, error, [&](auto &info, auto &error) {
-      return device_->GetMTLDevice().newRenderPipelineState(info, error);
-    }, archive_key);
+    if (auto *archive = device_->GetMullionDevice().archive())
+      return archive->Create(info, error, {device_->ArchiveKey(archive_key), PipelineArchive::Match::Variants});
+    return device_->GetMTLDevice().newRenderPipelineState(info, error);
   }
 
   template <typename Info>
@@ -709,7 +721,9 @@ protected:
     bool pass_through;
     bool positionless; // no stage gives the rasterizer a position
     SM50_SHADER_GS_PASS_THROUGH_DATA clip;
-    bool quad_lines, diamond_lines, depth_bias, barycentrics;
+    bool quad_lines, diamond_lines;
+    SM50_TRIANGLE_BIAS depth_bias;
+    bool barycentrics;
     // conservative rasterization, of the hull of a triangle's pixels where it can, and how the pixel shader
     // interpolates its inputs
     bool conservative, conservative_hull, conservative_inner;
@@ -780,7 +794,8 @@ protected:
     SM50_SHADER_PSO_PIXEL_SHADER_DATA args{&in.common, SM50_SHADER_PSO_PIXEL_SHADER, in.state};
     auto &data = args.state;
     data.pipeline_statistics = statistics;
-    data.late_tests |= late;
+    if (late)
+      data.tests = SM50_PIXEL_TESTS_LATE;
     data.coarse_shading = coarse;
     // Metal refuses a pipeline whose shader outputs depth without a depth format
     data.disable_depth_output = bare || (data.disable_depth_output && !depth);
@@ -813,7 +828,7 @@ protected:
     pso_gs.cull_distance_varyings = in.clip.CullDistanceVaryings && pso_gs.pass_through;
     pso_gs.quad_lines = in.quad_lines && pass_through && !counting;
     pso_gs.diamond_lines = in.diamond_lines && !counting && (in.gs || pass_through);
-    pso_gs.depth_bias = in.depth_bias && !counting && (in.gs || pass_through);
+    pso_gs.depth_bias = !counting && (in.gs || pass_through) ? in.depth_bias : SM50_TRIANGLE_BIAS_NATIVE;
     pso_gs.conservative = in.conservative && !counting && (in.gs || pass_through);
     pso_gs.conservative_hull = pso_gs.conservative && in.conservative_hull && !in.gs;
     pso_gs.conservative_inner = in.conservative_inner;
@@ -1063,10 +1078,13 @@ public:
   }
 
   // a compile of its Metal pipeline that has not begun is dropped, and one under way finished, before what it makes
-  // the pipeline of goes
+  // the pipeline of goes. a specialization that has not begun is dropped too, to be made once a pipeline made
+  // again is drawn as often, and one under way ends by itself
   ~MTLD3D12GraphicsPipelineStateImpl() {
     if (deferred)
       deferred->Cancel();
+    if (specialize_job && specialize_job->Drop())
+      specialize_budget.fetch_add(1, std::memory_order_relaxed);
     if (!pipelines_.empty())
       ReleaseAfterWorkInFlight(device_, std::move(pipelines_));
   }
@@ -1220,7 +1238,7 @@ public:
                !pDesc->RasterizerState.ForcedSampleCount &&
                ((ds.DepthEnable && (ds.DepthFunc != D3D12_COMPARISON_FUNC_ALWAYS ||
                                     ds.DepthWriteMask != D3D12_DEPTH_WRITE_MASK_ZERO || ds.StencilEnable)) ||
-                ds.StencilEnable || depth_bounds || depth_bounds_emulated)) {
+                ds.StencilEnable || depth_bounds != DepthBoundsMode::Off)) {
       // D3D12 asks for the bound view's format, but titles that test depth or stencil without one rely on drivers
       // testing the view bound (vkd3d-proton keeps it: "A workaround for SottR, which creates pipelines with
       // DSV_UNKNOWN, but still insists on using a depth buffer", libs/vkd3d/state.c). a test of ALWAYS that writes
@@ -1245,9 +1263,9 @@ public:
       break;
     }
 
-    // a description left at zero has one sample (Unreal Engine 5's pipelines; vkd3d-proton draws them so). a pass
-    // with no targets rasterizes the forced count (d3d12_command_list.cpp), and its pipeline with it, but for a
-    // target-independent rasterizer's one
+    // a description left at zero has one sample (Unreal Engine 5's pipelines; vkd3d-proton draws them so). a pipeline
+    // with no targets rasterizes its forced count, but for a target-independent rasterizer's one, and otherwise the
+    // description's count; a pass that binds none of its targets rasterizes as many (d3d12_command_list.cpp)
     uint32_t samples = !rtv_mask && !dsv_mask && pDesc->RasterizerState.ForcedSampleCount
                            ? (forced ? 1 : pDesc->RasterizerState.ForcedSampleCount)
                            : std::max(pDesc->SampleDesc.Count, 1u);
@@ -1278,8 +1296,8 @@ public:
   InitializeDSSO(const D3D12_GRAPHICS_PIPELINE_STATE_DESC *pDesc, const D3D12_DEPTH_STENCIL_DESC2 *depth_stencil2) {
     const auto &ds = pDesc->DepthStencilState;
     writes_depth = ds.DepthEnable && ds.DepthWriteMask == D3D12_DEPTH_WRITE_MASK_ALL;
-    depth_stencil = &device_->DepthStencil(
-        !dsv_mask ? WMTDepthStencilInfo{}
+    depth_stencil = device_->GetMullionDevice().depthStencil(
+        !dsv_mask ? WMTDepthStencilInfo{.depth_compare_function = WMTCompareFunctionAlways}
                   : ToMetalDepthStencil(
                         ds, depth_stencil2 ? depth_stencil2->BackFace.StencilReadMask : ds.StencilReadMask,
                         depth_stencil2 ? depth_stencil2->BackFace.StencilWriteMask : ds.StencilWriteMask
@@ -1325,6 +1343,7 @@ public:
   Initialize(const D3D12_GRAPHICS_PIPELINE_STATE_DESC *pDesc, const PipelineStateStream &stream,
              const GraphicsPipelineKey &ids) {
     auto root = static_cast<MTLD3D12RootSignature *>(pDesc->pRootSignature);
+    const bool depth_bounds_emulated = depth_bounds == DepthBoundsMode::Shader;
     auto AS = stream.desc_as, MS = stream.desc_ms;
     const auto &rasterizer = pDesc->RasterizerState;
     if ((rasterizer.FillMode != D3D12_FILL_MODE_SOLID && rasterizer.FillMode != D3D12_FILL_MODE_WIREFRAME) ||
@@ -1389,7 +1408,7 @@ public:
       return FAIL(E_INVALIDARG);
     pixel_shader = pDesc->PS.pShaderBytecode;
     clips = (pixel_shader || pDesc->DepthStencilState.DepthEnable || pDesc->DepthStencilState.StencilEnable ||
-             depth_bounds || depth_bounds_emulated) &&
+             depth_bounds != DepthBoundsMode::Off) &&
             (!stream_output || pDesc->StreamOutput.RasterizedStream != D3D12_SO_NO_RASTERIZED_STREAM);
     strip_cut = pDesc->IBStripCutValue;
 
@@ -1502,8 +1521,10 @@ public:
     // a root constant is a constant buffer in the shader. only a supplied signature can be bound again.
     if (creating_specialized)
       specialized_on = *creating_specialized;
-    else if (ref_ps.NumConstantBuffers && stream.desc_graphics.pRootSignature && root->PixelConstantsSlot != ~0u)
+    else if (ref_ps.NumConstantBuffers && stream.desc_graphics.pRootSignature && root->PixelConstantsSlot != ~0u) {
       specialize_signature = root;
+      specialization = std::make_shared<SpecializationSlot>();
+    }
     auto omitted = Lean(*this, ids.pipeline, device_, stream, *root);
     common.flags =
         SM50_SHADER_FLAG(device_->GetShaderFlags() | omitted | (view_count ? SM50_SHADER_FLAG_VIEW_INSTANCING : 0));
@@ -1522,6 +1543,7 @@ public:
     // a target-independent rasterizer (TargetIndependent) is the conservative hull of one raster sample, whose pixels
     // the pixel shader tests the forced samples of (SM50_SHADER_PSO_PIXEL_SHADER_DATA's forced_samples)
     auto draw = RasterizedDraw(*pDesc, mesh_shader, ref_ps.PixelShader);
+    ps_position_depth = draw.pixel && draw.pixel->PositionDepth;
     forced = TargetIndependent(device_->GetMTLDevice(), *pDesc, draw);
     conservative =
         forced || (requested && (!plain || pDesc->PrimitiveTopologyType == D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE));
@@ -1552,7 +1574,7 @@ public:
     auto mesh_raster = ChooseMeshRaster(draw);
     const bool quad_lines = mesh_raster.quad_lines;
     diamond_lines = mesh_raster.diamond_lines && !conservative;
-    biased_triangles = mesh_raster.biased_triangles && !conservative;
+    biased_triangles = conservative ? SM50_TRIANGLE_BIAS_NATIVE : mesh_raster.biased_triangles;
     depth_bias_unit = DepthBiasUnit(pDesc->DSVFormat);
     bias_units = pDesc->RasterizerState.DepthBias, bias_clamp = pDesc->RasterizerState.DepthBiasClamp,
     bias_slope = pDesc->RasterizerState.SlopeScaledDepthBias;
@@ -1697,11 +1719,15 @@ public:
       data_ps.paired_samples = paired_samples;
       data_ps.depth_bounds = depth_bounds_emulated;
       const auto &ds = pDesc->DepthStencilState;
-      data_ps.late_tests = PixelShaderTestsLate(
-          ref_ps.PixelShader, info.raster_sample_count,
-          dsv_mask && (ds.DepthEnable || ds.StencilEnable || depth_bounds || depth_bounds_emulated),
-          pDesc->BlendState.AlphaToCoverageEnable, sample_mask
-      );
+      if (ref_ps.PixelShader.EarlyTests && info.raster_sample_count > 1) {
+        bool late = !clips && !culls && !conservative && !forced &&
+                    PixelShaderTestsLate(
+                        ref_ps.PixelShader, info.raster_sample_count,
+                        dsv_mask && (ds.DepthEnable || ds.StencilEnable || depth_bounds != DepthBoundsMode::Off),
+                        pDesc->BlendState.AlphaToCoverageEnable, sample_mask
+                    );
+        data_ps.tests = late ? SM50_PIXEL_TESTS_LATE_FOR_STORES : SM50_PIXEL_TESTS_ATOMIC_STORES;
+      }
       data_ps.conservative = conservative;
       data_ps.conservative_hull = conservative_hull;
       data_ps.forced_samples = forced ? pDesc->RasterizerState.ForcedSampleCount : 0;
@@ -1710,7 +1736,7 @@ public:
       data_ps.diamond_lines = diamond_lines;
       data_ps.disable_depth_output |=
           !PixelShaderMayWriteDepth(ref_ps.PixelShader, conservative, diamond_lines, data_ps.cull_depth);
-      data_ps.depth_bias = biased_triangles;
+      data_ps.depth_bias = biased_triangles == SM50_TRIANGLE_BIAS_PIXEL;
       // D24's depth, which Metal keeps as 32-bit float, is the shader's rounded to 24 bits (D3D11.3 17.11)
       data_ps.unorm24_depth = pDesc->DSVFormat == DXGI_FORMAT_D24_UNORM_S8_UINT && ref_ps.PixelShader.DepthOutput;
       data_ps.shading_rate_varying = last.ShadingRateOutput;
@@ -1820,7 +1846,7 @@ public:
       // in whole 16 bytes: a draw of 65535 x 17 groups that rasterizes, with 12, drops a quarter of them without an
       // error, with 16 runs them all (a plain Metal probe with payloadMemoryLength set, M1 Pro)
       // other GPUs (Apple9 and later, whose draw has no such limit) keep the 16 KB a payload may be at most
-      if (device_->mesh_bytes_per_draw == -1ull)
+      if (device_->GetMullionDevice().meshBytesPerDraw() == -1ull)
         mesh_info.payload_memory_length = as_func ? 16384 : 0;
       else
         mesh_info.payload_memory_length = AS.pShaderBytecode ? (std::max(ref_as.MeshPayloadSize, 4u) + 15) & ~15u
@@ -1927,13 +1953,13 @@ public:
 
       // a geometry shader's primitives each take a mesh threadgroup; a grid has as many as the device lets it, and
       // the object threadgroups of several grids share a patch group's
-      pso_tess.max_mesh_threadgroups = device_->MaxMeshThreadgroups();
+      pso_tess.max_mesh_threadgroups = device_->GetMullionDevice().maxMeshThreadgroups();
       // the tessellation templates its draws read, made now rather than at the first draw
       if (!device_->PrepareTessellationTemplates())
         return E_OUTOFMEMORY;
       this->tessellation = CutTessellation(
           ref_hs, pso_tess, pDesc->GS.pShaderBytecode ? &ref_gs.GeometryShader : nullptr, stream_output,
-          device_->mesh_bytes_per_draw
+          device_->GetMullionDevice().meshBytesPerDraw()
       );
       pso_tess.draw_origin = this->tessellation.max_object_threadgroups != 0;
       SM50_SHADER_ROOT_SIGNATURE_DATA rootsig_ds, rootsig_gs;
@@ -2018,6 +2044,8 @@ public:
 
     // DSSO
     InitializeDSSO(pDesc, stream.depth_stencil2 ? &*stream.depth_stencil2 : nullptr);
+    if (!depth_stencil)
+      return E_OUTOFMEMORY;
 
     InitializeRasterizerState(pDesc);
     faces_cull = cull_mode, faces_winding = winding;
@@ -2076,7 +2104,7 @@ public:
     Coarse &= pixel_shader && coarse_shading;
     // a pixel shader's discard of the depth bounds test takes its samples out of an occlusion query only before the
     // depth and stencil tests
-    bool late = Occluded && depth_bounds_emulated && pixel_shader;
+    bool late = Occluded && depth_bounds == DepthBoundsMode::Shader && pixel_shader;
     if (!Indexed && !Statistics && !late && !Coarse && Mask == rtv_mask && !other_encoding && !other_dsv &&
         !unwritten && !unwritten_planes && (dsv_any_format ? !DSVPlanar : DSVPlanar == dsv_mask))
       return Pipeline;
@@ -2260,10 +2288,8 @@ CreateGraphicsPipelineState(
     stream.views = *views;
   if (cached)
     pso->cached_shaders = *cached;
-  pso->depth_bounds = depth_bounds && pDevice->GetMTLDevice().supportsFamily(WMTGPUFamilyApple10);
-  // without Metal's test the pixel shader's stands in when d3d12.emulateDepthBounds asks: it costs a pass over the
-  // depth attachment for each range, and what it drops is shading an application culls, not what it draws
-  pso->depth_bounds_emulated = depth_bounds && !pso->depth_bounds && pDevice->emulate_depth_bounds;
+  if (depth_bounds)
+    pso->depth_bounds = pDevice->depth_bounds_mode;
   HRESULT hr = pso->Initialize(&desc, stream, metal);
   // a pipeline that could not be made is, with d3d12.ignoreFailedPipelines, one of nothing: its Metal pipeline is
   // null, so its draws are dropped. what runs out of memory still fails, as a cached blob of another build did above
@@ -2439,10 +2465,9 @@ MTLD3D12PipelineState::ObserveConstants(MTLD3D12Device *device, const uint32_t *
       return;
   }
   auto watching = Specialization::Watching;
-  if (!specialization.compare_exchange_strong(watching, Specialization::Claimed))
+  if (!specialization->state.compare_exchange_strong(watching, Specialization::Claimed))
     return;
-  // reserve a slot for a pending compile. only a published pipeline keeps it.
-  static std::atomic<unsigned> budget = 512;
+  auto &budget = specialize_budget;
   auto remaining = budget.load(std::memory_order_relaxed);
   while (remaining && !budget.compare_exchange_weak(remaining, remaining - 1, std::memory_order_relaxed)) {
   }
@@ -2452,34 +2477,37 @@ MTLD3D12PipelineState::ObserveConstants(MTLD3D12Device *device, const uint32_t *
     auto values = std::make_shared<RootConstants>();
     values->parameter = slot;
     values->values.assign(data, data + count);
-    // the job can outlive the last draw. its public reference keeps the device alive too.
-    auto specialize = [self = Com(this), device, values = std::shared_ptr<const RootConstants>(std::move(values))] {
+    // the job can outlive the pipeline and the application's last reference to the device
+    auto specialize = [device = Com<MTLD3D12Device, false>(device), lean = lean, name = name, made_in = specialization,
+                       values = std::shared_ptr<const RootConstants>(std::move(values))] {
       Com<ID3D12PipelineState> made;
       creating_specialized = &values;
-      HRESULT hr = self->lean->Create(device, __uuidof(ID3D12PipelineState), (void **)&made);
+      HRESULT hr = lean->Create(device.ptr(), __uuidof(ID3D12PipelineState), (void **)&made);
       creating_specialized = nullptr;
       auto pipeline = static_cast<MTLD3D12GraphicsPipelineState *>(made.ptr());
       if (SUCCEEDED(hr) && pipeline && !pipeline->failed && pipeline->WaitForPrebuiltPipelines()) {
-        self->specialized = std::move(made);
-        self->specialization.store(Specialization::Ready, std::memory_order_release);
+        made_in->pipeline = std::move(made);
+        made_in->state.store(Specialization::Ready, std::memory_order_release);
         static std::atomic<uint32_t> made_count{0};
         // the first, then every 64th: how many the A/B run made
         if (auto n = ++made_count; n == 1 || n % 64 == 0)
-          WARN("specialization: ", n, " pipelines specialized on their root constants; the last ", self->name, ", on ",
+          WARN("specialization: ", n, " pipelines specialized on their root constants; the last ", name, ", on ",
                values->values.size());
       } else {
-        budget.fetch_add(1, std::memory_order_relaxed);
-        WARN("pipeline ", self->name, ": the specialization on its root constants failed");
+        specialize_budget.fetch_add(1, std::memory_order_relaxed);
+        WARN("pipeline ", name, ": the specialization on its root constants failed");
       }
     };
-    auto job = std::make_shared<CompileJob>(std::move(specialize));
-    if (!CompileJob::Queue(std::move(job), CompileJob::Priority::Background))
+    specialize_job = std::make_shared<CompileJob>(std::move(specialize));
+    if (!CompileJob::Queue(specialize_job, CompileJob::Priority::Background)) {
+      specialize_job.reset();
       budget.fetch_add(1, std::memory_order_relaxed);
+    }
   } catch (const std::bad_alloc &) {
     // the generic pipeline remains usable. try again only after another stable run.
     budget.fetch_add(1, std::memory_order_relaxed);
     specialize_streak.store(0, std::memory_order_relaxed);
-    specialization.store(Specialization::Watching, std::memory_order_release);
+    specialization->state.store(Specialization::Watching, std::memory_order_release);
   }
 }
 

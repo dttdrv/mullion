@@ -24,8 +24,8 @@ public:
   struct Run {
     size_t offset, length;
   };
-  // a device has two. a 32-bit program needs its addresses itself: a sixty-fourth of them at most
-  static constexpr size_t kSize = std::min<size_t>(size_t(1) << 30, SIZE_MAX / 64 + 1);
+  // a sixteenth of the process's address space at most
+  static constexpr size_t kSize = std::min<size_t>(size_t(1) << 30, SIZE_MAX / 16 + 1);
 
   std::shared_ptr<void> base;
 

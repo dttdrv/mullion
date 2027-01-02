@@ -42,8 +42,7 @@ lines it touches, for example with [`git clang-format`](https://clang.llvm.org/d
 rest of the file as it is. The files a change touches pass [`.clang-tidy`](../.clang-tidy).
 
 **Naming.** Names follow the file they are in. Direct3D and DXGI methods keep their API names. Types are `CamelCase`,
-and class data members are `snake_case_` with a trailing underscore. Code taken from DXMT or DXVK keeps its original
-style.
+and class data members are `snake_case_` with a trailing underscore. Imported code keeps its original style.
 
 **References and ownership.** `Com<T>` holds a COM object. `Com<T, false>` holds a private reference that does not
 change the count the application sees. `Rc<T>` holds Mullion's own reference-counted objects. `WMT::Reference<T>`

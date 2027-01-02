@@ -1,0 +1,11 @@
+# the pipeline replay's threads hold the device by a public reference.
+--- a/src/d3d12/d3d12_pipeline_replay.cpp
++++ b/src/d3d12/d3d12_pipeline_replay.cpp
+@@ -462,6 +462,7 @@
+   }
+   WMTSetThreadQoS(0);
+   replaying = true;
++  held->AddRef();
+   MakeRest(held.ptr(), replay);
+   Ended(replay);
+   if (self) {

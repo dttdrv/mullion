@@ -1,4 +1,5 @@
 #pragma once
+#include "mullion_api.hpp"
 
 #include "Metal.hpp"
 #include "../airconv/airconv_public.h"
@@ -9,11 +10,13 @@
 #include "mullion_resident.hpp"
 #include "mullion_texture.hpp"
 #include "rc/util_rc_ptr.hpp"
+#include "log/log.hpp"
 #include "util_env.hpp"
 #include <array>
 #include <bit>
 #include <cfloat>
 #include <cmath>
+#include <mutex>
 #include <span>
 #include <unordered_map>
 
@@ -131,8 +134,22 @@ ClearDepthValue(DXGI_FORMAT format, float depth) {
 // what Metal is given for a depth bias. `offset` is added to the viewports' depth range: D24's constant bias with depth
 // clip on, which Metal places exactly as float32(z + DepthBias * r) since it takes the range in double
 struct MetalDepthBias {
+  enum class Endpoint : uint8_t { None, Minimum, Maximum };
   float bias = 0, slope = 0, clamp = 0, offset = 0;
+  Endpoint endpoint = Endpoint::None;
+
+  bool HasConstant() const { return bias != 0 || offset != 0 || endpoint != Endpoint::None; }
+  bool MovesViewport(const MetalDepthBias &other) const { return offset != other.offset || endpoint != other.endpoint; }
   bool operator==(const MetalDepthBias &) const = default;
+};
+
+struct MetalRasterizer {
+  WMTCullMode cull_mode;
+  WMTDepthClipMode depth_clip_mode;
+  WMTTriangleFillMode fill_mode;
+  WMTWinding winding;
+  MetalDepthBias bias;
+  bool operator==(const MetalRasterizer &) const = default;
 };
 
 // `biased` is false where points or lines rasterize, which take no depth bias (15.10); Metal biases only triangles.
@@ -237,41 +254,41 @@ namespace mullion {
 
 class ArgumentEncodingContext;
 
-WMT::Reference<WMT::Buffer> NewTessellationTemplates(WMT::Device device);
+MULLION_API WMT::Reference<WMT::Buffer> NewTessellationTemplates(WMT::Device device);
 
 class InternalCommandLibrary {
 public:
-  InternalCommandLibrary(WMT::Device device);
+  MULLION_API InternalCommandLibrary(WMT::Device device);
 
   WMT::Library
   getLibrary() {
     return library_;
   }
-  WMT::RenderPipelineState PipelineStatistics(bool scan = false);
+  MULLION_API WMT::RenderPipelineState PipelineStatistics(bool scan = false);
   // zeroes a stream output draw's scratch inside its render pass (zero_words)
-  WMT::RenderPipelineState ZeroWords();
-  WMT::RenderPipelineState DrawAutoArguments();
-  WMT::RenderPipelineState MeshDispatchArguments();
+  MULLION_API WMT::RenderPipelineState ZeroWords();
+  MULLION_API WMT::RenderPipelineState DrawAutoArguments();
+  MULLION_API WMT::RenderPipelineState MeshDispatchArguments();
   WMT::RenderPipelineState DepthUpload(bool from_d24s8);
   // copies a one-pass stream output draw's filled sizes to its scratch inside its render pass, a slot a vertex
   // (stream_output_snapshot, SM50StreamOutputSinglePass)
-  WMT::RenderPipelineState StreamOutputSnapshot();
+  MULLION_API WMT::RenderPipelineState StreamOutputSnapshot();
   // the kernel `name` as a compute pipeline, made once for the device
-  WMT::ComputePipelineState ComputePipeline(const std::string &name);
+  MULLION_API WMT::ComputePipelineState ComputePipeline(const std::string &name);
   // the pipeline that draws a clear's rectangles into a target of `format` and `sample_count`, or with `resolve` a
   // resolve's (vs_clear_rt with fs_clear_rt_* or fs_resolve_*), made once for the device; none when Metal makes none.
   // `dsv_flag` has the planes written of a depth stencil target, depth 1 and stencil 2, and is 0 for a color target
-  WMT::RenderPipelineState ClearPipeline(WMTPixelFormat format, uint32_t sample_count, uint32_t dsv_flag, bool resolve);
+  MULLION_API WMT::RenderPipelineState ClearPipeline(WMTPixelFormat format, uint32_t sample_count, uint32_t dsv_flag, bool resolve);
   // the pipeline that draws a writable multisample texture's planes into its samples, through a view of `format`
   // (vs_clear_rt with fs_planes_to_samples), made once for the device
-  WMT::RenderPipelineState PlanesPipeline(WMTPixelFormat format, uint32_t sample_count);
+  MULLION_API WMT::RenderPipelineState PlanesPipeline(WMTPixelFormat format, uint32_t sample_count);
   // stencil-only clear pipeline compatible with an already-open render pass's attachment formats (color write mask 0)
-  WMT::RenderPipelineState InPassStencilClearPipeline(
+  MULLION_API WMT::RenderPipelineState InPassStencilClearPipeline(
       const std::array<WMTPixelFormat, 8> &color_formats, WMTPixelFormat depth_format, WMTPixelFormat stencil_format,
       uint32_t sample_count
   );
   // the depth stencil state such a pipeline writes the planes of `dsv_flag` with: depth always, stencil replaced
-  WMT::DepthStencilState ClearDepthStencilState(uint32_t dsv_flag);
+  MULLION_API WMT::DepthStencilState ClearDepthStencilState(uint32_t dsv_flag);
 
   // a texture of `type` that a shader reads and writes as `sample`, bound in place of an unbound one: Metal leaves a
   // null texture's functions undefined. its metadata carries SM50_TEXTURE_METADATA_UNBOUND, and the shader drops what
@@ -282,7 +299,7 @@ public:
     WMT::Buffer backing;
     bool kept;
   };
-  StandIn UnboundTexture(WMTTextureType type, SM50_SAMPLE_TYPE sample, bool write);
+  MULLION_API StandIn UnboundTexture(WMTTextureType type, SM50_SAMPLE_TYPE sample, bool write);
 
 private:
   // a vertex function that runs without rasterizing, made when first used

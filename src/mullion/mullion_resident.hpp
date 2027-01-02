@@ -1,4 +1,5 @@
 #pragma once
+#include "mullion_api.hpp"
 #include "Metal.hpp"
 #include <cassert>
 #include <memory>
@@ -8,24 +9,24 @@
 namespace mullion {
 
 struct FreeBufferPages {
-  void operator()(void *pages) const;
+  MULLION_API void operator()(void *pages) const;
 };
 using BufferPages = std::unique_ptr<void, FreeBufferPages>;
 
 namespace residency {
 
 using BufferMemory = std::variant<BufferPages, std::shared_ptr<void>>;
-WMT::Reference<WMT::Buffer> WrapBuffer(WMT::Device device, WMTBufferInfo &info, BufferMemory memory);
+MULLION_API WMT::Reference<WMT::Buffer> WrapBuffer(WMT::Device device, WMTBufferInfo &info, BufferMemory memory);
 
-// one set for the queues in this module on the system GPU
-WMT::ResidencySet Set(WMT::Device device);
-void Add(WMT::Allocation allocation);
-void Remove(WMT::Allocation allocation);
+// one set for the queues on the system GPU
+MULLION_API WMT::ResidencySet Set(WMT::Device device);
+MULLION_API void Add(WMT::Allocation allocation);
+MULLION_API void Remove(WMT::Allocation allocation);
 
 // commit before submission. a memory retry must never wire pending additions.
-void Commit(bool keep = false);
-bool CommitRemovals();
-bool ReclaimPages();
+MULLION_API void Commit(bool keep = false);
+MULLION_API bool CommitRemovals();
+MULLION_API bool ReclaimPages();
 
 template <typename Make>
 auto

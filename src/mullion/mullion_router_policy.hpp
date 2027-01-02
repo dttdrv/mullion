@@ -18,9 +18,9 @@
 
 /* The router's rule set, on its own: no configuration, no logger, no Wine, no GPU. What a generation is offered for
  * is decided here and nowhere else, so every rule can be run by a host test (tests/host/router.cpp) and read by
- * whoever has to answer for a refusal. mullion_router.hpp is the Windows side that feeds it.
+ * whoever has to answer for a refusal. mullion_router.cpp is the Windows side that feeds it.
 
- * Only an application's request is routed. The layer that made it identifies itself across the DLL boundary. */
+ * Only an application's request is routed. Each API checks its own public entry point. */
 
 #pragma once
 
@@ -30,11 +30,6 @@
 namespace mullion::router {
 
 enum class Api { D3D9, D3D10, D3D11, D3D12 };
-
-// private tags on the D3D11 creation call, stripped from GetCreationFlags
-inline constexpr uint32_t d3d9_layer = 1u << 30;
-inline constexpr uint32_t d3d10_layer = 1u << 31;
-inline constexpr uint32_t layer_mask = d3d9_layer | d3d10_layer;
 
 inline const char *
 name(Api api) {
@@ -107,16 +102,16 @@ struct Decision {
 };
 
 inline Decision
-decide(const Input &input) {
+decide(const Input &input, bool explain_default = true) {
   const unsigned which = unsigned(input.request.api);
-  const std::string api(name(input.request.api));
   Decision decision;
 
   // the environment first: it is what a launcher or a person sets to mean "this, now", for one process
   if (input.environment[which] != Setting::Follow) {
     decision.offer = input.environment[which] == Setting::Offer;
     decision.source = Source::Environment;
-    decision.reason = api + " is " + (decision.offer ? "offered" : "refused") + " by " + environment_name(input.request.api);
+    decision.reason = std::string(name(input.request.api)) + " is " + (decision.offer ? "offered" : "refused") +
+                      " by " + environment_name(input.request.api);
     return decision;
   }
 
@@ -124,6 +119,7 @@ decide(const Input &input) {
   if (input.settings[which] != Setting::Follow) {
     decision.offer = input.settings[which] == Setting::Offer;
     decision.source = Source::Config;
+    const std::string api(name(input.request.api));
     decision.reason = api + " is " + (decision.offer ? "offered" : "refused") + " by router." + api;
     return decision;
   }
@@ -131,13 +127,14 @@ decide(const Input &input) {
   if (input.refuse_32_bit_d3d12 && input.request.api == Api::D3D12 && input.process_is_32_bit) {
     decision.offer = false;
     decision.source = Source::Derived;
-    decision.reason = api + " is refused by the 32-bit process rule";
+    decision.reason = std::string(name(input.request.api)) + " is refused by the 32-bit process rule";
     return decision;
   }
 
   decision.offer = true;
   decision.source = Source::Default;
-  decision.reason = api + " is offered";
+  if (explain_default)
+    decision.reason = std::string(name(input.request.api)) + " is offered";
   return decision;
 }
 

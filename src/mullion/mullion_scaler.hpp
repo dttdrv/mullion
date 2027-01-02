@@ -1,4 +1,5 @@
 #pragma once
+#include "mullion_api.hpp"
 
 #include "Metal.hpp"
 #include "mullion_texture.hpp"
@@ -9,7 +10,7 @@ namespace mullion {
 
 class SpatialScaler : public RcObject<SpatialScaler> {
 public:
-  SpatialScaler(WMT::Device device, const WMTFXSpatialScalerInfo &info);
+  MULLION_API SpatialScaler(WMT::Device device, const WMTFXSpatialScalerInfo &info);
   const uint32_t output_width, output_height;
 
   WMT::FXSpatialScaler scaler() {
@@ -37,7 +38,7 @@ public:
     WMTPixelFormat reactive = WMTPixelFormatInvalid;
     bool output_motion = false;
     bool operator==(const Inputs &) const = default;
-    WMTFXTemporalScalerInfo describe(const WMTFXTemporalScalerSupport &) const;
+    MULLION_API WMTFXTemporalScalerInfo describe(const WMTFXTemporalScalerSupport &) const;
   };
 
   // what a scaler and the textures written for it are made for
@@ -50,7 +51,7 @@ public:
     bool operator==(const Key &) const = default;
   };
 
-  static HRESULT create(WMT::Device, const WMTFXTemporalScalerInfo &, Rc<TemporalScaler> &);
+  static MULLION_API HRESULT create(WMT::Device, const WMTFXTemporalScalerInfo &, Rc<TemporalScaler> &);
 
   class Preparation : public RcObject<Preparation> {
     Rc<TemporalScaler> scaler_;
@@ -58,15 +59,15 @@ public:
     thread worker_;
 
   public:
-    Preparation(WMT::Device, const WMTFXTemporalScalerInfo &);
-    ~Preparation();
+    MULLION_API Preparation(WMT::Device, const WMTFXTemporalScalerInfo &);
+    MULLION_API ~Preparation();
     HRESULT status() const { return status_.load(std::memory_order_acquire); }
     bool failed() const {
       auto result = status();
       return result != E_PENDING && FAILED(result);
     }
     HRESULT wait();
-    HRESULT resolve(Rc<TemporalScaler> &);
+    MULLION_API HRESULT resolve(Rc<TemporalScaler> &);
   };
 
   WMT::FXTemporalScaler scaler() {
@@ -78,7 +79,7 @@ public:
   }
 
 private:
-  TemporalScaler(WMT::Device, const WMTFXTemporalScalerInfo &);
+  MULLION_API TemporalScaler(WMT::Device, const WMTFXTemporalScalerInfo &);
   WMT::Reference<WMT::FXTemporalScaler> scaler_;
   WMT::Reference<WMT::Fence> fence_;
 };
@@ -102,7 +103,7 @@ struct TemporalUpscale {
 
 // `asked`: the inputs the game sets itself, its `output_motion` whether it marks the motion vectors as at the output's
 // resolution. none where the motion vectors cannot be read
-std::optional<TemporalUpscale> ChooseTemporalUpscale(
+MULLION_API std::optional<TemporalUpscale> ChooseTemporalUpscale(
     const Texture *color, const Texture *output, const Texture *depth, const Texture *motion,
     const TemporalScaler::Inputs &asked, const WMTFXTemporalScalerSupport &support
 );
@@ -110,12 +111,12 @@ std::optional<TemporalUpscale> ChooseTemporalUpscale(
 // the kernels of the passes that write a scaler's motion vectors, in pixels, and its depth, and what they write
 constexpr auto kUpscaleMotionKernel = "cs_downscale_dilated_mv";
 constexpr auto kUpscaleDepthKernel = "cs_resize_upscale_depth";
-WMTTextureInfo UpscaleInputInfo(WMTPixelFormat format, uint32_t width, uint32_t height);
+MULLION_API WMTTextureInfo UpscaleInputInfo(WMTPixelFormat format, uint32_t width, uint32_t height);
 
 // MetalFX temporal denoised upscaling (MTLFXTemporalDenoisedScaler)
 class DenoisedScaler : public RcObject<DenoisedScaler> {
 public:
-  DenoisedScaler(WMT::Device device, const WMTFXDenoisedScalerInfo &info);
+  MULLION_API DenoisedScaler(WMT::Device device, const WMTFXDenoisedScalerInfo &info);
 
   WMT::FXDenoisedScaler scaler() {
     return scaler_;
@@ -133,7 +134,7 @@ private:
 // MetalFX frame interpolation (MTLFXFrameInterpolator)
 class FrameInterpolator : public RcObject<FrameInterpolator> {
 public:
-  FrameInterpolator(WMT::Device device, const WMTFXFrameInterpolatorInfo &info);
+  MULLION_API FrameInterpolator(WMT::Device device, const WMTFXFrameInterpolatorInfo &info);
 
   WMT::FXFrameInterpolator interpolator() {
     return interpolator_;

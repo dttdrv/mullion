@@ -72,8 +72,6 @@ public:
       SYSTEM_INFO system;
       GetSystemInfo(&system);
       length = align(length, system.dwAllocationGranularity);
-      if (length > SIZE_MAX)
-        return FAIL(E_OUTOFMEMORY);
       if (length > device_->max_buffer_length)
         return FAIL(E_INVALIDARG);
       memory = std::shared_ptr<void>(
@@ -90,7 +88,7 @@ public:
     }
     buffer = new Buffer(length, device_->GetMTLDevice());
 
-    Flags<BufferAllocationFlag> flags(BufferAllocationFlag::MapOnRequest);
+    Flags<BufferAllocationFlag> flags;
     if (Reserved)
       buffer->rename(buffer->allocate(flags, device_->GetSparsePageSize()));
     else if (memory)
@@ -132,7 +130,7 @@ public:
       return FAIL(E_INVALIDARG);
     if (!IsCpuVisibleHeap(&heap_props_))
       return FAIL(E_INVALIDARG);
-    auto memory = buffer->current()->Map();
+    auto memory = buffer->current()->mappedMemory(0);
     if (!memory)
       return FAIL(E_OUTOFMEMORY);
     if (ppData)
@@ -140,10 +138,7 @@ public:
     return S_OK;
   };
 
-  virtual void STDMETHODCALLTYPE Unmap(UINT Subresource, const D3D12_RANGE *pWrittenRange) {
-    if (!Subresource && IsCpuVisibleHeap(&heap_props_))
-      buffer->current()->Unmap();
-  };
+  virtual void STDMETHODCALLTYPE Unmap(UINT, const D3D12_RANGE *) {};
 
   virtual D3D12_RESOURCE_DESC *STDMETHODCALLTYPE
   GetDesc(D3D12_RESOURCE_DESC *__ret) {
@@ -205,7 +200,7 @@ public:
       Slice.elementCount = ViewDesc.Buffer.NumElements;
       Slice.byteOffset = ViewDesc.Buffer.FirstElement * Stride;
       Slice.byteLength = BufferViewBytes(ViewDesc.Buffer.NumElements, Stride);
-      return Heap->AddShaderResourceView(Index, buffer.ptr(), Slice);
+      return Heap->AddShaderResourceView(Index, buffer.ptr(), Slice, Stride);
     }
 
     MTL_DXGI_FORMAT_DESC Format;

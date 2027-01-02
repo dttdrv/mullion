@@ -1,8 +1,12 @@
 # leave the old constant alpha when a draw changes the blend factor
 --- a/src/d3d11/d3d11_context_impl.cpp
 +++ b/src/d3d11/d3d11_context_impl.cpp
-@@ -2934,3 +2934,3 @@
+@@ -2658,7 +2658,7 @@
+     const float ones[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+     const float *factor = BlendFactor ? BlendFactor : ones;
      if (memcmp(om.BlendFactor, factor, sizeof(om.BlendFactor))) {
 -      memcpy(om.BlendFactor, factor, sizeof(om.BlendFactor));
 +      memcpy(om.BlendFactor, factor, 3 * sizeof(float));
-       dirty_state.set(DirtyState::BlendFactorAndStencilRef);
+       dirty_state.set(DirtyState::BlendFactor);
+     }
+     om.BlendState = source;

@@ -321,7 +321,7 @@ MTLD3D9Device::bind_vertex_program(const VertexProgram &program, ShaderConstants
     ctx->VSSetConstantBuffers(0, std::min<UINT>(std::bit_width(used.buffers), std::size(buffers)), buffers);
     if (used.reads(kFarFloatSlot)) {
       const UINT first = D3D11_REQ_CONSTANT_BUFFER_ELEMENT_COUNT, count = first;
-      context1_->VSSetConstantBuffers1(kFarFloatSlot, 1, buffers, &first, &count);
+      ctx->VSSetConstantBuffers1(kFarFloatSlot, 1, buffers, &first, &count);
     }
   }
   ctx->IASetInputLayout(program.layout.Get());

@@ -1,4 +1,5 @@
 #include "mullion_shader_cache.hpp"
+#include "mullion_info.hpp"
 #include "util_env.hpp"
 #include "util_string.hpp"
 #include <algorithm>
@@ -31,7 +32,7 @@ ShaderCacheDirectory() {
     return {};
   if (auto path = env::getEnvVar("MULLION_SHADER_CACHE_PATH"); !path.empty() && path.starts_with("/"))
     return path.ends_with('/') ? path : path + "/";
-  // Mullion's shaders differ from stock DXMT's at the same AIRCONV_VERSION, so the caches never share a directory
+  // other converters can emit different shaders with the same AIRCONV_VERSION
   return str::format("mullion/", env::getExeName(), "/");
 }
 
@@ -198,7 +199,8 @@ ShaderCache::ShaderCache() {
   auto path = ShaderCacheDirectory();
   if (path.empty())
     return;
-  path += "shaders_400.db";
+  // a cache entry holds converted AIR for one language version; the files stay apart like the Metal 4 store's name did
+  path += str::format("shaders_", ShaderMetalVersion(), ".db");
   scache_writer_ = WMT::CacheWriter::alloc_init(path.c_str(), kMullionShaderCacheVersion);
   scache_reader_ = WMT::CacheReader::alloc_init(path.c_str(), kMullionShaderCacheVersion);
 }

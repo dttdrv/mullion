@@ -527,12 +527,9 @@ public:
   const GPUListRecords *GPURecordsFor(EncoderData *Root);
 
   std::tuple<void *, size_t>
-  AllocateGPUHeap(uint64_t Length, size_t Alignment) {
+  AllocateGPUHeap(size_t Length, size_t Alignment) {
     if (!Length)
       return {nullptr, 0};
-    // more than the process can address, as AllocateRun does for more than it has
-    if (Length > SIZE_MAX)
-      throw std::bad_alloc();
     auto at = Allocate(device_->recording.arguments, gpu_cursor_, Length, Alignment);
     return {ptr_add(gpu_heap_, at), at};
   }

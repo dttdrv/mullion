@@ -16,6 +16,8 @@
 #include "llvm/Support/InitLLVM.h"
 #include "llvm/Support/ToolOutputFile.h"
 #include "llvm/Support/WithColor.h"
+#include "transforms/waiting_loops.hpp"
+#include <optional>
 #include <system_error>
 
 #include "dxbc_converter.hpp"
@@ -87,24 +89,20 @@ struct LLVMDisDiagnosticHandler : public DiagnosticHandler {
 namespace mullion::dxbc {
 llvm::Error convertDXBC(
   sm50_shader_t pShader, const char *name, llvm::LLVMContext &context,
-  llvm::Module &module, SM50_SHADER_COMPILATION_ARGUMENT_DATA *pArgs
+  llvm::Module &module, SM50_SHADER_COMPILATION_ARGUMENT_DATA *pArgs, bool loops_may_wait
 );
 }
 
 static ExitOnError ExitOnErr;
 
-int main(int argc, char **argv) {
-  InitLLVM X(argc, argv);
-
-  ExitOnErr.setBanner(std::string(argv[0]) + ": error: ");
-
+static std::optional<int>
+Convert(char **argv, bool loops_may_wait) {
   LLVMContext Context;
   Context.setDiagnosticHandler(
     std::make_unique<LLVMDisDiagnosticHandler>(argv[0])
   );
   // what the converter means by its pointers (air_typed.hpp), while this context is used
   mullion::air::typed::Scope typed_scope(Context);
-  cl::ParseCommandLineOptions(argc, argv, "DXBC to Metal AIR transpiler\n");
 
   // bool FastMath = true;
   // for (StringRef Flag : f) {
@@ -129,7 +127,8 @@ int main(int argc, char **argv) {
     }
   }
 
-  ErrorOr<std::unique_ptr<MemoryBuffer>> FileOrErr =
+  // a retry still needs the original input, including standard input
+  static ErrorOr<std::unique_ptr<MemoryBuffer>> FileOrErr =
     MemoryBuffer::getFileOrSTDIN(InputFilename, /*IsText=*/false);
   if (std::error_code EC = FileOrErr.getError()) {
     SMDiagnostic(
@@ -242,7 +241,7 @@ int main(int argc, char **argv) {
       return convert_dxbc_geometry_shader(shader, "shader_main", beside(VertexBeforeGeometry), Context, M, args);
     if (!GeometryAfterVertex.empty())
       return convert_dxbc_vertex_for_geometry_shader(shader, "shader_main", beside(GeometryAfterVertex), Context, M, args);
-    return convertDXBC(sm50, "shader_main", Context, M, args);
+    return convertDXBC(sm50, "shader_main", Context, M, args, loops_may_wait);
   };
   if (auto err = convert()) {
     errs() << toString(std::move(err)) << '\n';
@@ -256,6 +255,8 @@ int main(int argc, char **argv) {
   } else {
     if (!mullion::runOptimizationPasses(M, errs()))
       return 1;
+    if (!loops_may_wait && any_of(M, [](auto &F) { return F.hasFnAttribute(air::kIfLoopsEnd); }))
+      return std::nullopt;
   }
 
   mullion::linkMSAD(M);
@@ -292,4 +293,12 @@ int main(int argc, char **argv) {
   Out->keep();
 
   return 0;
+}
+
+int main(int argc, char **argv) {
+  InitLLVM X(argc, argv);
+  ExitOnErr.setBanner(std::string(argv[0]) + ": error: ");
+  cl::ParseCommandLineOptions(argc, argv, "DXBC to Metal AIR transpiler\n");
+  auto done = Convert(argv, OptLevelO0);
+  return done ? *done : *Convert(argv, true);
 }

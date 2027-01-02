@@ -1,13 +1,13 @@
 # the archive's thread keeps what it has written open
 # family native
---- a/src/d3d12/d3d12_device.cpp
-+++ b/src/d3d12/d3d12_device.cpp
-@@ -970,6 +970,8 @@
-             key = ArchiveKey(key);
-           ShaderCache::getInstance().setArchived(keys, file);
-         }
-+        static std::vector<WMT::Reference<WMT::BinaryArchive>> written;
-+        written.push_back(std::move(adding));
-         adding = nullptr;
+--- a/src/mullion/mullion_archive.cpp
++++ b/src/mullion/mullion_archive.cpp
+@@ -382,6 +382,8 @@
+         ShaderCache::getInstance().setArchived(std::span(indexed).first(keys.size()), file);
+         publications_.fetch_add(1, std::memory_order_release);
        }
-       keys.clear();
++      static std::vector<WMT::Reference<WMT::BinaryArchive>> written;
++      written.push_back(std::move(adding));
+       adding = nullptr;
+     }
+     took = std::chrono::steady_clock::now() - start;

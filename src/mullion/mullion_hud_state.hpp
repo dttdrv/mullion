@@ -1,4 +1,5 @@
 #pragma once
+#include "mullion_api.hpp"
 
 #include "Metal.hpp"
 #include <string>
@@ -8,19 +9,19 @@ namespace mullion {
 
 class HUDState {
 public:
-  void initialize(const std::string &heading);
+  MULLION_API void initialize(const std::string &heading);
 
 #ifdef MULLION_DEBUG
-  void begin();
+  MULLION_API void begin();
 
   void
   printLine(const std::string &str) {
     printLine(str.c_str());
   }
 
-  void printLine(const char *c_str);
+  MULLION_API void printLine(const char *c_str);
 
-  void end();
+  MULLION_API void end();
 #endif
 
   HUDState(WMT::DeveloperHUDProperties hud) : hud_(hud){};

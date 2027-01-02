@@ -1,0 +1,12 @@
+# the application's last release of a device returns before the pipeline replay's threads on it have ended.
+--- a/src/d3d12/d3d12_device.cpp
++++ b/src/d3d12/d3d12_device.cpp
+@@ -476,8 +476,6 @@
+     // and at DLL detach the process has ended the threads already
+     ULONG count = --m_refCount;
+     if (!count) {
+-      if (replay_threads && !replay::Replaying() && !this_thread::isInModuleDetachment())
+-        replay::Wait(*replay_threads);
+       ReleasePrivate();
+     }
+     return count;

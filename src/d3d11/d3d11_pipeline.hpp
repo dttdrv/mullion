@@ -18,7 +18,7 @@ struct MTL_GRAPHICS_PIPELINE_DESC {
   ManagedShader DomainShader;
   ManagedShader GeometryShader;
   ManagedShader PixelShader;
-  IMTLD3D11BlendState *BlendState;
+  const mullion::BlendBinding *BlendState;
   ManagedInputLayout InputLayout;
   IMTLD3D11StreamOutputLayout *SOLayout;
   UINT NumColorAttachments;
@@ -76,7 +76,7 @@ template <> struct hash<MTL_GRAPHICS_PIPELINE_DESC> {
     state.add((size_t)v.DomainShader);
     state.add((size_t)v.GeometryShader);
     state.add((size_t)v.InputLayout);
-    // the blending the pipeline takes of its state, which states made apart share (IMTLD3D11BlendState::PipelineHash)
+    // the blending the pipeline takes of its state, which states made apart share (BlendBinding::PipelineHash)
     state.add(v.BlendState ? v.BlendState->PipelineHash(v.NumColorAttachments) : 0);
     state.add((size_t)v.DepthStencilFormat);
     state.add(v.DepthUnorm24);

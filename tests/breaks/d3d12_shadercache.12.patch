@@ -1,8 +1,8 @@
 # pixel formats are left out of the key
 --- a/src/d3d12/d3d12_pipeline_graphics.cpp
 +++ b/src/d3d12/d3d12_pipeline_graphics.cpp
-@@ -485,3 +485,3 @@
+@@ -493,3 +493,3 @@
               forced, programmable, unorm24] = ((SM50_SHADER_PSO_PIXEL_SHADER_DATA *)arg)->state;
 -      hash(mask, dual, depth, formats, statistics, coverage, centered, single, paired, clips, culls, cull_depth,
 +      hash(mask, dual, depth, statistics, coverage, centered, single, paired, clips, culls, cull_depth,
-            blend, bounds, late, conservative, coarse, rate, quads, diamonds, biased, hull, forced, programmable,
+            blend, bounds, tests, conservative, coarse, rate, quads, diamonds, biased, hull, forced, programmable,

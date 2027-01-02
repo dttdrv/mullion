@@ -4,7 +4,7 @@
 #include "dxgi_object.hpp"
 #include "dxgi_removal.hpp"
 #include "com/com_guid.hpp"
-#include "log/log.hpp"
+#include "dxgi_internal.hpp"
 #include "util_hotpatch.h"
 #include "util_string.hpp"
 #include "wsi_window.hpp"
@@ -14,7 +14,7 @@
 #include <unordered_set>
 #include <vector>
 
-namespace mullion {
+namespace mullion::dxgi {
 
 Com<IMTLDXGIAdapter> CreateAdapter(WMT::Device Device,
                                    IDXGIFactory2 *pFactory, Config &config);
@@ -637,8 +637,8 @@ SwapChainWindowHook::GetMsgProc(int code, WPARAM wparam, LPARAM lparam) {
   return CallNextHookEx(nullptr, code, wparam, lparam);
 }
 
-static HRESULT CreateFactory(UINT Flags, bool Extended, REFIID riid, void **ppFactory) {
-  InitializeVendorExtension();
+HRESULT CreateFactory(HMODULE module, UINT Flags, bool Extended, REFIID riid, void **ppFactory) {
+  InitializeVendorExtension(module);
   try {
     MTLDXGIFactory* factory = new MTLDXGIFactory(Flags, Extended);
     HRESULT hr = factory->QueryInterface(riid, ppFactory);
@@ -654,16 +654,4 @@ static HRESULT CreateFactory(UINT Flags, bool Extended, REFIID riid, void **ppFa
   }
 }
 
-extern "C" HRESULT __stdcall CreateDXGIFactory2(UINT Flags, REFIID riid, void **ppFactory) {
-  return CreateFactory(Flags, true, riid, ppFactory);
-}
-
-extern "C" HRESULT __stdcall CreateDXGIFactory1(REFIID riid, void **ppFactory) {
-  return CreateDXGIFactory2(0, riid, ppFactory);
-}
-
-extern "C" HRESULT __stdcall CreateDXGIFactory(REFIID riid, void **factory) {
-  return CreateFactory(0, false, riid, factory);
-}
-
-} // namespace mullion
+} // namespace mullion::dxgi

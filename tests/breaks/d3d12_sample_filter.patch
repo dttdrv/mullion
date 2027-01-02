@@ -1,0 +1,21 @@
+# a minified read of a one-mip texture takes the magnification filter when the custom border branch is left out
+# family native
+--- a/src/airconv/nt/dxbc_converter_base.cpp
++++ b/src/airconv/nt/dxbc_converter_base.cpp
+@@ -2995,15 +2995,7 @@
+   // the minimum and maximum filter emulation and no custom border branch: a pipeline with the border emulation left
+   // out keeps the branch where the minimum and maximum filter emulation is in the shader
+   // (MULLION_AIRCONV_SKIP=minmax-border leaves the branch out as before)
+-  static const bool skip_minmax_border = [] {
+-    auto Skip = getenv("MULLION_AIRCONV_SKIP");
+-    return Skip && strstr(Skip, "minmax-border");
+-  }();
+-  bool ReducingStatic = false;
+-  for (auto &[Metadata, Reduces] : KnownReductions)
+-    ReducingStatic |= Reduces;
+-  const bool Omit = air.Has(SM50_SHADER_FLAG_NO_CUSTOM_BORDER) &&
+-                    (skip_minmax_border || (air.Has(SM50_SHADER_FLAG_NO_MINMAX_FILTER) && !ReducingStatic));
++  const bool Omit = air.Has(SM50_SHADER_FLAG_NO_CUSTOM_BORDER);
+   // D3D's cubes ignore address modes
+   if (!Border || Omit || !Tex.Range || AIRBuilder::getTextureInfo(Tex.Logical).is_cube)
+     return Value;

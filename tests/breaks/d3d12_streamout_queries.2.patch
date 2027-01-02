@@ -1,0 +1,12 @@
+# a query that ends before one begun after it misses the draws made since that one began
+--- a/src/d3d12/d3d12_command_list.cpp
++++ b/src/d3d12/d3d12_command_list.cpp
+@@ -1063,8 +1063,6 @@
+       return false;
+     if (query != running.begin())
+       SumStreamQueries(query[-1], {query - 1, query + 1});
+-    if (query + 1 != running.end())
+-      SumStreamQueries(*query, {query, running.end()});
+     running.erase(query);
+     return true;
+   }

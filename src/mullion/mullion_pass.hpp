@@ -209,8 +209,8 @@ struct RenderEncoderData : EncoderData {
   // a pixel in size: one that is 16384 by 16384 costs the GPU most of a millisecond. a draw that rasterizes begins
   // another
   bool rasterless = false;
-  // the mesh byte limit requires the producer's dimensions before encoding this pass.
-  bool resolve_tessellation = false;
+  // the GPU must finish writing grid dimensions before the native reader can issue direct mesh draws.
+  bool resolve_mesh_grids = false;
   std::vector<Marshal<DrawAutoTask>> draw_auto_marshals;
   std::vector<Marshal<MeshDispatchTask>> mesh_dispatch_marshals;
   // a pass D3D12 makes appends to these as they are (PreDraw); D3D11 sets both itself
@@ -347,9 +347,6 @@ AppendAddress(auto &heap, EncoderData *current, WMTRenderStages stage, uint8_t i
   moves->addresses[moves->count++] = address;
 }
 
-// the implicit context consumes its passes once. reusable lists also count work for the submission scheduler.
-enum class CommandModel { Implicit, Explicit };
-
 template <typename Context> struct PassRecorder;
 
 template <typename Command, typename Context>
@@ -375,6 +372,19 @@ RecordCommand(Context &ctx, decltype(Command::type) type) {
   if constexpr (Context::command_model == CommandModel::Explicit)
     ++pass->commands;
   return command;
+}
+
+inline wmtcmd_render_setrasterizerstate &
+RecordRasterizer(auto &context, const MetalRasterizer &state) {
+  auto &cmd = RecordCommand<wmtcmd_render_setrasterizerstate>(context, WMTRenderCommandSetRasterizerState);
+  cmd.cull_mode = state.cull_mode;
+  cmd.depth_clip_mode = state.depth_clip_mode;
+  cmd.fill_mode = state.fill_mode;
+  cmd.winding = state.winding;
+  cmd.depth_bias = state.bias.bias;
+  cmd.depth_bias_clamp = state.bias.clamp;
+  cmd.scole_scale = state.bias.slope;
+  return cmd;
 }
 
 // bytes of a buffer from `offset`

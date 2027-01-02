@@ -31,6 +31,15 @@ WMT_EXPAND_CALLS
 #undef MB_X
 #undef MB_T
 
+// a mismatched older DLL must never reach an unrelated operation
+static NTSTATUS
+retired(void *args) {
+  (void)args;
+  return STATUS_UNSUCCESSFUL;
+}
+
+#undef MB_RETIRED
+#define MB_RETIRED(name) &retired,
 #define MB_R(name, ...) &_##name,
 #define MB_D(name, ...) &_##name,
 #define MB_X(name)      &_##name,

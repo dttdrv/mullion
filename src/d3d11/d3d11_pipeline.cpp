@@ -23,9 +23,76 @@
 #include "d3d11_device.hpp"
 #include "d3d11_pipeline.hpp"
 #include "d3d11_shader.hpp"
+#include "mullion_archive.hpp"
 #include "log/log.hpp"
 
 namespace mullion {
+
+// a variant's identity must survive a new process. omit handles and descriptor padding.
+template <typename Info>
+static PipelineArchive::Key
+GraphicsKey(const Info &info, const CompiledShader &first, const CompiledShader *mesh, const CompiledShader *pixel,
+            bool instrumented) {
+  Sha1HashState hash;
+  constexpr bool is_mesh = std::is_same_v<Info, WMTMeshRenderPipelineInfo>;
+  static constexpr char tag[] = "mullion_immediate_graphics";
+  hash.update(tag, sizeof(tag));
+  hash.update(instrumented);
+  hash.update(is_mesh);
+  hash.update(first.archive_key);
+  if constexpr (is_mesh)
+    hash.update(mesh->archive_key);
+  hash.update(bool(info.fragment_function));
+  if (info.fragment_function)
+    hash.update(pixel->archive_key);
+  for (const auto &color : info.colors) {
+    hash.update(color.pixel_format);
+    hash.update(color.write_mask);
+    hash.update(color.blending_enabled);
+    if (color.blending_enabled) {
+      hash.update(color.rgb_blend_operation);
+      hash.update(color.alpha_blend_operation);
+      hash.update(color.src_rgb_blend_factor);
+      hash.update(color.dst_rgb_blend_factor);
+      hash.update(color.src_alpha_blend_factor);
+      hash.update(color.dst_alpha_blend_factor);
+    }
+  }
+  hash.update(info.alpha_to_coverage_enabled);
+  hash.update(info.logic_operation_enabled);
+  hash.update(info.logic_operation);
+  hash.update(info.rasterization_enabled);
+  hash.update(info.raster_sample_count);
+  hash.update(info.depth_pixel_format);
+  hash.update(info.stencil_pixel_format);
+  hash.update(info.immutable_fragment_buffers);
+  hash.update(info.support_indirect_command_buffers);
+  if constexpr (is_mesh) {
+    hash.update(info.immutable_object_buffers);
+    hash.update(info.immutable_mesh_buffers);
+    hash.update(info.payload_memory_length);
+    hash.update(info.mesh_tgsize_is_multiple_of_sgwidth);
+    hash.update(info.object_tgsize_is_multiple_of_sgwidth);
+  } else {
+    hash.update(info.immutable_vertex_buffers);
+    hash.update(info.input_primitive_topology);
+  }
+  return {hash.final(), PipelineArchive::Match::Exact};
+}
+
+static PipelineArchive::Key
+ComputeKey(const WMTComputePipelineInfo &info, const CompiledShader &compute, bool instrumented) {
+  static constexpr char tag[] = "mullion_immediate_compute";
+  Sha1HashState hash;
+  hash.update(tag, sizeof(tag));
+  hash.update(instrumented);
+  hash.update(compute.archive_key);
+  hash.update(info.support_indirect_command_buffers);
+  hash.update(info.tgsize_is_multiple_of_sgwidth);
+  hash.update(info.immutable_buffers);
+  hash.update(info.max_total_threads_per_threadgroup);
+  return {hash.final(), PipelineArchive::Match::Exact};
+}
 
 // the tables each draw or dispatch writes to the argument ring once, which Metal may read ahead of a shader
 constexpr uint32_t kImmutableTables =
@@ -85,7 +152,7 @@ MTLCompiledGraphicsPipeline::ChoosePixel() {
   };
   auto &state = variant.state;
   state.sample_mask = desc.SampleMask;
-  state.dual_source_blending = desc.BlendState->IsDualSourceBlending();
+  state.dual_source_blending = desc.BlendState->dual_source;
   std::ranges::copy(PixelShaderOutputFormats(shader, formats, state.dual_source_blending), state.pixel_formats);
   state.pipeline_statistics = desc.PipelineStatistics;
   state.alpha_to_coverage = Coverage() == AlphaToCoverage::PixelShader;
@@ -94,19 +161,19 @@ MTLCompiledGraphicsPipeline::ChoosePixel() {
   state.paired_samples = desc.PairedSamples ? desc.SampleCount : 0;
   state.clip_distances = desc.ClipDistances;
   state.unorm24_depth = desc.DepthUnorm24;
-  state.late_tests = desc.LateTests;
+  state.tests = desc.LateTests ? SM50_PIXEL_TESTS_LATE_FOR_STORES : SM50_PIXEL_TESTS_DECLARED;
   if (desc.kind() == MTL_GRAPHICS_PIPELINE_DESC::Kind::Geometry) {
     state.forced_samples = desc.ForcedSamples;
     state.conservative = desc.ForcedSamples != 0;
     state.conservative_hull = Conservative(desc).hull;
     state.diamond_lines = desc.Mesh.diamond_lines;
-    state.depth_bias = desc.Mesh.biased_triangles;
+    state.depth_bias = desc.Mesh.biased_triangles == SM50_TRIANGLE_BIAS_PIXEL;
   }
   state.disable_depth_output = !depth || !PixelShaderMayWriteDepth(shader, state.conservative, state.diamond_lines);
   WMTRenderPipelineBlendInfo targets{};
   for (unsigned i = 0; i < formats.size(); i++)
     targets.colors[i].pixel_format = formats[i];
-  state.blend = desc.BlendState->SetupMetalPipelineDescriptor(&targets, formats.size(), shader.ValidRenderTargets);
+  state.blend = desc.BlendState->Apply(targets.colors, formats.size(), shader.ValidRenderTargets, device_->format_caps);
   pixel_ = desc.PixelShader->get_shader(variant);
 }
 
@@ -114,7 +181,7 @@ AlphaToCoverage
 MTLCompiledGraphicsPipeline::Coverage() const {
   auto &desc = description;
   return ChooseAlphaToCoverage(
-      desc.BlendState->IsAlphaToCoverage(),
+      desc.BlendState->alpha_to_coverage,
       desc.PixelShader ? desc.PixelShader->reflection().PixelShader : MTL_PIXEL_SHADER_REFLECTION{},
       targets_ ? desc.ColorAttachmentFormats[0] : WMTPixelFormatInvalid
   );
@@ -156,7 +223,7 @@ MTLCompiledGraphicsPipeline::ChooseGeometry() {
         desc.PassThrough && !counting,
         desc.Mesh.quad_lines && !counting,
         desc.Mesh.diamond_lines && !counting,
-        desc.Mesh.biased_triangles && !counting
+        counting ? SM50_TRIANGLE_BIAS_NATIVE : desc.Mesh.biased_triangles
     };
     auto raster = counting ? ShaderVariantConservative{} : conservative;
     first_[counting] = desc.VertexShader->get_shader(ShaderVariantGeometryVertex{
@@ -231,9 +298,9 @@ MTLCompiledGraphicsPipeline::Rasterize(Info &info, WMT::Function pixel) const {
     info.depth_pixel_format = desc.DepthStencilFormat;
   if (DepthStencilPlanarFlags(desc.DepthStencilFormat) & 2)
     info.stencil_pixel_format = desc.DepthStencilFormat;
-  desc.BlendState->SetupMetalPipelineDescriptor(
-      (WMTRenderPipelineBlendInfo *)&info, targets_,
-      desc.PixelShader ? desc.PixelShader->reflection().PSValidRenderTargets : 0
+  desc.BlendState->Apply(
+      info.colors, targets_, desc.PixelShader ? desc.PixelShader->reflection().PixelShader.ValidRenderTargets : 0,
+      device_->format_caps
   );
   info.alpha_to_coverage_enabled = Coverage() == AlphaToCoverage::Metal;
   info.raster_sample_count = desc.SampleCount;
@@ -254,9 +321,12 @@ MTLCompiledGraphicsPipeline::Make() {
       return;
     }
 
-  auto make = [&](const auto &info) {
+  auto *archive = device_->GetMullionDevice().archive();
+  auto make = [&](const auto &info, unsigned index = 0) {
     WMT::Reference<WMT::Error> err;
-    auto state = device_->GetMTLDevice().newRenderPipelineState(info, err);
+    auto state = archive ? archive->Create(info, err, GraphicsKey(info, *first_[index], mesh_[index], pixel_,
+                                                                archive->instrumented()))
+                         : device_->GetMTLDevice().newRenderPipelineState(info, err);
     if (!state)
       ERR("Failed to create a graphics pipeline: ", err.description().getUTF8String());
     return state;
@@ -299,7 +369,7 @@ MTLCompiledGraphicsPipeline::Make() {
     info.fragment_function = {};
     info.rasterization_enabled = false;
     // without it the pipeline cannot stream out: it fails as a whole, as D3D12's does
-    if (!(compiled_.counting = make(info)))
+    if (!(compiled_.counting = make(info, 1)))
       return;
   }
   compiled_.state = std::move(state);
@@ -326,7 +396,10 @@ MTLCompiledComputePipeline::Make() {
   info.tgsize_is_multiple_of_sgwidth = whole_simd_groups_;
   info.immutable_buffers = kImmutableTables;
   WMT::Reference<WMT::Error> err;
-  state_ = device_->GetMTLDevice().newComputePipelineState(info, err);
+  if (auto *archive = device_->GetMullionDevice().archive())
+    state_ = archive->Create(info, err, ComputeKey(info, *shader_, archive->instrumented()));
+  else
+    state_ = device_->GetMTLDevice().newComputePipelineState(info, err);
   if (!state_)
     ERR("Failed to create a compute pipeline: ", err.description().getUTF8String());
 }

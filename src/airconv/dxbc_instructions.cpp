@@ -1070,6 +1070,7 @@ Instruction readInstruction(
     return inst;
   }
   case D3D11_SB_OPCODE_EVAL_CENTROID: {
+    shader_info.evaluates_centroid = true;
     return InstInterpolateCentroid{
       .dst = dst(0, Float),
       .regid = pulled(),

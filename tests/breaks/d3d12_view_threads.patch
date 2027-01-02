@@ -2,12 +2,11 @@
 # family native
 --- a/src/mullion/mullion_texture.cpp
 +++ b/src/mullion/mullion_texture.cpp
-@@ -164,7 +164,7 @@
- void
- Texture::prepareAllocationViews(TextureAllocation *allocation) {
--  std::unique_lock<mullion::shared_mutex> lock(mutex_);
-+  std::shared_lock<mullion::shared_mutex> lock(mutex_);
-   auto &views = allocation->cached_view_;
-   views.reserve(viewDescriptors_.size());
-   if (views.empty())
-     views.emplace_back(new TextureView(allocation));
+@@ -270,6 +270,6 @@
+ TextureView &
+ Texture::makeAllocationView(TextureViewKey key, TextureAllocation *allocation) {
+-  std::unique_lock lock(mutex_);
++  std::shared_lock lock(mutex_);
+   if (auto view = allocation->findView(key))
+     return *view;
+   assert(allocation->formatView || !castsWithoutFormatView(WMTPixelFormat(key.format)));

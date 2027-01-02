@@ -1,15 +1,10 @@
 # bind vertex constants to the pixel stage
---- a/src/d3d10/d3d10_device.cpp
-+++ b/src/d3d10/d3d10_device.cpp
-@@ -50,7 +50,10 @@
- #define MULLION_D3D10_SLOTS(P, Method, Impl, D3D11, Slots)                                                            \
-   void STDMETHODCALLTYPE MTLD3D10Device::P##Set##Method(UINT start, UINT count, I##Impl *const *in) {                 \
-     SetToD3D11<MTL##Impl, Slots, D3D11>(start, count, in, [this](UINT s, UINT n, D3D11 *const *objects) {              \
--      d3d11_context_->P##Set##Method(s, n, objects);                                                                   \
-+      if constexpr (#P[0] == 'V' && std::is_same_v<D3D11, ID3D11Buffer>) \
-+        d3d11_context_->PSSet##Method(s, n, objects); \
-+      else \
-+        d3d11_context_->P##Set##Method(s, n, objects);                                                                   \
-     });                                                                                                                \
-   }                                                                                                                    \
-   void STDMETHODCALLTYPE MTLD3D10Device::P##Get##Method(UINT start, UINT count, I##Impl **out) {                      \
+--- a/src/d3d11/d3d11_context_imm.cpp
++++ b/src/d3d11/d3d11_context_imm.cpp
+@@ -808,5 +808,5 @@
+   void STDMETHODCALLTYPE MTLD3D10Device::P##Set##Method(UINT start, UINT count, ID3D10##Type *const *in) {           \
+     auto *context = static_cast<ImmediateContextBase *>(d3d11_context_);                                             \
+-    context->Set##Bind<PipelineStage::Stage>(start, count, D3D10Slots<MTLD3D10##Type, ID3D10##Type>{in});            \
++    context->Set##Bind<PipelineStage::Stage == PipelineStage::Vertex && std::is_same_v<ID3D10##Type, ID3D10Buffer> ? PipelineStage::Pixel : PipelineStage::Stage>(start, count, D3D10Slots<MTLD3D10##Type, ID3D10##Type>{in});            \
+   }                                                                                                                  \
+   void STDMETHODCALLTYPE MTLD3D10Device::P##Get##Method(UINT start, UINT count, ID3D10##Type **out) {                \

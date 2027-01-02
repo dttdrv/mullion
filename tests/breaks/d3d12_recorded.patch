@@ -1,16 +1,13 @@
 # a GPU blit overwrites an encoded indirect draw after rendering, leaving its commands and addresses intact
 --- a/src/d3d12/d3d12_command_queue.cpp
 +++ b/src/d3d12/d3d12_command_queue.cpp
-@@ -1066,6 +1066,7 @@
+@@ -1135,4 +1135,5 @@
 
    std::shared_ptr<GPURecordTotals> record_totals_;
-   std::shared_ptr<GPURecordChecks> own_checks_;
 +  bool record_fault_written_ = false;
 
    struct InflightCommandBuffer {
-     WMT::Reference<MetalCommandBuffer> cmdbuf{};
-@@ -2532,6 +2533,32 @@
-       }
+@@ -2633,4 +2634,23 @@
        if (!keep) {
          batch.Encode(cmdbuf, render_pass_info, attachment, sync.update);
 +        if (record_totals_ && !record_fault_written_ && data->most) {
@@ -26,22 +23,14 @@
 +                        offsetof(IndirectRenderCommandData, max_count);
 +          fill.length = sizeof(uint32_t);
 +          auto overwrite = cmdbuf.blitCommandEncoder();
-+          if constexpr (!Metal4)
-+            overwrite.waitForFence(sync.update);
 +          wmtcmd_blit_nop head{};
 +          head.type = WMTBlitCommandNop;
 +          head.next.set(&fill);
 +          overwrite.encodeCommands(&head);
-+          if constexpr (!Metal4)
-+            overwrite.updateFence(sync.update);
-+          if constexpr (Metal4)
-+            overwrite.endSegment();
-+          else
-+            overwrite.endEncoding();
++          overwrite.endSegment();
 +        }
          break;
        }
-       open.update = sync.update;
 --- a/src/d3d12/d3d12_command_allocator.cpp
 +++ b/src/d3d12/d3d12_command_allocator.cpp
 @@ -91,6 +91,18 @@

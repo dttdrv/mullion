@@ -132,7 +132,7 @@ struct ShaderVariantStreamOutput {
   bool pass_through;
   bool quad_lines;
   bool diamond_lines;
-  bool depth_bias;
+  SM50_TRIANGLE_BIAS depth_bias;
   bool operator==(const this_type &rhs) const = default;
 };
 
@@ -218,10 +218,12 @@ class CompiledShader {
   WMT::Reference<WMT::Function> function_;
 
 public:
+  // written by the compile job and read after Get(), just like function_
+  Sha1Digest archive_key{};
   const OwnedCompile compile;
 
-  explicit CompiledShader(std::function<WMT::Reference<WMT::Function>()> convert)
-      : compile{std::make_shared<CompileJob>([this, convert = std::move(convert)] { function_ = convert(); })} {}
+  explicit CompiledShader(std::function<WMT::Reference<WMT::Function>(Sha1Digest &)> convert)
+      : compile{std::make_shared<CompileJob>([this, convert = std::move(convert)] { function_ = convert(archive_key); })} {}
 
   // converts it here if no compile thread has begun to. null for an invalid shader
   WMT::Function

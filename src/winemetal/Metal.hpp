@@ -232,11 +232,6 @@ public:
     ptr.set(data);
     MTLBuffer_updateContents(handle, offset, ptr, length);
   }
-
-  // (unix_MTLBuffer_mapContents)
-  uint64_t mapContents(void *target, uint64_t size) const {
-    return MTLBuffer_mapContents(handle, target, size);
-  }
 };
 
 class AccelerationStructure : public Resource {};
@@ -323,17 +318,6 @@ public:
   }
 };
 
-struct AccelerationStructureCommands {
-  using Nop = wmtcmd_accelerationstructure_nop;
-  using FenceOp = wmtcmd_accelerationstructure_fence_op;
-  static constexpr auto wait = WMTAccelerationStructureCommandWaitForFence,
-                        update = WMTAccelerationStructureCommandUpdateFence;
-  static void encode(obj_handle_t encoder, const wmtcmd_base *commands) {
-    MTLAccelerationStructureCommandEncoder_encodeCommands(encoder, commands);
-  }
-};
-using AccelerationStructureCommandEncoder = StageCommandEncoder<AccelerationStructureCommands>;
-
 // what a presenter's frames did on screen
 class PresentStatistics : public Object {
 public:
@@ -369,11 +353,6 @@ public:
   void removeAllocations(const Allocation *allocations, uint64_t count) const {
     MTLResidencySet_removeAllocations(handle, reinterpret_cast<const obj_handle_t *>(allocations), count);
   }
-};
-
-class CommandBuffer : public Object {
-public:
-  MB_METHODS(MB_COMMANDBUFFER_CALLS)
 };
 
 struct Metal4ComputeCommands {
@@ -437,9 +416,8 @@ public:
   Metal4ComputeCommandEncoder computeCommandEncoder(WMTSampleBufferAttachmentInfo &sample, bool = false) const {
     return Metal4ComputeCommandEncoder{MTL4CommandBuffer_encoder(handle, WMTMetal4Compute, nullptr, &sample)};
   }
-  Metal4ComputeCommandEncoder blitCommandEncoder() const { return computeCommandEncoder(false); }
-  Metal4ComputeCommandEncoder blitCommandEncoderWithSampleBuffers(WMTSampleBufferAttachmentInfo *sample, uint64_t) const {
-    return computeCommandEncoder(*sample);
+  Metal4ComputeCommandEncoder blitCommandEncoder(WMTSampleBufferAttachmentInfo *sample = nullptr) const {
+    return Metal4ComputeCommandEncoder{MTL4CommandBuffer_encoder(handle, WMTMetal4Blit, nullptr, sample)};
   }
   Metal4ComputeCommandEncoder accelerationStructureCommandEncoder() const { return computeCommandEncoder(false); }
   Metal4ComputeCommandEncoder accelerationStructureCommandEncoder(WMTSampleBufferAttachmentInfo &sample) const {
@@ -491,11 +469,6 @@ public:
   }
   void signalEvent(Event event, uint64_t value) const { MTL4CommandQueue_event(handle, event.handle, value, false); }
   void waitForEvent(Event event, uint64_t value) const { MTL4CommandQueue_event(handle, event.handle, value, true); }
-};
-
-class CommandQueue : public Object {
-public:
-  MB_METHODS(MB_COMMANDQUEUE_CALLS)
 };
 
 class Function : public Object {};

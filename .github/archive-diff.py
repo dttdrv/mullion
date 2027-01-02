@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Sets a release archive against main's: fails when a retained file from main is missing, or when a name a Windows library
-of main's exports is not exported any more, but for winemetal.dll's, and lists what is new. The exports are the names in a library's PE
-export table (an ARM64X library's native one). Prints Markdown.
+"""Compare a release archive with main's and print Markdown. Missing retained files and lost exports fail the check.
+The private exports of winemetal.dll and mullion.dll can change together with their callers. For ARM64X libraries
+the comparison uses the native PE export table.
 
   archive-diff.py <main's archive> <this archive>
 """
@@ -70,8 +70,8 @@ def main():
     for title, table in (("Exports lost", lost), ("New exports", gained)):
         if table:
             print(f"{title}:\n\n```\n" + "\n".join(f"{f}: {' '.join(n)}" for f, n in table.items()) + "\n```\n")
-    # only the archive's own libraries import winemetal.dll, and they were linked against this one
-    if gone or any(not f.endswith("/winemetal.dll") for f in lost):
+    # these private interfaces are linked and installed as one set. missing libraries still fail.
+    if gone or any(not f.endswith(("/winemetal.dll", "/mullion.dll")) for f in lost):
         sys.exit(1)
 
 

@@ -20,6 +20,7 @@
 #include "mullion_shared_texture.hpp"
 #include "log/log.hpp"
 #include "util_env.hpp"
+#include "util_module.hpp"
 #include <array>
 #include <mutex>
 #include <string>
@@ -161,23 +162,9 @@ sweep() {
   }
 }
 
-// the thread runs this module's code, and a program may unload the DLL while a handle is open: from the first kept
-// fence on, the module stays
-bool
-pinned() {
-  static const bool pin = [] {
-    HMODULE module;
-    return GetModuleHandleExW(
-        GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN, reinterpret_cast<LPCWSTR>(&sweep),
-        &module
-    );
-  }();
-  return pin;
-}
-
 void
 retainSharedFence(HANDLE handle, WMT::SharedEvent event, const char (&event_name)[54]) {
-  if (!pinned()) {
+  if (FAILED(KeepModuleLoaded())) {
     WARN("shareHandle: the fence opens only while one of its objects lives: its module cannot be kept loaded");
     return;
   }

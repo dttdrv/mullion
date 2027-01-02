@@ -1,5 +1,5 @@
 // contract: SM50CompileRayDispatcher gives a Metal library that defines the function a ray tracing pipeline's runtime
-// calls its shaders of one kind through (mullion_command.metal: mullion_ray_generation_shader, _closest_, _any_hit_,
+// calls its shaders of one kind through (mullion_ray.metal: mullion_ray_generation_shader, _closest_, _any_hit_,
 // _intersection_ and _callable_shader), whichever shaders it is given, and refuses a dispatcher that is none of the
 // five and a shader with no name. a Metal library starts with "MTLB" and lists the functions it defines by name.
 #include "airconv_public.h"

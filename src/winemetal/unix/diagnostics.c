@@ -135,8 +135,9 @@ trace_memory_sampler(void *unused) {
 
 bool
 unix_WMTTraceWrite(
-    const char *directory_str, const char *lines, uint64_t length, bool enable_encoder_errors, bool memory_samples
+    const char *directory_str, const char *lines, uint64_t length, bool reserved, bool memory_samples
 ) {
+  (void)reserved;
   @autoreleasepool {
     static bool opened;
     pthread_mutex_lock(&trace_lock);
@@ -174,8 +175,6 @@ unix_WMTTraceWrite(
         }
       }
     }
-    if (enable_encoder_errors)
-      __atomic_store_n(&encoder_errors, true, __ATOMIC_RELAXED);
     if (trace_file && lines)
       trace_lines(lines, length);
     bool ret = trace_file != NULL;

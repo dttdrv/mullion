@@ -182,7 +182,7 @@ class MTLD3D9Direct3D9 final : private Object9, public IDirect3D9Ex {
     FormatCapabilities formats;
     std::vector<D3DDISPLAYMODEEX> modes;
 
-    bool query_level() { return level || SUCCEEDED(source.native(nullptr, &level)); }
+    bool query_level() { return level || SUCCEEDED(source.native(nullptr, level)); }
   };
 
 public:

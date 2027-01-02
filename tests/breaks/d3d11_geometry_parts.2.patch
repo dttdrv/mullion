@@ -2,17 +2,21 @@
 # family 7
 --- a/src/winemetal/unix/metal_encoders.c
 +++ b/src/winemetal/unix/metal_encoders.c
-@@ -1310,10 +1310,12 @@
+@@ -1587,7 +1587,7 @@
    }
    for (uint64_t z = 0; z < size.depth; z += step.depth)
      for (uint64_t y = 0; y < size.height; y += step.height)
 -      for (uint64_t x = 0; x < size.width; x += step.width) {
 +      for (uint8_t x = 0; x < size.width; x += step.width) {
          const uint32_t origin[3] = {x, kind == PackedOrigin ? SM50_PACKED_INSTANCE_ORIGIN : (uint32_t)y, z};
-         set_render_bytes(state, stage, origin, (kind == TessellationOrigin ? 3 : 2) * sizeof(uint32_t), SM50_BINDING_INDEX_DRAW_ORIGIN);
+         if (kind == DispatchOrigin) {
+           memcpy(scale + SM50_RASTER_SCALE_MESH_ORIGIN, origin, sizeof(origin));
+@@ -1597,6 +1597,8 @@
+         }
          MTLSize grid = MTLSizeMake(MIN(step.width, size.width - x), MIN(step.height, size.height - y), MIN(step.depth, size.depth - z));
          [encoder drawMeshThreadgroups:grid threadsPerObjectThreadgroup:object threadsPerMeshThreadgroup:mesh];
 +        if ((uint8_t)(x + step.width) <= x)
 +          return;
        }
- }
+   if (kind == DispatchOrigin)
+     set_render_bytes(state, stage, raster_scale, sizeof(scale), SM50_BINDING_INDEX_RASTER_SCALE);

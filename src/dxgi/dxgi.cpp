@@ -1,18 +1,16 @@
 #include "dxgi_interfaces.h"
 #include "dxgi_ngx_certificate.h"
 #include <wincrypt.h>
-#include "log/log.hpp"
+#include "dxgi_internal.hpp"
 #include "util_env.hpp"
 #include "config/config.hpp"
 #include <algorithm>
 #include "winemetal.h"
 #include <mutex>
-#include <utility>
 
-namespace mullion {
-Logger Logger::s_instance("dxgi.log");
+namespace mullion::dxgi {
 
-VendorExtension g_extension_enabled = VendorExtension::None;
+NvidiaMode nvidia_mode = NvidiaMode::Disabled;
 
 #ifdef _WIN32
 std::once_flag nvext_init;
@@ -54,25 +52,23 @@ static bool NvidiaExtensionRequested() {
 // Corporation\Global\NGXCore FullPath and nvlddmkm\NGXCore NGXPath, both the folder this DXGI was loaded from, which
 // has Mullion's nvngx.dll. A process without it leaves them as they are: they are the prefix's, and another process's
 // (Steam's, which loads this DXGI too) removal raced the game's
-static void InitializeVendorExtensionNV() {
-  // the bundled NGX core is a 64-bit DLL. a WOW64 client must leave the prefix's shared driver keys alone.
-  if constexpr (sizeof(void *) < sizeof(uint64_t))
-    return;
+static void InitializeVendorExtensionNV(HMODULE module) {
   if (!NvidiaExtensionRequested())
     return;
+  // the bundled NGX core is 64-bit. a WoW64 client can use the adapter identity without changing shared driver keys.
+  if constexpr (sizeof(void *) < sizeof(uint64_t)) {
+    nvidia_mode = NvidiaMode::AdapterOnly;
+    return;
+  }
   HKEY key1 = nullptr, key2 = nullptr, key3 = nullptr, key4 = nullptr;
   auto name1 = L"{41FCC608-8496-4DEF-B43E-7D9BD675A6FF}";
   WCHAR folder[MAX_PATH] = L"C:\\Windows\\System32";
-  HMODULE self = nullptr;
-  if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                         (LPCWSTR)&InitializeVendorExtensionNV, &self)) {
-    WCHAR path[MAX_PATH];
-    DWORD length = GetModuleFileNameW(self, path, MAX_PATH);
-    WCHAR *slash = length && length < MAX_PATH ? wcsrchr(path, L'\\') : nullptr;
-    if (slash) {
-      *slash = 0;
-      wcscpy(folder, path);
-    }
+  WCHAR path[MAX_PATH];
+  DWORD length = GetModuleFileNameW(module, path, MAX_PATH);
+  WCHAR *slash = length && length < MAX_PATH ? wcsrchr(path, L'\\') : nullptr;
+  if (slash) {
+    *slash = 0;
+    wcscpy(folder, path);
   }
   if (RegCreateKeyExW(HKEY_LOCAL_MACHINE,
                       L"SOFTWARE\\NVIDIA Corporation\\Global", 0, nullptr, 0,
@@ -95,7 +91,7 @@ static void InitializeVendorExtensionNV() {
     RegSetValueExW(key3, L"FullPath", 0, REG_SZ, (const BYTE *)folder, size);
     RegSetValueExW(key4, L"NGXPath", 0, REG_SZ, (const BYTE *)folder, size);
     Logger::info("Vendor extension enabled: NVEXT");
-    g_extension_enabled = VendorExtension::Nvidia;
+    nvidia_mode = NvidiaMode::Extensions;
   }
   cleanup:
   if (key1) RegCloseKey(key1);
@@ -104,7 +100,7 @@ static void InitializeVendorExtensionNV() {
   if (key4) RegCloseKey(key4);
 };
 
-static void InitializeMetalCachePath() {
+void InitializeMetalCachePath() {
   if (env::getEnvVar("MULLION_USE_DEFAULT_METAL_CACHE") == "1")
     return;
   // This is the framework cache (mainly for PSOs), not managed by Mullion
@@ -114,49 +110,35 @@ static void InitializeMetalCachePath() {
   }
 }
 
-extern "C" BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason,
-                               LPVOID reserved) {
-  if (reason != DLL_PROCESS_ATTACH)
-    return TRUE;
-
-  DisableThreadLibraryCalls(instance);
-
-  InitializeMetalCachePath();
-  return TRUE;
-}
-
 #endif
 
-void InitializeVendorExtension() {
+void InitializeVendorExtension(HMODULE module) {
 #ifdef _WIN32
   static std::once_flag once;
-  std::call_once(nvext_init, InitializeVendorExtensionNV);
-  if (g_extension_enabled == VendorExtension::Nvidia)
+  std::call_once(nvext_init, InitializeVendorExtensionNV, module);
+  if (nvidia_mode == NvidiaMode::Extensions)
     std::call_once(once, TrustNGXCertificate);
 #endif
 }
 
-extern "C" HRESULT __stdcall DXGIGetDebugInterface1(UINT Flags, REFIID riid,
-                                                    void **ppDebug) {
+HRESULT DebugInterface(HMODULE module, REFIID riid) {
 #ifdef _WIN32
   // it's a Mullion implementation detail
   if (riid == MULLION_NVEXT_GUID) {
-    std::call_once(nvext_init, InitializeVendorExtensionNV);
-    return g_extension_enabled == VendorExtension::Nvidia ? S_OK : E_NOINTERFACE;
+    std::call_once(nvext_init, InitializeVendorExtensionNV, module);
+    return nvidia_mode == NvidiaMode::Extensions ? S_OK : E_NOINTERFACE;
   }
 #endif
 
   return E_NOINTERFACE;
 }
 
-extern "C" HRESULT __stdcall DXGIDeclareAdapterRemovalSupport() {
-  static bool enabled = false;
-
-  if (std::exchange(enabled, true))
+HRESULT DXGIDeclareAdapterRemovalSupport(bool already_enabled) {
+  if (already_enabled)
     return FAIL(DXGI_ERROR_ALREADY_EXISTS);
 
   Logger::warn("DXGIDeclareAdapterRemovalSupport: stub");
   return S_OK;
 }
 
-} // namespace mullion
+} // namespace mullion::dxgi

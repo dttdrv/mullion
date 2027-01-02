@@ -12,12 +12,6 @@
 
 namespace mullion {
 
-template <typename Impl, typename Interface>
-auto
-GetD3D11Interface(Interface *ptr) {
-  return ptr ? static_cast<Impl *>(ptr)->d3d11 : nullptr;
-}
-
 // gets `count` slots from `start` through D3D11's getter into D3D10 interfaces. D3D11 writes as many entries as asked
 // for, so it is asked only for the slots there are, and those past them are null, as D3D11 answers them
 template <UINT Slots, typename D3D11, typename D3D10, typename Get>
@@ -34,52 +28,6 @@ GetFromD3D11(UINT start, UINT count, D3D10 **out, Get get) {
     }
   }
 }
-
-// sets `count` slots from `start` through D3D11's setter; a range of more than the slots sets none
-template <typename Impl, UINT Slots, typename D3D11, typename D3D10, typename Set>
-void
-SetToD3D11(UINT start, UINT count, D3D10 *const *in, Set set) {
-  if (count > Slots)
-    return;
-  D3D11 *objects[Slots];
-  for (UINT i = 0; i < count; i++)
-    objects[i] = in ? GetD3D11Interface<Impl>(in[i]) : nullptr;
-  set(start, count, objects);
-}
-
-#define MULLION_D3D10_SLOTS(P, Method, Impl, D3D11, Slots)                                                            \
-  void STDMETHODCALLTYPE MTLD3D10Device::P##Set##Method(UINT start, UINT count, I##Impl *const *in) {                 \
-    SetToD3D11<MTL##Impl, Slots, D3D11>(start, count, in, [this](UINT s, UINT n, D3D11 *const *objects) {              \
-      d3d11_context_->P##Set##Method(s, n, objects);                                                                   \
-    });                                                                                                                \
-  }                                                                                                                    \
-  void STDMETHODCALLTYPE MTLD3D10Device::P##Get##Method(UINT start, UINT count, I##Impl **out) {                      \
-    GetFromD3D11<Slots, D3D11>(start, count, out, [this](UINT s, UINT n, D3D11 **objects) {                            \
-      d3d11_context_->P##Get##Method(s, n, objects);                                                                   \
-    });                                                                                                                \
-  }
-#define MULLION_D3D10_STAGE(P, Kind)                                                                                 \
-  MULLION_D3D10_SLOTS(P, ConstantBuffers, D3D10Buffer, ID3D11Buffer, D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT) \
-  MULLION_D3D10_SLOTS(                                                                                                 \
-      P, ShaderResources, D3D10ShaderResourceView, ID3D11ShaderResourceView,                                           \
-      D3D10_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT                                                                     \
-  )                                                                                                                    \
-  MULLION_D3D10_SLOTS(P, Samplers, D3D10SamplerState, ID3D11SamplerState, D3D10_COMMONSHADER_SAMPLER_SLOT_COUNT)       \
-  void STDMETHODCALLTYPE MTLD3D10Device::P##SetShader(ID3D10##Kind##Shader *shader) {                                \
-    d3d11_context_->P##SetShader(GetD3D11Interface<MTLD3D10##Kind##Shader>(shader), nullptr, 0);                    \
-  }                                                                                                                    \
-  void STDMETHODCALLTYPE MTLD3D10Device::P##GetShader(ID3D10##Kind##Shader **out) {                                 \
-    Com<ID3D11##Kind##Shader> shader;                                                                                \
-    d3d11_context_->P##GetShader(&shader, nullptr, nullptr);                                                           \
-    *out = nullptr;                                                                                                    \
-    if (shader)                                                                                                        \
-      shader->QueryInterface(IID_PPV_ARGS(out));                                                                       \
-  }
-MULLION_D3D10_STAGE(VS, Vertex)
-MULLION_D3D10_STAGE(PS, Pixel)
-MULLION_D3D10_STAGE(GS, Geometry)
-#undef MULLION_D3D10_STAGE
-#undef MULLION_D3D10_SLOTS
 
 // answers a D3D11 creation with the object's D3D10 interface; with no `out`, D3D11 only validates
 template <typename D3D11, typename D3D10, typename Create>
@@ -139,12 +87,12 @@ MTLD3D10Device::Release() {
 
 void STDMETHODCALLTYPE
 MTLD3D10Device::DrawIndexed(UINT IndexCount, UINT StartIndexLocation, INT BaseVertexLocation) {
-  d3d11_context_->DrawIndexed(IndexCount, StartIndexLocation, BaseVertexLocation);
+  RecordIndices(d3d11_context_, IndexCount, StartIndexLocation, BaseVertexLocation);
 }
 
 void STDMETHODCALLTYPE
 MTLD3D10Device::Draw(UINT VertexCount, UINT StartVertexLocation) {
-  d3d11_context_->Draw(VertexCount, StartVertexLocation);
+  RecordVertices(d3d11_context_, VertexCount, StartVertexLocation);
 }
 
 void STDMETHODCALLTYPE
@@ -177,8 +125,8 @@ MTLD3D10Device::DrawIndexedInstanced(
     UINT IndexCountPerInstance, UINT InstanceCount, UINT StartIndexLocation, INT BaseVertexLocation,
     UINT StartInstanceLocation
 ) {
-  d3d11_context_->DrawIndexedInstanced(
-      IndexCountPerInstance, InstanceCount, StartIndexLocation, BaseVertexLocation, StartInstanceLocation
+  RecordIndices(
+      d3d11_context_, IndexCountPerInstance, StartIndexLocation, BaseVertexLocation, InstanceCount, StartInstanceLocation
   );
 }
 
@@ -186,7 +134,7 @@ void STDMETHODCALLTYPE
 MTLD3D10Device::DrawInstanced(
     UINT VertexCountPerInstance, UINT InstanceCount, UINT StartVertexLocation, UINT StartInstanceLocation
 ) {
-  d3d11_context_->DrawInstanced(VertexCountPerInstance, InstanceCount, StartVertexLocation, StartInstanceLocation);
+  RecordVertices(d3d11_context_, VertexCountPerInstance, StartVertexLocation, InstanceCount, StartInstanceLocation);
 }
 
 void STDMETHODCALLTYPE
@@ -249,7 +197,7 @@ MTLD3D10Device::SOSetTargets(UINT NumBuffers, ID3D10Buffer *const *ppSOTargets, 
 
 void STDMETHODCALLTYPE
 MTLD3D10Device::DrawAuto() {
-  d3d11_context_->DrawAuto();
+  RecordAuto(d3d11_context_);
 }
 
 void STDMETHODCALLTYPE

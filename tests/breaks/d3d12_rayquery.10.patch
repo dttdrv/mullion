@@ -32,7 +32,7 @@ diff --git a/src/winemetal/unix/metal_encoders.c b/src/winemetal/unix/metal_enco
      desc.usage = (MTLAccelerationStructureUsage)info->usage;
      desc.instanceDescriptorType = MTLAccelerationStructureInstanceDescriptorTypeIndirect;
      desc.instanceDescriptorBuffer = metal4_range(state, info->instance_buffer, 0);
-     desc.instanceDescriptorStride = sizeof(MTLIndirectAccelerationStructureInstanceDescriptor);
+     desc.instanceDescriptorStride = sizeof(struct SM50_NATIVE_INSTANCE);
 -    desc.instanceCount = info->instance_count;
 +    desc.maxInstanceCount = info->instance_count;
 +    desc.instanceCountBuffer = metal4_range(state, info->instance_count_buffer, info->instance_count_offset);
@@ -43,16 +43,17 @@ diff --git a/src/winemetal/winemetal.h b/src/winemetal/winemetal.h
 index 2c4158f..34898a3 100644
 --- a/src/winemetal/winemetal.h
 +++ b/src/winemetal/winemetal.h
-@@ -2219,6 +2219,8 @@ struct WMTAccelerationStructureInfo {
-   uint32_t geometry_count;
-   uint32_t instance_count;
-   obj_handle_t instance_buffer; // MTLIndirectAccelerationStructureInstanceDescriptor, of an instance structure
+@@ -2200,7 +2200,9 @@ struct WMTAccelerationStructureInfo {
+     obj_handle_t instance_buffer; // MTLIndirectAccelerationStructureInstanceDescriptor
+     struct WMTConstMemoryPointer triangles; // WMTAccelerationStructureTriangles for gathered geometries
+   };
 +  obj_handle_t instance_count_buffer;
 +  uint64_t instance_count_offset;
    uint32_t usage; // WMTAccelerationStructureUsage
    bool instances;
-   uint8_t padding[3];
-@@ -2228,7 +2230,7 @@ struct WMTAccelerationStructureInfo {
+   bool primitive_data;
+   uint8_t padding[2];
+@@ -2209,7 +2211,7 @@ struct WMTAccelerationStructureInfo {
    uint64_t refit_scratch_size;
  };
  

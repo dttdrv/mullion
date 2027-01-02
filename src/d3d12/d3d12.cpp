@@ -53,8 +53,7 @@ extern "C" HRESULT WINAPI
 D3D12CreateDevice(IUnknown *pAdapter, D3D_FEATURE_LEVEL MinimumFeatureLevel, REFIID riid, void **ppDevice) {
   InitReturnPtr(ppDevice);
 
-  if (!mullion::router::offered(
-          mullion::router::Request{mullion::router::Api::D3D12, false, false, uint32_t(MinimumFeatureLevel)}))
+  if (!router::offered({router::Api::D3D12, false, false, uint32_t(MinimumFeatureLevel)}, Logger::log))
     return E_NOINTERFACE;
 
   Com<IDXGIAdapter> dxgi_adapter = nullptr;

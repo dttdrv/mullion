@@ -1,0 +1,12 @@
+# a reserved compressed texture's twins hold all their memory: an unmapped tile keeps what an uncompressed view wrote
+--- a/src/d3d12/d3d12_texture.cpp
++++ b/src/d3d12/d3d12_texture.cpp
+@@ -847,7 +847,7 @@
+     std::optional<Tiling> tiling;
+     WMTSize own_tile{};
+     std::pair<uint64_t, uint64_t> own_tail{};
+-    if (reserved_) {
++    if (false) {
+       tiling.emplace(this);
+       views->sparse = std::make_unique<D3D12BlockViews::Sparse>(device_, *tiling);
+       own_tile = tile_shape(texture->info());
