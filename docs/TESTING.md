@@ -117,6 +117,29 @@ it loaded yet: the source revision and any local changes, the build options, the
 executable, library and shader compiler loaded, its resolved path, its content hash and the build that produced it, with
 the effective DLL overrides and runtime options.
 
+### Checking Causeway
+
+Use a separate ARM64 Wine installation and a fresh 64-bit prefix with WoW64. The installer writes to both.
+The test runner also adds shader compilers and updates the prefix's display settings. Leave game prefixes alone.
+
+Run `./build.sh dual` in the [Causeway checkout](https://github.com/dttdrv/causeway). Set `CAUSEWAY` to
+`dual/causeway` under the build directory it prints. Follow `readme.txt` there to install both CPU modules
+and the Unix bridge in the test prefix. Keep Wine's standard Z: mapping.
+
+Set `MULLION` to the unpacked Mullion build containing both ARM64 and i386 libraries. Set `COMPILERS` to
+the directory containing the x64 and x86 [shader compilers](#4-shader-compilers-and-generated-shaders).
+Put LLVM-MinGW's x86_64 and i686 C++ compilers on PATH, then run these commands from the Mullion checkout.
+
+```sh
+"$MULLION/install.sh" "$WINE_ROOT" "$WINEPREFIX"
+python3 tests/causeway.py --wine "$WINE_ROOT" --prefix "$WINEPREFIX" \
+  --causeway "$CAUSEWAY" --mullion "$MULLION" --compilers "$COMPILERS" --out build/causeway
+```
+
+Expect five passes per architecture. There is one draw test each for Direct3D 9, 10 and 11. Direct3D 12 runs
+its draw test with DXIL and DXBC. The command checks the installed files and the modules each program loads.
+Each guest's log is beside its executable in `build/causeway/x86_64` or `build/causeway/i386`.
+
 ## 4. Shader compilers and generated shaders
 
 Tests compile HLSL with Microsoft's compilers: the DXBC compiler, available through
