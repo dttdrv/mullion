@@ -1410,22 +1410,9 @@ convert_dxbc_geometry_shader(
                                               : pHullStage->tessellator_output_primitive == D3D11_SB_TESSELLATOR_OUTPUT_LINE ? 2u
                                                                                                                               : 3u))
     return llvm::make_error<UnsupportedFeature>("the geometry shader does not take what the tessellator outputs");
-  // the grid has an object threadgroup's primitives, and the shader's instances of each. after a tessellator it has
-  // workloads, each one's primitives and their instances, counted on from the grid's first workload and instance
-  // (the hull stage shares them between the grids of several object threadgroups)
-  auto tg_position_in_grid = function->getArg(tg_in_grid_idx);
-  llvm::Value *primitive_id_in_warp = builder.CreateExtractElement(tg_position_in_grid, uint64_t(!!pHullStage));
-  // a packed mesh threadgroup takes `invocations` primitives of the warp, a thread each; a thread past the warp's last
-  // runs none, and reads the first's place
-  llvm::Value *thread = nullptr, *in_warp = nullptr, *vertex_base = builder.getInt32(0), *primitive_base = vertex_base;
-  if (packed) {
-    thread = builder.CreateExtractElement(function->getArg(thread_idx), uint64_t(0));
-    auto primitive = builder.CreateAdd(builder.CreateMul(primitive_id_in_warp, builder.getInt32(invocations)), thread);
-    in_warp = builder.CreateICmpULT(primitive, builder.getInt32(warp_primitive_count));
-    primitive_id_in_warp = builder.CreateSelect(in_warp, primitive, builder.getInt32(0));
-    vertex_base = primitive_base = builder.CreateMul(thread, builder.getInt32(mesh_vertices));
-  }
-  resource_map.gs_instance_id = builder.CreateExtractElement(tg_position_in_grid, uint64_t(1 + !!pHullStage));
+  // instances of the same primitive are consecutive, including across mesh boundaries (D3D11.3, 13.2.1).
+  auto position = function->getArg(tg_in_grid_idx);
+  llvm::Value *invocation_id = builder.CreateExtractElement(position, uint64_t(0));
   llvm::Value *workload = nullptr;
   if (pHullStage) {
     auto first = [&](uint32_t field) {
@@ -1437,9 +1424,20 @@ convert_dxbc_geometry_shader(
                       )
       );
     };
-    workload = builder.CreateAdd(builder.CreateExtractElement(tg_position_in_grid, uint64_t(0)), first(4));
-    resource_map.gs_instance_id = builder.CreateAdd(resource_map.gs_instance_id, first(5));
+    workload = builder.CreateAdd(builder.CreateExtractElement(position, 1), first(4));
+    invocation_id = builder.CreateAdd(invocation_id, first(5));
   }
+  llvm::Value *thread = nullptr, *in_warp = nullptr, *vertex_base = builder.getInt32(0), *primitive_base = vertex_base;
+  if (packed) {
+    thread = builder.CreateExtractElement(function->getArg(thread_idx), uint64_t(0));
+    invocation_id = builder.CreateAdd(builder.CreateMul(invocation_id, builder.getInt32(invocations)), thread);
+    in_warp = builder.CreateICmpULT(invocation_id, builder.getInt32(warp_primitive_count * pShaderInternal->gs_instance_count));
+    invocation_id = builder.CreateSelect(in_warp, invocation_id, builder.getInt32(0));
+    vertex_base = primitive_base = builder.CreateMul(thread, builder.getInt32(mesh_vertices));
+  }
+  auto instance_count = builder.getInt32(pShaderInternal->gs_instance_count);
+  auto primitive_id_in_warp = builder.CreateUDiv(invocation_id, instance_count);
+  resource_map.gs_instance_id = builder.CreateURem(invocation_id, instance_count);
 
   auto const zero_const = builder.getInt32(0);
   auto const one_const = builder.getInt32(1);
@@ -2033,22 +2031,12 @@ convert_dxbc_geometry_shader(
           types._int, builder.CreateGEP(tessellation_payload, so_tessellated, {zero_const, builder.getInt32(kTessellationPayloadGroup)})
       );
       so_workload = builder.CreateAdd(builder.CreateMul(so_warp, builder.getInt32(so_workloads)), workload);
-      so_invocation = builder.CreateAdd(
-          builder.CreateMul(
-              builder.CreateAdd(builder.CreateMul(workload, builder.getInt32(so_per_workload / pShaderInternal->gs_instance_count)), primitive_id_in_warp),
-              builder.getInt32(pShaderInternal->gs_instance_count)
-          ),
-          resource_map.gs_instance_id
-      );
+      so_invocation = builder.CreateAdd(builder.CreateMul(workload, builder.getInt32(so_per_workload)), invocation_id);
     } else {
       auto instance = builder.CreateLoad(types._int, builder.CreateConstInBoundsGEP1_32(types._int, payload, 0));
       so_warp = builder.CreateAdd(builder.CreateMul(instance, output->field(4)), warp_id);
       so_invocation = builder.CreateAdd(
-          builder.CreateMul(
-              builder.CreateAdd(builder.CreateMul(so_warp, builder.getInt32(warp_primitive_count)), primitive_id_in_warp),
-              builder.getInt32(pShaderInternal->gs_instance_count)
-          ),
-          resource_map.gs_instance_id
+          builder.CreateMul(so_warp, builder.getInt32(warp_primitive_count * pShaderInternal->gs_instance_count)), invocation_id
       );
     }
     so_groups = output->groups;
@@ -3924,18 +3912,16 @@ convert_dxbc_vertex_for_geometry_shader(
       strip_offset, builder.CreateConstInBoundsGEP1_32(types._int, payload, payload_strip_offset(payload_size))
   );
 
-  // a mesh threadgroup takes as many of the primitives as it runs invocations (geometry_mesh_invocations)
   uint32_t mesh_invocations = pGeometryStage ? geometry_mesh_invocations(pGeometryStage, pArgs) : 1;
   // up to the last valid one: past it none would run. stream output's grid is full, its last invocation moving the
   // filled sizes on
   auto primitives = so ? (pvalue)builder.getInt32(warp_primitive_count)
                        : builder.CreateSub(builder.getInt32(32), air.CreateCountZero(valid_primitive_mask, false));
+  auto count = builder.CreateMul(primitives, builder.getInt32(gs_instances));
   auto mesh_threadgroups = builder.CreateUDiv(
-      builder.CreateAdd(primitives, builder.getInt32(mesh_invocations - 1)), builder.getInt32(mesh_invocations)
+      builder.CreateAdd(count, builder.getInt32(mesh_invocations - 1)), builder.getInt32(mesh_invocations)
   );
-  air.CreateSetMeshProperties(builder.CreateInsertElement(
-      air.getInt3(0, gs_instances, 1), gs_instances ? mesh_threadgroups : builder.getInt32(0), (uint64_t)0
-  ));
+  air.CreateSetMeshProperties(builder.CreateInsertElement(air.getInt3(0, 1, 1), mesh_threadgroups, uint64_t(0)));
 
   builder.CreateBr(return_);
 

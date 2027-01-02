@@ -1423,7 +1423,6 @@ public:
 
   FormatCapabilities format_caps;
   bool fully_typed_casts = false;
-  bool indirect_mesh_arguments = false;
 
   // sums occlusion queries' visibility counts into their heaps (sum_occlusion)
   Resident<WMT::ComputePipelineState> occlusion_sum;

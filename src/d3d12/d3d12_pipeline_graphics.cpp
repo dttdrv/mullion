@@ -2042,7 +2042,11 @@ public:
           FAILED(hr = Make(device_, "geometry", {pDesc->VS, pDesc->GS}, [this, variants = std::move(variants)](auto &error) {
             return std::ranges::all_of(variants, [&](auto &variant) {
               auto &[metal, target] = variant;
-              return bool(*target = CreatePipeline(metal.info, error, metal.statistics));
+              if (!(*target = CreatePipeline(metal.info, error, metal.statistics)))
+                return false;
+              if (mesh_only && target == &pso)
+                mesh_grid_limit = target->maxTotalThreadgroupsPerMeshGrid();
+              return true;
             });
           })))
         return hr;

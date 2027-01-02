@@ -492,7 +492,6 @@ public:
     format_caps = FormatCapabilities(GetMTLDevice());
     const bool apple10 = GetMTLDevice().supportsFamily(WMTGPUFamilyApple10);
     fully_typed_casts = apple10;
-    indirect_mesh_arguments = GetMTLDevice().supportsFamily(WMTGPUFamilyApple9);
     WMT::Reference<WMT::Error> err;
     device_set_ = residency::Set(GetMTLDevice());
     if (!device_set_)

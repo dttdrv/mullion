@@ -379,6 +379,8 @@ PipelineRuns(Head head, Name name) {
       case WMTRenderCommandMullionTessellationMeshDrawIndexedIndirect:
       case WMTRenderCommandMullionTessellationResolved:
       case WMTRenderCommandMullionMeshResolved:
+      case WMTRenderCommandMullionGeometryResolved:
+      case WMTRenderCommandMullionGeometryIndexedResolved:
       case WMTRenderCommandExecuteCommandsInBuffer:
       // ExecuteIndirect's commands, over the range its resolver writes (d3d12_command_allocator.cpp)
       case WMTRenderCommandExecuteCommandsInBufferIndirect:

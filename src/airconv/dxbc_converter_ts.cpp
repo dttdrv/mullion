@@ -80,7 +80,7 @@ estimate_payload_size(SM50ShaderInternal *pHullStage, float factor, uint32_t pat
   constexpr uint32_t size_workload_info = sizeof(TessMeshWorkload);
 
   // the patches' control points and constants, the first patch's number, the workloads, and the grid's first workload
-  // and instance (tessellation_payload_type). the records of patches made in parts are smaller than their workloads
+  // and invocation (tessellation_payload_type). the records of patches made in parts are smaller than their workloads
   return cp_size_per_group + pc_size_per_group + sizeof(uint32_t) +
          max_workload_count * patch_per_group * size_workload_info + 2 * sizeof(uint32_t);
 };
@@ -175,7 +175,7 @@ tessellation_payload_type(
   fields.insert(fields.end(), {
       types._int,
       llvm::ArrayType::get(types._int, parts ? patch_per_group * record_words : workloads * sizeof(TessMeshWorkload) / 4),
-      // the grid's first workload (or part) and first geometry instance
+      // the grid's first workload (or part) and first invocation
       types._int, types._int
   });
   // the parts of the patches before each
@@ -367,12 +367,12 @@ convert_dxbc_vertex_hull_shader(
   auto pso_tess = argument<SM50_SHADER_PSO_TESSELLATOR>(pArgs);
   // the most a grid has (tessellation_grids). left out when the device tells no limit, for Metal to apply its own
   uint32_t grid_limit = pso_tess ? pso_tess->max_mesh_threadgroups : 0;
-  const auto grids =
-      tessellation_grids(max_workload_count * patch_per_group, workload_primitives, geometry_instances, grid_limit);
-  if (!grids.instance_parts)
+  uint32_t invocations = workload_primitives * geometry_instances;
+  const auto grids = tessellation_grids(max_workload_count * patch_per_group, invocations, grid_limit);
+  if (!grids.parts)
     return llvm::make_error<UnsupportedFeature>("empty tessellation grid");
   if (!pso_tess || grid_limit)
-    func_signature.UseMaxMeshWorkgroupSize(grids.workloads * workload_primitives * grids.instances);
+    func_signature.UseMaxMeshWorkgroupSize(grids.workloads * grids.invocations);
 
   // stream output's place of the object threadgroup's primitives (tessellation_stream_output) is in the payload too
   auto so = argument<SM50_SHADER_STREAM_OUTPUT>(pArgs);
@@ -847,42 +847,28 @@ convert_dxbc_vertex_hull_shader(
       dispatched = air.CreateIntBinOp(llvm::air::AIRBuilder::min, all, builder.getInt32(max_workload_count * patch_per_group));
     }
 
-    // the mesh threadgroups of the workloads that were written: one for each, or with a geometry shader one for
-    // each primitive and instance. a grid has no more than the device lets it, so the object threadgroups along the
-    // first axis share them (tessellation_grids): each takes the workloads and instances after those of the
-    // ones before it
+    // Metal rasterizes x first. finish each workload before the next patch can cover it.
     auto first_workload = builder.CreateMul(
-        builder.CreateUDiv(part, builder.getInt32(grids.instance_parts)), builder.getInt32(grids.workloads)
+        builder.CreateUDiv(part, builder.getInt32(grids.workload_parts)), builder.getInt32(grids.workloads)
     );
-    auto first_instance = builder.CreateMul(
-        builder.CreateURem(part, builder.getInt32(grids.instance_parts)), builder.getInt32(grids.instances)
+    auto first_invocation = builder.CreateMul(
+        builder.CreateURem(part, builder.getInt32(grids.workload_parts)), builder.getInt32(grids.invocations)
     );
-    llvm::Value *meshgroup_to_dispatch = air.getInt3(1, workload_primitives, 1);
-    meshgroup_to_dispatch = builder.CreateInsertElement(
-        meshgroup_to_dispatch,
-        air.CreateIntBinOp(
-            llvm::air::AIRBuilder::min,
-            builder.CreateSub(air.CreateIntBinOp(llvm::air::AIRBuilder::max, dispatched, first_workload), first_workload),
-            builder.getInt32(grids.workloads)
-        ),
-        (uint64_t)0
+    auto extent = [&](llvm::Value *total, llvm::Value *start, uint32_t capacity) {
+      auto end = air.CreateIntBinOp(llvm::air::AIRBuilder::max, total, start);
+      return air.CreateIntBinOp(llvm::air::AIRBuilder::min, builder.CreateSub(end, start), builder.getInt32(capacity));
+    };
+    auto grid = builder.CreateInsertElement(
+        air.getInt3(1, 1, 1), extent(builder.getInt32(invocations), first_invocation, grids.invocations), 0ull
     );
-    meshgroup_to_dispatch = builder.CreateInsertElement(
-        meshgroup_to_dispatch,
-        air.CreateIntBinOp(
-            llvm::air::AIRBuilder::min, builder.CreateSub(builder.getInt32(geometry_instances), first_instance),
-            builder.getInt32(grids.instances)
-        ),
-        (uint64_t)2
-    );
-    air.CreateSetMeshProperties(meshgroup_to_dispatch);
+    air.CreateSetMeshProperties(builder.CreateInsertElement(grid, extent(dispatched, first_workload, grids.workloads), 1));
 
     builder.CreateStore(
         batched_patch_start,
         builder.CreateGEP(payload_struct_type, payload, {builder.getInt32(0), builder.getInt32(2)})
     );
     builder.CreateStore(first_workload, builder.CreateGEP(payload_struct_type, payload, {builder.getInt32(0), builder.getInt32(4)}));
-    builder.CreateStore(first_instance, builder.CreateGEP(payload_struct_type, payload, {builder.getInt32(0), builder.getInt32(5)}));
+    builder.CreateStore(first_invocation, builder.CreateGEP(payload_struct_type, payload, {builder.getInt32(0), builder.getInt32(5)}));
     if (so) {
       // the draw's object threadgroups are its instances' patch groups
       auto targets = function->getArg(so_idx);
@@ -1111,21 +1097,15 @@ convert_dxbc_tesselator_domain_shader(
   setup_temp_register(shader_info, resource_map, types, module, builder);
   setup_immediate_constant_buffer(shader_info, resource_map, air);
 
-  // the threadgroup's workload: its place in the grid, counted on from the grid's first (the hull stage shares the
-  // patches' workloads between the grids of several object threadgroups)
-  llvm::Value *workload_index = builder.CreateAdd(
-      builder.CreateExtractElement(function->getArg(tg_id_idx), 0ull),
-      builder.CreateLoad(
-          types._int,
-          builder.CreateGEP(
-              payload_struct_type,
-              function->getArg(payload_idx),
-              {builder.getInt32(0), builder.getInt32(4)}
-          )
-      )
-  );
-  // with parts, it is a part's place, of the last patch that has parts at or before it
   auto payload = function->getArg(payload_idx);
+  auto grid_index = [&](uint32_t axis, uint32_t field) {
+    auto first = builder.CreateLoad(
+        types._int, builder.CreateGEP(payload_struct_type, payload, {builder.getInt32(0), builder.getInt32(field)})
+    );
+    return builder.CreateAdd(first, builder.CreateExtractElement(function->getArg(tg_id_idx), axis));
+  };
+  auto workload_index = grid_index(1, 4);
+  // with parts, it is a part's place, of the last patch that has parts at or before it
   llvm::Value *patch = builder.getInt32(0), *first_part = builder.getInt32(0);
   for (uint32_t i = 1; parts && i < next_pow2(32 / next_pow2(pHullStage->hull_maximum_threads_per_patch)); i++) {
     auto parts_before = builder.CreateLoad(
@@ -1137,9 +1117,7 @@ convert_dxbc_tesselator_domain_shader(
   }
   auto thread_index = builder.CreateExtractElement(function->getArg(thread_id_idx), 0ull);
   // the first of the workload's primitives that are the threadgroup's, when several share them
-  auto first_primitive = builder.CreateMul(
-      builder.CreateExtractElement(function->getArg(tg_id_idx), 1), builder.getInt32(pieces.primitives)
-  );
+  auto first_primitive = builder.CreateMul(grid_index(0, 5), builder.getInt32(pieces.primitives));
 
   auto ctx = make_context(builder, air, *binding_map, function, resource_map, types, *pShaderInternal, options);
   dxbc::Converter dxbc(ctx.air, ctx, ctx.resource);
