@@ -187,7 +187,7 @@ MTLD3D12CommandAllocatorImpl::~MTLD3D12CommandAllocatorImpl() {
 // ends the passes of a list, which hold what they draw with
 static void
 DiscardPasses(MTLD3D12Device *device, EncoderData *Root) {
-  const bool named = device->NamesPasses();
+  const bool named = diag::name_passes;
   for (auto pass = std::exchange(Root->next, nullptr); pass;) {
     auto next = pass->next;
     if (named)
@@ -552,7 +552,7 @@ MTLD3D12CommandAllocatorImpl::EncodeComputeResolver(MTLD3D12CommandSignature *pC
   data->max_count = MaxCount;
 
   pCmdSig->BindResolver(RecordCommand<wmtcmd_compute_setpso>(*this, WMTComputeCommandSetPSO));
-  if (device_->NamesPasses())
+  if (diag::name_passes)
     device_->NamePass(encoder_current, "indirect resolver", pCmdSig->resolver);
 
   auto &cmd_argbuf_res = RecordCommand<wmtcmd_compute_setbuffer>(*this, WMTComputeCommandSetBuffer);

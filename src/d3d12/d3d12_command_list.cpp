@@ -1545,7 +1545,7 @@ public:
         plain_pass_ = nullptr;
     }
     allocator_->encoder_count_--;
-    if (pass->type == EncoderType::Render && device_->NamesPasses())
+    if (pass->type == EncoderType::Render && diag::name_passes)
       device_->PassName(pass);
     pass->~RenderEncoderData();
   }
@@ -1995,7 +1995,7 @@ public:
       fragment_bindings_ = {};
       if (!stores_.empty() && !pso_graphics_->buffers_only)
         stores_.clear();
-      bool named = device_->NamesPasses();
+      bool named = diag::name_passes;
       // ignoring a failed pipeline means omitting the draw while it is still possible.
       auto pipeline = SelectPipeline(named || device_->ignore_failed_pipelines ? CompileJob::Use::Immediate
                                                                               : CompileJob::Use::Recording);
@@ -2819,7 +2819,7 @@ public:
       return false;
 
     if (icb || dirty_state_.test(DirtyState::ComputePipelineState)) {
-      bool named = device_->NamesPasses();
+      bool named = diag::name_passes;
       auto use = named || device_->ignore_failed_pipelines ? CompileJob::Use::Immediate
                                                            : CompileJob::Use::Recording;
       HRESULT hr = pso_compute_->deferred ? CompileJob::Resolve(pso_compute_->deferred, use) : S_OK;
@@ -6907,7 +6907,7 @@ public:
     if (!allocator_->encoder_current || allocator_->encoder_current->type != EncoderType::Compute)
       StartComputePass();
     static_cast<ComputeEncoderData *>(allocator_->encoder_current)->rays = true;
-    if (device_->NamesPasses())
+    if (diag::name_passes)
       device_->NamePass(allocator_->encoder_current, state_object_->name, Rays.pipeline);
     PassRecorder pass{*allocator_.ptr()};
     pass.setComputePSO(Rays.pipeline, {device_->GetSIMDWidth(), 1, 1});

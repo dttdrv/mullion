@@ -54,7 +54,7 @@ public:
   HRESULT
   Initialize(const D3D12_COMPUTE_PIPELINE_STATE_DESC *pDesc, MTLD3D12RootSignature *rs, const ComputePipelineKey &ids) {
     auto &cs = ids.cs;
-    auto start = device_->NamesPasses() ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point();
+    auto start = diag::name_passes ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point();
     SM50_SHADER_ROOT_SIGNATURE_DATA rootsig{};
     rootsig.type = SM50_SHADER_ROOT_SIGNATURE;
     rootsig.bytecode_length = rs->GetBlob(&rootsig.bytecode);
@@ -141,7 +141,7 @@ public:
           ref_cs.GroupsStateAcrossBarrier
       );
 
-    if (device_->NamesPasses())
+    if (diag::name_passes)
       device_->PipelineMade(name, "compute", start);
     return S_OK;
   }

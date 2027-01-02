@@ -78,17 +78,18 @@ public:
   static MULLION_API bool Queue(std::shared_ptr<CompileJob> pipeline, Priority priority = Priority::Normal);
 
 private:
-  enum class State { Lazy, Queued, Requested, Running, Done, NoMemory };
+  enum class State : uint64_t { Lazy, Queued, Requested, Running, Awaited, Done, NoMemory };
+  static_assert(sizeof(std::atomic<State>) == sizeof(uint64_t) && std::atomic<State>::is_always_lock_free);
   struct Pool;
 
-  // all waits and notifications must use the same runtime's atomic wait table
   MULLION_API HRESULT WaitFor(State state);
   void Run();
   void Finish(State state, bool cancel);
   void Make(bool cancel);
+  void Publish(State result);
 
   std::function<void()> make_;
-  std::atomic<State> state_ = State::Lazy;
+  alignas(8) std::atomic<State> state_ = State::Lazy;
   const std::atomic<unsigned> *needed_ = nullptr;
   unsigned left_out_ = 0;
 };

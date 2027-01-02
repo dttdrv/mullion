@@ -3158,7 +3158,7 @@ public:
       std::vector<PresentCopy> copies, SpatialScaler *scaler, WMT::Texture upscaled, bool occluded, UINT flags,
       AsyncPresenter *async_presenter
   ) override {
-    if (device_->NamesPasses()) {
+    if (diag::name_passes) {
       std::chrono::steady_clock::time_point unset;
       device_->first_present.compare_exchange_strong(unset, std::chrono::steady_clock::now());
     }
