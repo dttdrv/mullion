@@ -1,12 +1,12 @@
 # the first standard 4x sample has the wrong x offset.
 --- a/src/airconv/shaders/air_samplepos.metal
 +++ b/src/airconv/shaders/air_samplepos.metal
-@@ -13,7 +13,7 @@
-     ENCODE_SAMPLE_POS(-4, -4),
- };
- constant uchar sample_pos_4[] = {
--    ENCODE_SAMPLE_POS(-2, -6),
-+    ENCODE_SAMPLE_POS(2, -6),
-     ENCODE_SAMPLE_POS(6, -2),
-     ENCODE_SAMPLE_POS(-6, 2),
-     ENCODE_SAMPLE_POS(2, 6),
+@@ -27,7 +27,7 @@
+     case 2:
+         return offset(sample_byte({4, 4}) | sample_byte({-4, -4}) << 8, index & 1);
+     case 4:
+-        return offset(four_samples({-2, -6}, {6, -2}, {-6, 2}, {2, 6}), index);
++        return offset(four_samples({2, -6}, {6, -2}, {-6, 2}, {2, 6}), index);
+     case 8: {
+         uint2 pattern(four_samples({1, -3}, {-1, 3}, {5, 1}, {-3, -5}),
+                       four_samples({-5, 5}, {-7, -1}, {3, 7}, {7, -7}));

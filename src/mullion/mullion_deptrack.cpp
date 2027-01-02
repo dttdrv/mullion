@@ -159,6 +159,9 @@ GenericAccessTracker::accessSharedFragment(EncoderId id, FenceSet &wait_fences, 
     if (isShared)
       return;
     isShared = 1;
+    // its fragments read what its vertex stage wrote: the next writer waits for them as well
+    if (!shared_.isLastAccess(id))
+      shared_.add(id);
     if (isSharedPreRaster)
       return; // IMPLICIT BARRIER
     barrier_state.barrierFragmentAfterPreRasterSet |= kBarrierTypeRW;
