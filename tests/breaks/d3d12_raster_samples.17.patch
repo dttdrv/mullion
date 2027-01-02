@@ -2,18 +2,18 @@
 # family native
 --- a/src/winemetal/unix/metal_encoders.c
 +++ b/src/winemetal/unix/metal_encoders.c
-@@ -1107,7 +1107,13 @@
-       MTL4RenderPassDescriptor *descriptor;
-       if ((render->tile_height && render->tile_width) || render->programmed_samples > 1) {
-         descriptor = [[MTL4RenderPassDescriptor alloc] init];
--        fill_render_pass(descriptor, render, (struct WMTRenderAttachments){0});
-+        struct WMTRenderPassInfo pass = *render;
-+        unsigned i = 0;
-+        while (i < pass.programmed_samples && !pass.sample_positions[i].x && !pass.sample_positions[i].y)
-+          i++;
-+        if (i == pass.programmed_samples)
-+          pass.programmed_samples = 0;
-+        fill_render_pass(descriptor, &pass, (struct WMTRenderAttachments){0});
-       } else {
-         if (!owner->render_desc)
-           owner->render_desc = [[MTL4RenderPassDescriptor alloc] init];
+@@ -1085,7 +1085,13 @@
+     MTL4RenderPassDescriptor *descriptor;
+     if ((render->tile_height && render->tile_width) || render->programmed_samples > 1) {
+       descriptor = [[MTL4RenderPassDescriptor alloc] init];
+-      fill_render_pass(descriptor, render, (struct WMTRenderAttachments){0});
++      struct WMTRenderPassInfo pass = *render;
++      unsigned i = 0;
++      while (i < pass.programmed_samples && !pass.sample_positions[i].x && !pass.sample_positions[i].y)
++        i++;
++      if (i == pass.programmed_samples)
++        pass.programmed_samples = 0;
++      fill_render_pass(descriptor, &pass, (struct WMTRenderAttachments){0});
+     } else {
+       if (!owner->render_desc)
+         owner->render_desc = [[MTL4RenderPassDescriptor alloc] init];

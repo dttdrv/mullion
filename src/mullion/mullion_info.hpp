@@ -13,12 +13,7 @@ MULLION_API std::string GetVersionDescriptionText(uint32_t ApiVersion, uint32_t 
 MULLION_API bool HasMetal4(WMT::Device device);
 MULLION_API bool ShaderValidationEnabled();
 
-// the Metal language version the converter emits on this system: 3.2 with AIR 2.7 on macOS 15, 4.0 with AIR 2.8 on
-// macOS 26 and later. a shader cache file of one language version must not be read as the other's
-MULLION_API uint32_t ShaderMetalVersion();
-
-// the shader compiler's flags for what this GPU lacks, or MULLION_SHADER_FLAGS when set (a number, 0 for none), and
-// SM50_SHADER_FLAG_METAL32 on macOS 15, which an override does not remove
+// the shader compiler's flags for what this GPU lacks, or MULLION_SHADER_FLAGS when set (a number, 0 for none)
 MULLION_API SM50_SHADER_FLAG GPUShaderFlags(WMT::Device device);
 
 // the mesh memory a draw's mesh threadgroups share, 4 GiB on Apple7 and Apple8 GPUs (M1, M2), or 2 KB for each of

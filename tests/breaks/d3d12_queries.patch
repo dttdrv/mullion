@@ -1,12 +1,12 @@
 # a Metal 4 counter heap is asked for without an error
 --- a/src/winemetal/unix/metal_encoders.c
 +++ b/src/winemetal/unix/metal_encoders.c
-@@ -1452,7 +1452,7 @@
-     desc.count = count;
-     // the driver writes the error of a heap past its size without checking that one was asked for
-     NSError *error = nil;
--    obj_handle_t ret = (obj_handle_t)[(id<MTLDevice>)device newCounterHeapWithDescriptor:desc error:&error];
-+    obj_handle_t ret = (obj_handle_t)[(id<MTLDevice>)device newCounterHeapWithDescriptor:desc error:nil];
-     [desc release];
-     return ret;
-   } else {
+@@ -1384,7 +1384,7 @@
+   desc.count = count;
+   // the driver writes the error of a heap past its size without checking that one was asked for
+   NSError *error = nil;
+-  obj_handle_t ret = (obj_handle_t)[(id<MTLDevice>)device newCounterHeapWithDescriptor:desc error:&error];
++  obj_handle_t ret = (obj_handle_t)[(id<MTLDevice>)device newCounterHeapWithDescriptor:desc error:nil];
+   [desc release];
+   return ret;
+ }

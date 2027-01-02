@@ -944,12 +944,8 @@ llvm::Error convert_ray_dispatcher(
     llvm::ArrayRef<SM50_RAY_DISPATCHED_SHADER> shaders, bool table
 );
 
-// the module is Metal 4's on macOS 26 and later, or Metal 3.2's on macOS 15 (SM50_SHADER_FLAG_METAL32) and where it
-// accesses a device-coherent texture
-void setup_metal_version(llvm::Module &module, SM50_SHADER_FLAG flags, bool coherent_texture = false);
-
-// the flags of a module compiled without a device (the ray dispatcher): the host's own Metal language
-SM50_SHADER_FLAG host_shader_flags();
+// the module is Metal 4's, or Metal 3.2's where it accesses a device-coherent texture
+void setup_metal_version(llvm::Module &module, bool coherent_texture = false);
 
 void setup_tgsm(
   const ShaderInfo *shader_info, io_binding_map &resource_map, air::AirType &types, llvm::Module &module
@@ -970,7 +966,7 @@ void setup_immediate_constant_buffer(
 );
 
 llvm::Error convert_null_geometry_shader(
-  const char *name, llvm::LLVMContext &context, llvm::Module &module, uint32_t payload_size, SM50_SHADER_FLAG flags
+  const char *name, llvm::LLVMContext &context, llvm::Module &module, uint32_t payload_size
 );
 llvm::Error convert_pass_through_geometry_shader(
   const SM50ShaderInternal *pVertexStage, const char *name, llvm::LLVMContext &context, llvm::Module &module,

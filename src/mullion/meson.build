@@ -42,31 +42,26 @@ mullion_src = [
   'mullion_tessellation_templates.cpp',
 ]
 
-mullion_shaders = []
-foreach language, target : {'3.2': '--target=air64-apple-macos15.0', '4.0': '-mmacosx-version-min=26.0'}
-  name = 'mullion_command_' + language.replace('.', '')
-  compiler = [xcrun, '-sdk', 'macosx', 'metal', '-std=metal' + language, target]
-  command_ir = custom_target(name,
-    input: 'mullion_command.metal',
-    depend_files: 'mullion_command_constants.hpp',
-    output: name + '.air',
-    command: compiler + ['-c', '@INPUT@', '-o', '@OUTPUT@'],
-  )
-  # empty bounds and watertight edge tests depend on infinities and precise arithmetic.
-  ray_ir = custom_target(name + '_ray',
-    input: 'mullion_ray.metal',
-    depend_files: ['mullion_command_constants.hpp', 'mullion_bvh.h', '../airconv/airconv_ray_query.h',
-                   '../airconv/airconv_bvh_read.h', '../airconv/airconv_bvh.h', '../airconv/airconv_ray.h'],
-    output: name + '_ray.air',
-    command: compiler + ['-fno-fast-math', '-c', '@INPUT@', '-o', '@OUTPUT@'],
-  )
-  mullion_shaders += [custom_target(name + '_library',
-    input: [command_ir, ray_ir],
-    output: name + '.metallib',
-    command: [xcrun, '-sdk', 'macosx', 'metallib', '-o', '@OUTPUT@', '@INPUT@'],
-  )]
-endforeach
-
+compiler = [xcrun, '-sdk', 'macosx', 'metal', '-std=metal4.0', macos_min]
+command_ir = custom_target('mullion_command',
+  input: 'mullion_command.metal',
+  depend_files: 'mullion_command_constants.hpp',
+  output: 'mullion_command.air',
+  command: compiler + ['-c', '@INPUT@', '-o', '@OUTPUT@'],
+)
+# empty bounds and watertight edge tests depend on infinities and precise arithmetic.
+ray_ir = custom_target('mullion_ray',
+  input: 'mullion_ray.metal',
+  depend_files: ['mullion_command_constants.hpp', 'mullion_bvh.h', '../airconv/airconv_ray_query.h',
+                 '../airconv/airconv_bvh_read.h', '../airconv/airconv_bvh.h', '../airconv/airconv_ray.h'],
+  output: 'mullion_ray.air',
+  command: compiler + ['-fno-fast-math', '-c', '@INPUT@', '-o', '@OUTPUT@'],
+)
+mullion_shaders = custom_target('mullion_library',
+  input: [command_ir, ray_ir],
+  output: 'mullion_command.metallib',
+  command: [xcrun, '-sdk', 'macosx', 'metallib', '-o', '@OUTPUT@', '@INPUT@'],
+)
 mullion_shaders_header = hexdump_generator.process(mullion_shaders)
 
 immediate_src = [

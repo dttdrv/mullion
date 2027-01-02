@@ -5,25 +5,14 @@
 #import <MetalFX/MetalFX.h>
 #include "objc/objc-runtime.h"
 #include "bridge_internal.h"
-#include "metal3_internal.h"
 
 bool
 unix_MTLDevice_supportsFXSpatialScaler(obj_handle_t device) {
-  id<MTLDevice> metal_device = (id<MTLDevice>)device;
-  if (@available(macOS 26.0, *)) {
-    return [MTLFXSpatialScalerDescriptor supportsMetal4FX:metal_device];
-  } else {
-    return [MTLFXSpatialScalerDescriptor supportsDevice:metal_device];
-  }
+  return [MTLFXSpatialScalerDescriptor supportsMetal4FX:(id<MTLDevice>)device];
 }
 bool
 unix_MTLDevice_supportsFXTemporalScaler(obj_handle_t device) {
-  id<MTLDevice> metal_device = (id<MTLDevice>)device;
-  if (@available(macOS 26.0, *)) {
-    return [MTLFXTemporalScalerDescriptor supportsMetal4FX:metal_device];
-  } else {
-    return [MTLFXTemporalScalerDescriptor supportsDevice:metal_device];
-  }
+  return [MTLFXTemporalScalerDescriptor supportsMetal4FX:(id<MTLDevice>)device];
 }
 
 // whether the descriptor takes what the info asks of the motion vectors
@@ -67,60 +56,8 @@ warm_texture(id<MTLDevice> device, enum WMTPixelFormat format, uint32_t width, u
   return [device newTextureWithDescriptor:desc];
 }
 
-static bool
-temporal_scaler_warm_inputs3(
-    id<MTLDevice> device, id<MTLFXTemporalScaler> scaler, const struct WMTFXTemporalScalerInfo *info,
-    id<MTLTexture> textures[5]
-) {
-  bool output_motion = info->output_resolution_motion_vectors;
-  textures[0] =
-      warm_texture(device, info->color_format, info->input_width, info->input_height, scaler.colorTextureUsage);
-  textures[1] =
-      warm_texture(device, info->depth_format, info->input_width, info->input_height, scaler.depthTextureUsage);
-  textures[2] = warm_texture(device, info->motion_format, output_motion ? info->output_width : info->input_width,
-                             output_motion ? info->output_height : info->input_height, scaler.motionTextureUsage);
-  textures[3] =
-      warm_texture(device, info->output_format, info->output_width, info->output_height, scaler.outputTextureUsage);
-  textures[4] = warm_texture(device, info->reactive_mask_format, info->input_width, info->input_height,
-                             scaler.reactiveTextureUsage);
-  if (!textures[0] || !textures[1] || !textures[2] || !textures[3])
-    return false;
-  scaler.colorTexture = textures[0];
-  scaler.depthTexture = textures[1];
-  scaler.motionTexture = textures[2];
-  scaler.outputTexture = textures[3];
-  if (textures[4])
-    scaler.reactiveMaskTexture = textures[4];
-  scaler.inputContentWidth = info->warm_content_width;
-  scaler.inputContentHeight = info->warm_content_height;
-  scaler.reset = YES;
-  scaler.motionVectorScaleX = 1.0f;
-  scaler.motionVectorScaleY = 1.0f;
-  return true;
-}
-
-static void
-temporal_scaler_warm3(id<MTLDevice> device, id<MTLFXTemporalScaler> scaler, const struct WMTFXTemporalScalerInfo *info) {
-  @autoreleasepool {
-    id<MTLTexture> textures[5] = {nil, nil, nil, nil, nil};
-    id<MTLCommandQueue> queue = [device newCommandQueue];
-    if (queue && temporal_scaler_warm_inputs3(device, scaler, info, textures)) {
-      id<MTLCommandBuffer> cmdbuf = [queue commandBuffer];
-      if (cmdbuf) {
-        [scaler encodeToCommandBuffer:cmdbuf];
-        [cmdbuf commit];
-        [cmdbuf waitUntilCompleted];
-      }
-    }
-    for (unsigned i = 0; i < 5; i++)
-      [textures[i] release];
-    [queue release];
-  }
-}
-
 // The textures of a temporal scaler's warm-up frame, set on the scaler. They stay the scaler's until its first frame
 // names others. false without one of them
-API_AVAILABLE(macos(26.0))
 static bool
 temporal_scaler_warm_inputs(
     id<MTLDevice> device, id<MTL4FXTemporalScaler> scaler, const struct WMTFXTemporalScalerInfo *info,
@@ -185,7 +122,6 @@ temporal_scaler_offsets(id<MTLFXTemporalScalerBase> scaler, const struct WMTFXTe
 }
 
 // the scaler scales one frame of its own and the call waits for it
-API_AVAILABLE(macos(26.0))
 static void
 temporal_scaler_warm(
     id<MTLDevice> device, id<MTL4FXTemporalScaler> scaler, const struct WMTFXTemporalScalerInfo *info
@@ -245,14 +181,10 @@ unix_MTLDevice_newSpatialScaler(obj_handle_t device_handle, const struct WMTFXSp
     desc.outputHeight = info->output_height;
     if (info->hdr)
       desc.colorProcessingMode = MTLFXSpatialScalerColorProcessingModeHDR;
-    if (@available(macOS 26.0, *)) {
-      id<MTL4Compiler> compiler;
-      if (![MTLFXSpatialScalerDescriptor supportsMetal4FX:device] || !(compiler = device_compiler(device)))
-        return NULL_OBJECT_HANDLE;
-      return (obj_handle_t)[desc newSpatialScalerWithDevice:device compiler:compiler];
-    } else {
-      return (obj_handle_t)[desc newSpatialScalerWithDevice:device];
-    }
+    id<MTL4Compiler> compiler;
+    if (![MTLFXSpatialScalerDescriptor supportsMetal4FX:device] || !(compiler = device_compiler(device)))
+      return NULL_OBJECT_HANDLE;
+    return (obj_handle_t)[desc newSpatialScalerWithDevice:device compiler:compiler];
   }
 }
 
@@ -278,20 +210,13 @@ unix_MTLDevice_newTemporalScaler(obj_handle_t device_handle, const struct WMTFXT
     desc.autoExposureEnabled = info->auto_exposure;
     temporal_scaler_reactive(desc, info);
 
-    if (@available(macOS 26.0, *)) {
-      id<MTL4Compiler> compiler;
-      if (![MTLFXTemporalScalerDescriptor supportsMetal4FX:device] || !(compiler = device_compiler(device)))
-        return NULL_OBJECT_HANDLE;
-      id<MTL4FXTemporalScaler> scaler = [desc newTemporalScalerWithDevice:device compiler:compiler];
-      if (scaler && info->warm_content_width && info->warm_content_height)
-        temporal_scaler_warm(device, scaler, info);
-      return (obj_handle_t)scaler;
-    } else {
-      id<MTLFXTemporalScaler> scaler = [desc newTemporalScalerWithDevice:device];
-      if (scaler && info->warm_content_width && info->warm_content_height)
-        temporal_scaler_warm3(device, scaler, info);
-      return (obj_handle_t)scaler;
-    }
+    id<MTL4Compiler> compiler;
+    if (![MTLFXTemporalScalerDescriptor supportsMetal4FX:device] || !(compiler = device_compiler(device)))
+      return NULL_OBJECT_HANDLE;
+    id<MTL4FXTemporalScaler> scaler = [desc newTemporalScalerWithDevice:device compiler:compiler];
+    if (scaler && info->warm_content_width && info->warm_content_height)
+      temporal_scaler_warm(device, scaler, info);
+    return (obj_handle_t)scaler;
   }
 }
 
@@ -299,36 +224,32 @@ obj_handle_t
 unix_MTLDevice_newDenoisedScaler(obj_handle_t device_handle, const struct WMTFXDenoisedScalerInfo *info) {
   @autoreleasepool {
     id<MTLDevice> device = (id<MTLDevice>)device_handle;
-    if (@available(macOS 26.0, *)) {
-      MTLFXTemporalDenoisedScalerDescriptor *desc;
-      id<MTL4Compiler> compiler;
-      if (![MTLFXTemporalDenoisedScalerDescriptor supportsMetal4FX:device] || !(compiler = device_compiler(device)))
-        return NULL_OBJECT_HANDLE;
-      desc = [[MTLFXTemporalDenoisedScalerDescriptor alloc] init];
-      desc.colorTextureFormat = to_metal_pixel_format(info->color_format);
-      desc.depthTextureFormat = to_metal_pixel_format(info->depth_format);
-      desc.motionTextureFormat = to_metal_pixel_format(info->motion_format);
-      desc.diffuseAlbedoTextureFormat = to_metal_pixel_format(info->diffuse_albedo_format);
-      desc.specularAlbedoTextureFormat = to_metal_pixel_format(info->specular_albedo_format);
-      desc.normalTextureFormat = to_metal_pixel_format(info->normal_format);
-      desc.roughnessTextureFormat = to_metal_pixel_format(info->roughness_format);
-      desc.outputTextureFormat = to_metal_pixel_format(info->output_format);
-      if (info->specular_hit_distance_format != WMTPixelFormatInvalid) {
-        desc.specularHitDistanceTextureEnabled = YES;
-        desc.specularHitDistanceTextureFormat = to_metal_pixel_format(info->specular_hit_distance_format);
-      }
-      desc.inputWidth = info->input_width;
-      desc.inputHeight = info->input_height;
-      desc.outputWidth = info->output_width;
-      desc.outputHeight = info->output_height;
-      desc.autoExposureEnabled = info->auto_exposure;
-      desc.requiresSynchronousInitialization = info->requires_synchronous_initialization;
-      obj_handle_t ret = (obj_handle_t)[desc newTemporalDenoisedScalerWithDevice:device compiler:compiler];
-      [desc release];
-      return ret;
-    } else {
+    MTLFXTemporalDenoisedScalerDescriptor *desc;
+    id<MTL4Compiler> compiler;
+    if (![MTLFXTemporalDenoisedScalerDescriptor supportsMetal4FX:device] || !(compiler = device_compiler(device)))
       return NULL_OBJECT_HANDLE;
+    desc = [[MTLFXTemporalDenoisedScalerDescriptor alloc] init];
+    desc.colorTextureFormat = to_metal_pixel_format(info->color_format);
+    desc.depthTextureFormat = to_metal_pixel_format(info->depth_format);
+    desc.motionTextureFormat = to_metal_pixel_format(info->motion_format);
+    desc.diffuseAlbedoTextureFormat = to_metal_pixel_format(info->diffuse_albedo_format);
+    desc.specularAlbedoTextureFormat = to_metal_pixel_format(info->specular_albedo_format);
+    desc.normalTextureFormat = to_metal_pixel_format(info->normal_format);
+    desc.roughnessTextureFormat = to_metal_pixel_format(info->roughness_format);
+    desc.outputTextureFormat = to_metal_pixel_format(info->output_format);
+    if (info->specular_hit_distance_format != WMTPixelFormatInvalid) {
+      desc.specularHitDistanceTextureEnabled = YES;
+      desc.specularHitDistanceTextureFormat = to_metal_pixel_format(info->specular_hit_distance_format);
     }
+    desc.inputWidth = info->input_width;
+    desc.inputHeight = info->input_height;
+    desc.outputWidth = info->output_width;
+    desc.outputHeight = info->output_height;
+    desc.autoExposureEnabled = info->auto_exposure;
+    desc.requiresSynchronousInitialization = info->requires_synchronous_initialization;
+    obj_handle_t ret = (obj_handle_t)[desc newTemporalDenoisedScalerWithDevice:device compiler:compiler];
+    [desc release];
+    return ret;
   }
 }
 
@@ -336,8 +257,6 @@ unix_MTLDevice_newDenoisedScaler(obj_handle_t device_handle, const struct WMTFXD
 obj_handle_t
 unix_MTLDevice_newFrameInterpolator(obj_handle_t device_handle, const struct WMTFXFrameInterpolatorInfo *info) {
   @autoreleasepool {
-    if (wmt_legacy_host())
-      return NULL_OBJECT_HANDLE;
     if (@available(macOS 27.0, *)) {
       id<MTLDevice> device = (id<MTLDevice>)device_handle;
       MTLFXFrameInterpolatorDescriptor *desc;
@@ -371,40 +290,15 @@ unix_MTLDevice_newFrameInterpolator(obj_handle_t device_handle, const struct WMT
   }
 }
 
-static void
-wmt3_metalfx_fail(obj_handle_t cmdbuf, NSString *message) {
-  if (!wmt3_is_buffer(cmdbuf))
-    return;
-  WMT3Buffer *buffer = (WMT3Buffer *)cmdbuf;
-  if (buffer->feedback.error)
-    return;
-  NSError *error = [[NSError alloc] initWithDomain:WMT3_ERROR_DOMAIN
-                                              code:1
-                                          userInfo:@{NSLocalizedDescriptionKey : message}];
-  [buffer failWithError:error];
-  [error release];
-}
-
 bool
 unix_MTLDevice_supportsFXDenoisedScaler(obj_handle_t device) {
   // "MetalFX denoised upscaling", Apple9
-  if (@available(macOS 26.0, *)) {
-    return [MTLFXTemporalDenoisedScalerDescriptor supportsMetal4FX:(id<MTLDevice>)device];
-  } else {
-    return false;
-  }
+  return [MTLFXTemporalDenoisedScalerDescriptor supportsMetal4FX:(id<MTLDevice>)device];
 }
 
 void
 unix_MTLDevice_temporalScalerSupport(obj_handle_t device_handle, struct WMTFXTemporalScalerSupport *support) {
   id<MTLDevice> device = (id<MTLDevice>)device_handle;
-  if (wmt_legacy_host()) {
-    support->input_content_min_scale = [MTLFXTemporalScalerDescriptor supportedInputContentMinScaleForDevice:device];
-    support->input_content_max_scale = [MTLFXTemporalScalerDescriptor supportedInputContentMaxScaleForDevice:device];
-    support->content_offsets = false;
-    support->output_resolution_motion_vectors = false;
-    return;
-  }
   support->input_content_min_scale = [MTLFXTemporalScalerDescriptor supportedInputContentMinScaleForDevice:device];
   support->input_content_max_scale = [MTLFXTemporalScalerDescriptor supportedInputContentMaxScaleForDevice:device];
   support->content_offsets = support->output_resolution_motion_vectors = false;
@@ -422,32 +316,13 @@ unix_MTL4CommandBuffer_encodeSpatialScale(
     obj_handle_t cmdbuf, obj_handle_t scaler_handle, obj_handle_t color, obj_handle_t output, obj_handle_t fence,
     uint32_t content_width, uint32_t content_height
 ) {
-  if (@available(macOS 26.0, *)) {
-    id<MTL4FXSpatialScaler> scaler = (id<MTL4FXSpatialScaler>)scaler_handle;
-    scaler.inputContentWidth = content_width ? content_width : scaler.inputWidth;
-    scaler.inputContentHeight = content_height ? content_height : scaler.inputHeight;
-    scaler.colorTexture = (id<MTLTexture>)color;
-    scaler.outputTexture = (id<MTLTexture>)output;
-    scaler.fence = (id<MTLFence>)fence;
-    [scaler encodeToCommandBuffer:scaling_commands(cmdbuf, (const obj_handle_t[]){color, output}, 2)];
-  } else {
-    if (!scaler_handle) {
-      wmt3_metalfx_fail(cmdbuf, @"spatial scaler is missing");
-      return;
-    }
-    id<MTLFXSpatialScaler> scaler = (id<MTLFXSpatialScaler>)scaler_handle;
-    scaler.inputContentWidth = content_width ? content_width : scaler.inputWidth;
-    scaler.inputContentHeight = content_height ? content_height : scaler.inputHeight;
-    scaler.colorTexture = (id<MTLTexture>)color;
-    scaler.outputTexture = (id<MTLTexture>)output;
-    scaler.fence = (id<MTLFence>)fence;
-    id<MTLCommandBuffer> commands = wmt3_scaling_commands(cmdbuf, (const obj_handle_t[]){color, output}, 2);
-    if (!commands) {
-      wmt3_metalfx_fail(cmdbuf, @"spatial scaler has no command buffer");
-      return;
-    }
-    [scaler encodeToCommandBuffer:commands];
-  }
+  id<MTL4FXSpatialScaler> scaler = (id<MTL4FXSpatialScaler>)scaler_handle;
+  scaler.inputContentWidth = content_width ? content_width : scaler.inputWidth;
+  scaler.inputContentHeight = content_height ? content_height : scaler.inputHeight;
+  scaler.colorTexture = (id<MTLTexture>)color;
+  scaler.outputTexture = (id<MTLTexture>)output;
+  scaler.fence = (id<MTLFence>)fence;
+  [scaler encodeToCommandBuffer:scaling_commands(cmdbuf, (const obj_handle_t[]){color, output}, 2)];
 }
 
 void
@@ -456,97 +331,60 @@ unix_MTL4CommandBuffer_encodeTemporalScale(
     obj_handle_t motion, obj_handle_t exposure, obj_handle_t reactive, obj_handle_t fence,
     const struct WMTFXTemporalScalerProps *props
 ) {
-  if (@available(macOS 26.0, *)) {
-    id<MTL4FXTemporalScaler> scaler = (id<MTL4FXTemporalScaler>)scaler_handle;
-    const obj_handle_t textures[] = {color, output, depth, motion, exposure, reactive};
-    scaler.colorTexture = (id<MTLTexture>)color;
-    scaler.outputTexture = (id<MTLTexture>)output;
-    scaler.depthTexture = (id<MTLTexture>)depth;
-    scaler.motionTexture = (id<MTLTexture>)motion;
-    scaler.exposureTexture = (id<MTLTexture>)exposure;
-    scaler.reactiveMaskTexture = (id<MTLTexture>)reactive;
-    scaler.fence = (id<MTLFence>)fence;
-    scaler.inputContentWidth = props->input_content_width;
-    scaler.inputContentHeight = props->input_content_height;
-    scaler.reset = props->reset;
-    scaler.depthReversed = props->depth_reversed;
-    scaler.motionVectorScaleX = props->motion_vector_scale_x;
-    scaler.motionVectorScaleY = props->motion_vector_scale_y;
-    scaler.jitterOffsetX = props->jitter_offset_x;
-    scaler.jitterOffsetY = props->jitter_offset_y;
-    scaler.preExposure = props->pre_exposure;
-    temporal_scaler_offsets(scaler, props);
-    [scaler encodeToCommandBuffer:scaling_commands(cmdbuf, textures, sizeof(textures) / sizeof(textures[0]))];
-  } else {
-    if (!scaler_handle) {
-      wmt3_metalfx_fail(cmdbuf, @"temporal scaler is missing");
-      return;
-    }
-    id<MTLFXTemporalScaler> scaler = (id<MTLFXTemporalScaler>)scaler_handle;
-    const obj_handle_t textures[] = {color, output, depth, motion, exposure, reactive};
-    scaler.colorTexture = (id<MTLTexture>)color;
-    scaler.outputTexture = (id<MTLTexture>)output;
-    scaler.depthTexture = (id<MTLTexture>)depth;
-    scaler.motionTexture = (id<MTLTexture>)motion;
-    scaler.exposureTexture = (id<MTLTexture>)exposure;
-    scaler.reactiveMaskTexture = (id<MTLTexture>)reactive;
-    scaler.fence = (id<MTLFence>)fence;
-    scaler.inputContentWidth = props->input_content_width;
-    scaler.inputContentHeight = props->input_content_height;
-    scaler.reset = props->reset;
-    scaler.depthReversed = props->depth_reversed;
-    scaler.motionVectorScaleX = props->motion_vector_scale_x;
-    scaler.motionVectorScaleY = props->motion_vector_scale_y;
-    scaler.jitterOffsetX = props->jitter_offset_x;
-    scaler.jitterOffsetY = props->jitter_offset_y;
-    scaler.preExposure = props->pre_exposure;
-    temporal_scaler_offsets(scaler, props);
-    id<MTLCommandBuffer> commands =
-        wmt3_scaling_commands(cmdbuf, textures, sizeof(textures) / sizeof(textures[0]));
-    if (!commands) {
-      wmt3_metalfx_fail(cmdbuf, @"temporal scaler has no command buffer");
-      return;
-    }
-    [scaler encodeToCommandBuffer:commands];
-  }
+  id<MTL4FXTemporalScaler> scaler = (id<MTL4FXTemporalScaler>)scaler_handle;
+  const obj_handle_t textures[] = {color, output, depth, motion, exposure, reactive};
+  scaler.colorTexture = (id<MTLTexture>)color;
+  scaler.outputTexture = (id<MTLTexture>)output;
+  scaler.depthTexture = (id<MTLTexture>)depth;
+  scaler.motionTexture = (id<MTLTexture>)motion;
+  scaler.exposureTexture = (id<MTLTexture>)exposure;
+  scaler.reactiveMaskTexture = (id<MTLTexture>)reactive;
+  scaler.fence = (id<MTLFence>)fence;
+  scaler.inputContentWidth = props->input_content_width;
+  scaler.inputContentHeight = props->input_content_height;
+  scaler.reset = props->reset;
+  scaler.depthReversed = props->depth_reversed;
+  scaler.motionVectorScaleX = props->motion_vector_scale_x;
+  scaler.motionVectorScaleY = props->motion_vector_scale_y;
+  scaler.jitterOffsetX = props->jitter_offset_x;
+  scaler.jitterOffsetY = props->jitter_offset_y;
+  scaler.preExposure = props->pre_exposure;
+  temporal_scaler_offsets(scaler, props);
+  [scaler encodeToCommandBuffer:scaling_commands(cmdbuf, textures, sizeof(textures) / sizeof(textures[0]))];
 }
 
 void
 unix_MTL4CommandBuffer_encodeDenoisedScale(
     obj_handle_t cmdbuf, obj_handle_t scaler_handle, const struct WMTFXDenoisedScaleArgs *args
 ) {
-  if (@available(macOS 26.0, *)) {
-    id<MTL4FXTemporalDenoisedScaler> scaler = (id<MTL4FXTemporalDenoisedScaler>)scaler_handle;
-    const obj_handle_t textures[] = {args->color,           args->depth,  args->motion,    args->diffuse_albedo,
-                                     args->specular_albedo, args->normal, args->roughness, args->specular_hit_distance,
-                                     args->exposure,        args->output};
-    simd_float4x4 world_to_view, view_to_clip;
-    memcpy(&world_to_view, args->world_to_view, sizeof(world_to_view));
-    memcpy(&view_to_clip, args->view_to_clip, sizeof(view_to_clip));
-    scaler.colorTexture = (id<MTLTexture>)args->color;
-    scaler.depthTexture = (id<MTLTexture>)args->depth;
-    scaler.motionTexture = (id<MTLTexture>)args->motion;
-    scaler.diffuseAlbedoTexture = (id<MTLTexture>)args->diffuse_albedo;
-    scaler.specularAlbedoTexture = (id<MTLTexture>)args->specular_albedo;
-    scaler.normalTexture = (id<MTLTexture>)args->normal;
-    scaler.roughnessTexture = (id<MTLTexture>)args->roughness;
-    scaler.specularHitDistanceTexture = (id<MTLTexture>)args->specular_hit_distance;
-    scaler.exposureTexture = (id<MTLTexture>)args->exposure;
-    scaler.outputTexture = (id<MTLTexture>)args->output;
-    scaler.fence = (id<MTLFence>)args->fence;
-    scaler.preExposure = args->pre_exposure;
-    scaler.jitterOffsetX = args->jitter_offset_x;
-    scaler.jitterOffsetY = args->jitter_offset_y;
-    scaler.motionVectorScaleX = args->motion_vector_scale_x;
-    scaler.motionVectorScaleY = args->motion_vector_scale_y;
-    scaler.shouldResetHistory = args->reset;
-    scaler.depthReversed = args->depth_reversed;
-    scaler.worldToViewMatrix = world_to_view;
-    scaler.viewToClipMatrix = view_to_clip;
-    [scaler encodeToCommandBuffer:scaling_commands(cmdbuf, textures, sizeof(textures) / sizeof(textures[0]))];
-  } else {
-    wmt3_metalfx_fail(cmdbuf, @"denoised upscaling requires Metal 4 and macOS 26");
-  }
+  id<MTL4FXTemporalDenoisedScaler> scaler = (id<MTL4FXTemporalDenoisedScaler>)scaler_handle;
+  const obj_handle_t textures[] = {args->color,           args->depth,  args->motion,    args->diffuse_albedo,
+                                   args->specular_albedo, args->normal, args->roughness, args->specular_hit_distance,
+                                   args->exposure,        args->output};
+  simd_float4x4 world_to_view, view_to_clip;
+  memcpy(&world_to_view, args->world_to_view, sizeof(world_to_view));
+  memcpy(&view_to_clip, args->view_to_clip, sizeof(view_to_clip));
+  scaler.colorTexture = (id<MTLTexture>)args->color;
+  scaler.depthTexture = (id<MTLTexture>)args->depth;
+  scaler.motionTexture = (id<MTLTexture>)args->motion;
+  scaler.diffuseAlbedoTexture = (id<MTLTexture>)args->diffuse_albedo;
+  scaler.specularAlbedoTexture = (id<MTLTexture>)args->specular_albedo;
+  scaler.normalTexture = (id<MTLTexture>)args->normal;
+  scaler.roughnessTexture = (id<MTLTexture>)args->roughness;
+  scaler.specularHitDistanceTexture = (id<MTLTexture>)args->specular_hit_distance;
+  scaler.exposureTexture = (id<MTLTexture>)args->exposure;
+  scaler.outputTexture = (id<MTLTexture>)args->output;
+  scaler.fence = (id<MTLFence>)args->fence;
+  scaler.preExposure = args->pre_exposure;
+  scaler.jitterOffsetX = args->jitter_offset_x;
+  scaler.jitterOffsetY = args->jitter_offset_y;
+  scaler.motionVectorScaleX = args->motion_vector_scale_x;
+  scaler.motionVectorScaleY = args->motion_vector_scale_y;
+  scaler.shouldResetHistory = args->reset;
+  scaler.depthReversed = args->depth_reversed;
+  scaler.worldToViewMatrix = world_to_view;
+  scaler.viewToClipMatrix = view_to_clip;
+  [scaler encodeToCommandBuffer:scaling_commands(cmdbuf, textures, sizeof(textures) / sizeof(textures[0]))];
 }
 
 /* the camera the frame was rendered with, from which MetalFX derives camera motion (macOS 27; by name, as the
@@ -583,10 +421,6 @@ void
 unix_MTL4CommandBuffer_encodeFrameInterpolation(
     obj_handle_t cmdbuf, obj_handle_t interpolator_handle, const struct WMTFXFrameInterpolateArgs *args
 ) {
-  if (wmt_legacy_host()) {
-    wmt3_metalfx_fail(cmdbuf, @"frame interpolation requires Metal 4 and macOS 26");
-    return;
-  }
   if (@available(macOS 27.0, *)) {
     id<MTL4FXFrameInterpolator> interpolator = (id<MTL4FXFrameInterpolator>)interpolator_handle;
     const obj_handle_t textures[] = {args->color, args->depth, args->motion, args->ui, args->output};
