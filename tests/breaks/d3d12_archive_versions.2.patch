@@ -3,7 +3,7 @@
 +++ b/src/mullion/mullion_archive.cpp
 @@ -80,10 +80,5 @@
    // did not of those before
-   auto pipelines = ShaderCacheDirectory() + str::format("pipelines_", ShaderMetalVersion(), "_");
+   auto pipelines = ShaderCacheDirectory() + "pipelines_400_";
    archive_path_ = str::format(pipelines, "v", kMullionShaderCacheVersion, "1_");
 -  WMT::Reference<WMT::DispatchData> found(WMTRemoveOtherVersions(pipelines.c_str(), archive_path_.c_str()));
 -  std::vector<WMTArchiveFile> files(found.getBytes(nullptr, 0) / sizeof(WMTArchiveFile));

@@ -507,7 +507,7 @@ convert_dxbc_vertex_hull_shader(
     auto max_output_register = max_vs_output_register;
 
     auto epilogue_bb = llvm::BasicBlock::Create(context, "epilogue_vertex", function);
-    setup_metal_version(module, options.flags);
+    setup_metal_version(module);
 
     auto active = llvm::BasicBlock::Create(context, "active_vertex", function);
 
@@ -1105,7 +1105,7 @@ convert_dxbc_tesselator_domain_shader(
   air.VertexLayers = layers;
   air.VertexViewports = viewports;
 
-  setup_metal_version(module, options.flags);
+  setup_metal_version(module);
   if (options.flags & SM50_SHADER_FLAG_TOUCH_INDIRECT_BUFFERS)
     binding_map->TouchIndirectBuffers(function, builder);
   setup_temp_register(shader_info, resource_map, types, module, builder);

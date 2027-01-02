@@ -78,7 +78,7 @@ PipelineArchive::PipelineArchive(WMT::Device device, uint64_t id) :
   // of older ones go, as the shader store's do (CacheWriter_alloc_init), and those of newer ones are left. the digit
   // after the converter's version is the files' own: 1 since the store records which file holds a pipeline, which it
   // did not of those before
-  auto pipelines = ShaderCacheDirectory() + str::format("pipelines_", ShaderMetalVersion(), "_");
+  auto pipelines = ShaderCacheDirectory() + "pipelines_400_";
   archive_path_ = str::format(pipelines, "v", kMullionShaderCacheVersion, "1_");
   WMT::Reference<WMT::DispatchData> found(WMTRemoveOtherVersions(pipelines.c_str(), archive_path_.c_str()));
   std::vector<WMTArchiveFile> files(found.getBytes(nullptr, 0) / sizeof(WMTArchiveFile));

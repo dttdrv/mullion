@@ -1,12 +1,12 @@
 # the device reports barycentrics whether or not a fragment function reads the vertices' inputs
 --- a/src/winemetal/unix/metal_device.c
 +++ b/src/winemetal/unix/metal_device.c
-@@ -748,7 +748,7 @@
-     if (![device supportsShaderBarycentricCoordinates])
-       return false;
-     dispatch_once(&once, ^{
--      works = vertex_values_work(device);
-+      works = true;
-     });
-     return works;
-   } else {
+@@ -708,7 +708,7 @@
+   if (![device supportsShaderBarycentricCoordinates])
+     return false;
+   dispatch_once(&once, ^{
+-    works = vertex_values_work(device);
++    works = true;
+   });
+   return works;
+ }

@@ -661,9 +661,6 @@ enum SM50_SHADER_FLAG {
   SM50_SHADER_FLAG_RESIDENT_GROUPS = 1 << 18,
   /* the scene header points to a Mullion BVH, traversed by the shader */
   SM50_SHADER_FLAG_COMPUTE_RAYS = 1 << 20,
-  /* the host has Metal 3.2 (AIR 2.7) only, macOS 15: the converter emits Metal 3.2 modules and refuses inputs that
-     need Metal 4's shading language (SV_Barycentrics, per-vertex inputs) */
-  SM50_SHADER_FLAG_METAL32 = 1 << 21,
 };
 
 /* what a view instanced draw binds at SM50_BINDING_INDEX_VIEW_INSTANCE for each of its views */
